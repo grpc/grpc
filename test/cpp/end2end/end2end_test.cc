@@ -36,6 +36,8 @@
 #include <grpcpp/support/stub_options.h>
 #include <grpcpp/test/channel_test_peer.h>
 
+#include <climits>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -1366,6 +1368,83 @@ TEST_P(End2endTest, ClientCancelsBidi) {
   if (GetParam().use_interceptors()) {
     EXPECT_EQ(20, PhonyInterceptor::GetNumTimesCancel());
   }
+}
+
+TEST_P(End2endTest, SerializationFailure) {
+  ResetStub();
+  EchoRequest request;
+  EchoResponse response;
+  // Too big to be serialized (exceeds 2GB total)
+  request.set_message(string(static_cast<size_t>(INT_MAX), 'a'));
+  request.mutable_param()->set_server_die(true);
+
+  ClientContext context;
+  Status s = stub_->Echo(&context, request, &response);
+  EXPECT_FALSE(s.ok());
+}
+
+TEST_P(End2endTest, RequestStreamSerializationFailure) {
+  ResetStub();
+  EchoRequest request;
+  EchoResponse response;
+  ClientContext context;
+
+  auto stream = stub_->RequestStream(&context, &response);
+  // Too big to be serialized (exceeds 2GB total)
+  request.set_message(string(static_cast<size_t>(INT_MAX), 'a'));
+  EXPECT_FALSE(stream->Write(request));
+  stream->WritesDone();
+  Status s = stream->Finish();
+  EXPECT_TRUE(s.ok());
+  EXPECT_TRUE(response.message().empty());
+}
+
+TEST(End2endReusedStreamTest, ServerWriterRecoversAfterSerializationFailure) {
+  class ReusedWriterService final
+      : public grpc::testing::EchoTestService::Service {
+   public:
+    Status ResponseStream(ServerContext* /*context*/,
+                          const EchoRequest* /*request*/,
+                          ServerWriter<EchoResponse>* writer) override {
+      EchoResponse oversized;
+      // Too big to be serialized (exceeds 2GB total)
+      oversized.set_message(string(static_cast<size_t>(INT_MAX), 'a'));
+      first_write_ok_ = writer->Write(oversized);
+
+      EchoResponse valid;
+      valid.set_message("recovered");
+      second_write_ok_ = writer->Write(valid);
+      return Status::OK;
+    }
+
+    bool first_write_ok() const { return first_write_ok_; }
+    bool second_write_ok() const { return second_write_ok_; }
+
+   private:
+    bool first_write_ok_ = true;
+    bool second_write_ok_ = false;
+  };
+
+  ReusedWriterService service;
+  ServerBuilder builder;
+  builder.RegisterService(&service);
+  auto server = builder.BuildAndStart();
+  auto channel = server->InProcessChannel(ChannelArguments());
+  auto stub = grpc::testing::EchoTestService::NewStub(channel);
+
+  ClientContext context;
+  EchoRequest request;
+  EchoResponse response;
+  auto stream = stub->ResponseStream(&context, request);
+  EXPECT_TRUE(stream->Read(&response));
+  EXPECT_EQ(response.message(), "recovered");
+  EXPECT_FALSE(stream->Read(&response));
+  Status s = stream->Finish();
+  server->Shutdown();
+
+  EXPECT_TRUE(s.ok());
+  EXPECT_FALSE(service.first_write_ok());
+  EXPECT_TRUE(service.second_write_ok());
 }
 
 TEST_P(End2endTest, RpcMaxMessageSize) {
