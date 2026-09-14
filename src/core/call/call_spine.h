@@ -26,6 +26,8 @@
 #include "src/core/call/message.h"
 #include "src/core/call/metadata.h"
 #include "src/core/channelz/channelz.h"
+#include "src/core/lib/experiments/experiments.h"
+#include "src/core/lib/promise/context.h"
 #include "src/core/lib/promise/detail/status.h"
 #include "src/core/lib/promise/if.h"
 #include "src/core/lib/promise/latch.h"
@@ -36,6 +38,7 @@
 #include "src/core/lib/promise/race.h"
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/promise/try_seq.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/util/dual_ref_counted.h"
 #include "src/core/util/grpc_check.h"
 
@@ -50,10 +53,25 @@ class CallSpine final : public Party, public channelz::DataSource {
   static RefCountedPtr<CallSpine> Create(
       ClientMetadataHandle client_initial_metadata,
       RefCountedPtr<Arena> arena) {
-    Arena* arena_ptr = arena.get();
+    Arena* const arena_ptr = arena.get();
+    // Pre-allocate once on the Arena before any child CallSpines or transport
+    // streams exist so Arena::SetContext is never called concurrently.
+    // TODO(akshitpatel): [PH2][P1] : Remove this once OnFinalize is removed.
+    if ((IsPh2ClientEnabled() || IsPh2ServerEnabled() ||
+         IsPh2ClientServerEnabled()) &&
+        arena_ptr->GetContext<SynchronizedCallFinalInfo>() == nullptr) {
+      arena_ptr->SetContext<SynchronizedCallFinalInfo>(
+          arena_ptr->New<SynchronizedCallFinalInfo>());
+    }
     return RefCountedPtr<CallSpine>(arena_ptr->New<CallSpine>(
         std::move(client_initial_metadata), std::move(arena)));
   }
+
+  // CallSpine is neither copyable nor movable.
+  CallSpine(const CallSpine&) = delete;
+  CallSpine& operator=(const CallSpine&) = delete;
+  CallSpine(CallSpine&&) = delete;
+  CallSpine& operator=(CallSpine&&) = delete;
 
   ~CallSpine() override {
     CallOnDone(true);
@@ -378,6 +396,26 @@ class CallSpine final : public Party, public channelz::DataSource {
         call_filters_(std::move(client_initial_metadata)) {
     GRPC_TRACE_LOG(call_state, INFO) << "[CallSpine " << this << "]: created";
     SourceConstructed();
+  }
+
+  // Invokes the OnFinalize hook of the registered filters. Snapshots
+  // SynchronizedCallFinalInfo from the Arena context if present, otherwise uses
+  // a default-initialized grpc_call_final_info. Invokes CallOnDone before
+  // filter finalization so that any registered OnDone callbacks run prior to
+  // filter Finalize() hooks.
+  // TODO(akshitpatel): [PH2][P1] : Remove this once we have a good long term
+  // solution.
+  void OnPartyOver() override {
+    if (IsPh2ClientEnabled() || IsPh2ServerEnabled() ||
+        IsPh2ClientServerEnabled()) {
+      CallOnDone(/*cancelled=*/true);
+      const SynchronizedCallFinalInfo* const final_info_ctx =
+          MaybeGetContext<SynchronizedCallFinalInfo>();
+      const grpc_call_final_info final_info = final_info_ctx != nullptr
+                                                  ? final_info_ctx->Snapshot()
+                                                  : grpc_call_final_info{};
+      call_filters().Finalize(final_info);
+    }
   }
 
   SpawnSerializer* client_to_server_serializer() {
