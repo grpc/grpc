@@ -3785,6 +3785,11 @@ TEST_P(XdsExtProcEnd2endTest, ExtProcFlowControlObservabilityMode) {
 // originator of the message.
 TEST_P(XdsExtProcEnd2endTest,
        ExtProcFlowControlObservabilityModeWaitsForSideStreamWrite) {
+  // This test relies on the fake ext_proc server's HTTP/2 stream window not
+  // being replenished while the server is not reading.
+  SKIP_TEST_FOR_PH2_SERVER(
+      "TODO(rishesh): [PH2] PH2 server sends stream WINDOW_UPDATEs on receipt "
+      "of DATA rather than on application reads");
   ResetStub();
   auto ext_proc_config = MakeFilterConfigBuilder()
                              .SetObservabilityMode(true)
