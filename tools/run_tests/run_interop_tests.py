@@ -31,6 +31,12 @@ import uuid
 _collector_port = None
 _collector_spans_file = None
 
+_OTEL_TRACING_TEST_CASE = "test_unary_rpc_tracing_export"
+# Languages whose interop client and server can take part in
+# _OTEL_TRACING_TEST_CASE. Populated by _otel_tracing_languages() once the
+# command line has been parsed.
+_OTEL_TRACING_LANGUAGES = frozenset()
+
 
 def get_free_port():
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -96,6 +102,37 @@ atexit.register(lambda: subprocess.call(["stty", "echo"]))
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(sys.argv[0]), "../.."))
 os.chdir(ROOT)
+
+
+def _go_otel_interop_available():
+    """Whether the grpc-go checkout provides the OpenTelemetry interop binaries.
+
+    The Go OpenTelemetry interop client and server live in their own Go module
+    (grpc-go/interop/otel) which was added after the classic interop binaries.
+    The grpc-go checkout is the one that
+    tools/run_tests/dockerize/build_interop_image.sh mounts into the docker
+    image: $GRPC_GO_ROOT, defaulting to $GRPC_ROOT/../grpc-go.
+    """
+    grpc_root = os.environ.get("GRPC_ROOT") or ROOT
+    grpc_go_root = os.environ.get("GRPC_GO_ROOT") or os.path.join(
+        grpc_root, "..", "grpc-go"
+    )
+    return os.path.isdir(os.path.join(grpc_go_root, "interop", "otel"))
+
+
+def _otel_tracing_languages(go_requested):
+    """Returns the languages that can run _OTEL_TRACING_TEST_CASE."""
+    tracing_languages = {"c++", "java"}
+    if _go_otel_interop_available():
+        tracing_languages.add("go")
+    elif go_requested:
+        print(
+            "WARNING: grpc-go checkout has no interop/otel module; Go will run"
+            " the classic interop binaries and will be skipped for %s."
+            % _OTEL_TRACING_TEST_CASE
+        )
+    return frozenset(tracing_languages)
+
 
 _DEFAULT_SERVER_PORT = 8080
 
@@ -1246,7 +1283,7 @@ def server_jobspec(
     )
     server_cmd = ["--port=%s" % _DEFAULT_SERVER_PORT]
     environ = language.global_env()
-    if _collector_port and language.safename in ["cxx", "java", "go"]:
+    if _collector_port and str(language) in _OTEL_TRACING_LANGUAGES:
         server_cmd += ["--enable_opentelemetry=true"]
         collector_host = "host.docker.internal" if docker_image else "localhost"
         server_cmd += [
@@ -1616,6 +1653,10 @@ if args.transport_security == "alts":
     alts_languages = set(_LANGUAGES[l] for l in _LANGUAGES_FOR_ALTS_TEST_CASES)
     languages = languages.intersection(alts_languages)
 
+_OTEL_TRACING_LANGUAGES = _otel_tracing_languages(
+    go_requested="go" in [str(l) for l in languages] or "go" in servers
+)
+
 languages_http2_clients_for_http2_server_interop = set()
 if args.http2_server_interop:
     languages_http2_clients_for_http2_server_interop = set(
@@ -1695,15 +1736,14 @@ collector_container_name = None
 try:
     if not args.manual_run:
         tracing_test_enabled = (not args.test_case) or (
-            args.test_case == "test_unary_rpc_tracing_export"
+            args.test_case == _OTEL_TRACING_TEST_CASE
         )
-        allowed_tracing_languages = {"c++", "java", "go"}
         has_tracing_client = bool(
-            allowed_tracing_languages.intersection(args.language)
+            _OTEL_TRACING_LANGUAGES.intersection(args.language)
             or "all" in args.language
         )
         has_tracing_server = bool(
-            allowed_tracing_languages.intersection(servers)
+            _OTEL_TRACING_LANGUAGES.intersection(servers)
             or "all" in servers
             or bool(args.override_server)
         )
@@ -1949,11 +1989,10 @@ try:
             for test_case in _TEST_CASES:
                 if args.test_case and test_case != args.test_case:
                     continue
-                if test_case == "test_unary_rpc_tracing_export":
-                    allowed_tracing_languages = ["c++", "java", "go"]
+                if test_case == _OTEL_TRACING_TEST_CASE:
                     if (
-                        str(language) not in allowed_tracing_languages
-                        or server_name not in allowed_tracing_languages
+                        str(language) not in _OTEL_TRACING_LANGUAGES
+                        or server_name not in _OTEL_TRACING_LANGUAGES
                     ):
                         continue
                 if not test_case in language.unimplemented_test_cases():
