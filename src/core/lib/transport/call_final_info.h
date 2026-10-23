@@ -20,9 +20,11 @@
 #include <grpc/support/time.h>
 
 #include <cstdint>
+#include <string>
 
 #include "src/core/util/sync.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/strings/string_view.h"
 
 struct grpc_transport_one_way_stats {
   uint64_t framing_bytes = 0;
@@ -81,13 +83,20 @@ class SynchronizedCallFinalInfo {
   // Thread-safe. Records transport stream latency, overwriting any prior value.
   void SetTransportLatency(gpr_timespec latency);
 
+  // Thread-safe. Must be called at most once per call. Records the final call
+  // status, error message (for non-OK statuses), and call latency.
+  void SetFinalStatus(grpc_status_code status, absl::string_view error_message);
+
   // Thread-safe. Returns a point-in-time value copy so callers can invoke
   // finalizers without holding the internal mutex.
   grpc_call_final_info Snapshot() const;
 
  private:
+  const gpr_timespec creation_time_ = gpr_now(GPR_CLOCK_MONOTONIC);
   mutable Mutex mu_;
   grpc_call_final_info info_ ABSL_GUARDED_BY(mu_){};
+  std::string error_string_ ABSL_GUARDED_BY(mu_);
+  bool final_status_set_ ABSL_GUARDED_BY(mu_) = false;
 };
 
 template <>

@@ -20,6 +20,7 @@
 
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/grpc.h>
+#include <grpc/status.h>
 #include <grpc/support/port_platform.h>
 
 #include <algorithm>
@@ -95,6 +96,7 @@
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/sync.h"
 #include "src/core/util/time.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/log.h"
@@ -329,6 +331,14 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
     return Http2Status::Ok();
   }
 
+  grpc_transport_one_way_stats incoming_stats{
+      /*framing_bytes=*/kFrameHeaderSize,
+      /*data_bytes=*/0u,
+      /*header_bytes=*/0u};
+  const absl::Cleanup record_incoming_bytes = [&stream, &incoming_stats]() {
+    stream->AddIncomingBytes(incoming_stats);
+  };
+
   // TODO(akshitpatel) : [PH2][P3] : We should add a check to reset stream if
   // the stream state is kIdle as well.
 
@@ -350,7 +360,6 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
     return status;
   }
 
-  // Pass the messages up the stack if it is ready.
   while (true) {
     GRPC_HTTP2_SERVER_DLOG
         << "Http2ServerTransport::ProcessIncomingFrame(DataFrame) "
@@ -364,6 +373,8 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
     }
     MessageHandle message = TakeValue(std::move(result));
     if (message != nullptr) {
+      incoming_stats.framing_bytes += kGrpcHeaderSizeInBytes;
+      incoming_stats.data_bytes += message->payload()->Length();
       GRPC_HTTP2_SERVER_DLOG
           << "Http2ServerTransport::ProcessIncomingFrame(DataFrame) "
              "SpawnPushMessage ";
@@ -537,6 +548,9 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(
         << "Http2ServerTransport::ProcessIncomingFrame(ResetStreamFrame) "
            "closing stream_id="
         << frame.stream_id << " is_tarpitted=" << stream->IsTarpitted();
+    stream->AddIncomingBytes({/*framing_bytes=*/kRstStreamFrameSize,
+                              /*data_bytes=*/0u,
+                              /*header_bytes=*/0u});
     HandleStreamStateChange(*stream,
                             stream->OnResetReceived(std::move(status)));
   }
@@ -657,8 +671,13 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(
       << frame.stream_id << ", increment=" << frame.increment << "}";
 
   RefCountedPtr<Stream> stream = nullptr;
-  if (frame.stream_id != 0) {
+  if (frame.stream_id != 0u) {
     stream = LookupStream(frame.stream_id);
+    if (stream != nullptr) {
+      stream->AddIncomingBytes({/*framing_bytes=*/kWindowUpdateFrameSize,
+                                /*data_bytes=*/0u,
+                                /*header_bytes=*/0u});
+    }
   }
 
   const bool should_trigger_write = ProcessIncomingWindowUpdateFrameFlowControl(
@@ -754,6 +773,7 @@ Http2Status Http2ServerTransport::ProcessMetadata() {
         // TODO(akshitpatel) : [PH2][P0] : Verify this.
         RefCountedPtr<Stream> stream =
             LookupStream(read_context_.GetStreamId());
+        stream->AddIncomingBytes(read_context_.TakeIncomingMetadataStats());
         HandleStreamStateChange(
             *stream, stream->OnTrailingMetadataReceived(std::move(metadata)));
       } else {
@@ -978,6 +998,7 @@ absl::Status Http2ServerTransport::DequeueStreamFrames(
       stream->DequeueFrames(tokens, stream_flow_control_tokens,
                             settings_->peer().max_frame_size(), encoder_,
                             frame_sender);
+  stream->AddOutgoingBytes(result.outgoing_stats);
   // Look up CallTracer only when response metadata (initial or trailing) is
   // dequeued. Response metadata is pushed on the CallSpine party strictly after
   // OnClientInitialMetadata finishes installing CallTracer on the arena, and
@@ -1463,15 +1484,27 @@ auto Http2ServerTransport::CallOutboundLoop(RefCountedPtr<Stream> stream) {
               }),
           [stream, send_trailing_metadata =
                        std::move(send_trailing_metadata)]() mutable {
-            return Map(
-                stream->GetCallInitiator().PullServerTrailingMetadata(),
-                [send_trailing_metadata = std::move(send_trailing_metadata)](
-                    ServerMetadataHandle&& metadata) mutable {
-                  GRPC_HTTP2_SERVER_DLOG
-                      << "Http2ServerTransport::CallOutboundLoop "
-                         "Received Server Trailing Metadata";
-                  return send_trailing_metadata(std::move(metadata));
-                });
+            return Map(stream->GetCallInitiator().PullServerTrailingMetadata(),
+                       [stream, send_trailing_metadata =
+                                    std::move(send_trailing_metadata)](
+                           ServerMetadataHandle&& metadata) mutable {
+                         GRPC_HTTP2_SERVER_DLOG
+                             << "Http2ServerTransport::CallOutboundLoop "
+                                "Received Server Trailing Metadata";
+                         if (metadata != nullptr) {
+                           const grpc_status_code status =
+                               metadata->get(GrpcStatusMetadata())
+                                   .value_or(GRPC_STATUS_UNKNOWN);
+                           const Slice* const error_slice =
+                               metadata->get_pointer(GrpcMessageMetadata());
+                           stream->SetFinalStatus(
+                               status, (status != GRPC_STATUS_OK &&
+                                        error_slice != nullptr)
+                                           ? error_slice->as_string_view()
+                                           : absl::string_view());
+                         }
+                         return send_trailing_metadata(std::move(metadata));
+                       });
           },
           // Do not remove this no-op step. When a Seq step resolves, its
           // promise, along with everything it captures, is destroyed only when
@@ -1608,6 +1641,7 @@ Http2Status Http2ServerTransport::IncomingStream(
         std::string(GrpcErrors::kStreamCreationFailed));
   }
   RefCountedPtr<Stream> stream = std::move(result.value());
+  stream->AddIncomingBytes(read_context_.TakeIncomingMetadataStats());
   AddToStreamList(stream);
   UpdateMaxConcurrentStreamsFromStreamQuota();
   stream->SetInitialMetadataReceived();
@@ -1730,6 +1764,7 @@ void Http2ServerTransport::CleanupStream(Stream& stream) {
     MaybeSpawnCloseTransport(Http2Status::AbslConnectionError(
         absl::StatusCode::kUnavailable, "Graceful shutdown complete."));
   }
+  stream.MaybeRecordTransportLatency();
 }
 
 absl::Status Http2ServerTransport::UpdateAllStreamsWritability() {

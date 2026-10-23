@@ -19,7 +19,9 @@
 #ifndef GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_STREAM_H
 #define GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_STREAM_H
 
+#include <grpc/status.h>
 #include <grpc/support/port_platform.h>
+#include <grpc/support/time.h>
 
 #include <atomic>
 #include <cstdint>
@@ -39,6 +41,7 @@
 #include "src/core/ext/transport/chttp2/transport/stream_data_queue.h"
 #include "src/core/ext/transport/chttp2/transport/write_cycle.h"
 #include "src/core/lib/resource_quota/arena.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/ref_counted.h"
@@ -47,6 +50,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 
 namespace grpc_core {
 namespace http2 {
@@ -230,6 +234,7 @@ class Stream : public RefCounted<Stream> {
       : flow_control_(&transport_flow_control),
         call_(std::move(call_handler)),
         state_(/*started=*/false),
+        creation_time_(gpr_now(GPR_CLOCK_MONOTONIC)),
         data_queue_(MakeRefCounted<StreamDataQueue<ClientMetadataHandle>>(
             std::get<CallHandler>(call_).arena(), /*is_client=*/true,
             /*queue_size=*/kStreamQueueSize)) {}
@@ -242,11 +247,14 @@ class Stream : public RefCounted<Stream> {
         call_(std::move(call_initiator)),
         state_(/*started=*/true),
         stream_id_(stream_id),
+        creation_time_(gpr_now(GPR_CLOCK_MONOTONIC)),
         data_queue_(MakeRefCounted<StreamDataQueue<ClientMetadataHandle>>(
             std::get<CallInitiator>(call_).arena(), /*is_client=*/false,
             /*queue_size=*/kStreamQueueSize)) {
     InitializeStream(allow_true_binary_metadata_peer);
   }
+
+  ~Stream() override { MaybeRecordTransportLatency(); }
 
   Stream(const Stream&) = delete;
   Stream(Stream&&) = delete;
@@ -314,6 +322,22 @@ class Stream : public RefCounted<Stream> {
                                       frame_sender,
                                       /*can_send_reset_stream=*/
                                       !(IsStreamIdle() || IsStreamClosed()));
+  }
+
+  // Called from the transport party.
+  void AddIncomingBytes(const grpc_transport_one_way_stats& stats) {
+    SynchronizedCallFinalInfo* const final_info = GetCallFinalInfo();
+    if (final_info != nullptr) {
+      final_info->AddIncomingBytes(stats);
+    }
+  }
+
+  // Called from the transport party.
+  void AddOutgoingBytes(const grpc_transport_one_way_stats& stats) {
+    SynchronizedCallFinalInfo* const final_info = GetCallFinalInfo();
+    if (final_info != nullptr) {
+      final_info->AddOutgoingBytes(stats);
+    }
   }
 
   auto UpdateStreamWritability(const int64_t stream_fc_tokens) {
@@ -556,7 +580,31 @@ class Stream : public RefCounted<Stream> {
   bool HasRecordedHttpStart() const { return did_record_http_start_; }
   void MarkHttpStartRecorded() { did_record_http_start_ = true; }
 
+  // Records transport stream latency once when the stream closes.
+  void MaybeRecordTransportLatency() {
+    if (latency_recorded_) return;
+    SynchronizedCallFinalInfo* const final_info = GetCallFinalInfo();
+    if (final_info == nullptr) return;
+    latency_recorded_ = true;
+    final_info->SetTransportLatency(
+        gpr_time_sub(gpr_now(GPR_CLOCK_MONOTONIC), creation_time_));
+  }
+
+  void SetFinalStatus(const grpc_status_code status,
+                      const absl::string_view error_message) {
+    SynchronizedCallFinalInfo* const final_info = GetCallFinalInfo();
+    if (final_info != nullptr) {
+      final_info->SetFinalStatus(status, error_message);
+    }
+  }
+
  private:
+  SynchronizedCallFinalInfo* GetCallFinalInfo() {
+    Arena* const arena =
+        is_client() ? GetCallHandler().arena() : GetCallInitiator().arena();
+    return arena != nullptr ? arena->GetContext<SynchronizedCallFinalInfo>()
+                            : nullptr;
+  }
   void InitializeStream(const bool allow_true_binary_metadata_peer) {
     GRPC_HTTP2_STREAM_LOG << "Stream::InitializeStream stream_id="
                           << stream_id_;
@@ -581,6 +629,8 @@ class Stream : public RefCounted<Stream> {
 
   StreamState state_;
   uint32_t stream_id_ = kInvalidStreamId;
+  const gpr_timespec creation_time_;
+  bool latency_recorded_ = false;
   bool did_receive_initial_metadata_ = false;
   bool did_receive_trailing_metadata_ = false;
   bool did_push_server_trailing_metadata_ = false;

@@ -75,6 +75,7 @@
 #include "src/core/lib/resource_quota/resource_quota.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/promise_endpoint.h"
 #include "src/core/lib/transport/transport.h"
@@ -86,6 +87,7 @@
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/sync.h"
 #include "src/core/util/time.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -274,6 +276,14 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
     return Http2Status::Ok();
   }
 
+  grpc_transport_one_way_stats incoming_stats{
+      /*framing_bytes=*/kFrameHeaderSize,
+      /*data_bytes=*/0u,
+      /*header_bytes=*/0u};
+  const absl::Cleanup record_incoming_bytes = [&stream, &incoming_stats]() {
+    stream->AddIncomingBytes(incoming_stats);
+  };
+
   Http2Status stream_status = stream->CanStreamReceiveDataFrames();
   if (!stream_status.IsOk()) {
     return stream_status;
@@ -292,7 +302,6 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
     return status;
   }
 
-  // Pass the messages up the stack if it is ready.
   while (true) {
     GRPC_HTTP2_CLIENT_DLOG
         << "Http2ClientTransport::ProcessIncomingFrame(DataFrame) "
@@ -306,6 +315,8 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
     }
     MessageHandle message = TakeValue(std::move(result));
     if (message != nullptr) {
+      incoming_stats.framing_bytes += kGrpcHeaderSizeInBytes;
+      incoming_stats.data_bytes += message->payload()->Length();
       GRPC_HTTP2_CLIENT_DLOG
           << "Http2ClientTransport::ProcessIncomingFrame(DataFrame) "
              "SpawnPushMessage ";
@@ -396,6 +407,9 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(
                                      "Reset stream frame received.");
   RefCountedPtr<Stream> stream = LookupStream(frame.stream_id);
   if (stream != nullptr) {
+    stream->AddIncomingBytes({/*framing_bytes=*/kRstStreamFrameSize,
+                              /*data_bytes=*/0u,
+                              /*header_bytes=*/0u});
     HandleStreamStateChange(*stream, stream->OnResetReceived(status));
   }
 
@@ -530,6 +544,11 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(
   RefCountedPtr<Stream> stream = nullptr;
   if (frame.stream_id != 0) {
     stream = LookupStream(frame.stream_id);
+    if (stream != nullptr) {
+      stream->AddIncomingBytes({/*framing_bytes=*/kWindowUpdateFrameSize,
+                                /*data_bytes=*/0u,
+                                /*header_bytes=*/0u});
+    }
   }
 
   const bool should_trigger_write = ProcessIncomingWindowUpdateFrameFlowControl(
@@ -599,6 +618,7 @@ Http2Status Http2ClientTransport::ProcessMetadata(
             settings_->acked().max_header_list_size(), stream->GetCallTracer());
     if (read_result.IsOk()) {
       ServerMetadataHandle metadata = TakeValue(std::move(read_result));
+      stream->AddIncomingBytes(read_context_.TakeIncomingMetadataStats());
       if (read_context_.HeaderHasEndStream()) {
         HandleStreamStateChange(
             *stream, stream->OnTrailingMetadataReceived(std::move(metadata)));
@@ -954,6 +974,7 @@ absl::Status Http2ClientTransport::DequeueStreamFrames(
       stream->DequeueFrames(tokens, stream_flow_control_tokens,
                             settings_->peer().max_frame_size(), encoder_,
                             frame_sender);
+  stream->AddOutgoingBytes(result.outgoing_stats);
   // Record kStart and kHeadWritten when initial metadata is dequeued, before
   // consuming outgoing DATA frame flow-control tokens so flow-control
   // snapshots reflect pre-DATA window state.
@@ -1414,6 +1435,7 @@ void Http2ClientTransport::CleanupStream(Stream& stream) {
   // Subtract any positive announced window delta of closed stream from the
   // transport flow control.
   stream.GetStreamFlowControl().OnStreamClosed();
+  stream.MaybeRecordTransportLatency();
 }
 
 void Http2ClientTransport::BeginCloseStream(
