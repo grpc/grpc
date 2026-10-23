@@ -37,6 +37,7 @@
 #include "src/core/lib/event_engine/tcp_socket_utils.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/lib/transport/promise_endpoint.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/grpc_check.h"
@@ -127,6 +128,9 @@ class IncomingMetadataState {
     metadata_in_progress_ = !frame.end_headers;
     stream_id_ = frame.stream_id;
     end_stream_ = frame.end_stream;
+    incoming_metadata_stats_ = {/*framing_bytes=*/kFrameHeaderSize,
+                                /*data_bytes=*/0u,
+                                /*header_bytes=*/frame.payload.Length()};
   }
 
   // Called when a CONTINUATION frame is received.
@@ -134,6 +138,14 @@ class IncomingMetadataState {
     GRPC_CHECK(metadata_in_progress_);
     GRPC_CHECK_EQ(frame.stream_id, stream_id_);
     metadata_in_progress_ = !frame.end_headers;
+    incoming_metadata_stats_.framing_bytes += kFrameHeaderSize;
+    incoming_metadata_stats_.header_bytes += frame.payload.Length();
+  }
+
+  // Returns the accumulated framing and HPACK header byte stats for the
+  // incoming HEADERS/CONTINUATION block.
+  const grpc_transport_one_way_stats& GetIncomingMetadataStats() const {
+    return incoming_metadata_stats_;
   }
 
   // Returns true if we are in the middle of receiving a header block
@@ -200,6 +212,7 @@ class IncomingMetadataState {
   // synchronization.
   bool is_discarding_incoming_stream_ = false;
   uint32_t stream_id_ = 0;
+  grpc_transport_one_way_stats incoming_metadata_stats_;
 };
 
 struct ShouldSendPing {
@@ -462,6 +475,12 @@ class ReadContext {
 
   // Returns stream id of stream for which headers are being received.
   uint32_t GetStreamId() const { return metadata_state_.GetStreamId(); }
+
+  // Returns the accumulated framing and HPACK header byte stats for the
+  // incoming HEADERS/CONTINUATION block.
+  const grpc_transport_one_way_stats& GetIncomingMetadataStats() const {
+    return metadata_state_.GetIncomingMetadataStats();
+  }
 
   bool IsDiscardingIncomingStream() const {
     return metadata_state_.IsDiscardingIncomingStream();

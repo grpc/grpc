@@ -65,6 +65,8 @@ namespace grpc_core {
 // Reference : https://www.rfc-editor.org/rfc/rfc9113.html#name-frame-format
 constexpr uint8_t kFrameHeaderSize = 9;
 constexpr uint8_t kSecurityFrameType = 200u;
+constexpr uint8_t kRstStreamFrameSize = kFrameHeaderSize + 4u;
+constexpr uint8_t kWindowUpdateFrameSize = kFrameHeaderSize + 4u;
 
 // DATA frame
 struct Http2DataFrame {

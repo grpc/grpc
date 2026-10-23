@@ -105,6 +105,22 @@ class CallSpine final : public Party, public channelz::DataSource {
     return Map(
         call_filters().PullServerTrailingMetadata(),
         [this](ServerMetadataHandle result) {
+          if (IsPh2ClientEnabled() || IsPh2ServerEnabled() ||
+              IsPh2ClientServerEnabled()) {
+            SynchronizedCallFinalInfo* const final_info_ctx =
+                MaybeGetContext<SynchronizedCallFinalInfo>();
+            if (final_info_ctx != nullptr && result != nullptr) {
+              const grpc_status_code status =
+                  result->get(GrpcStatusMetadata())
+                      .value_or(GRPC_STATUS_UNKNOWN);
+              const Slice* const error_slice =
+                  result->get_pointer(GrpcMessageMetadata());
+              final_info_ctx->SetFinalStatus(
+                  status, (status != GRPC_STATUS_OK && error_slice != nullptr)
+                              ? error_slice->as_string_view()
+                              : absl::string_view());
+            }
+          }
           CallOnDone(result->get(GrpcCallWasCancelled()).value_or(false));
           return result;
         });

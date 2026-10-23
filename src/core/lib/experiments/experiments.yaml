@@ -253,7 +253,7 @@
     When this flag is enabled for the test suites, it would test CHTTP2 Client with PH2 Server.
   expiry: 2027/03/16
   owner: tjagtap@google.com
-  test_tags: ["core_end2end_test", "cpp_end2end_test", "xds_end2end_test"]
+  test_tags: ["core_end2end_test", "cpp_end2end_test", "http2_server_transport_test", "xds_end2end_test"]
   allow_in_fuzzing_config: true
 - name: pick_first_ignore_empty_updates
   description: Ignore empty resolutions in pick_first (delete)

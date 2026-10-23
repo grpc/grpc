@@ -76,6 +76,21 @@ void SynchronizedCallFinalInfo::SetTransportLatency(
   info_.stats.transport_stream_stats.latency = latency;
 }
 
+void SynchronizedCallFinalInfo::SetFinalStatus(
+    const grpc_status_code status, const absl::string_view error_message) {
+  MutexLock lock(mu_);
+  info_.final_status = status;
+  if (status != GRPC_STATUS_OK && !error_message.empty()) {
+    error_string_.assign(error_message.data(), error_message.size());
+    info_.error_string = error_string_.c_str();
+  } else {
+    error_string_.clear();
+    info_.error_string = nullptr;
+  }
+  info_.stats.latency =
+      gpr_time_sub(gpr_now(GPR_CLOCK_MONOTONIC), creation_time_);
+}
+
 grpc_call_final_info SynchronizedCallFinalInfo::Snapshot() const {
   MutexLock lock(mu_);
   return info_;

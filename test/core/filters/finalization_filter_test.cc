@@ -52,6 +52,7 @@ struct FinalizeRecord {
   bool on_finalize_called = false;
   bool has_final_info = false;
   grpc_call_final_info final_info{};
+  std::optional<std::string> error_string;
 };
 
 class TestFinalizationFilter {
@@ -97,6 +98,11 @@ class TestFinalizationFilter {
         record->has_final_info = (final_info != nullptr);
         if (final_info != nullptr) {
           record->final_info = *final_info;
+          if (final_info->error_string != nullptr) {
+            record->error_string = final_info->error_string;
+          } else {
+            record->error_string.reset();
+          }
         }
       }
     }
@@ -493,6 +499,45 @@ FILTER_TEST(MissingFinalInfoFilterTest, SkipsFinalizeWhenContextAbsent) {
   WaitForAllPendingWork();
 
   EXPECT_FALSE(record_.on_finalize_called);
+}
+
+FILTER_TEST(FinalizationFilterTest,
+            PopulatesFinalStatusErrorMessageAndLatency) {
+  if (!IsPh2Enabled()) {
+    GTEST_SKIP() << "PH2 experiment is not enabled";
+  }
+  ASSERT_TRUE(CreateFilterChain<TestFinalizationFilter>(
+                  ChannelArgs().SetObject(&record_))
+                  .ok());
+  StartCallForFilter(NewClientMetadata());
+
+  PushClientHalfClose();
+  const ValueOrFailure<ClientMetadataHandle> client_initial_metadata =
+      PullClientInitialMetadata();
+  ASSERT_TRUE(client_initial_metadata.ok());
+
+  PushServerInitialMetadata(NewServerMetadata());
+  const ValueOrFailure<std::optional<ServerMetadataHandle>>
+      server_initial_metadata = PullServerInitialMetadata();
+  ASSERT_TRUE(server_initial_metadata.ok());
+
+  PushServerTrailingMetadata(
+      ServerMetadataFromStatus(absl::InternalError("test failure")));
+  const ValueOrFailure<ServerMetadataHandle> server_trailing_metadata =
+      PullServerTrailingMetadata();
+  ASSERT_TRUE(server_trailing_metadata.ok());
+
+  CloseCallHandles();
+  WaitForAllPendingWork();
+
+  EXPECT_TRUE(record_.on_finalize_called);
+  EXPECT_TRUE(record_.has_final_info);
+  EXPECT_EQ(record_.final_info.final_status, GRPC_STATUS_INTERNAL);
+  ASSERT_TRUE(record_.error_string.has_value());
+  EXPECT_EQ(*record_.error_string, "test failure");
+  EXPECT_GE(
+      gpr_time_cmp(record_.final_info.stats.latency, gpr_time_0(GPR_TIMESPAN)),
+      0);
 }
 
 FILTER_TEST(FinalizationFilterTest, SkipsFinalizeWhenPh2Disabled) {

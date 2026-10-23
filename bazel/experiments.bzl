@@ -166,6 +166,9 @@ EXPERIMENTS = {
                 "tcp_frame_size_tuning",
                 "tcp_rcv_lowat",
             ],
+            "http2_server_transport_test": [
+                "ph2_server",
+            ],
             "lame_client_test": [
                 "lame_channel_v3",
             ],
