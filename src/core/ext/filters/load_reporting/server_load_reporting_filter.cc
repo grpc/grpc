@@ -50,6 +50,7 @@
 #include "src/core/lib/promise/seq.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/surface/channel_stack_type.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/transport/auth_context.h"
 #include "src/core/util/latent_see.h"
 #include "src/core/util/uri.h"
@@ -206,6 +207,7 @@ void ServerLoadReportingFilter::Call::OnServerTrailingMetadata(
     ServerMetadata& md, ServerLoadReportingFilter* filter) {
   GRPC_LATENT_SEE_SCOPE(
       "ServerLoadReportingFilter::Call::OnServerTrailingMetadata");
+  final_status_ = md.get(GrpcStatusMetadata()).value_or(GRPC_STATUS_UNKNOWN);
   const auto& costs = md.Take(LbCostBinMetadata());
   for (const auto& cost : costs) {
     opencensus::stats::Record(
@@ -225,16 +227,27 @@ void ServerLoadReportingFilter::Call::OnFinalize(
     const grpc_call_final_info* final_info, ServerLoadReportingFilter* filter) {
   GRPC_LATENT_SEE_SCOPE("ServerLoadReportingFilter::Call::OnFinalize");
   if (final_info == nullptr) return;
+  const bool use_call_spine_final_info =
+      MaybeGetContext<SynchronizedCallFinalInfo>() != nullptr;
+  const grpc_status_code final_status =
+      use_call_spine_final_info ? final_status_.value_or(GRPC_STATUS_UNKNOWN)
+                                : final_info->final_status;
+  const uint64_t send_bytes =
+      final_info->stats.transport_stream_stats.outgoing.data_bytes;
+  const uint64_t recv_bytes =
+      final_info->stats.transport_stream_stats.incoming.data_bytes;
+  const gpr_timespec latency =
+      use_call_spine_final_info
+          ? gpr_time_sub(gpr_now(GPR_CLOCK_MONOTONIC), start_time_)
+          : final_info->stats.latency;
   // After the last bytes have been placed on the wire we record
   // final measurements
   opencensus::stats::Record(
       {{::grpc::load_reporter::MeasureEndCount(), 1},
-       {::grpc::load_reporter::MeasureEndBytesSent(),
-        final_info->stats.transport_stream_stats.outgoing.data_bytes},
-       {::grpc::load_reporter::MeasureEndBytesReceived(),
-        final_info->stats.transport_stream_stats.incoming.data_bytes},
+       {::grpc::load_reporter::MeasureEndBytesSent(), send_bytes},
+       {::grpc::load_reporter::MeasureEndBytesReceived(), recv_bytes},
        {::grpc::load_reporter::MeasureEndLatencyMs(),
-        gpr_time_to_millis(final_info->stats.latency)}},
+        gpr_time_to_millis(latency)}},
       {{::grpc::load_reporter::TagKeyToken(),
         {client_ip_and_lr_token_.data(), client_ip_and_lr_token_.length()}},
        {::grpc::load_reporter::TagKeyHost(),
@@ -242,7 +255,7 @@ void ServerLoadReportingFilter::Call::OnFinalize(
        {::grpc::load_reporter::TagKeyUserId(),
         {filter->peer_identity_.data(), filter->peer_identity_.length()}},
        {::grpc::load_reporter::TagKeyStatus(),
-        GetStatusTagForStatus(final_info->final_status)}});
+        GetStatusTagForStatus(final_status)}});
 }
 
 const grpc_channel_filter ServerLoadReportingFilter::kFilter =

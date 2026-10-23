@@ -21,7 +21,9 @@
 
 #include <grpc/support/port_platform.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <utility>
 
 #include "src/core/call/message.h"
@@ -156,17 +158,49 @@ class GrpcMessageDisassembler {
 
   size_t GetBufferedLength() const { return message_.Length(); }
 
+  struct FrameResult {
+    Http2DataFrame frame;
+    // Number of message payload bytes (excluding the 5-byte gRPC header)
+    // included in frame.
+    uint32_t message_payload_bytes = 0u;
+  };
+
   // Gets the next Http2DataFrame with a payload of size max_length or lesser.
-  Http2DataFrame GenerateNextFrame(const uint32_t stream_id,
-                                   const uint32_t max_length,
-                                   const bool is_end_stream = false) {
+  FrameResult GenerateNextFrame(const uint32_t stream_id,
+                                const uint32_t max_length,
+                                const bool is_end_stream = false) {
     GRPC_DCHECK_GT(max_length, 0u);
     GRPC_DCHECK_GT(GetBufferedLength(), 0u);
     SliceBuffer temp;
     const uint32_t current_length =
         message_.Length() >= max_length ? max_length : message_.Length();
     message_.MoveFirstNBytesIntoSliceBuffer(current_length, temp);
-    return Http2DataFrame{stream_id, is_end_stream, std::move(temp)};
+    uint32_t remaining = current_length;
+    uint32_t payload_bytes = 0u;
+    while (remaining > 0u) {
+      GRPC_DCHECK(!pending_messages_.empty());
+      PendingMessage& front = pending_messages_.front();
+      if (front.remaining_header_bytes > 0u) {
+        const uint32_t header_bytes =
+            std::min<uint32_t>(remaining, front.remaining_header_bytes);
+        front.remaining_header_bytes -= static_cast<uint8_t>(header_bytes);
+        remaining -= header_bytes;
+      }
+      if (remaining > 0u && front.remaining_payload_bytes > 0u) {
+        const uint32_t data_bytes = static_cast<uint32_t>(
+            std::min<size_t>(remaining, front.remaining_payload_bytes));
+        front.remaining_payload_bytes -= data_bytes;
+        payload_bytes += data_bytes;
+        remaining -= data_bytes;
+      }
+      if (front.remaining_header_bytes == 0u &&
+          front.remaining_payload_bytes == 0u) {
+        pending_messages_.pop_front();
+      }
+    }
+    return FrameResult{
+        Http2DataFrame{stream_id, is_end_stream, std::move(temp)},
+        payload_bytes};
   }
 
   Http2DataFrame GenerateEmptyEndFrame(const uint32_t stream_id) {
@@ -178,13 +212,22 @@ class GrpcMessageDisassembler {
   }
 
  private:
+  struct PendingMessage {
+    uint8_t remaining_header_bytes = kGrpcHeaderSizeInBytes;
+    size_t remaining_payload_bytes = 0u;
+  };
+
   void PrepareMessageForSending(MessageHandle message) {
-    AppendGrpcHeaderToSliceBuffer(message_, message->flags(),
-                                  message->payload()->Length());
+    const size_t payload_length = message->payload()->Length();
+    AppendGrpcHeaderToSliceBuffer(message_, message->flags(), payload_length);
     message_.Append(*(message->payload()));
+    pending_messages_.push_back(
+        PendingMessage{/*remaining_header_bytes=*/kGrpcHeaderSizeInBytes,
+                       /*remaining_payload_bytes=*/payload_length});
   }
 
   SliceBuffer message_;
+  std::deque<PendingMessage> pending_messages_;
 };
 
 }  // namespace http2

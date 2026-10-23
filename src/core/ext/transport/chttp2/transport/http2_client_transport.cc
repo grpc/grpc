@@ -290,6 +290,10 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
            "AppendNewDataFrame Failed";
     return status;
   }
+  // Account for the 9-byte DATA frame header.
+  stream->AddIncomingBytes({/*framing_bytes=*/kFrameHeaderSize,
+                            /*data_bytes=*/0u,
+                            /*header_bytes=*/0u});
 
   // Pass the messages up the stack if it is ready.
   while (true) {
@@ -305,6 +309,10 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
     }
     MessageHandle message = TakeValue(std::move(result));
     if (message != nullptr) {
+      // Account for the 5-byte gRPC message header and message payload bytes.
+      stream->AddIncomingBytes({/*framing_bytes=*/kGrpcHeaderSizeInBytes,
+                                /*data_bytes=*/message->payload()->Length(),
+                                /*header_bytes=*/0u});
       GRPC_HTTP2_CLIENT_DLOG
           << "Http2ClientTransport::ProcessIncomingFrame(DataFrame) "
              "SpawnPushMessage ";
@@ -395,6 +403,11 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(
                                      "Reset stream frame received.");
   RefCountedPtr<Stream> stream = LookupStream(frame.stream_id);
   if (stream != nullptr) {
+    // Account for the 9-byte frame header and 4-byte error code payload before
+    // closing the stream.
+    stream->AddIncomingBytes({/*framing_bytes=*/kRstStreamFrameSize,
+                              /*data_bytes=*/0u,
+                              /*header_bytes=*/0u});
     HandleStreamStateChange(*stream, stream->OnResetReceived(status));
   }
 
@@ -529,6 +542,13 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(
   RefCountedPtr<Stream> stream = nullptr;
   if (frame.stream_id != 0) {
     stream = LookupStream(frame.stream_id);
+    if (stream != nullptr) {
+      // Account for the 9-byte frame header and 4-byte window increment
+      // payload.
+      stream->AddIncomingBytes({/*framing_bytes=*/kWindowUpdateFrameSize,
+                                /*data_bytes=*/0u,
+                                /*header_bytes=*/0u});
+    }
   }
 
   const bool should_trigger_write = ProcessIncomingWindowUpdateFrameFlowControl(
@@ -598,6 +618,7 @@ Http2Status Http2ClientTransport::ProcessMetadata(
                                settings_->acked().max_header_list_size());
     if (read_result.IsOk()) {
       ServerMetadataHandle metadata = TakeValue(std::move(read_result));
+      stream->AddIncomingBytes(read_context_.GetIncomingMetadataStats());
       if (read_context_.HeaderHasEndStream()) {
         HandleStreamStateChange(
             *stream, stream->OnTrailingMetadataReceived(std::move(metadata)));

@@ -20,6 +20,7 @@
 #define GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_STREAM_H
 
 #include <grpc/support/port_platform.h>
+#include <grpc/support/time.h>
 
 #include <atomic>
 #include <cstdint>
@@ -39,6 +40,7 @@
 #include "src/core/ext/transport/chttp2/transport/stream_data_queue.h"
 #include "src/core/ext/transport/chttp2/transport/write_cycle.h"
 #include "src/core/lib/resource_quota/arena.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/ref_counted_ptr.h"
@@ -229,6 +231,10 @@ class Stream : public RefCounted<Stream> {
       : flow_control_(&transport_flow_control),
         call_(std::move(call_handler)),
         state_(/*started=*/false),
+        creation_time_(gpr_now(GPR_CLOCK_MONOTONIC)),
+        final_info_(std::get<CallHandler>(call_)
+                        .arena()
+                        ->GetContext<SynchronizedCallFinalInfo>()),
         data_queue_(MakeRefCounted<StreamDataQueue<ClientMetadataHandle>>(
             std::get<CallHandler>(call_).arena(), /*is_client=*/true,
             /*queue_size=*/kStreamQueueSize)) {}
@@ -241,11 +247,17 @@ class Stream : public RefCounted<Stream> {
         call_(std::move(call_initiator)),
         state_(/*started=*/true),
         stream_id_(stream_id),
+        creation_time_(gpr_now(GPR_CLOCK_MONOTONIC)),
+        final_info_(std::get<CallInitiator>(call_)
+                        .arena()
+                        ->GetContext<SynchronizedCallFinalInfo>()),
         data_queue_(MakeRefCounted<StreamDataQueue<ClientMetadataHandle>>(
             std::get<CallInitiator>(call_).arena(), /*is_client=*/false,
             /*queue_size=*/kStreamQueueSize)) {
     InitializeStream(allow_true_binary_metadata_peer);
   }
+
+  ~Stream() override { MaybeRecordTransportLatency(); }
 
   Stream(const Stream&) = delete;
   Stream(Stream&&) = delete;
@@ -308,11 +320,27 @@ class Stream : public RefCounted<Stream> {
                      const uint32_t max_frame_length, HPackCompressor& encoder,
                      FrameSender& frame_sender) {
     // Reset stream MUST not be sent if the stream is idle or closed.
-    return data_queue_->DequeueFrames(tokens, max_frame_length,
-                                      stream_flow_control_tokens, encoder,
-                                      frame_sender,
-                                      /*can_send_reset_stream=*/
-                                      !(IsStreamIdle() || IsStreamClosed()));
+    const StreamDataQueue<Arena::PoolPtr<grpc_metadata_batch>>::DequeueResult
+        result = data_queue_->DequeueFrames(
+            tokens, max_frame_length, stream_flow_control_tokens, encoder,
+            frame_sender,
+            /*can_send_reset_stream=*/!(IsStreamIdle() || IsStreamClosed()));
+    AddOutgoingBytes(result.outgoing_stats);
+    return result;
+  }
+
+  // Called from the transport party.
+  void AddIncomingBytes(const grpc_transport_one_way_stats& stats) {
+    if (final_info_ != nullptr) {
+      final_info_->AddIncomingBytes(stats);
+    }
+  }
+
+  // Called from the transport party.
+  void AddOutgoingBytes(const grpc_transport_one_way_stats& stats) {
+    if (final_info_ != nullptr) {
+      final_info_->AddOutgoingBytes(stats);
+    }
   }
 
   auto UpdateStreamWritability(const int64_t stream_fc_tokens) {
@@ -381,12 +409,13 @@ class Stream : public RefCounted<Stream> {
 
   StreamStateChange OnHalfCloseSent() {
     GRPC_DCHECK(is_client());
-    return state_.OnHalfCloseSent();
+    return RecordStateChange(state_.OnHalfCloseSent());
   }
 
   StreamStateChange OnTrailingMetadataReceived(ServerMetadataHandle metadata) {
     SetTrailingMetadataReceived();
-    const StreamStateChange change = state_.OnTrailingMetadataReceived();
+    const StreamStateChange change =
+        RecordStateChange(state_.OnTrailingMetadataReceived());
     if (is_client()) {
       MaybePushServerTrailingMetadata(std::move(metadata));
     } else {
@@ -406,7 +435,8 @@ class Stream : public RefCounted<Stream> {
 
   StreamStateChange OnHalfCloseReceived() {
     GRPC_DCHECK(is_server());
-    const StreamStateChange change = state_.OnHalfCloseReceived();
+    const StreamStateChange change =
+        RecordStateChange(state_.OnHalfCloseReceived());
     if (change.reads_became_closed) {
       GetCallInitiator().SpawnFinishSends();
     }
@@ -414,13 +444,14 @@ class Stream : public RefCounted<Stream> {
   }
 
   StreamStateChange OnResetReceived(absl::Status status) {
-    const StreamStateChange change = state_.OnResetReceived();
+    const StreamStateChange change =
+        RecordStateChange(state_.OnResetReceived());
     CancelCall(std::move(status));
     return change;
   }
 
   StreamStateChange OnResetSent() {
-    const StreamStateChange change = state_.OnResetSent();
+    const StreamStateChange change = RecordStateChange(state_.OnResetSent());
 
     // Fallback cancel. Safe even for normal completion as CallSpine would have
     // already processed trailing metadata, making Cancel a no-op.
@@ -430,13 +461,14 @@ class Stream : public RefCounted<Stream> {
 
   StreamStateChange OnInitiateReset(absl::Status status) {
     GRPC_DCHECK(!status.ok());
-    const StreamStateChange change = state_.OnInitiateReset();
+    const StreamStateChange change =
+        RecordStateChange(state_.OnInitiateReset());
     CancelCall(std::move(status));
     return change;
   }
 
   StreamStateChange ForceClose(absl::Status status) {
-    const StreamStateChange change = state_.ForceClose();
+    const StreamStateChange change = RecordStateChange(state_.ForceClose());
     CancelCall(std::move(status));
     return change;
   }
@@ -472,6 +504,7 @@ class Stream : public RefCounted<Stream> {
 
     if (!did_push_server_trailing_metadata_) {
       did_push_server_trailing_metadata_ = true;
+      MaybeRecordTransportLatency();
       GetCallHandler().SpawnPushServerTrailingMetadata(std::move(metadata));
     }
   }
@@ -552,6 +585,21 @@ class Stream : public RefCounted<Stream> {
     data_queue_->SetStreamId(stream_id_, allow_true_binary_metadata_peer);
   }
 
+  // Records transport stream latency once when the stream closes.
+  void MaybeRecordTransportLatency() {
+    if (latency_recorded_ || final_info_ == nullptr) return;
+    latency_recorded_ = true;
+    final_info_->SetTransportLatency(
+        gpr_time_sub(gpr_now(GPR_CLOCK_MONOTONIC), creation_time_));
+  }
+
+  StreamStateChange RecordStateChange(const StreamStateChange change) {
+    if (change.stream_became_closed) {
+      MaybeRecordTransportLatency();
+    }
+    return change;
+  }
+
   GrpcMessageAssembler assembler_;
   chttp2::StreamFlowControl flow_control_;
   std::variant<CallInitiator, CallHandler> call_;
@@ -569,6 +617,9 @@ class Stream : public RefCounted<Stream> {
 
   StreamState state_;
   uint32_t stream_id_ = kInvalidStreamId;
+  const gpr_timespec creation_time_;
+  SynchronizedCallFinalInfo* const final_info_ = nullptr;
+  bool latency_recorded_ = false;
   bool did_receive_initial_metadata_ = false;
   bool did_receive_trailing_metadata_ = false;
   bool did_push_server_trailing_metadata_ = false;

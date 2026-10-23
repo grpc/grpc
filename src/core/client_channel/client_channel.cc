@@ -56,6 +56,7 @@
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/debug/trace.h"
 #include "src/core/lib/event_engine/channel_args_endpoint_config.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/resolved_address.h"
 #include "src/core/lib/promise/context.h"
 #include "src/core/lib/promise/exec_ctx_wakeup_scheduler.h"
@@ -70,6 +71,7 @@
 #include "src/core/lib/surface/call.h"
 #include "src/core/lib/surface/channel.h"
 #include "src/core/lib/surface/completion_queue.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/load_balancing/child_policy_handler.h"
 #include "src/core/load_balancing/lb_policy.h"
@@ -79,6 +81,7 @@
 #include "src/core/resolver/resolver_registry.h"
 #include "src/core/service_config/service_config_impl.h"
 #include "src/core/telemetry/metrics.h"
+#include "src/core/transport/endpoint_transport.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/json/json.h"
@@ -881,6 +884,13 @@ grpc_call* ClientChannel::CreateCall(
   RefCountedPtr<Arena> arena = call_arena_allocator()->MakeArena();
   arena->SetContext<grpc_event_engine::experimental::EventEngine>(
       event_engine());
+  // TODO(akshitpatel): [PH2][P1] : Remove this once OnFinalize is removed.
+  if ((IsPh2ClientEnabled() || IsPh2ClientServerEnabled()) &&
+      channel_args_.GetString(GRPC_ARG_PREFERRED_TRANSPORT_PROTOCOLS)
+              .value_or("h2") == "h2") {
+    arena->SetContext<SynchronizedCallFinalInfo>(
+        arena->New<SynchronizedCallFinalInfo>());
+  }
   if (arena_init_function.has_value()) {
     (*arena_init_function)(arena.get());
   }

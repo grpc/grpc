@@ -44,6 +44,7 @@
 #include "src/core/lib/promise/poll.h"
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/sync.h"
@@ -482,6 +483,7 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
     // Bitmask of the dequeue flags.
     DequeueFlags flags;
     bool is_next_frame_data = false;
+    grpc_transport_one_way_stats outgoing_stats;
 
     // Returns true if the reset stream was dequeued.
     bool IsResetStreamDequeued() const { return flags.IsResetStreamDequeued(); }
@@ -572,7 +574,8 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
         /*flow_control_tokens_consumed=*/
         handle_dequeue.GetFlowControlTokensConsumed(),
         /*flags=*/handle_dequeue.GetDequeueFlags(),
-        /*is_next_frame_data=*/AreNextBytesDataLocked()};
+        /*is_next_frame_data=*/AreNextBytesDataLocked(),
+        /*outgoing_stats=*/handle_dequeue.GetOutgoingStats()};
   }
 
   // Needs to be invoked when the peer sends stream flow control window update.
@@ -664,6 +667,9 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
       return flow_control_tokens_consumed_;
     }
     DequeueFlags GetDequeueFlags() const { return dequeue_flags_; }
+    grpc_transport_one_way_stats GetOutgoingStats() const {
+      return outgoing_stats_;
+    }
 
    private:
     void MaybeAppendInitialMetadataFrames() {
@@ -743,17 +749,21 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
         GRPC_DCHECK_EQ(stream_data_queue_.initial_metadata_disassembler_
                            .GetBufferedLength(),
                        0u);
-        Http2DataFrame frame =
+        GrpcMessageDisassembler::FrameResult frame_result =
             stream_data_queue_.message_disassembler_.GenerateNextFrame(
                 stream_data_queue_.stream_id_,
                 std::min(max_tokens_available_ - flow_control_tokens_consumed_,
                          max_frame_length_));
-        flow_control_tokens_consumed_ += frame.payload.Length();
+        const uint32_t frame_length = frame_result.frame.payload.Length();
+        flow_control_tokens_consumed_ += frame_length;
+        outgoing_stats_.data_bytes += frame_result.message_payload_bytes;
+        outgoing_stats_.framing_bytes +=
+            frame_length - frame_result.message_payload_bytes;
         GRPC_STREAM_DATA_QUEUE_DEBUG
-            << "Appending message frame with length " << frame.payload.Length()
+            << "Appending message frame with length " << frame_length
             << " Consumed tokens: " << flow_control_tokens_consumed_
             << " Max tokens: " << max_tokens_available_;
-        AppendFrame(std::move(frame));
+        AppendFrame(std::move(frame_result.frame));
         dequeue_flags_.set_message_dequeued();
       }
     }
@@ -776,7 +786,30 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
       dequeue_flags_.set_reset_stream_dequeued();
     }
 
+    struct FrameStatsVisitor {
+      grpc_transport_one_way_stats& stats;
+      void operator()(const Http2HeaderFrame& header_frame) const {
+        stats.framing_bytes += kFrameHeaderSize;
+        stats.header_bytes += header_frame.payload.Length();
+      }
+      void operator()(const Http2ContinuationFrame& continuation_frame) const {
+        stats.framing_bytes += kFrameHeaderSize;
+        stats.header_bytes += continuation_frame.payload.Length();
+      }
+      void operator()(const Http2DataFrame&) const {
+        stats.framing_bytes += kFrameHeaderSize;
+      }
+      void operator()(const Http2RstStreamFrame&) const {
+        stats.framing_bytes += kRstStreamFrameSize;
+      }
+      template <typename T>
+      void operator()(const T&) const {}
+    };
+
     void AppendFrame(Http2Frame&& frame) {
+      // Record per-frame HTTP/2 framing and HPACK header bytes before moving
+      // the frame into FrameSender.
+      std::visit(FrameStatsVisitor{outgoing_stats_}, frame);
       // FrameSender automatically accounts for the frame size in write quota.
       // We do tend to overestimate the bytes consumed here but should be good
       // enough for our purposes.
@@ -790,6 +823,7 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
     HPackCompressor& encoder_;
     FrameSender& frame_sender_;
     DequeueFlags dequeue_flags_;
+    grpc_transport_one_way_stats outgoing_stats_;
   };
 
   // Updates the writable state and priority of the stream. MUST only be called
@@ -901,15 +935,21 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
                "dequeuing.";
         is_writable_ = false;
         DequeueFlags flags;
+        grpc_transport_one_way_stats outgoing_stats;
         if (can_send_reset_stream) {
           frame_sender.AddRegularFrame(
               Http2RstStreamFrame{stream_id_, reset_stream_error_code_});
           flags.set_reset_stream_dequeued();
+          outgoing_stats.framing_bytes = kRstStreamFrameSize;
         }
         queue_.Clear();
         reset_stream_state_ = ResetStreamState::kDequeued;
-        return DequeueResult{is_writable_, priority_,
-                             /*flow_control_tokens_consumed=*/0u, flags};
+        return DequeueResult{is_writable_,
+                             priority_,
+                             /*flow_control_tokens_consumed=*/0u,
+                             flags,
+                             /*is_next_frame_data=*/false,
+                             outgoing_stats};
       }
       case ResetStreamState::kNotQueued:
         return std::nullopt;
