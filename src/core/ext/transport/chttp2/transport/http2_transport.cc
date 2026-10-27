@@ -53,10 +53,13 @@
 #include "src/core/ext/transport/chttp2/transport/write_cycle.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/event_engine/tcp_socket_utils.h"
+#include "src/core/lib/iomgr/endpoint.h"
+#include "src/core/lib/iomgr/event_engine_shims/endpoint.h"
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/match.h"
+#include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/time.h"
 #include "src/core/util/useful.h"
@@ -73,6 +76,23 @@ namespace http2 {
 constexpr Duration kDefaultPingTimeout = Duration::Minutes(1);
 constexpr bool kDefaultEnablePreferredRxCryptoFrameAdvertisement = false;
 constexpr bool kDefaultAckPings = true;
+
+std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
+TakeEventEngineEndpoint(OrphanablePtr<grpc_endpoint> endpoint) {
+  if (GPR_UNLIKELY(
+          endpoint == nullptr ||
+          !grpc_event_engine::experimental::grpc_is_event_engine_endpoint(
+              endpoint.get()))) {
+    LOG(ERROR) << "PH2 transport requires an EventEngine endpoint."
+               << (endpoint == nullptr ? " Endpoint is nullptr." : "");
+    return nullptr;
+  }
+  std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
+      event_engine_endpoint = grpc_event_engine::experimental::
+          grpc_take_wrapped_event_engine_endpoint(endpoint.release());
+  GRPC_DCHECK_NE(event_engine_endpoint, nullptr);
+  return event_engine_endpoint;
+}
 
 // Experimental : This is just the initial skeleton of class
 // and it is functions. The code will be written iteratively.

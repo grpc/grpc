@@ -44,6 +44,7 @@
 #include "src/core/ext/transport/chttp2/transport/stream.h"
 #include "src/core/ext/transport/chttp2/transport/write_cycle.h"
 #include "src/core/lib/channel/channel_args.h"
+#include "src/core/lib/iomgr/endpoint.h"
 #include "src/core/lib/promise/activity.h"
 #include "src/core/lib/promise/context.h"
 #include "src/core/lib/promise/for_each.h"
@@ -55,6 +56,7 @@
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/promise/try_seq.h"
 #include "src/core/lib/slice/slice.h"
+#include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/sync.h"
 #include "src/core/util/time.h"
@@ -92,6 +94,12 @@ inline bool ShouldEnablePh2Client() {
 inline bool ShouldEnablePh2Server() {
   return IsPh2ServerEnabled() || IsPh2ClientServerEnabled();
 }
+
+// PH2 needs an EventEngine endpoint.
+// Extracts the EventEngine endpoint if wrapped.
+// Otherwise logs an error, destroys the endpoint, and returns null.
+std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
+TakeEventEngineEndpoint(OrphanablePtr<grpc_endpoint> endpoint);
 
 // TODO(akshitpatel) [PH2][P5] : Write a way to measure the total size of a
 // transport object. Reference :

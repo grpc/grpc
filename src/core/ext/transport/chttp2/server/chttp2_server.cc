@@ -47,6 +47,7 @@
 #include "src/core/ext/transport/chttp2/transport/chttp2_transport.h"
 #include "src/core/ext/transport/chttp2/transport/http2_server_transport.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings_handshaker.h"
+#include "src/core/ext/transport/chttp2/transport/http2_transport.h"
 #include "src/core/ext/transport/chttp2/transport/internal.h"
 #include "src/core/ext/transport/chttp2/transport/legacy_frame.h"
 #include "src/core/handshaker/handshaker.h"
@@ -292,12 +293,8 @@ void NewChttp2ServerListener::ActiveConnection::HandshakingState::
       }
     } else {
       std::unique_ptr<EventEngine::Endpoint> event_engine_endpoint =
-          grpc_event_engine::experimental::
-              grpc_take_wrapped_event_engine_endpoint(
-                  (*result)->endpoint.release());
-      if (GPR_UNLIKELY(event_engine_endpoint == nullptr)) {
-        LOG(ERROR) << "Failed to take endpoint.";
-      } else {
+          http2::TakeEventEngineEndpoint(std::move((*result)->endpoint));
+      if (GPR_LIKELY(event_engine_endpoint != nullptr)) {
         PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
                                          std::move((*result)->read_buffer));
         std::shared_ptr<EventEngine> event_engine_ptr =
@@ -617,12 +614,8 @@ void NewChttp2ServerListener::HandshakingConnection::OnHandshakeDoneLocked(
       }
     } else {
       std::unique_ptr<EventEngine::Endpoint> event_engine_endpoint =
-          grpc_event_engine::experimental::
-              grpc_take_wrapped_event_engine_endpoint(
-                  (*result)->endpoint.release());
-      if (GPR_UNLIKELY(event_engine_endpoint == nullptr)) {
-        LOG(ERROR) << "Failed to take endpoint.";
-      } else {
+          http2::TakeEventEngineEndpoint(std::move((*result)->endpoint));
+      if (GPR_LIKELY(event_engine_endpoint != nullptr)) {
         PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
                                          std::move((*result)->read_buffer));
         std::shared_ptr<EventEngine> event_engine_ptr =
@@ -1149,7 +1142,12 @@ void grpc_server_add_channel_from_fd(grpc_server* server, int fd,
   grpc_core::ExecCtx exec_ctx;
   grpc_core::Server* core_server = grpc_core::Server::FromC(server);
 
-  const bool is_callv3 = grpc_core::http2::ShouldEnablePh2Server();
+  // TODO(tjagtap) : [PH2][P1] : Deal with event_engine dependencies before
+  // Server Pilot in May 2027. Fall back to CHTTP2 when
+  // event_engine_for_all_other_endpoints is off.
+  const bool is_callv3 =
+      grpc_core::http2::ShouldEnablePh2Server() &&
+      grpc_core::IsEventEngineForAllOtherEndpointsEnabled();
   grpc_core::ChannelArgs server_args =
       core_server->channel_args().Set(GRPC_ARG_USE_V3_STACK, is_callv3);
 
@@ -1162,11 +1160,11 @@ void grpc_server_add_channel_from_fd(grpc_server* server, int fd,
           grpc_event_engine::experimental::ChannelArgsEndpointConfig(
               server_args),
           name));
-  for (grpc_pollset* pollset : core_server->pollsets()) {
-    grpc_endpoint_add_to_pollset(server_endpoint.get(), pollset);
-  }
 
   if (!is_callv3) {
+    for (grpc_pollset* pollset : core_server->pollsets()) {
+      grpc_endpoint_add_to_pollset(server_endpoint.get(), pollset);
+    }
     grpc_core::Transport* transport = grpc_create_chttp2_transport(
         server_args, std::move(server_endpoint), false  // is_client
     );
@@ -1182,9 +1180,9 @@ void grpc_server_add_channel_from_fd(grpc_server* server, int fd,
     }
   } else {
     std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
-        event_engine_endpoint = grpc_event_engine::experimental::
-            grpc_take_wrapped_event_engine_endpoint(server_endpoint.release());
-    if (event_engine_endpoint != nullptr) {
+        event_engine_endpoint = grpc_core::http2::TakeEventEngineEndpoint(
+            std::move(server_endpoint));
+    if (GPR_LIKELY(event_engine_endpoint != nullptr)) {
       grpc_core::PromiseEndpoint promise_endpoint(
           std::move(event_engine_endpoint), grpc_core::SliceBuffer());
       std::shared_ptr<grpc_event_engine::experimental::EventEngine>
@@ -1201,8 +1199,6 @@ void grpc_server_add_channel_from_fd(grpc_server* server, int fd,
         LOG(ERROR) << "Failed to create channel: "
                    << grpc_core::StatusToString(error);
       }
-    } else {
-      LOG(ERROR) << "Failed to take endpoint.";
     }
   }
 }
