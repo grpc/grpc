@@ -371,6 +371,17 @@ class SslTransportSecurityTest
       collection_scope_ = std::move(collection_scope);
     }
 
+    tsi_ssl_client_handshaker_factory* client_handshaker_factory() {
+      return client_handshaker_factory_;
+    }
+
+    // Drops the fixture's ref to the client handshaker factory before the
+    // fixture itself is destroyed.
+    void DropClientHandshakerFactoryRef() {
+      tsi_ssl_client_handshaker_factory_unref(client_handshaker_factory_);
+      client_handshaker_factory_ = nullptr;
+    }
+
     const std::string& server_name_indication() const {
       return server_name_indication_;
     }
@@ -1510,6 +1521,66 @@ TEST(SslTransportSecurityTest, TestServerHandshakerFactoryRefcounting) {
   tsi_handshaker_destroy(handshaker[2]);
   ASSERT_TRUE(handshaker_factory_destructor_called);
 }
+
+#if defined(OPENSSL_IS_BORINGSSL)
+// A TLS 1.3 client receives its session tickets after the handshake, through
+// its frame protector (BoringSSL sends a server's tickets with its first write
+// after the handshake), when the client handshaker and its factory may already
+// be gone: a channel replaces its handshaker factory when its certificates
+// change. The new session callback must still reach the session cache.
+TEST_P(SslTransportSecurityTest,
+       ProtectAndUnprotectWithSessionCacheAfterClientFactoryUnref) {
+  tsi_ssl_session_cache* session_cache = tsi_ssl_session_cache_create_lru(16);
+  char session_ticket_key[kSessionTicketEncryptionKeySize];
+  memset(session_ticket_key, 'a', sizeof(session_ticket_key));
+  auto set_up_fixture = [this, &session_ticket_key,
+                         &session_cache](bool session_reused) {
+    SetUpSslFixture(tsi_tls_version::TSI_TLS1_3, /*send_client_ca_list=*/false);
+    ssl_fixture_->SetServerNameIndication("waterzooi.test.google.be");
+    ssl_fixture_->SetSessionTicketKey(session_ticket_key,
+                                      sizeof(session_ticket_key));
+    tsi_ssl_session_cache_ref(session_cache);
+    ssl_fixture_->SetSessionCache(session_cache);
+    ssl_fixture_->SetSessionReused(session_reused);
+  };
+  set_up_fixture(/*session_reused=*/false);
+  DoHandshake();
+  tsi_frame_protector* client_protector;
+  EXPECT_EQ(tsi_handshaker_result_create_frame_protector(
+                ssl_tsi_test_fixture_->client_result,
+                /*max_output_protected_frame_size=*/nullptr, &client_protector),
+            TSI_OK);
+  ASSERT_NE(client_protector, nullptr);
+  tsi_frame_protector* server_protector;
+  EXPECT_EQ(tsi_handshaker_result_create_frame_protector(
+                ssl_tsi_test_fixture_->server_result,
+                /*max_output_protected_frame_size=*/nullptr, &server_protector),
+            TSI_OK);
+  ASSERT_NE(server_protector, nullptr);
+  // Destroy the client handshaker and drop the last ref to its factory.
+  handshaker_factory_destructor_called = false;
+  original_vtable = tsi_ssl_handshaker_factory_swap_vtable(
+      reinterpret_cast<tsi_ssl_handshaker_factory*>(
+          ssl_fixture_->client_handshaker_factory()),
+      &test_handshaker_factory_vtable);
+  tsi_handshaker_destroy(ssl_tsi_test_fixture_->client_handshaker);
+  ssl_tsi_test_fixture_->client_handshaker = nullptr;
+  ssl_fixture_->DropClientHandshakerFactoryRef();
+  EXPECT_TRUE(handshaker_factory_destructor_called);
+  // The client reads the server's session tickets along with this data.
+  std::string buffer(16, 'a');
+  std::string protected_bytes = Protect(server_protector, buffer);
+  std::string unprotected_bytes = Unprotect(client_protector, protected_bytes);
+  EXPECT_EQ(unprotected_bytes, buffer);
+  tsi_frame_protector_destroy(client_protector);
+  tsi_frame_protector_destroy(server_protector);
+  DestroyFixture();
+  // The session is in the cache: the next handshake resumes it.
+  set_up_fixture(/*session_reused=*/true);
+  DoHandshake();
+  tsi_ssl_session_cache_unref(session_cache);
+}
+#endif  // defined(OPENSSL_IS_BORINGSSL)
 
 // Attempting to create a handshaker factory with invalid parameters should fail
 // but not crash.

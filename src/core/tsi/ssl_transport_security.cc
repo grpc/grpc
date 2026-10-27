@@ -165,9 +165,6 @@ struct tsi_ssl_client_handshaker_factory {
   SSL_CTX* ssl_context;
   unsigned char* alpn_protocol_list;
   size_t alpn_protocol_list_length;
-  grpc_core::RefCountedPtr<tsi::SslSessionLRUCache> session_cache;
-  grpc_core::RefCountedPtr<TlsSessionKeyLogger> key_logger;
-  std::shared_ptr<tsi::RootCertInfo> root_cert_info;
 #if defined(OPENSSL_IS_BORINGSSL)
   std::shared_ptr<grpc_core::PrivateKeySigner> key_signer;
 #endif
@@ -202,8 +199,6 @@ struct tsi_ssl_server_handshaker_factory {
   std::vector<SslContext> ssl_contexts;
   unsigned char* alpn_protocol_list;
   size_t alpn_protocol_list_length;
-  grpc_core::RefCountedPtr<TlsSessionKeyLogger> key_logger;
-  std::shared_ptr<tsi::RootCertInfo> root_cert_info;
 #if defined(OPENSSL_IS_BORINGSSL)
   std::shared_ptr<grpc_core::CertificateSelector> certificate_selector;
 #endif  // defined(OPENSSL_IS_BORINGSSL)
@@ -639,7 +634,14 @@ tsi_result SetSignatureAlgorithms(
 }  // namespace
 
 static gpr_once g_init_openssl_once = GPR_ONCE_INIT;
-static int g_ssl_ctx_ex_factory_index = -1;
+// SSL_CTX ex data. An SSL_CTX can outlive the handshaker factory that created
+// it: every SSL holds a reference to its SSL_CTX, and once the handshake is
+// done the SSL lives on in the frame protector. Some SSL_CTX callbacks run
+// after the handshake (the new session callback runs when a TLS 1.3 client
+// receives a NewSessionTicket), so each of these indices owns the object it
+// points to, released by the index's free callback when the SSL_CTX is freed.
+static int g_ssl_ctx_ex_session_cache_index = -1;
+static int g_ssl_ctx_ex_key_logger_index = -1;
 static int g_ssl_ctx_ex_crl_provider_index = -1;
 static int g_ssl_ctx_ex_spiffe_bundle_map_index = -1;
 static const unsigned char kSslSessionIdContext[] = {'g', 'r', 'p', 'c'};
@@ -1055,6 +1057,32 @@ static void verified_root_cert_free(void* /*parent*/, void* ptr,
   X509_free(static_cast<X509*>(ptr));
 }
 
+static void ssl_ctx_session_cache_free(void* /*parent*/, void* ptr,
+                                       CRYPTO_EX_DATA* /*ad*/, int /*index*/,
+                                       long /*argl*/, void* /*argp*/) {
+  if (ptr != nullptr) static_cast<tsi::SslSessionLRUCache*>(ptr)->Unref();
+}
+
+static void ssl_ctx_key_logger_free(void* /*parent*/, void* ptr,
+                                    CRYPTO_EX_DATA* /*ad*/, int /*index*/,
+                                    long /*argl*/, void* /*argp*/) {
+  if (ptr != nullptr) static_cast<TlsSessionKeyLogger*>(ptr)->Unref();
+}
+
+static void ssl_ctx_crl_provider_free(void* /*parent*/, void* ptr,
+                                      CRYPTO_EX_DATA* /*ad*/, int /*index*/,
+                                      long /*argl*/, void* /*argp*/) {
+  delete static_cast<std::shared_ptr<grpc_core::experimental::CrlProvider>*>(
+      ptr);
+}
+
+static void ssl_ctx_spiffe_bundle_map_free(void* /*parent*/, void* ptr,
+                                           CRYPTO_EX_DATA* /*ad*/,
+                                           int /*index*/, long /*argl*/,
+                                           void* /*argp*/) {
+  delete static_cast<std::shared_ptr<grpc_core::SpiffeBundleMap>*>(ptr);
+}
+
 static void init_openssl(void) {
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L
   OPENSSL_init_ssl(OPENSSL_INIT_NO_ATEXIT, nullptr);
@@ -1078,16 +1106,20 @@ static void init_openssl(void) {
     GRPC_TRACE_LOG(tsi, INFO) << "OpenSSL callback has already been set.";
   }
 #endif
-  g_ssl_ctx_ex_factory_index =
-      SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
-  GRPC_CHECK_NE(g_ssl_ctx_ex_factory_index, -1);
+  g_ssl_ctx_ex_session_cache_index = SSL_CTX_get_ex_new_index(
+      0, nullptr, nullptr, nullptr, ssl_ctx_session_cache_free);
+  GRPC_CHECK_NE(g_ssl_ctx_ex_session_cache_index, -1);
 
-  g_ssl_ctx_ex_crl_provider_index =
-      SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+  g_ssl_ctx_ex_key_logger_index = SSL_CTX_get_ex_new_index(
+      0, nullptr, nullptr, nullptr, ssl_ctx_key_logger_free);
+  GRPC_CHECK_NE(g_ssl_ctx_ex_key_logger_index, -1);
+
+  g_ssl_ctx_ex_crl_provider_index = SSL_CTX_get_ex_new_index(
+      0, nullptr, nullptr, nullptr, ssl_ctx_crl_provider_free);
   GRPC_CHECK_NE(g_ssl_ctx_ex_crl_provider_index, -1);
 
-  g_ssl_ctx_ex_spiffe_bundle_map_index =
-      SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+  g_ssl_ctx_ex_spiffe_bundle_map_index = SSL_CTX_get_ex_new_index(
+      0, nullptr, nullptr, nullptr, ssl_ctx_spiffe_bundle_map_free);
   GRPC_CHECK_NE(g_ssl_ctx_ex_spiffe_bundle_map_index, -1);
 
   g_ssl_ex_verified_root_cert_index = SSL_get_ex_new_index(
@@ -1842,9 +1874,10 @@ static grpc_core::experimental::CrlProvider* GetCrlProvider(
     return nullptr;
   }
   SSL_CTX* ssl_ctx = SSL_get_SSL_CTX(ssl);
-  auto* provider = static_cast<grpc_core::experimental::CrlProvider*>(
-      SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_ex_crl_provider_index));
-  return provider;
+  auto* provider =
+      static_cast<std::shared_ptr<grpc_core::experimental::CrlProvider>*>(
+          SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_ex_crl_provider_index));
+  return provider == nullptr ? nullptr : provider->get();
 }
 
 // If a CRL is returned, the caller is the owner of the CRL and must make sure
@@ -2013,8 +2046,10 @@ static grpc_core::SpiffeBundleMap* GetSpiffeBundleMap(X509_STORE_CTX* ctx) {
     return nullptr;
   }
   SSL_CTX* ssl_ctx = SSL_get_SSL_CTX(ssl);
-  return static_cast<grpc_core::SpiffeBundleMap*>(
-      SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_ex_spiffe_bundle_map_index));
+  auto* spiffe_bundle_map =
+      static_cast<std::shared_ptr<grpc_core::SpiffeBundleMap>*>(
+          SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_ex_spiffe_bundle_map_index));
+  return spiffe_bundle_map == nullptr ? nullptr : spiffe_bundle_map->get();
 }
 
 static absl::StatusOr<std::string> GetSpiffeUriFromCert(X509* cert) {
@@ -2658,6 +2693,8 @@ static tsi_result ssl_handshaker_result_create(tsi_ssl_handshaker* handshaker,
   // Transfer ownership of ssl and network_io to the handshaker result.
   result->ssl = handshaker->ssl;
   handshaker->ssl = nullptr;
+  // The SSL may now outlive the handshaker: do not leave it pointing to it.
+  SSL_set_ex_data(result->ssl, g_ssl_ex_handshaker_index, nullptr);
   result->network_io = handshaker->network_io;
   handshaker->network_io = nullptr;
   // Transfer ownership of |unused_bytes| to the handshaker result.
@@ -3196,11 +3233,10 @@ static tsi_result create_tsi_ssl_handshaker(
         return TSI_INTERNAL_ERROR;
       }
     }
-    tsi_ssl_client_handshaker_factory* client_factory =
-        reinterpret_cast<tsi_ssl_client_handshaker_factory*>(factory);
-    if (client_factory->session_cache != nullptr) {
-      tsi_ssl_handshaker_resume_session(ssl,
-                                        client_factory->session_cache.get());
+    auto* session_cache = static_cast<tsi::SslSessionLRUCache*>(
+        SSL_CTX_get_ex_data(ctx, g_ssl_ctx_ex_session_cache_index));
+    if (session_cache != nullptr) {
+      tsi_ssl_handshaker_resume_session(ssl, session_cache);
     }
     ERR_clear_error();
     ssl_result = SSL_do_handshake(ssl);
@@ -3454,28 +3490,32 @@ static int server_handshaker_factory_new_session_callback(
   if (ssl_context == nullptr) {
     return 0;
   }
-  void* arg = SSL_CTX_get_ex_data(ssl_context, g_ssl_ctx_ex_factory_index);
-  tsi_ssl_client_handshaker_factory* factory =
-      static_cast<tsi_ssl_client_handshaker_factory*>(arg);
+  auto* session_cache = static_cast<tsi::SslSessionLRUCache*>(
+      SSL_CTX_get_ex_data(ssl_context, g_ssl_ctx_ex_session_cache_index));
+  if (session_cache == nullptr) {
+    return 0;
+  }
   const char* server_name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
   if (server_name == nullptr) {
     return 0;
   }
-  factory->session_cache->Put(server_name, tsi::SslSessionPtr(session));
+  session_cache->Put(server_name, tsi::SslSessionPtr(session));
   // Return 1 to indicate transferred ownership over the given session.
   return 1;
 }
 
+#if OPENSSL_VERSION_NUMBER >= 0x10101000 && !defined(LIBRESSL_VERSION_NUMBER)
 /// This callback is invoked at client or server when ssl/tls handshakes
 /// complete and keylogging is enabled.
-template <typename T>
 static void ssl_keylogging_callback(const SSL* ssl, const char* info) {
   SSL_CTX* ssl_context = SSL_get_SSL_CTX(ssl);
   GRPC_CHECK_NE(ssl_context, nullptr);
-  void* arg = SSL_CTX_get_ex_data(ssl_context, g_ssl_ctx_ex_factory_index);
-  T* factory = static_cast<T*>(arg);
-  factory->key_logger->LogSessionKeys(ssl_context, info);
+  auto* key_logger = static_cast<TlsSessionKeyLogger*>(
+      SSL_CTX_get_ex_data(ssl_context, g_ssl_ctx_ex_key_logger_index));
+  if (key_logger == nullptr) return;
+  key_logger->LogSessionKeys(ssl_context, info);
 }
+#endif
 
 // --- tsi_ssl_handshaker_factory constructors. ---
 
@@ -3564,33 +3604,26 @@ tsi_result tsi_create_ssl_client_handshaker_factory_with_options(
       options->exported_keying_material_length;
   impl->ssl_context = ssl_context;
   if (options->session_cache != nullptr) {
-    // Unref is called manually on factory destruction.
-    impl->session_cache =
-        reinterpret_cast<tsi::SslSessionLRUCache*>(options->session_cache)
-            ->Ref();
+    // The SSL_CTX owns this ref (see g_ssl_ctx_ex_session_cache_index).
+    tsi::SslSessionLRUCache* session_cache =
+        tsi::SslSessionLRUCache::FromC(options->session_cache);
+    SSL_CTX_set_ex_data(ssl_context, g_ssl_ctx_ex_session_cache_index,
+                        session_cache->Ref().release());
     SSL_CTX_sess_set_new_cb(ssl_context,
                             server_handshaker_factory_new_session_callback);
     SSL_CTX_set_session_cache_mode(ssl_context, SSL_SESS_CACHE_CLIENT);
   }
-  if (options->root_cert_info != nullptr) {
-    impl->root_cert_info = options->root_cert_info;
-  }
 
 #if OPENSSL_VERSION_NUMBER >= 0x10101000 && !defined(LIBRESSL_VERSION_NUMBER)
   if (options->key_logger != nullptr) {
-    impl->key_logger = options->key_logger->Ref();
+    // The SSL_CTX owns this ref (see g_ssl_ctx_ex_key_logger_index).
+    SSL_CTX_set_ex_data(ssl_context, g_ssl_ctx_ex_key_logger_index,
+                        options->key_logger->Ref().release());
     // SSL_CTX_set_keylog_callback is set here to register callback
     // when ssl/tls handshakes complete.
-    SSL_CTX_set_keylog_callback(
-        ssl_context,
-        ssl_keylogging_callback<tsi_ssl_client_handshaker_factory>);
+    SSL_CTX_set_keylog_callback(ssl_context, ssl_keylogging_callback);
   }
 #endif
-
-  if (options->session_cache != nullptr || options->key_logger != nullptr) {
-    // Need to set factory at g_ssl_ctx_ex_factory_index
-    SSL_CTX_set_ex_data(ssl_context, g_ssl_ctx_ex_factory_index, impl);
-  }
 
   do {
     result = populate_ssl_context(
@@ -3631,8 +3664,10 @@ tsi_result tsi_create_ssl_client_handshaker_factory_with_options(
             X509_STORE* cert_store = SSL_CTX_get_cert_store(ssl_context);
             X509_STORE_set_flags(cert_store, X509_V_FLAG_PARTIAL_CHAIN |
                                                  X509_V_FLAG_TRUSTED_FIRST);
-            const void* p = &spiffe_bundle_map;
-            void* map = const_cast<void*>(p);
+            // Shares ownership of root_cert_info, which holds the map.
+            auto* map = new std::shared_ptr<grpc_core::SpiffeBundleMap>(
+                options->root_cert_info,
+                const_cast<grpc_core::SpiffeBundleMap*>(&spiffe_bundle_map));
             SSL_CTX_set_ex_data(ssl_context,
                                 g_ssl_ctx_ex_spiffe_bundle_map_index, map);
           });
@@ -3687,8 +3722,10 @@ tsi_result tsi_create_ssl_client_handshaker_factory_with_options(
   }
 #if OPENSSL_VERSION_NUMBER >= 0x10100000 && !defined(LIBRESSL_VERSION_NUMBER)
   if (options->crl_provider != nullptr) {
-    SSL_CTX_set_ex_data(impl->ssl_context, g_ssl_ctx_ex_crl_provider_index,
-                        options->crl_provider.get());
+    SSL_CTX_set_ex_data(
+        impl->ssl_context, g_ssl_ctx_ex_crl_provider_index,
+        new std::shared_ptr<grpc_core::experimental::CrlProvider>(
+            options->crl_provider));
   } else if (options->crl_directory != nullptr &&
              strcmp(options->crl_directory, "") != 0) {
     X509_STORE* cert_store = SSL_CTX_get_cert_store(ssl_context);
@@ -3817,8 +3854,10 @@ tsi_result tsi_configure_server_ssl_context(
           X509_STORE* cert_store = SSL_CTX_get_cert_store(ssl_context.ssl_ctx);
           X509_STORE_set_flags(cert_store, X509_V_FLAG_PARTIAL_CHAIN |
                                                X509_V_FLAG_TRUSTED_FIRST);
-          const void* p = &spiffe_bundle_map;
-          void* map = const_cast<void*>(p);
+          // Shares ownership of root_cert_info, which holds the map.
+          auto* map = new std::shared_ptr<grpc_core::SpiffeBundleMap>(
+              options->root_cert_info,
+              const_cast<grpc_core::SpiffeBundleMap*>(&spiffe_bundle_map));
           SSL_CTX_set_ex_data(ssl_context.ssl_ctx,
                               g_ssl_ctx_ex_spiffe_bundle_map_index, map);
         });
@@ -3858,8 +3897,10 @@ tsi_result tsi_configure_server_ssl_context(
 
 #if OPENSSL_VERSION_NUMBER >= 0x10100000 && !defined(LIBRESSL_VERSION_NUMBER)
   if (options->crl_provider != nullptr) {
-    SSL_CTX_set_ex_data(ssl_context.ssl_ctx, g_ssl_ctx_ex_crl_provider_index,
-                        options->crl_provider.get());
+    SSL_CTX_set_ex_data(
+        ssl_context.ssl_ctx, g_ssl_ctx_ex_crl_provider_index,
+        new std::shared_ptr<grpc_core::experimental::CrlProvider>(
+            options->crl_provider));
   } else if (options->crl_directory != nullptr &&
              strcmp(options->crl_directory, "") != 0) {
     X509_STORE* cert_store = SSL_CTX_get_cert_store(ssl_context.ssl_ctx);
@@ -3895,15 +3936,13 @@ tsi_result tsi_configure_server_ssl_context(
       impl);
 
 #if OPENSSL_VERSION_NUMBER >= 0x10101000 && !defined(LIBRESSL_VERSION_NUMBER)
-  // Register factory at index
   if (options->key_logger != nullptr) {
-    // Need to set factory at g_ssl_ctx_ex_factory_index
-    SSL_CTX_set_ex_data(ssl_context.ssl_ctx, g_ssl_ctx_ex_factory_index, impl);
+    // The SSL_CTX owns this ref (see g_ssl_ctx_ex_key_logger_index).
+    SSL_CTX_set_ex_data(ssl_context.ssl_ctx, g_ssl_ctx_ex_key_logger_index,
+                        options->key_logger->Ref().release());
     // SSL_CTX_set_keylog_callback is set here to register callback
     // when ssl/tls handshakes complete.
-    SSL_CTX_set_keylog_callback(
-        ssl_context.ssl_ctx,
-        ssl_keylogging_callback<tsi_ssl_server_handshaker_factory>);
+    SSL_CTX_set_keylog_callback(ssl_context.ssl_ctx, ssl_keylogging_callback);
   }
 #endif
 
@@ -3978,10 +4017,6 @@ tsi_result tsi_create_ssl_server_handshaker_factory_with_options(
     return result;
   }
 
-  if (options->root_cert_info != nullptr) {
-    impl->root_cert_info = options->root_cert_info;
-  }
-
   if (options->num_alpn_protocols > 0) {
     result = BuildAlpnProtocolNameList(
         options->alpn_protocols, options->num_alpn_protocols,
@@ -3990,10 +4025,6 @@ tsi_result tsi_create_ssl_server_handshaker_factory_with_options(
       tsi_ssl_handshaker_factory_unref(&impl->base);
       return result;
     }
-  }
-
-  if (options->key_logger != nullptr) {
-    impl->key_logger = options->key_logger->Ref();
   }
 
   *factory = impl;
