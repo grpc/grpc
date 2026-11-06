@@ -918,6 +918,15 @@ static void close_transport_locked(grpc_chttp2_transport* t,
       }
       t->close_transport_on_writes_finished =
           grpc_error_add_child(t->close_transport_on_writes_finished, error);
+      if (t->is_client) {
+        // The transport cannot carry new streams even though the close is
+        // delayed until the in-progress write finishes. Report the disconnect
+        // right away so that new calls are not routed to this transport.
+        connectivity_state_set(t, GRPC_CHANNEL_SHUTDOWN, absl::Status(),
+                               "close_transport_delayed");
+        t->NotifyStateWatcherOnDisconnectLocked(
+            t->close_transport_on_writes_finished, {});
+      }
       return;
     }
     GRPC_CHECK(!error.ok());
@@ -1637,7 +1646,11 @@ static void send_initial_metadata_locked(
   }
   if (!s->write_closed) {
     if (t->is_client) {
-      if (t->closed_with_error.ok()) {
+      // Treat a transport with a delayed close as closed.
+      const grpc_error_handle close_error =
+          t->closed_with_error.ok() ? t->close_transport_on_writes_finished
+                                    : t->closed_with_error;
+      if (close_error.ok()) {
         GRPC_CHECK_EQ(s->id, 0u);
         if (t->max_concurrent_streams_reject_on_client &&
             t->stream_map.size() >=
@@ -1658,7 +1671,7 @@ static void send_initial_metadata_locked(
             grpc_core::GrpcStreamNetworkState(),
             grpc_core::GrpcStreamNetworkState::kNotSentOnWire);
         absl::Status status = absl::UnavailableError("Transport closed");
-        grpc_core::StatusAddChild(&status, t->closed_with_error);
+        grpc_core::StatusAddChild(&status, close_error);
         grpc_chttp2_cancel_stream(t, s, std::move(status), false);
       }
     } else {

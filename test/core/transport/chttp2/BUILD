@@ -646,6 +646,33 @@ grpc_cc_test(
 )
 
 grpc_cc_test(
+    name = "delayed_close_test",
+    srcs = ["delayed_close_test.cc"],
+    external_deps = [
+        "absl/base:core_headers",
+        "absl/strings",
+        "absl/time",
+        "gtest",
+    ],
+    tags = [
+        "no_windows",
+        "requires-net:ipv4",
+        "requires-net:loopback",
+    ],
+    deps = [
+        "//:gpr",
+        "//:grpc",
+        "//:grpc_core_credentials_header",
+        "//src/core:experiments",
+        "//src/core:grpc_check",
+        "//src/core:sync",
+        "//src/core:time",
+        "//test/core/end2end:cq_verifier",
+        "//test/core/test_util:grpc_test_util",
+    ],
+)
+
+grpc_cc_test(
     name = "settings_timeout_test",
     srcs = ["settings_timeout_test.cc"],
     external_deps = [
