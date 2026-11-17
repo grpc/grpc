@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"maps"
 	"net/url"
@@ -23,14 +24,32 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/package-url/packageurl-go"
 )
 
-const includeDevDependencies bool = true
+const cpeVersion string = "2.3"
+
+var includeDevDependencies bool = true
+
+var workingDir string
+var workingDirArg = flag.String("workspace", ".", "Working directory for bazel workspace to run bazel commands")
+var verifyCpes = flag.Bool("verify_cpes", false, "Check every cpeProducts entry against the NVD CPE dictionary")
+var ignoreDevDependency = flag.Bool("ignore_dev_dependency", !includeDevDependencies, "Ignore dev dependencies for SBOM generation")
+
+func main() {
+	flag.Parse()
+	if *verifyCpes {
+		os.Exit(runVerifyCpes())
+	}
+	var err error
+	workingDir, err = filepath.Abs(filepath.Clean(*workingDirArg))
+	if err != nil {
+		panic(fmt.Sprintf("unable to set workingDir from optional CLI argument %s", *workingDirArg))
+	}
+}
 
 var ghPatterns = []*regexp.Regexp{
 	// order matters: refs/tags must come before the generic archive form
@@ -42,6 +61,13 @@ var ghPatterns = []*regexp.Regexp{
 var (
 	archiveExt  = regexp.MustCompile(`\.(?:tar\.gz|tar\.xz|tar\.bz2|tgz|zip)$`)
 	nameVersion = regexp.MustCompile(`^(.+)-(\d[^-]*)$`)
+)
+
+var (
+	cpeSpecialChars = regexp.MustCompile(`[^a-z0-9._-]`)
+	versionPrefix   = regexp.MustCompile(`^v(\d)`)
+	versionTag      = regexp.MustCompile(`^v?\d+(\.\d+)*$`)
+	hashPattern     = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 
 const mirrorPrefix = "/grpc-bazel-mirror/"
@@ -56,10 +82,6 @@ var runCommand commandRunner = func(dir, name string, args ...string) ([]byte, [
 	err := cmd.Run()
 	stdoutBytes, stderrBytes := stdout.Bytes(), stderr.Bytes()
 	return stdoutBytes, stderrBytes, err
-}
-
-func main() {
-	genSupplyChain()
 }
 
 // Unexpanded means that bazel didn't bother exploring the package's
@@ -83,15 +105,19 @@ type bazelDep struct {
 // this later needs to get restructured into the requested SBOM format, e.g. CycloneDX
 // we use the github.com/google/licensecheck library to fill in license data
 type sbomDep struct {
-	Key          string
-	Name         string
-	Version      string // version from the bazel graph
-	ApparentName string
-	BomRef       string
-	Cpe          string
-	Licenses     []string
-	Purl         string
-	Type         string
+	Key             string
+	Name            string
+	Version         string // version from the bazel graph
+	InferredVersion string // preferred over Version for CPE
+	ApparentName    string
+	BomRef          string
+	Cpe             string
+	FakeCpe         string
+	Description     string
+	Licenses        []string
+	Urls            []string
+	Purl            string
+	Type            string
 }
 
 type repoRule struct {
@@ -117,17 +143,8 @@ type dictItem struct {
 	Value string `json:"value"`
 }
 
-func getRootPath() string {
-	_, filename, _, ok := runtime.Caller(0)
-	if !ok {
-		panic("not able to determine source file location")
-	}
-	return filepath.Clean(filepath.Join(filepath.Dir(filename), "../../../.."))
-}
-
 func genSupplyChain() {
-	rootPath := getRootPath()
-	if err := os.MkdirAll(filepath.Join(rootPath, "BUILD"), 0644); err != nil {
+	if err := os.MkdirAll(filepath.Join(workingDir, "BUILD"), 0644); err != nil {
 		panic(err)
 	}
 
@@ -196,13 +213,11 @@ func dfsBazelGraph(root bazelDep, depMap map[string]sbomDep) {
 }
 
 func addBazelGraph(depMap map[string]sbomDep, command commandRunner) {
-	rootPath := getRootPath()
-
 	args := []string{"mod", "graph", "--output", "json"}
 	if !includeDevDependencies {
 		args = append(args, "--ignore_dev_dependency")
 	}
-	stdoutBytes, stderrBytes, err := command(rootPath, "bazel", args...)
+	stdoutBytes, stderrBytes, err := command(workingDir, "bazel", args...)
 
 	if err != nil {
 		panic(err)
@@ -284,11 +299,10 @@ func processUrls(urls []string) (string, error) {
 	return "", fmt.Errorf("unable to resolve PURL from %v", urls)
 }
 
-func getPurl(rule repoRule) string {
+func getPurl(rule repoRule) (purl string, urls []string) {
 	if rule.RepoRuleName == "local_repository" {
 		panic(fmt.Sprintf("module %s is a local repository, and may not have an upstream URL", rule.ModuleKey))
 	}
-	var urls []string
 	for _, attrib := range rule.Attribute {
 		if attrib.Name == "urls" {
 			urls = attrib.StringListValue
@@ -306,7 +320,8 @@ func getPurl(rule repoRule) string {
 	if err != nil {
 		panic("Not able to construct PURL for module:\n" + rule.ModuleKey)
 	}
-	return purl
+	return purl, urls
+}
 }
 
 func completeDepMetadata(dep *sbomDep, command commandRunner) {
@@ -316,14 +331,13 @@ func completeDepMetadata(dep *sbomDep, command commandRunner) {
 	// Licenses     []string
 	// Purl         string
 	// Type         string
-	rootPath := getRootPath()
 	args := []string{"mod", "show_repo", "--output=streamed_jsonproto"}
 	if !includeDevDependencies {
 		args = append(args, "--ignore_dev_dependency")
 	}
 	args = append(args, dep.Key)
 
-	stdoutBytes, stderrBytes, err := command(rootPath, "bazel", args...)
+	stdoutBytes, stderrBytes, err := command(workingDir, "bazel", args...)
 	if err != nil {
 		panic(err)
 	}
@@ -333,5 +347,5 @@ func completeDepMetadata(dep *sbomDep, command commandRunner) {
 
 	rule := repoRule{}
 	json.Unmarshal(stdoutBytes, &rule)
-	dep.Purl = getPurl(rule)
+	dep.Purl, dep.Urls = getPurl(rule)
 }

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -42,8 +43,12 @@ var expectedPurls = []string{
 }
 
 func getTestDataPath() string {
-	rootPath := getRootPath()
-	return filepath.Join(rootPath, "tools", "grpc-supplychain", "cmd", "gen-metadata", "testdata")
+	_, filename, _, ok := runtime.Caller(0)
+	if !ok {
+		panic("not able to determine source file location")
+	}
+	testDir := filepath.Join(filepath.Dir(filename))
+	return filepath.Join(testDir, "testdata")
 }
 
 func getJsonFilePath() string {
