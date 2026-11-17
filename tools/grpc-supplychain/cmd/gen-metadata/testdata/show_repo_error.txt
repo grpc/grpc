@@ -1,0 +1,3 @@
+INFO: Running bazel wrapper (see //tools/bazel for details), bazel version 8.7.0 will be used instead of system-wide bazel installation.
+ERROR: module extension @@googleapis+//:extensions.bzl%switched_rules does not generate repository "com_google_googleapis_imports", yet it is imported as "com_google_googleapis_imports" in the usage at @@google_cloud_cpp+//:MODULE.bazel:67:31
+ERROR: Results may be incomplete as 1 extension failed.

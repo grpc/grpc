@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -25,10 +26,30 @@ var expectedGraphDeps = []sbomDep{
 	{Key: "zlib@_", Name: "zlib", Version: "1.3.1.bcr.5", ApparentName: "zlib"},
 }
 
-func getJsonFilePath() string {
+var expectedPurls = []string{
+	"pkg:github/abseil/abseil-cpp@20260526.0",
+	"pkg:github/bazel-contrib/bazel-lib@v2.22.5",
+	"pkg:github/bazelbuild/bazel-skylib@1.9.0",
+	"pkg:github/envoyproxy/data-plane-api@005c18a923f166a793a1c227171398dab883cc5d",
+	"pkg:generic/gawk@5.3.2?download_url=https:%2F%2Fftp.gnu.org%2Fgnu%2Fgawk%2Fgawk-5.3.2.tar.xz",
+	"pkg:github/bazel-contrib/jq.bzl@v0.1.0",
+	"pkg:github/bazelbuild/platforms@1.1.0",
+	"pkg:github/google/re2@2022-04-01",
+	"pkg:github/bazelbuild/rules_cc@0.2.22",
+	"pkg:github/bazelbuild/rules_license@1.0.0",
+	"pkg:github/bazel-contrib/tar.bzl@v0.5.1",
+	"pkg:github/madler/zlib@f1f503da85d52e56aae11557b4d79a42bcaa2b86",
+}
+
+func getTestDataPath() string {
 	rootPath := getRootPath()
+	return filepath.Join(rootPath, "tools", "grpc-supplychain", "cmd", "gen-metadata", "testdata")
+}
+
+func getJsonFilePath() string {
+	testDataPath := getTestDataPath()
 	return filepath.Join(
-		rootPath, "tools", "grpc-supplychain", "cmd", "gen-metadata", "testdata", "bazel_mod_graph.json",
+		testDataPath, "bazel_mod_graph.json",
 	)
 }
 
@@ -95,7 +116,42 @@ var fakeBazelRunner commandRunner = func(_, _ string, _ ...string) (stdout, stde
 	stderrFilePath := filepath.Clean(filepath.Join(filepath.Dir(jsonFilePath), "bazel_mod_graph_error.txt"))
 	stderrBytes, err := os.ReadFile(stderrFilePath)
 	return jsonBytes, stderrBytes, err
+}
 
+var getDynamicKey func() string
+
+// This is just does a linear scan of the jsonl file for the rule with the matching key
+// We use a dynamic binding with getDynamicKey to fetch the right ModuleKey for the dependency
+var fakeShowRepoRunner commandRunner = func(_, _ string, _ ...string) (stdout, stderr []byte, err error) {
+	key := getDynamicKey()
+	showRepoPath := filepath.Join(getTestDataPath(), "show_repo.jsonl")
+	showRepoErrorPath := filepath.Join(getTestDataPath(), "show_repo_error.txt")
+	stderrBytes, err := os.ReadFile(showRepoErrorPath)
+	if err != nil {
+		return []byte{}, stderrBytes, err
+	}
+	fileHandle, err := os.Open(showRepoPath)
+	if err != nil {
+		return []byte{}, stderrBytes, err
+	}
+	defer fileHandle.Close()
+	reader := io.Reader(fileHandle)
+	decoder := json.NewDecoder(reader)
+	var rule repoRule
+
+	for {
+		var raw json.RawMessage
+		// This will catch hitting EOF
+		if err := decoder.Decode(&raw); err != nil {
+			return []byte{}, stderrBytes, err
+		}
+		json.Unmarshal(raw, &rule)
+		// This should always trigger at some point during iteration
+		if rule.ModuleKey == key {
+			return []byte(raw), stderrBytes, nil
+		}
+
+	}
 }
 
 func TestAddBazelGraph(t *testing.T) {
@@ -109,4 +165,20 @@ func TestAddBazelGraph(t *testing.T) {
 			fmt.Sprintf("actual dependencies:\n%v\n\nexpected dependencies:\n%v", bazelDeps, expectedGraphDeps)
 		t.Error(errorMsg)
 	}
+}
+
+func TestGetPurl(t *testing.T) {
+	depMap := map[string]sbomDep{}
+	addBazelGraph(depMap, fakeBazelRunner)
+
+	bazelDeps := getSortedDepSlice(depMap)
+	for i, dep := range bazelDeps {
+		// dynamically bind getDynamicKey so fakeShowRepoRunner can access dep.Key
+		getDynamicKey = func() string { return dep.Key }
+		completeDepMetadata(&dep, fakeShowRepoRunner)
+		if expectedPurls[i] != dep.Purl {
+			t.Errorf("unexpected PURL generated:\n\ngenerated PURL:\n%s\n\nexpected PURL:\n%s", dep.Purl, expectedPurls[i])
+		}
+	}
+
 }
