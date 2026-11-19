@@ -32,11 +32,15 @@ import (
 
 const cpeVersion string = "2.3"
 
+// Controls whether CPEs only present in a CVE record is treated the same as a CPE
+// in the NVD dictionary (https://nvd.nist.gov/products/cpe)
+const acceptCveCpes bool = true
+
 var includeDevDependencies bool = true
 
 var workingDir string
 var workingDirArg = flag.String("workspace", ".", "Working directory for bazel workspace to run bazel commands")
-var verifyCpes = flag.Bool("verify_cpes", false, "Check every cpeProducts entry against the NVD CPE dictionary")
+var verifyCpes = flag.Bool("verify_cpes", false, "Check every CPE entry against the NVD CPE dictionary and CVEs in the NVD")
 var ignoreDevDependency = flag.Bool("ignore_dev_dependency", !includeDevDependencies, "Ignore dev dependencies for SBOM generation")
 
 func main() {
@@ -49,7 +53,19 @@ func main() {
 	if err != nil {
 		panic(fmt.Sprintf("unable to set workingDir from optional CLI argument %s", *workingDirArg))
 	}
+	workingDirInfo, err := os.Stat(workingDir)
+	if err != nil {
+		panic(err)
+	}
+	if !workingDirInfo.IsDir() {
+		panic("workspace is not a directory")
+	}
+	if *ignoreDevDependency {
+		includeDevDependencies = false
+	}
 }
+
+// constants, module level variables, and types
 
 var ghPatterns = []*regexp.Regexp{
 	// order matters: refs/tags must come before the generic archive form
@@ -66,16 +82,25 @@ var (
 var (
 	cpeSpecialChars = regexp.MustCompile(`[^a-z0-9._-]`)
 	versionPrefix   = regexp.MustCompile(`^v(\d)`)
-	versionTag      = regexp.MustCompile(`^v?\d+(\.\d+)*$`)
 	hashPattern     = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	// The pattern here could also be
+	// `^v?\d+(?:\.\d+)*(?:[-.]?(rc|alpha|beta)(?:\.?\d+)?)?$|^\d{4}-\d{2}-\d{2}$`
+	// which would allow something like beta2.2.3, but it is rather unlikely
+	// that a form like this would be in the NVD
+	cpeVersionPattern = regexp.MustCompile(`^v?\d+(?:\.\d+)*(?:[-.]?(rc|alpha|beta)(?:\.?\d+)?)?$|^\d{4}-\d{2}-\d{2}$`)
 )
 
 const mirrorPrefix = "/grpc-bazel-mirror/"
 
 type commandRunner func(dir, name string, args ...string) (stdout, stderr []byte, err error)
 
+// this is always used as the commandRunner for the application proper,
+// alternative commandRunner functions are used in unit tests
 var runCommand commandRunner = func(dir, name string, args ...string) ([]byte, []byte, error) {
 	cmd := exec.Command(name, args...)
+	cmd.Env = append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1")
 	cmd.Dir = dir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -102,12 +127,19 @@ type bazelDep struct {
 	Cycles               []bazelDep `json:"cycles,omitempty"`
 }
 
+type sbomProperty struct {
+	Name  string
+	Value string
+}
+
 // this later needs to get restructured into the requested SBOM format, e.g. CycloneDX
 // we use the github.com/google/licensecheck library to fill in license data
 type sbomDep struct {
-	Key             string
-	Name            string
-	Version         string // version from the bazel graph
+	Key  string
+	Name string
+	// version from the initial action that finds the dependency
+	// e.g. `bazel mod graph` or reading requirements.bazel.txt
+	Version         string
 	InferredVersion string // preferred over Version for CPE
 	ApparentName    string
 	BomRef          string
@@ -118,6 +150,7 @@ type sbomDep struct {
 	Urls            []string
 	Purl            string
 	Type            string
+	Properties      []sbomProperty
 }
 
 type repoRule struct {
@@ -143,6 +176,20 @@ type dictItem struct {
 	Value string `json:"value"`
 }
 
+type purlGetFunction = func(depKey string) packageurl.PackageURL
+
+// the setup here is meant to make it easier to add handling for further kinds
+// of extensions
+var extensionPrefixes = map[string]string{
+	"pip": "pypi",
+}
+
+var extensionPurlGetters = map[string]purlGetFunction{
+	"pypi": pypiGetPurl,
+}
+
+// orchestrator for application logic
+
 func genSupplyChain() {
 	if err := os.MkdirAll(filepath.Join(workingDir, "BUILD"), 0644); err != nil {
 		panic(err)
@@ -154,7 +201,9 @@ func genSupplyChain() {
 	addBazelGraph(depMap, runCommand)
 	// TODO: implement addExtensionDeps
 	// TODO: figure out how to handle version conflicts
-	addExtensionDeps(depMap)
+	if pyReqFile, err := findPyReqFile(workingDir); err != nil {
+		addPipDeps(depMap, pyReqFile)
+	}
 	// TODO: figure out what other sources of dependencies might exist
 	// Given that we want to err on the side of overincluding, perhaps
 	// include both versions, which would mean including the version as
@@ -169,6 +218,34 @@ func genSupplyChain() {
 	// TODO: format dependencies for SBOM
 }
 
+// utils
+
+// walk up from workingDir looking for the Bazel project root (workspace)
+func findWorkspace(dir string) string {
+	if workspaceDir, err := findWorkspaceWalkUp(dir); err != nil {
+		panic(err)
+	} else {
+		return workspaceDir
+	}
+}
+
+func findWorkspaceWalkUp(dir string) (string, error) {
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		panic(err)
+	}
+
+	for _, file := range files {
+		if !file.IsDir() && file.Name() == "MODULE.bazel" {
+			return filepath.Join(dir, file.Name()), nil
+		}
+	}
+	if filepath.Dir(dir) == dir {
+		return "", errors.New("bazel workspace not found")
+	}
+	return findWorkspaceWalkUp(filepath.Dir(dir))
+}
+
 func errorLines(stderr []byte) [][]byte {
 	var errs [][]byte
 	sc := bufio.NewScanner(bytes.NewReader(stderr))
@@ -179,6 +256,8 @@ func errorLines(stderr []byte) [][]byte {
 	}
 	return errs
 }
+
+// bazel
 
 func validateBazelErrors(errs []byte) (string, bool) {
 	pattern := regexp.MustCompile(
@@ -233,10 +312,6 @@ func addBazelGraph(depMap map[string]sbomDep, command commandRunner) {
 	dfsBazelGraph(depGraph, depMap)
 }
 
-// Extension-generated packages aren't in bazel mod graph
-func addExtensionDeps(depMap map[string]sbomDep) {
-}
-
 func getNamePlusVersion(link string) (name, version string, err error) {
 	parse, err := url.Parse(link)
 	if err != nil {
@@ -252,6 +327,143 @@ func getNamePlusVersion(link string) (name, version string, err error) {
 	}
 	return match[1], match[2], nil
 }
+
+// the version from dep.Purl is assumed to be hash whenever this function is
+// called right now, this finds the first version that matches the glob pattern
+// passed to `git describe` so if the first pattern that matches isn't a valid
+// version(e.g. ends in `-rc1`), we fall back to * even if a valid version
+// exists at an earlier point for now this is acceptable, since we're only
+// really promising to try to find the version from a commit hash, and prefer to
+// err on the side of failing to find a version (-> false positives for CVEs).
+// This should however be modified to fetch all tags, and then find the most
+// tag that's in a suitable version format.
+func hashToVersion(sha string, repoUrl string, command commandRunner, modKey string) (inferredVersion string, err error) {
+	tmpDirPath, err := os.MkdirTemp(workingDir, "tmp-dir")
+	// panic because this not working suggests a deeper issue with the setup
+	if err != nil {
+		panic(fmt.Errorf("fatal error calling `os.MkdirTemp`: %w", err))
+	}
+	defer os.RemoveAll(tmpDirPath)
+	args := []string{"clone", "--filter=tree:0", "--no-checkout", "--quiet", repoUrl, tmpDirPath}
+	_, stderrBytes, err := command(workingDir, "git", args...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "WARNING: unable to clone git repo for %s with error: %s\n", modKey, string(stderrBytes))
+		return "", fmt.Errorf("unable to clone repo at %s for dep %s with error: %s", repoUrl, modKey, string(stderrBytes))
+	}
+	// check that the commit hash can actually be found
+	args = []string{"cat-file", "-e", sha + "^{commit}"}
+	_, stderrBytes, err = command(tmpDirPath, "git", args...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "WARNING: unable to find commit from hash for %s with error: %s\n", modKey, string(stderrBytes))
+		return "", fmt.Errorf("unable to find commit for hash %s for dep %s at url %s with error: %s", sha, modKey, repoUrl, string(stderrBytes))
+	}
+
+	args = []string{"describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", "--match", "[0-9]*", sha}
+	stdoutBytes, stderrBytes, err := command(tmpDirPath, "git", args...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "WARNING: unable to find version from commit hash for %s with error: %s\n", modKey, string(stderrBytes))
+		err = fmt.Errorf("unable to run git describe for hash %s for dep %s at url %s with error: %s", sha, modKey, repoUrl, string(stderrBytes))
+		return "", err
+	}
+	inferredVersion = strings.TrimSpace(string(stdoutBytes))
+	if !cpeVersionPattern.MatchString(inferredVersion) {
+		fmt.Fprintf(os.Stderr, "WARNING: output tag %s doesn't seem to be a version for dep %s\n", inferredVersion, modKey)
+		err = fmt.Errorf("output tag %s doesn't seem to be a version for dep %s", inferredVersion, modKey)
+		return "", err
+	}
+
+	return inferredVersion, nil
+}
+
+// extension dispatch
+
+func pypiGetPurl(depKey string) packageurl.PackageURL {
+	name, version, found := strings.Cut(strings.TrimPrefix(depKey, "pypi:"), "@")
+	if !found {
+		panic("invalid string passed to pypiGetPurl")
+	}
+	urlObject := packageurl.NewPackageURL(packageurl.TypePyPi, "", name, version, nil, "")
+	return *urlObject
+}
+
+// pip / pypi
+
+func findPyReqFile(dir string) (string, error) {
+	workspace := findWorkspace(dir)
+	var pyReqFile string
+	lockFileName := "requirements.bazel.lock"
+	files, err := os.ReadDir(workspace)
+	if err != nil {
+		panic(err)
+	}
+	for _, file := range files {
+		if file.IsDir() && file.Name() == lockFileName {
+			return filepath.Join(workspace, lockFileName), nil
+		}
+	}
+	return "", fmt.Errorf("%s not found in %s", pyReqFile, workspace)
+}
+
+// NOTE: for now, ignore hashes from lock file
+
+func processPipDep(depMap map[string]sbomDep, depLine string) {
+	components := strings.Fields(depLine)
+	name, version, found := strings.Cut(components[0], "==")
+	if !found {
+		panic("fatal error parsing pip package name and version")
+	}
+	var properties []sbomProperty
+	var propBuffer []string
+	if len(components) > 1 {
+		if components[1] == ";" {
+			// pip-compile should never write ";" immediately followed by "--"
+			for _, prop := range components[2:] {
+				if strings.HasPrefix(prop, "--") {
+					break
+				}
+				propBuffer = append(propBuffer, prop)
+			}
+			properties = []sbomProperty{{propBuffer[0], strings.Join(propBuffer[1:], " ")}}
+		}
+	}
+	moduleKey := fmt.Sprintf("%s:%s@%s", extensionPrefixes["pip"], name, version)
+	depMap[name] = sbomDep{Key: moduleKey, Name: name, Version: version, Properties: properties}
+}
+
+// NOTE: we ignore `# via ...` lines for now, but those could be useful for
+// determining via graph edges whether a Python dependency is effectively a dev
+// dependency (which would add significant complexity)
+
+// Extension-generated packages aren't in bazel mod graph
+func addPipDeps(depMap map[string]sbomDep, pyReqPath string) {
+	// Contents of the requirements.bazel.lock file (pyReqPath) include all
+	// pip-managed dependencies needed at build time
+	fileBytes, err := os.ReadFile(pyReqPath)
+	if err != nil {
+		panic(err)
+	}
+
+	var byteBuffer []byte
+	lines := strings.Split(string(fileBytes), "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		if string(line[0]) == "#" {
+			continue
+		}
+		if string(line[len(line)-1]) == "\\" {
+			byteBuffer = append(byteBuffer, line[:len(line)-1]...)
+			continue
+		}
+		depLine := string(byteBuffer) + line
+		processPipDep(depMap, depLine)
+		byteBuffer = byteBuffer[:0]
+	}
+}
+
+// git / github and working with remote repositories
 
 func processGithubUrl(parse *url.URL) (purl string, err error) {
 	for _, re := range ghPatterns {
@@ -322,8 +534,122 @@ func getPurl(rule repoRule) (purl string, urls []string) {
 	}
 	return purl, urls
 }
+
+func getRepoUrl(urlObject packageurl.PackageURL) (string, error) {
+	if urlObject.Type == "generic" {
+		return "", errors.New("PURL has generic type")
+	}
+	repoUrl := "https://"
+	// if urlObject.Type == "gitlab" {
+	//   repoUrl += "gitlab.com/"
+	// } else if urlObject.Type == "bitbucket" {
+	//   repoUrl += "bitbucket.org/"
+	// } else
+	if urlObject.Type == "github" {
+		repoUrl += "github.com/"
+	} else {
+		return "", errors.New("PURL has unrecognized type " + urlObject.Type)
+	}
+	repoUrl += urlObject.Namespace + "/" + urlObject.Name
+	return repoUrl, nil
 }
 
+// CPEs
+
+func cpeEscape(component string) string {
+	return cpeSpecialChars.ReplaceAllStringFunc(
+		strings.ToLower(component), func(c string) string { return `\` + c },
+	)
+}
+
+func constructCpe(product cpeProduct, version string) string {
+	vendor, prod, targetSw := cpeEscape(product.Vendor), cpeEscape(product.Product), cpeEscape(product.TargetSw)
+	if version != "*" {
+		version = cpeEscape(version)
+	}
+	cpe := fmt.Sprintf("cpe:%s:a:%s:%s:%s:*:*:*:*:", cpeVersion, vendor, prod, version)
+	if targetSw != "" {
+		cpe += targetSw + ":"
+	} else {
+		cpe += "*:"
+	}
+	cpe += "*:*"
+	return cpe
+
+}
+
+func lookupCpe(cpeKey string) (cpe cpeProduct, acceptable bool, err error) {
+	if cpeValue, ok := cpeProductsNvdListed[cpeKey]; ok {
+		return cpeValue, true, nil
+	}
+	cpeValue, ok := cpeProductsCveListed[cpeKey]
+	if ok {
+		if acceptCveCpes {
+			return cpeValue, true, nil
+		}
+		return cpeValue, false, nil
+	}
+	if cpeValue, ok := cpeOmitted[cpeKey]; ok {
+		return cpeValue, false, nil
+	} else {
+		return cpeProduct{}, false, fmt.Errorf("%s not found in CPE tables", cpeKey)
+	}
+
+}
+
+// hash versions should be resolved prior to this, as well as any other processing of dep.Version
+// and dep.InferredVersion should store the processed version
+// dep.Purl must be constructed prior
+// addCpe only populates dep.Cpe if we have a valid version (dep.InferredVersion if that's populated)
+// if the version can't be resolved, we fall back to `*` for the version, which will lead to false
+// positives for CVEs (which is probably better than false negatives)
+// otherwise it populates dep.FakeCpe
+func addCpe(dep *sbomDep) error {
+	// CPE format for present purposes: cpe:<cpe_version>:<part>:<vendor>:<product>:<version>
+	// the full format is followed by
+	// :<update>:<edition>:<language>:<sw_edition>:<target_sw>:<target_hw>:<other>
+	packUrl, err := packageurl.FromString(dep.Purl)
+	if err != nil {
+		return err
+	}
+	typeName, namespace, name, version := packUrl.Type, packUrl.Namespace, packUrl.Name, packUrl.Version
+	// replace version with dep.InferredVersion if present
+	if dep.InferredVersion != "" {
+		version = dep.InferredVersion
+	}
+	cpeLookup := typeName
+	if namespace != "" {
+		cpeLookup += "/" + namespace
+	}
+	cpeLookup += "/" + name
+	version = versionPrefix.ReplaceAllString(version, "${1}")
+	if version == "" {
+		version = "*"
+	}
+	if cpeValue, ok, err := lookupCpe(cpeLookup); ok && err == nil {
+		dep.Cpe = constructCpe(cpeValue, version)
+		return nil
+	} else if err == nil {
+		dep.FakeCpe = constructCpe(cpeValue, version)
+		return nil
+	} else {
+		return err
+	}
+}
+
+// coordinating additional sbomdep metadata
+
+func isExtensionDep(moduleKey string) bool {
+	for prefix := range maps.Values(extensionPrefixes) {
+		if strings.HasPrefix(moduleKey, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// errors propagated to completeDepMetadata are handled via panic
+// non-fatal errors are instead logged to stderr by functions called by completeDepMetadata
 func completeDepMetadata(dep *sbomDep, command commandRunner) {
 	// The following fields need to be added to the sbomDep struct:
 	// BomRef       string
@@ -331,21 +657,69 @@ func completeDepMetadata(dep *sbomDep, command commandRunner) {
 	// Licenses     []string
 	// Purl         string
 	// Type         string
-	args := []string{"mod", "show_repo", "--output=streamed_jsonproto"}
-	if !includeDevDependencies {
-		args = append(args, "--ignore_dev_dependency")
-	}
-	args = append(args, dep.Key)
 
-	stdoutBytes, stderrBytes, err := command(workingDir, "bazel", args...)
+	if !isExtensionDep(dep.Key) {
+		args := []string{"mod", "show_repo", "--output=streamed_jsonproto"}
+		if !includeDevDependencies {
+			args = append(args, "--ignore_dev_dependency")
+		}
+		args = append(args, dep.Key)
+
+		stdoutBytes, stderrBytes, err := command(workingDir, "bazel", args...)
+		if err != nil {
+			panic(err)
+		}
+		if errMsg, ok := validateBazelErrors(stderrBytes); !ok {
+			panic(fmt.Sprintf("Encountered fatal error running `bazel mod show_repo %s:\n%s`", dep.Key, errMsg))
+		}
+
+		rule := repoRule{}
+		json.Unmarshal(stdoutBytes, &rule)
+		dep.Purl, dep.Urls = getPurl(rule)
+	} else {
+		extensionType, _, found := strings.Cut(dep.Key, ":")
+		if !found {
+			panic("invalid module key encountered trying to process extension dependencies")
+		}
+		dep.Purl = extensionPurlGetters[extensionType](dep.Key).String()
+	}
+
+	urlObject, err := packageurl.FromString(dep.Purl)
 	if err != nil {
-		panic(err)
+		dep.InferredVersion = "*"
 	}
-	if errMsg, ok := validateBazelErrors(stderrBytes); !ok {
-		panic(fmt.Sprintf("Encountered fatal error running `bazel mod show_repo %s:\n%s`", dep.Key, errMsg))
+	purlVersion := urlObject.Version
+
+	// check if dep.Version isn't set, but purlVersion also isn't a hash
+	// and infer the version from purlVersion
+	// note that purlVersion is assumed to be a valid CPE version if it isn't a hash
+	bazelVersionMatch := cpeVersionPattern.MatchString(dep.Version)
+	purlVersionMatch := cpeVersionPattern.MatchString(purlVersion)
+	if bazelVersionMatch || purlVersionMatch {
+		if !bazelVersionMatch && purlVersionMatch {
+			dep.InferredVersion = purlVersion
+		}
+	} else if match := hashPattern.MatchString(purlVersion); match {
+		// Note that if git isn't able to find a version based on the hash,
+		// dep.InferredVersion gets `*` and this is used for the CPE version
+		repoUrl, err := getRepoUrl(urlObject)
+		if err != nil {
+			dep.InferredVersion = "*"
+		} else {
+			versionFromHash, err := hashToVersion(purlVersion, repoUrl, command, dep.Key)
+			if err != nil {
+				dep.InferredVersion = "*"
+			} else {
+				dep.InferredVersion = versionFromHash
+			}
+		}
+	} else {
+		dep.InferredVersion = "*"
 	}
 
-	rule := repoRule{}
-	json.Unmarshal(stdoutBytes, &rule)
-	dep.Purl, dep.Urls = getPurl(rule)
+	if err := addCpe(dep); err != nil {
+		panic(fmt.Errorf("error handling CPE for %s with error: %w", dep.Key, err))
+	}
+	dep.BomRef = dep.Purl
+	dep.Type = "library"
 }
