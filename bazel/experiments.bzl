@@ -207,6 +207,9 @@ EXPERIMENTS = {
             "hpack_test": [
                 "map_host_header_to_authority",
             ],
+            "http2_server_transport_test": [
+                "call_tracer_in_transport",
+            ],
             "xds_end2end_test": [
                 "map_host_header_to_authority",
             ],
