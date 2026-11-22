@@ -5052,6 +5052,7 @@ add_library(grpc++
   src/cpp/client/create_channel_internal.cc
   src/cpp/client/create_channel_posix.cc
   src/cpp/client/global_callback_hook.cc
+  src/cpp/client/google_c2p.cc
   src/cpp/client/insecure_credentials.cc
   src/cpp/client/secure_credentials.cc
   src/cpp/client/xds_credentials.cc
@@ -5238,6 +5239,7 @@ foreach(_hdr
   include/grpcpp/generic/callback_generic_service.h
   include/grpcpp/generic/generic_stub.h
   include/grpcpp/generic/generic_stub_callback.h
+  include/grpcpp/google_c2p.h
   include/grpcpp/grpcpp.h
   include/grpcpp/health_check_service_interface.h
   include/grpcpp/impl/allowed_call_context_types.h

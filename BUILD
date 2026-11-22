@@ -1079,6 +1079,7 @@ grpc_cc_library(
         {
             ":grpc_no_xds": [],
             "//conditions:default": [
+                "grpc++_google_c2p",
                 "grpc++_xds_client",
                 "grpc++_xds_server",
             ],
@@ -1193,6 +1194,25 @@ grpc_cc_library(
         "@com_google_protobuf//upb/base",
         "@com_google_protobuf//upb/mem",
         "@com_google_protobuf//upb/message",
+    ],
+)
+
+grpc_cc_library(
+    name = "grpc++_google_c2p",
+    srcs = [
+        "src/cpp/client/google_c2p.cc",
+    ],
+    external_deps = [
+        "absl/status",
+    ],
+    public_hdrs = [
+        "include/grpcpp/google_c2p.h",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "gpr",
+        "grpc_public_hdrs",
+        "//src/core:grpc_resolver_c2p",
     ],
 )
 
