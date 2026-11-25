@@ -96,6 +96,7 @@ grpc_fuzz_test(
     name = "tcp_frame_transport_test",
     srcs = ["tcp_frame_transport_test.cc"],
     external_deps = [
+        "absl/functional:any_invocable",
         "absl/status",
         "absl/strings:str_format",
         "gtest",
@@ -114,6 +115,7 @@ grpc_fuzz_test(
         "//test/core/event_engine/fuzzing_event_engine",
         "//test/core/event_engine/fuzzing_event_engine:fuzzing_event_engine_cc_proto",
         "//test/core/test_util:postmortem",
+        "//test/core/transport/util:mock_promise_endpoint",
         "@com_google_protobuf//:protobuf",
     ],
 )
@@ -279,6 +281,8 @@ grpc_fuzz_test(
     name = "control_endpoint_test",
     srcs = ["control_endpoint_test.cc"],
     external_deps = [
+        "absl/functional:any_invocable",
+        "absl/status",
         "fuzztest",
         "fuzztest_main",
         "gtest",

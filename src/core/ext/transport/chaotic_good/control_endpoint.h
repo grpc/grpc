@@ -15,13 +15,17 @@
 #ifndef GRPC_SRC_CORE_EXT_TRANSPORT_CHAOTIC_GOOD_CONTROL_ENDPOINT_H
 #define GRPC_SRC_CORE_EXT_TRANSPORT_CHAOTIC_GOOD_CONTROL_ENDPOINT_H
 
+#include <grpc/support/port_platform.h>
+
 #include "src/core/ext/transport/chaotic_good/tcp_ztrace_collector.h"
 #include "src/core/ext/transport/chaotic_good/transport_context.h"
 #include "src/core/lib/promise/party.h"
+#include "src/core/lib/promise/wait_set.h"
 #include "src/core/lib/transport/promise_endpoint.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/sync.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/status/status.h"
 
 namespace grpc_core {
 namespace chaotic_good {
@@ -39,12 +43,15 @@ class ControlEndpoint {
     // We cap the queue size so that we don't infinitely buffer on one
     // connection - if the cap is hit, this queue operation will not resolve
     // until it empties.
+    // Once the buffer is closed, the bytes are dropped and the operation
+    // resolves immediately, so that writers never wait on a dead connection.
     // Returns a promise that resolves to Empty{} when the data has been queued.
     auto Queue(SliceBuffer&& buffer) {
       return [buffer = std::move(buffer), this]() mutable -> Poll<Empty> {
         Waker waker;
         auto cleanup = absl::MakeCleanup([&waker]() { waker.Wakeup(); });
         MutexLock lock(mu_);
+        if (GPR_UNLIKELY(!closed_error_.ok())) return Empty{};
         if (queued_output_.Length() != 0 &&
             queued_output_.Length() + buffer.Length() > MaxQueued()) {
           GRPC_TRACE_LOG(chaotic_good, INFO)
@@ -65,10 +72,12 @@ class ControlEndpoint {
     }
 
     // Force queue some buffer to be written: ignores caps.
+    // The bytes are dropped once the buffer is closed.
     void ForceQueue(SliceBuffer&& buffer) {
       Waker waker;
       auto cleanup = absl::MakeCleanup([&waker]() { waker.Wakeup(); });
       MutexLock lock(mu_);
+      if (GPR_UNLIKELY(!closed_error_.ok())) return;
       GRPC_TRACE_LOG(chaotic_good, INFO)
           << "CHAOTIC_GOOD: Force queue control write " << buffer.Length()
           << " bytes on " << this;
@@ -78,6 +87,40 @@ class ControlEndpoint {
 
     auto Pull();
 
+    // Marks the buffer as closed because the flush loop stopped with
+    // `status`. Queued bytes are dropped, blocked and future Queue() calls
+    // resolve at once, and every AwaitClosed() waiter is woken.
+    // Only the first call has an effect.
+    void Close(absl::Status status) {
+      if (status.ok()) {
+        status = absl::UnavailableError("control channel flush loop ended");
+      }
+      Waker write_waker;
+      SliceBuffer dropped_output;
+      {
+        MutexLock lock(mu_);
+        if (!closed_error_.ok()) return;
+        closed_error_ = std::move(status);
+        write_waker = std::move(write_waker_);
+        dropped_output.Swap(&queued_output_);
+        closed_waiters_.WakeupAsync();
+      }
+      write_waker.Wakeup();
+    }
+
+    // Returns a promise that resolves to the close error once Close() has
+    // been called. Any number of activities may wait on it at the same time.
+    auto AwaitClosed() {
+      return [this]() -> Poll<absl::Status> {
+        MutexLock lock(mu_);
+        if (closed_error_.ok()) {
+          return closed_waiters_.AddPending(
+              GetContext<Activity>()->MakeNonOwningWaker());
+        }
+        return closed_error_;
+      };
+    }
+
    private:
     size_t MaxQueued() const { return 1024 * 1024; }
 
@@ -85,6 +128,10 @@ class ControlEndpoint {
     Waker write_waker_ ABSL_GUARDED_BY(mu_);
     Waker flush_waker_ ABSL_GUARDED_BY(mu_);
     SliceBuffer queued_output_ ABSL_GUARDED_BY(mu_);
+    // OK while open; holds the error that stopped the flush loop once closed.
+    absl::Status closed_error_ ABSL_GUARDED_BY(mu_);
+    // Activities waiting in AwaitClosed().
+    WaitSet closed_waiters_ ABSL_GUARDED_BY(mu_);
   };
 
  public:
@@ -93,10 +140,16 @@ class ControlEndpoint {
 
   // Write some data to the control endpoint; returns a promise that resolves
   // to Empty{} -- it's not possible to see errors from this api.
+  // Write errors are reported through AwaitClosed() instead.
   auto Write(SliceBuffer&& bytes) {
     return GRPC_LATENT_SEE_PROMISE("CtlEndpointEnqueueWrite",
                                    buffer_->Queue(std::move(bytes)));
   }
+
+  // Returns a promise that resolves to the error that stopped the flush loop
+  // (the first failed write to the control channel). Owners race this so that
+  // a dead write side closes the transport instead of stranding frames.
+  auto AwaitClosed() { return buffer_->AwaitClosed(); }
 
   // Read operations are simply passthroughs to the underlying promise endpoint.
   auto ReadSlice(size_t length) {
