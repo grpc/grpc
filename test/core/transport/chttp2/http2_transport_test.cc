@@ -21,6 +21,7 @@
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/event_engine/slice.h>
 #include <grpc/grpc.h>
+#include <grpc/support/time.h>
 
 #include <algorithm>
 #include <climits>
@@ -55,6 +56,7 @@
 #include "src/core/lib/promise/sleep.h"
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/promise/try_seq.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/notification.h"
 #include "src/core/util/orphanable.h"
@@ -1684,6 +1686,116 @@ TEST_P(TarpitManagerTest, TarpitManagerChannelzPropertiesTest) {
 
 INSTANTIATE_TEST_SUITE_P(TarpitManagerTest, TarpitManagerTest,
                          ::testing::Bool());
+
+// Tests HttpAnnotation stats and key-value output for each annotation type.
+TEST(HttpAnnotationTest, PopulatesStatsAndExportsKeyValues) {
+  const gpr_timespec ts = {1700000000, 123456789, GPR_CLOCK_REALTIME};
+  chttp2::TransportFlowControl transport_flow_control(
+      /*peer_name=*/"test_peer", /*enable_bdp_probe=*/false,
+      /*memory_owner=*/nullptr);
+  chttp2::StreamFlowControl stream_flow_control(&transport_flow_control);
+  const chttp2::TransportFlowControl::Stats expected_transport_stats =
+      transport_flow_control.stats();
+  const chttp2::StreamFlowControl::Stats expected_stream_stats =
+      stream_flow_control.stats();
+
+  const auto verify_annotation =
+      [&ts](const HttpAnnotation& annotation,
+            const HttpAnnotation::Type expected_type,
+            const std::optional<chttp2::TransportFlowControl::Stats>&
+                expected_transport,
+            const std::optional<chttp2::StreamFlowControl::Stats>&
+                expected_stream,
+            const std::optional<HttpAnnotation::WriteStats>& expected_write) {
+        EXPECT_EQ(
+            annotation.type(),
+            CallTracerAnnotationInterface::AnnotationType::kHttpTransport);
+        EXPECT_EQ(annotation.http_type(), expected_type);
+        EXPECT_EQ(annotation.time().tv_sec, ts.tv_sec);
+        EXPECT_EQ(annotation.time().tv_nsec, ts.tv_nsec);
+
+        EXPECT_EQ(annotation.transport_stats().has_value(),
+                  expected_transport.has_value());
+        if (expected_transport.has_value() &&
+            annotation.transport_stats().has_value()) {
+          EXPECT_EQ(annotation.transport_stats()->remote_window,
+                    expected_transport->remote_window);
+          EXPECT_EQ(annotation.transport_stats()->announced_window,
+                    expected_transport->announced_window);
+          EXPECT_EQ(annotation.transport_stats()->target_window,
+                    expected_transport->target_window);
+        }
+
+        EXPECT_EQ(annotation.stream_stats().has_value(),
+                  expected_stream.has_value());
+        if (expected_stream.has_value() &&
+            annotation.stream_stats().has_value()) {
+          EXPECT_EQ(annotation.stream_stats()->remote_window_delta,
+                    expected_stream->remote_window_delta);
+          EXPECT_EQ(annotation.stream_stats()->min_progress_size,
+                    expected_stream->min_progress_size);
+        }
+
+        EXPECT_EQ(annotation.write_stats().has_value(),
+                  expected_write.has_value());
+        if (expected_write.has_value() &&
+            annotation.write_stats().has_value()) {
+          EXPECT_EQ(annotation.write_stats()->target_write_size,
+                    expected_write->target_write_size);
+        }
+
+        std::vector<std::pair<std::string, int64_t>> kvs;
+        annotation.ForEachKeyValue(
+            [&kvs](absl::string_view key,
+                   CallTracerAnnotationInterface::Annotation::ValueType val) {
+              kvs.emplace_back(std::string(key), std::get<int64_t>(val));
+            });
+        const size_t expected_kv_count = expected_write.has_value() ? 4u : 3u;
+        ASSERT_EQ(kvs.size(), expected_kv_count);
+        EXPECT_EQ(kvs[0u], std::make_pair(std::string("type"),
+                                          static_cast<int64_t>(expected_type)));
+        EXPECT_EQ(kvs[1u],
+                  std::make_pair(std::string("time_sec"), int64_t{ts.tv_sec}));
+        EXPECT_EQ(kvs[2u], std::make_pair(std::string("time_nsec"),
+                                          int64_t{ts.tv_nsec}));
+        if (expected_write.has_value()) {
+          EXPECT_EQ(kvs[3u],
+                    std::make_pair(std::string("target_write_size"),
+                                   static_cast<int64_t>(
+                                       expected_write->target_write_size)));
+        }
+      };
+
+  // Step 1: Verify kStart without WriteStats omits target_write_size.
+  const HttpAnnotation start_annotation =
+      HttpAnnotation(HttpAnnotation::Type::kStart, ts)
+          .Add(expected_transport_stats)
+          .Add(expected_stream_stats);
+  verify_annotation(start_annotation, HttpAnnotation::Type::kStart,
+                    expected_transport_stats, expected_stream_stats,
+                    std::nullopt);
+
+  // Step 2: Verify kHeadWritten includes WriteStats and target_write_size.
+  const HttpAnnotation::WriteStats write_stats{32768u};
+  const HttpAnnotation head_written_annotation =
+      HttpAnnotation(HttpAnnotation::Type::kHeadWritten, ts)
+          .Add(expected_transport_stats)
+          .Add(expected_stream_stats)
+          .Add(write_stats);
+  verify_annotation(head_written_annotation, HttpAnnotation::Type::kHeadWritten,
+                    expected_transport_stats, expected_stream_stats,
+                    write_stats);
+
+  // Step 3: Verify kEnd without optional stats.
+  const HttpAnnotation end_annotation(HttpAnnotation::Type::kEnd, ts);
+  verify_annotation(end_annotation, HttpAnnotation::Type::kEnd, std::nullopt,
+                    std::nullopt, std::nullopt);
+
+  // Step 4: Verify kUnknown without optional stats.
+  const HttpAnnotation unknown_annotation(HttpAnnotation::Type::kUnknown, ts);
+  verify_annotation(unknown_annotation, HttpAnnotation::Type::kUnknown,
+                    std::nullopt, std::nullopt, std::nullopt);
+}
 
 }  // namespace testing
 }  // namespace http2
