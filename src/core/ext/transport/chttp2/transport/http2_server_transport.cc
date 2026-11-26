@@ -910,7 +910,12 @@ absl::Status Http2ServerTransport::PrepareControlFrames() {
     MaybeSpawnDelayedPing(ping_manager_->MaybeGetSerializedPingFrames(
         frame_sender, NextAllowedPingInterval()));
     MaybeGetWindowUpdateFrames(frame_sender);
-    security_frame_handler_->MaybeAppendSecurityFrame(frame_sender);
+    const absl::Status security_frame_status =
+        security_frame_handler_->MaybeAppendSecurityFrame(frame_sender);
+    if (GPR_UNLIKELY(!security_frame_status.ok())) {
+      return HandleError(/*stream=*/nullptr,
+                         ToHttpOkOrConnError(security_frame_status));
+    }
   }
 
   if (apply_status != http2::Http2ErrorCode::kNoError) {
