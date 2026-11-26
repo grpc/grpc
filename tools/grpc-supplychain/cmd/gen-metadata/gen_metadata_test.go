@@ -280,7 +280,34 @@ func TestCompleteDepMetadata(t *testing.T) {
 	}
 }
 
-// embedded test fixtures
+// tests for pip-managed dependencies
+
+func TestAddPipDeps(t *testing.T) {
+	depMap := map[string]sbomDep{}
+	addPipDeps(depMap, filepath.Join(getTestDataPath(), "fixture-requirements.bazel.lock"))
+	for i, dep := range getSortedDepSlice(depMap) {
+		if !sbomDepEqual(dep, expectedPipThinSboms[i]) {
+			t.Errorf("\nexpected:\n%+v\ngot:\n%+v\n", expectedPipThinSboms[i], dep)
+		}
+	}
+}
+
+var fakeCompleteMetadataPipRunner commandRunner = func(_, _ string, _ ...string) ([]byte, []byte, error) {
+	panic("this should never get called")
+}
+
+func TestPipCompleteDepMetadata(t *testing.T) {
+	depMap := map[string]sbomDep{}
+	addPipDeps(depMap, filepath.Join(getTestDataPath(), "fixture-requirements.bazel.lock"))
+	for i, dep := range getSortedDepSlice(depMap) {
+		completeDepMetadata(&dep, fakeCompleteMetadataPipRunner)
+		if !sbomDepEqual(dep, expectedPipSboms[i]) {
+			t.Errorf("\nexpected:\n%+v\ngot:\n%+v\n", expectedPipSboms[i], dep)
+		}
+	}
+}
+
+// embedded test fixtures for bazel dependencies
 var (
 	expectedGraphDeps = []sbomDep{
 		{Key: "abseil-cpp@20260526.0", Name: "abseil-cpp", Version: "20260526.0", ApparentName: "com_google_absl"},
@@ -482,5 +509,71 @@ var (
 		// Urls            []string
 		// Purl            string
 		// Type            string
+	}
+)
+
+// embedded test fixtures for pip dependencies
+
+var (
+	expectedPipDepKeys = []string{
+		"pypi:absl-py@2.1.0",
+		"pypi:attrs@25.1.0",
+		"pypi:automat@24.8.1",
+		"pypi:certifi@2025.1.31",
+		"pypi:twisted@24.11.0",
+	}
+
+	expectedPipPurls = []string{
+		"pkg:pypi/absl-py@2.1.0",
+		"pkg:pypi/attrs@25.1.0",
+		"pkg:pypi/automat@24.8.1",
+		"pkg:pypi/certifi@2025.1.31",
+		"pkg:pypi/twisted@24.11.0",
+	}
+
+	expectedPipThinSboms = []sbomDep{
+		sbomDep{Key: "pypi:absl-py@2.1.0", Name: "absl-py", Version: "2.1.0"},
+		sbomDep{Key: "pypi:attrs@25.1.0", Name: "attrs", Version: "25.1.0"},
+		sbomDep{Key: "pypi:automat@24.8.1", Name: "automat", Version: "24.8.1"},
+		sbomDep{Key: "pypi:certifi@2025.1.31", Name: "certifi", Version: "2025.1.31"},
+		sbomDep{Key: "pypi:twisted@24.11.0", Name: "twisted", Version: "24.11.0"},
+	}
+
+	expectedPipSboms = []sbomDep{
+		sbomDep{Key: "pypi:absl-py@2.1.0",
+			Name:    "absl-py",
+			Version: "2.1.0",
+			Purl:    "pkg:pypi/absl-py@2.1.0",
+			BomRef:  "pkg:pypi/absl-py@2.1.0",
+			FakeCpe: fmt.Sprintf("cpe:%s:a:abseil:abseil-py:2.1.0:*:*:*:*:*:*:*", cpeVersion),
+			Type:    "library"},
+		sbomDep{Key: "pypi:attrs@25.1.0",
+			Name:    "attrs",
+			Version: "25.1.0",
+			Purl:    "pkg:pypi/attrs@25.1.0",
+			BomRef:  "pkg:pypi/attrs@25.1.0",
+			Cpe:     fmt.Sprintf("cpe:%s:a:attrs_project:attrs:25.1.0:*:*:*:*:*:*:*", cpeVersion),
+			Type:    "library"},
+		sbomDep{Key: "pypi:automat@24.8.1",
+			Name:    "automat",
+			Version: "24.8.1",
+			Purl:    "pkg:pypi/automat@24.8.1",
+			BomRef:  "pkg:pypi/automat@24.8.1",
+			FakeCpe: fmt.Sprintf("cpe:%s:a:glyph:automat:24.8.1:*:*:*:*:*:*:*", cpeVersion),
+			Type:    "library"},
+		sbomDep{Key: "pypi:certifi@2025.1.31",
+			Name:    "certifi",
+			Version: "2025.1.31",
+			Purl:    "pkg:pypi/certifi@2025.1.31",
+			BomRef:  "pkg:pypi/certifi@2025.1.31",
+			Cpe:     fmt.Sprintf("cpe:%s:a:certifi:certifi:2025.1.31:*:*:*:*:*:*:*", cpeVersion),
+			Type:    "library"},
+		sbomDep{Key: "pypi:twisted@24.11.0",
+			Name:    "twisted",
+			Version: "24.11.0",
+			Purl:    "pkg:pypi/twisted@24.11.0",
+			BomRef:  "pkg:pypi/twisted@24.11.0",
+			Cpe:     fmt.Sprintf("cpe:%s:a:twisted:twisted:24.11.0:*:*:*:*:*:*:*", cpeVersion),
+			Type:    "library"},
 	}
 )

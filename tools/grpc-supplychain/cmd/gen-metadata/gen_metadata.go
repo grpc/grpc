@@ -201,7 +201,7 @@ func genSupplyChain() {
 	addBazelGraph(depMap, runCommand)
 	// TODO: implement addExtensionDeps
 	// TODO: figure out how to handle version conflicts
-	if pyReqFile, err := findPyReqFile(workingDir); err != nil {
+	if pyReqFile, err := findPyReqFile(workingDir); err == nil {
 		addPipDeps(depMap, pyReqFile)
 	}
 	// TODO: figure out what other sources of dependencies might exist
@@ -397,7 +397,7 @@ func findPyReqFile(dir string) (string, error) {
 		panic(err)
 	}
 	for _, file := range files {
-		if file.IsDir() && file.Name() == lockFileName {
+		if !file.IsDir() && file.Name() == lockFileName {
 			return filepath.Join(workspace, lockFileName), nil
 		}
 	}

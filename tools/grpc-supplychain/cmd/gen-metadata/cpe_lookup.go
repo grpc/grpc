@@ -34,10 +34,24 @@ var cpeProductsNvdListed = map[string]cpeProduct{
 	"github/google/snappy":                    {Vendor: "google", Product: "snappy"},
 	"github/open-source-parsers/jsoncpp":      {Vendor: "jsoncpp_project", Product: "jsoncpp"},
 	"github/nlohmann/json":                    {Vendor: "nlohmann", Product: "json"},
+
+	"pypi/attrs":        {Vendor: "attrs_project", Product: "attrs"},
+	"pypi/certifi":      {Vendor: "certifi", Product: "certifi"},
+	"pypi/cryptography": {Vendor: "cryptography.io", Product: "cryptography"},
+	"pypi/idna":         {Vendor: "kjd", Product: "internationalized_domain_names_in_applications"},
+	"pypi/protobuf":     {Vendor: "google", Product: "protobuf-python"},
+	"pypi/pyasn1":       {Vendor: "pyasn1", Product: "pyasn1"},
+	"pypi/pyyaml":       {Vendor: "pyyaml", Product: "pyyaml"},
+	"pypi/requests":     {Vendor: "python", Product: "requests"},
+	"pypi/rsa":          {Vendor: "python", Product: "rsa"},
+	"pypi/setuptools":   {Vendor: "python", Product: "setuptools"},
+	"pypi/twisted":      {Vendor: "twisted", Product: "twisted"},
+	"pypi/urllib3":      {Vendor: "python", Product: "urllib3"},
 }
 
 // CPEs only given in CVE (not in NVD proper)
 var cpeProductsCveListed = map[string]cpeProduct{
+	"pypi/gevent": {Vendor: "gevent", Product: "gevent"},
 }
 
 // Dependencies not in the NVD (or at least, not there with correct data)
@@ -120,4 +134,34 @@ var cpeOmitted = map[string]cpeProduct{
 	"github/opentracing/opentracing-cpp": {Vendor: "opentracing", Product: "opentracing-cpp"},
 	"github/python/typing_extensions":    {Vendor: "python", Product: "typing-extensions"},
 
+	// Pip-managed Dependencies
+	"pypi/absl-py":                            {Vendor: "abseil", Product: "abseil-py"},
+	"pypi/automat":                            {Vendor: "glyph", Product: "automat"},
+	"pypi/cachetools":                         {Vendor: "tkem", Product: "cachetools"},
+	"pypi/cffi":                               {Vendor: "python-cffi", Product: "cffi"},
+	"pypi/chardet":                            {Vendor: "chardet", Product: "chardet"},
+	"pypi/charset-normalizer":                 {Vendor: "jawah", Product: "charset-normalizer"},
+	"pypi/constantly":                         {Vendor: "twisted", Product: "constantly"},
+	"pypi/deprecated":                         {Vendor: "laurent-laporte-pro", Product: "deprecated"},
+	"pypi/google-auth":                        {Vendor: "googleapis", Product: "google-auth"},
+	"pypi/googleapis-common-protos":           {Vendor: "googleapis", Product: "googleapis-common-protos"},
+	"pypi/greenlet":                           {Vendor: "python-greenlet", Product: "greenlet"},
+	"pypi/hyperlink":                          {Vendor: "python-hyper", Product: "hyperlink"},
+	"pypi/importlib-metadata":                 {Vendor: "python", Product: "importlib-metadata"},
+	"pypi/incremental":                        {Vendor: "twisted", Product: "incremental"},
+	"pypi/opentelemetry-api":                  {Vendor: "opentelemetry", Product: "opentelemetry-api"}, // has CVE but no CPE assigned
+	"pypi/opentelemetry-exporter-prometheus":  {Vendor: "opentelemetry", Product: "opentelemetry-exporter-prometheus"},
+	"pypi/opentelemetry-resourcedetector-gcp": {Vendor: "googlecloudplatform", Product: "opentelemetry-resourcedetector-gcp"},
+	"pypi/opentelemetry-sdk":                  {Vendor: "opentelemetry", Product: "opentelemetry-sdk"},
+	"pypi/opentelemetry-semantic-conventions": {Vendor: "opentelemetry", Product: "opentelemetry-semantic-conventions"},
+	"pypi/prometheus-client":                  {Vendor: "prometheus", Product: "prometheus-client"},
+	"pypi/pyasn1-modules":                     {Vendor: "pyasn1", Product: "pyasn1-modules"},
+	"pypi/pycparser":                          {Vendor: "eliben", Product: "pycparser"},
+	"pypi/tomli":                              {Vendor: "hukkin", Product: "tomli"},
+	"pypi/typeguard":                          {Vendor: "agronholm", Product: "typeguard"},
+	"pypi/typing-extensions":                  {Vendor: "python", Product: "typing-extensions"},
+	"pypi/wrapt":                              {Vendor: "grahamdumpleton", Product: "wrapt"},
+	"pypi/zipp":                               {Vendor: "jaraco", Product: "zipp"}, // has CVE but no CPE assigned
+	"pypi/zope-event":                         {Vendor: "zopefoundation", Product: "zope-event"},
+	"pypi/zope-interface":                     {Vendor: "zopefoundation", Product: "zope-interface"},
 }
