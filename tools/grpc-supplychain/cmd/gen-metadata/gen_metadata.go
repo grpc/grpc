@@ -51,18 +51,20 @@ func main() {
 	var err error
 	workingDir, err = filepath.Abs(filepath.Clean(*workingDirArg))
 	if err != nil {
-		panic(fmt.Sprintf("unable to set workingDir from optional CLI argument %s", *workingDirArg))
+		panic(fmt.Sprintf("ERROR: unable to set workingDir from optional CLI argument %s", *workingDirArg))
 	}
 	workingDirInfo, err := os.Stat(workingDir)
 	if err != nil {
 		panic(err)
 	}
 	if !workingDirInfo.IsDir() {
-		panic("workspace is not a directory")
+		panic("ERROR: workspace is not a directory")
 	}
 	if *ignoreDevDependency {
 		includeDevDependencies = false
 	}
+
+	genSupplyChain()
 }
 
 // constants, module level variables, and types
@@ -75,11 +77,8 @@ var ghPatterns = []*regexp.Regexp{
 }
 
 var (
-	archiveExt  = regexp.MustCompile(`\.(?:tar\.gz|tar\.xz|tar\.bz2|tgz|zip)$`)
-	nameVersion = regexp.MustCompile(`^(.+)-(\d[^-]*)$`)
-)
-
-var (
+	archiveExt      = regexp.MustCompile(`\.(?:tar\.gz|tar\.xz|tar\.bz2|tgz|zip)$`)
+	nameVersion     = regexp.MustCompile(`^(.+)-(\d[^-]*)$`)
 	cpeSpecialChars = regexp.MustCompile(`[^a-z0-9._-]`)
 	versionPrefix   = regexp.MustCompile(`^v(\d)`)
 	hashPattern     = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -90,12 +89,14 @@ var (
 	cpeVersionPattern = regexp.MustCompile(`^v?\d+(?:\.\d+)*(?:[-.]?(rc|alpha|beta)(?:\.?\d+)?)?$|^\d{4}-\d{2}-\d{2}$`)
 )
 
+const httpArchiveUsageSuffix = "%@bazel_tools//tools/build_defs/repo:http.bzl http_archive"
+
 const mirrorPrefix = "/grpc-bazel-mirror/"
 
 type commandRunner func(dir, name string, args ...string) (stdout, stderr []byte, err error)
 
-// this is always used as the commandRunner for the application proper,
-// alternative commandRunner functions are used in unit tests
+// This is always used as the commandRunner for the application proper,
+// alternative commandRunner functions are used in unit tests.
 var runCommand commandRunner = func(dir, name string, args ...string) ([]byte, []byte, error) {
 	cmd := exec.Command(name, args...)
 	cmd.Env = append(os.Environ(),
@@ -109,22 +110,28 @@ var runCommand commandRunner = func(dir, name string, args ...string) ([]byte, [
 	return stdoutBytes, stderrBytes, err
 }
 
+type extensionUsage struct {
+	Key       string   `json:"key"`
+	UsedRepos []string `json:"used_repos"`
+}
+
 // Unexpanded means that bazel didn't bother exploring the package's
-// dependencies, since it's already done so
+// dependencies, since it's already done so.
 // IndirectDependencies is for times when the graph gets pruned and some lower
 // down dependencies are therefore not reachable by walking Dependencies,
 // so isn't really relevant here (since there are no such restrictions when
-// building the graph)
+// building the graph).
 type bazelDep struct {
-	Key                  string     `json:"key"`
-	Name                 string     `json:"name"`
-	Version              string     `json:"version"`
-	ApparentName         string     `json:"apparentName"`
-	Root                 bool       `json:"root,omitempty"`
-	Unexpanded           bool       `json:"unexpanded,omitempty"`
-	Dependencies         []bazelDep `json:"dependencies,omitempty"`
-	IndirectDependencies []bazelDep `json:"indirectDependencies,omitempty"`
-	Cycles               []bazelDep `json:"cycles,omitempty"`
+	Key                  string           `json:"key"`
+	Name                 string           `json:"name"`
+	Version              string           `json:"version"`
+	ApparentName         string           `json:"apparentName"`
+	Root                 bool             `json:"root,omitempty"`
+	Unexpanded           bool             `json:"unexpanded,omitempty"`
+	Dependencies         []bazelDep       `json:"dependencies,omitempty"`
+	IndirectDependencies []bazelDep       `json:"indirectDependencies,omitempty"`
+	Cycles               []bazelDep       `json:"cycles,omitempty"`
+	ExtensionUsages      []extensionUsage `json:"extensionUsages"`
 }
 
 type sbomProperty struct {
@@ -132,8 +139,8 @@ type sbomProperty struct {
 	Value string
 }
 
-// this later needs to get restructured into the requested SBOM format, e.g. CycloneDX
-// we use the github.com/google/licensecheck library to fill in license data
+// This later needs to get restructured into the requested SBOM format, e.g. CycloneDX.
+// We use the github.com/google/licensecheck library to fill in license data.
 type sbomDep struct {
 	Key  string
 	Name string
@@ -199,28 +206,28 @@ func genSupplyChain() {
 	// TODO: confirm that current sbomDep struct actually includes the
 	// information that an sbom.json needs (does it need dependencies?)
 	addBazelGraph(depMap, runCommand)
-	// TODO: implement addExtensionDeps
-	// TODO: figure out how to handle version conflicts
 	if pyReqFile, err := findPyReqFile(workingDir); err == nil {
 		addPipDeps(depMap, pyReqFile)
 	}
-	// TODO: figure out what other sources of dependencies might exist
-	// Given that we want to err on the side of overincluding, perhaps
-	// include both versions, which would mean including the version as
-	// part of the key
-	// TODO: perhaps make this a natural sort
 	depKeys := slices.Sorted(maps.Keys(depMap))
 	for _, k := range depKeys {
 		dep := depMap[k]
 		completeDepMetadata(&dep, runCommand)
 		depMap[k] = dep
 	}
+	jsonBytes, err := json.Marshal(depMap)
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(filepath.Join(workingDir, "test_output.json"), jsonBytes, 644); err != nil {
+		panic(err)
+	}
 	// TODO: format dependencies for SBOM
 }
 
 // utils
 
-// walk up from workingDir looking for the Bazel project root (workspace)
+// Walk up from workingDir looking for the Bazel project root (workspace)
 func findWorkspace(dir string) string {
 	if workspaceDir, err := findWorkspaceWalkUp(dir); err != nil {
 		panic(err)
@@ -237,7 +244,7 @@ func findWorkspaceWalkUp(dir string) (string, error) {
 
 	for _, file := range files {
 		if !file.IsDir() && file.Name() == "MODULE.bazel" {
-			return filepath.Join(dir, file.Name()), nil
+			return dir, nil
 		}
 	}
 	if filepath.Dir(dir) == dir {
@@ -271,6 +278,19 @@ func validateBazelErrors(errs []byte) (string, bool) {
 	return "", true
 }
 
+// If dev dependencies are included, we get some harmless errors that
+// nevertheless give an exit code of 2. This function only returns an error if
+// it's something we haven't ruled in as acceptable.
+func validateExitError(commandErr error, stdoutBytes []byte, stderrBytes []byte, commandString string) error {
+	var exitErr *exec.ExitError
+	if !errors.As(commandErr, &exitErr) || exitErr.ExitCode() != 2 {
+		return fmt.Errorf("ERROR: %s failed\n%w\n%s", commandString, commandErr, string(stderrBytes))
+	}
+	return nil
+}
+
+// This works with the Unmarshalled output from
+// `bazel mod graph --output=json`
 func dfsBazelGraph(root bazelDep, depMap map[string]sbomDep) {
 	if _, exists := depMap[root.Key]; !exists && root.Key != "<root>" {
 		curSbomDep := sbomDep{
@@ -292,17 +312,19 @@ func dfsBazelGraph(root bazelDep, depMap map[string]sbomDep) {
 }
 
 func addBazelGraph(depMap map[string]sbomDep, command commandRunner) {
-	args := []string{"mod", "graph", "--output", "json"}
+	// including extension_info=repos let's us include any repos imported with
+	// use_repo under extensionUsages on nodes
+	args := []string{"mod", "graph", "--output", "json", "--extension_info=repos"}
 	if !includeDevDependencies {
 		args = append(args, "--ignore_dev_dependency")
 	}
 	stdoutBytes, stderrBytes, err := command(workingDir, "bazel", args...)
-
-	if err != nil {
-		panic(err)
-	}
 	if errMsg, ok := validateBazelErrors(stderrBytes); !ok {
-		panic("Encountered fatal error running `bazel mod graph --output json`:\n" + errMsg)
+		panic("ERROR: encountered fatal error running `bazel mod graph --output json`:\n" + errMsg)
+	}
+	commandString := "bazel " + strings.Join(args, " ")
+	if err := validateExitError(err, stdoutBytes, stderrBytes, commandString); err != nil {
+		panic(err)
 	}
 
 	depGraph := bazelDep{}
@@ -310,6 +332,21 @@ func addBazelGraph(depMap map[string]sbomDep, command commandRunner) {
 	// It's assumed that no dependency will be listed multiple times
 	// with different versions in the `bazel mod graph` output
 	dfsBazelGraph(depGraph, depMap)
+	addRootHttpArchive(depGraph, depMap)
+}
+
+func addRootHttpArchive(root bazelDep, depMap map[string]sbomDep) {
+	for _, usage := range root.ExtensionUsages {
+		if !strings.HasSuffix(usage.Key, httpArchiveUsageSuffix) {
+			continue
+		}
+		for _, name := range usage.UsedRepos {
+			key := "@" + name
+			if _, exists := depMap[key]; !exists {
+				depMap[key] = sbomDep{Key: key, Name: name, ApparentName: name}
+			}
+		}
+	}
 }
 
 func getNamePlusVersion(link string) (name, version string, err error) {
@@ -328,7 +365,7 @@ func getNamePlusVersion(link string) (name, version string, err error) {
 	return match[1], match[2], nil
 }
 
-// the version from dep.Purl is assumed to be hash whenever this function is
+// The version from dep.Purl is assumed to be hash whenever this function is
 // called right now, this finds the first version that matches the glob pattern
 // passed to `git describe` so if the first pattern that matches isn't a valid
 // version(e.g. ends in `-rc1`), we fall back to * even if a valid version
@@ -341,7 +378,7 @@ func hashToVersion(sha string, repoUrl string, command commandRunner, modKey str
 	tmpDirPath, err := os.MkdirTemp(workingDir, "tmp-dir")
 	// panic because this not working suggests a deeper issue with the setup
 	if err != nil {
-		panic(fmt.Errorf("fatal error calling `os.MkdirTemp`: %w", err))
+		panic(fmt.Errorf("ERROR: fatal error calling `os.MkdirTemp`: %w", err))
 	}
 	defer os.RemoveAll(tmpDirPath)
 	args := []string{"clone", "--filter=tree:0", "--no-checkout", "--quiet", repoUrl, tmpDirPath}
@@ -410,7 +447,7 @@ func processPipDep(depMap map[string]sbomDep, depLine string) {
 	components := strings.Fields(depLine)
 	name, version, found := strings.Cut(components[0], "==")
 	if !found {
-		panic("fatal error parsing pip package name and version")
+		panic("ERROR: fatal error parsing pip package name and version")
 	}
 	var properties []sbomProperty
 	var propBuffer []string
@@ -434,7 +471,7 @@ func processPipDep(depMap map[string]sbomDep, depLine string) {
 // determining via graph edges whether a Python dependency is effectively a dev
 // dependency (which would add significant complexity)
 
-// Extension-generated packages aren't in bazel mod graph
+// Extension-generated packages aren't in bazel mod graph.
 func addPipDeps(depMap map[string]sbomDep, pyReqPath string) {
 	// Contents of the requirements.bazel.lock file (pyReqPath) include all
 	// pip-managed dependencies needed at build time
@@ -480,7 +517,7 @@ func processGithubUrl(parse *url.URL) (purl string, err error) {
 
 // PURL format: scheme:type/namespace/name@version?qualifiers#subpath
 // return array contains a stripped down url as the first element
-// and second element is the version
+// and second element is the version.
 func processUrls(urls []string) (string, error) {
 	for _, link := range urls {
 		parse, err := url.Parse(link)
@@ -511,28 +548,31 @@ func processUrls(urls []string) (string, error) {
 	return "", fmt.Errorf("unable to resolve PURL from %v", urls)
 }
 
-func getPurl(rule repoRule) (purl string, urls []string) {
+func getPurl(rule repoRule) (purl string, urls []string, props []sbomProperty) {
 	if rule.RepoRuleName == "local_repository" {
-		panic(fmt.Sprintf("module %s is a local repository, and may not have an upstream URL", rule.ModuleKey))
+		panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s points to a local repository, and may not have an upstream URL", rule.CanonicalName, rule.ModuleKey))
 	}
 	for _, attrib := range rule.Attribute {
+		if attrib.Name == "url" {
+			urls = append(urls, attrib.StringValue)
+		}
+		// the attribute with name = "url" always comes before "urls"
 		if attrib.Name == "urls" {
-			urls = attrib.StringListValue
-			if len(urls) == 0 {
-				panic(fmt.Sprintf("No urls found in attributes for module %s", rule.ModuleKey))
-			}
+			urls = append(urls, attrib.StringListValue...)
 			break
 		}
+
 	}
 	if urls == nil {
-		panic(fmt.Sprintf("No urls found in attributes for module %s", rule.ModuleKey))
+		panic(fmt.Sprintf("ERROR: No urls found in attributes for module with canonicalName %s and moduleKey %s\n", rule.CanonicalName, rule.ModuleKey))
 	}
 	purl, err := processUrls(urls)
 	// This should never trigger but is included in case I've misunderstood things
 	if err != nil {
-		panic("Not able to construct PURL for module:\n" + rule.ModuleKey)
+		panic(fmt.Errorf("ERROR: not able to construct PURL for module with canonicalName %s and moduleKey %s\n%w", rule, rule.CanonicalName, rule.ModuleKey, err))
 	}
-	return purl, urls
+	props = []sbomProperty{{"grpc:bazel:repo_rule", rule.RepoRuleName}}
+	return purl, urls, props
 }
 
 func getRepoUrl(urlObject packageurl.PackageURL) (string, error) {
@@ -597,13 +637,13 @@ func lookupCpe(cpeKey string) (cpe cpeProduct, acceptable bool, err error) {
 
 }
 
-// hash versions should be resolved prior to this, as well as any other processing of dep.Version
-// and dep.InferredVersion should store the processed version
-// dep.Purl must be constructed prior
-// addCpe only populates dep.Cpe if we have a valid version (dep.InferredVersion if that's populated)
-// if the version can't be resolved, we fall back to `*` for the version, which will lead to false
-// positives for CVEs (which is probably better than false negatives)
-// otherwise it populates dep.FakeCpe
+// hash versions should be resolved prior to this, as well as any other
+// processing of dep.Version and dep.InferredVersion should store the processed
+// version dep.Purl must be constructed prior addCpe only populates dep.Cpe if
+// we have a valid version (dep.InferredVersion if that's populated) if the
+// version can't be resolved, we fall back to `*` for the version, which will
+// lead to false positives for CVEs (which is probably better than false
+// negatives) otherwise it populates dep.FakeCpe.
 func addCpe(dep *sbomDep) error {
 	// CPE format for present purposes: cpe:<cpe_version>:<part>:<vendor>:<product>:<version>
 	// the full format is followed by
@@ -666,16 +706,15 @@ func completeDepMetadata(dep *sbomDep, command commandRunner) {
 		args = append(args, dep.Key)
 
 		stdoutBytes, stderrBytes, err := command(workingDir, "bazel", args...)
-		if err != nil {
-			panic(err)
-		}
 		if errMsg, ok := validateBazelErrors(stderrBytes); !ok {
 			panic(fmt.Sprintf("Encountered fatal error running `bazel mod show_repo %s:\n%s`", dep.Key, errMsg))
 		}
+		commandString := "bazel " + strings.Join(args, " ")
+		validateExitError(err, stdoutBytes, stderrBytes, commandString)
 
 		rule := repoRule{}
 		json.Unmarshal(stdoutBytes, &rule)
-		dep.Purl, dep.Urls = getPurl(rule)
+		dep.Purl, dep.Urls, dep.Properties = getPurl(rule)
 	} else {
 		extensionType, _, found := strings.Cut(dep.Key, ":")
 		if !found {
@@ -718,7 +757,7 @@ func completeDepMetadata(dep *sbomDep, command commandRunner) {
 	}
 
 	if err := addCpe(dep); err != nil {
-		panic(fmt.Errorf("error handling CPE for %s with error: %w", dep.Key, err))
+		panic(fmt.Errorf("ERROR: failure handling CPE for %s with error: %w", dep.Key, err))
 	}
 	dep.BomRef = dep.Purl
 	dep.Type = "library"
