@@ -179,6 +179,19 @@ TEST_F(GrpclbTest, ParseResponseServerListTokenTooLong) {
   EXPECT_STREQ(resp.serverlist[0].load_balance_token, "");
 }
 
+TEST_F(GrpclbTest, ParseMalformedResponse) {
+  // Field 1 is length-delimited and declares 5 bytes, but no bytes follow,
+  // so this is not a valid serialized LoadBalanceResponse.
+  const std::string encoded_response = "\x0a\x05";
+  const grpc_slice encoded_slice = grpc_slice_from_copied_buffer(
+      encoded_response.data(), encoded_response.size());
+  grpc_core::GrpcLbResponse resp;
+  upb::Arena arena;
+  EXPECT_FALSE(
+      grpc_core::GrpcLbResponseParse(encoded_slice, arena.ptr(), &resp));
+  grpc_slice_unref(encoded_slice);
+}
+
 }  // namespace
 }  // namespace grpc
 
