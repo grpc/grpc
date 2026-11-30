@@ -50,7 +50,6 @@ def well_known_proto_upb_targets():
     else:
         return _WELL_KNOWN_PROTOS_UPB_BASE
 
-
 def upb_reflection_libs():
     if int(PROTOC_VERSION.split(".")[0]) >= 37:
         return ["@com_google_protobuf//upb/reflection", "@com_google_protobuf//upb/reflection:reflection_cc"]

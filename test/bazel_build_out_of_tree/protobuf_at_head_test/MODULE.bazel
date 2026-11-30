@@ -24,7 +24,7 @@ local_path_override(
 )
 
 git_override(
-  module_name = "protobuf",
-  branch = "main",
-  remote = "https://github.com/protocolbuffers/protobuf",
+    module_name = "protobuf",
+    branch = "main",
+    remote = "https://github.com/protocolbuffers/protobuf",
 )
