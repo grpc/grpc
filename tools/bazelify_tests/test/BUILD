@@ -216,10 +216,13 @@ test_suite(
 # "Bazel build" tests
 generate_strict_tests()
 
+# Intentionally not included in `:bazel_build_tests_linux` since it's building against protobuf main
+# branch. We don't want it to block presubmit. Instead it can be called manually or from master CI test
+# grpc/core/master/linux/grpc_build_protobuf_at_head.
 grpc_run_simple_command_test(
-    name = "bazel_build_with_bzlmod_linux",
+    name = "bazel_build_out_of_tree_with_protobuf_at_head_linux",
     size = "enormous",
-    args = ["tools/bazelify_tests/test/bazel_build_with_bzlmod_linux.sh"],
+    args = ["tools/bazelify_tests/test/bazel_build_out_of_tree_with_protobuf_at_head_linux.sh"],
     docker_image_version = "tools/dockerfile/test/bazel.current_version",
 )
 
@@ -248,7 +251,6 @@ test_suite(
     name = "bazel_build_tests_linux",
     tests = [
         ":bazel_build_out_of_tree_with_bzlmod_linux",
-        ":bazel_build_with_bzlmod_linux",
         ":bazel_build_with_grpc_no_xds_linux",
         ":bazel_build_with_grpc_no_xds_negative_test_linux",
         ":bazel_build_with_strict_warnings_linux",

@@ -1,0 +1,7 @@
+common --enable_bzlmod
+common --enable_workspace=false
+common --lockfile_mode=off
+common --check_visibility=false
+build --verbose_failures
+
+common --downloader_config=../../../bazel/downloader.cfg
