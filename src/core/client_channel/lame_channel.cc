@@ -68,7 +68,7 @@ grpc_call* LameChannel::CreateCall(
   return MakeClientCall(parent_call, propagation_mask, cq, std::move(path),
                         std::move(authority), registered_method, deadline,
                         compression_options(), std::move(arena), Ref(),
-                        stats_plugin_group_.get());
+                        stats_plugin_group_.get(), channelz_node());
 }
 
 namespace {
