@@ -45,6 +45,7 @@
 #include "src/core/lib/promise/map.h"
 #include "src/core/lib/promise/promise.h"
 #include "src/core/lib/transport/error_utils.h"
+#include "src/core/util/env.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/http_client/httpcli_ssl_credentials.h"
 #include "src/core/util/json/json.h"
@@ -64,13 +65,20 @@
 
 using grpc_core::Json;
 
+namespace {
+
+constexpr absl::string_view kDefaultUniverseDomain = "googleapis.com";
+constexpr char kUniverseDomainEnvVar[] = "GOOGLE_CLOUD_UNIVERSE_DOMAIN";
+
+}  // namespace
+
 //
 // Auth Refresh Token.
 //
 
 int grpc_auth_refresh_token_is_valid(
     const grpc_auth_refresh_token* refresh_token) {
-  return (refresh_token != nullptr) &&
+  return (refresh_token != nullptr) && (refresh_token->type != nullptr) &&
          strcmp(refresh_token->type, GRPC_AUTH_JSON_TYPE_INVALID) != 0;
 }
 
@@ -102,6 +110,18 @@ grpc_auth_refresh_token grpc_auth_refresh_token_create_from_json(
       !grpc_copy_json_string_property(json, "refresh_token",
                                       &result.refresh_token)) {
     goto end;
+  }
+  {
+    auto it = json.object().find("universe_domain");
+    if (it != json.object().end()) {
+      if (it->second.type() != Json::Type::kString ||
+          it->second.string().empty() ||
+          it->second.string().find('\0') != std::string::npos) {
+        LOG(ERROR) << "Invalid universe_domain property in refresh token JSON.";
+        goto end;
+      }
+      result.universe_domain = gpr_strdup(it->second.string().c_str());
+    }
   }
   success = 1;
 
@@ -136,6 +156,10 @@ void grpc_auth_refresh_token_destruct(grpc_auth_refresh_token* refresh_token) {
   if (refresh_token->refresh_token != nullptr) {
     gpr_free(refresh_token->refresh_token);
     refresh_token->refresh_token = nullptr;
+  }
+  if (refresh_token->universe_domain != nullptr) {
+    gpr_free(refresh_token->universe_domain);
+    refresh_token->universe_domain = nullptr;
   }
 }
 
@@ -396,6 +420,27 @@ grpc_refresh_token_credentials_create_from_auth_refresh_token(
     grpc_auth_refresh_token refresh_token) {
   if (!grpc_auth_refresh_token_is_valid(&refresh_token)) {
     LOG(ERROR) << "Invalid input for refresh token credentials creation";
+    grpc_auth_refresh_token_destruct(&refresh_token);
+    return nullptr;
+  }
+  if (refresh_token.universe_domain != nullptr &&
+      absl::string_view(refresh_token.universe_domain) !=
+          kDefaultUniverseDomain) {
+    LOG(ERROR) << "Refresh token credentials only support the default universe "
+                  "domain ("
+               << kDefaultUniverseDomain << "), got \""
+               << refresh_token.universe_domain << "\" in credential JSON";
+    grpc_auth_refresh_token_destruct(&refresh_token);
+    return nullptr;
+  }
+  auto env_universe_domain = grpc_core::GetEnv(kUniverseDomainEnvVar);
+  if (env_universe_domain.has_value() && !env_universe_domain->empty() &&
+      *env_universe_domain != kDefaultUniverseDomain) {
+    LOG(ERROR) << "Refresh token credentials only support the default universe "
+                  "domain ("
+               << kDefaultUniverseDomain << "), got \"" << *env_universe_domain
+               << "\" from " << kUniverseDomainEnvVar;
+    grpc_auth_refresh_token_destruct(&refresh_token);
     return nullptr;
   }
   return grpc_core::MakeRefCounted<grpc_google_refresh_token_credentials>(

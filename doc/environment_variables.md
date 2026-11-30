@@ -21,6 +21,12 @@ some configuration as environment variables that can be set.
 * GOOGLE_APPLICATION_CREDENTIALS
   The path to find the credentials to use when Google credentials are created
 
+* GOOGLE_CLOUD_UNIVERSE_DOMAIN
+  The universe domain for Google Cloud credentials. Defaults to
+  `googleapis.com` when unset or empty. Refresh token (`authorized_user`)
+  credentials only support the default universe domain (`googleapis.com`) and
+  will fail creation if this variable is set to another value.
+
 * GRPC_SSL_CIPHER_SUITES
   A colon separated list of cipher suites to use with OpenSSL
   Defaults to:
