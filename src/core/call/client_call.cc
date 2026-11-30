@@ -42,6 +42,7 @@
 
 #include "src/core/call/call_destination.h"
 #include "src/core/call/metadata.h"
+#include "src/core/channelz/channelz.h"
 #include "src/core/lib/event_engine/event_engine_context.h"
 #include "src/core/lib/promise/all_ok.h"
 #include "src/core/lib/promise/status_flag.h"
@@ -113,13 +114,18 @@ ClientCall::ClientCall(
     std::optional<Slice> authority, bool registered_method, Timestamp deadline,
     grpc_compression_options compression_options, RefCountedPtr<Arena> arena,
     RefCountedPtr<UnstartedCallDestination> destination,
-    GlobalStatsPluginRegistry::StatsPluginGroup* const stats_plugin_group)
+    GlobalStatsPluginRegistry::StatsPluginGroup* const stats_plugin_group,
+    channelz::ChannelNode* const channelz_channel)
     : Call(/*is_client=*/true, deadline, std::move(arena)),
       DualRefCounted("ClientCall"),
       cq_(cq),
       call_destination_(std::move(destination)),
+      channelz_channel_(channelz_channel),
       compression_options_(compression_options) {
   global_stats().IncrementClientCallsCreated();
+  if (channelz_channel_ != nullptr) {
+    channelz_channel_->RecordCallStarted();
+  }
   if (stats_plugin_group != nullptr) {
     stats_plugin_group->AddClientCallTracers(path, registered_method,
                                              this->arena());
@@ -438,7 +444,9 @@ void ClientCall::CommitBatch(const grpc_op* ops, size_t nops, void* notify_tag,
              out_trailing_metadata]() {
               auto* status = cancel_status_.Get();
               GRPC_CHECK_NE(status, nullptr);
-              *out_status = static_cast<grpc_status_code>(status->code());
+              const grpc_status_code status_code =
+                  static_cast<grpc_status_code>(status->code());
+              *out_status = status_code;
               *out_status_details =
                   Slice::FromCopiedString(status->message()).TakeCSlice();
               if (out_error_string != nullptr) {
@@ -449,6 +457,7 @@ void ClientCall::CommitBatch(const grpc_op* ops, size_t nops, void* notify_tag,
               if (call_tracer != nullptr) {
                 call_tracer->RecordEnd(*status);
               }
+              RecordChannelzCallResult(status_code);
             })),
         is_notify_tag_closure, notify_tag, cq_));
   } else {
@@ -489,9 +498,20 @@ void ClientCall::OnReceivedStatus(ServerMetadataHandle server_trailing_metadata,
   if (call_tracer != nullptr) {
     call_tracer->RecordEnd(ServerMetadataToStatus(*server_trailing_metadata));
   }
+  RecordChannelzCallResult(status);
   PublishMetadataArray(server_trailing_metadata.get(), out_trailing_metadata,
                        true);
   received_trailing_metadata_ = std::move(server_trailing_metadata);
+}
+
+void ClientCall::RecordChannelzCallResult(const grpc_status_code status) {
+  if (channelz_channel_ != nullptr) {
+    if (status != GRPC_STATUS_OK) {
+      channelz_channel_->RecordCallFailed();
+    } else {
+      channelz_channel_->RecordCallSucceeded();
+    }
+  }
 }
 
 char* ClientCall::GetPeer() {
@@ -516,7 +536,8 @@ grpc_call* MakeClientCall(
     bool registered_method, Timestamp deadline,
     grpc_compression_options compression_options, RefCountedPtr<Arena> arena,
     RefCountedPtr<UnstartedCallDestination> destination,
-    GlobalStatsPluginRegistry::StatsPluginGroup* const stats_plugin_group) {
+    GlobalStatsPluginRegistry::StatsPluginGroup* const stats_plugin_group,
+    channelz::ChannelNode* const channelz_channel) {
   GRPC_DCHECK_NE(arena.get(), nullptr);
   GRPC_DCHECK_NE(
       arena->GetContext<grpc_event_engine::experimental::EventEngine>(),
@@ -525,7 +546,7 @@ grpc_call* MakeClientCall(
       ->New<ClientCall>(parent_call, propagation_mask, cq, std::move(path),
                         std::move(authority), registered_method, deadline,
                         compression_options, arena, destination,
-                        stats_plugin_group)
+                        stats_plugin_group, channelz_channel)
       ->c_ptr();
 }
 
