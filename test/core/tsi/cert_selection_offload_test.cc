@@ -21,11 +21,9 @@
 #include <openssl/bio.h>
 #include <openssl/pem.h>
 
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -37,6 +35,7 @@
 #include "src/core/tsi/ssl_transport_security.h"
 #include "src/core/tsi/transport_security_interface.h"
 #include "src/core/util/match.h"
+#include "src/core/util/sync.h"
 #include "src/core/util/time.h"
 #include "src/core/util/wait_for_single_owner.h"
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h"
@@ -772,7 +771,7 @@ TEST_P(CertSelectionOffloadTest, HandshakeHintsMtlsWithMlDsaSucceeds) {
 class TrackingPrivateKeySigner final : public PrivateKeySigner {
  public:
   TrackingPrivateKeySigner(std::shared_ptr<PrivateKeySigner> inner,
-                           std::shared_ptr<std::mutex> shared_mu,
+                           std::shared_ptr<Mutex> shared_mu,
                            std::atomic<bool>* cancelled,
                            std::atomic<bool>* destroyed)
       : inner_(std::move(inner)),
@@ -782,7 +781,7 @@ class TrackingPrivateKeySigner final : public PrivateKeySigner {
 
   ~TrackingPrivateKeySigner() override {
     if (shared_mu_ != nullptr) {
-      std::lock_guard<std::mutex> lock(*shared_mu_);
+      MutexLock lock(*shared_mu_);
       if (destroyed_ != nullptr) destroyed_->store(true);
     } else if (destroyed_ != nullptr) {
       destroyed_->store(true);
@@ -798,7 +797,7 @@ class TrackingPrivateKeySigner final : public PrivateKeySigner {
 
   void Cancel(std::shared_ptr<AsyncSigningHandle> handle) override {
     if (shared_mu_ != nullptr) {
-      std::lock_guard<std::mutex> lock(*shared_mu_);
+      MutexLock lock(*shared_mu_);
       inner_->Cancel(std::move(handle));
     } else {
       inner_->Cancel(std::move(handle));
@@ -808,9 +807,9 @@ class TrackingPrivateKeySigner final : public PrivateKeySigner {
 
  private:
   std::shared_ptr<PrivateKeySigner> inner_;
-  std::shared_ptr<std::mutex> shared_mu_;
-  std::atomic<bool>* cancelled_;
-  std::atomic<bool>* destroyed_;
+  std::shared_ptr<Mutex> shared_mu_;
+  std::atomic<bool>* cancelled_ = nullptr;
+  std::atomic<bool>* destroyed_ = nullptr;
 };
 
 class FactorySignerCertificateSelector final : public CertificateSelector {
@@ -821,7 +820,7 @@ class FactorySignerCertificateSelector final : public CertificateSelector {
       absl::string_view pem_cert_chain, SignerFactory signer_factory,
       std::shared_ptr<grpc_event_engine::experimental::FuzzingEventEngine>
           event_engine,
-      std::shared_ptr<std::mutex> shared_mu, bool is_async,
+      std::shared_ptr<Mutex> shared_mu, bool is_async,
       std::weak_ptr<PrivateKeySigner>* signer_weak)
       : pem_cert_chain_(pem_cert_chain),
         signer_factory_(std::move(signer_factory)),
@@ -847,7 +846,7 @@ class FactorySignerCertificateSelector final : public CertificateSelector {
           auto res =
               CreateSelectCertificateResult(pem_cert_chain_, std::move(signer));
           if (shared_mu_ != nullptr) {
-            std::lock_guard<std::mutex> lock(*shared_mu_);
+            MutexLock lock(*shared_mu_);
             on_complete(std::move(res));
           } else {
             on_complete(std::move(res));
@@ -864,9 +863,9 @@ class FactorySignerCertificateSelector final : public CertificateSelector {
   SignerFactory signer_factory_;
   std::shared_ptr<grpc_event_engine::experimental::FuzzingEventEngine>
       event_engine_;
-  std::shared_ptr<std::mutex> shared_mu_;
-  bool is_async_;
-  std::weak_ptr<PrivateKeySigner>* signer_weak_;
+  std::shared_ptr<Mutex> shared_mu_;
+  bool is_async_ = false;
+  std::weak_ptr<PrivateKeySigner>* signer_weak_ = nullptr;
 };
 
 struct StepResult {
@@ -876,8 +875,8 @@ struct StepResult {
 };
 
 struct PendingStepState {
-  std::mutex mu;
-  std::condition_variable cv;
+  Mutex mu;
+  CondVar cv;
   bool done = false;
   StepResult step;
 };
@@ -887,7 +886,7 @@ void OnSteppedNextDone(tsi_result result, void* user_data,
                        size_t bytes_to_send_size,
                        tsi_handshaker_result* handshaker_result) {
   auto* state = static_cast<PendingStepState*>(user_data);
-  std::lock_guard<std::mutex> lock(state->mu);
+  MutexLock lock(state->mu);
   state->step.status = result;
   if (bytes_to_send != nullptr && bytes_to_send_size > 0) {
     state->step.bytes_to_send.assign(bytes_to_send,
@@ -895,7 +894,7 @@ void OnSteppedNextDone(tsi_result result, void* user_data,
   }
   state->step.handshaker_result = handshaker_result;
   state->done = true;
-  state->cv.notify_all();
+  state->cv.SignalAll();
 }
 
 class SteppedCertSelectorSession {
@@ -972,8 +971,10 @@ class SteppedCertSelectorSession {
       return std::move(state.step);
     }
     event_engine_->TickUntilIdle();
-    std::unique_lock<std::mutex> lock(state.mu);
-    state.cv.wait(lock, [&state]() { return state.done; });
+    MutexLock lock(state.mu);
+    while (!state.done) {
+      state.cv.Wait(&state.mu);
+    }
     return std::move(state.step);
   }
 
@@ -1023,7 +1024,7 @@ class SteppedCertSelectorSession {
   tsi_handshaker_result* server_result() { return server_result_; }
 
  private:
-  grpc_event_engine::experimental::FuzzingEventEngine* event_engine_;
+  grpc_event_engine::experimental::FuzzingEventEngine* event_engine_ = nullptr;
   tsi_ssl_client_handshaker_factory* client_factory_ = nullptr;
   tsi_ssl_server_handshaker_factory* server_factory_ = nullptr;
   tsi_handshaker* client_hs_ = nullptr;
@@ -1037,7 +1038,7 @@ TEST_P(CertSelectionOffloadTest, ServerReleasesKeySignerBeforeClientFinished) {
       GetFileContents(absl::StrCat(kTestCredsRelativePath, "server1.key"));
   std::string server_cert =
       GetFileContents(absl::StrCat(kTestCredsRelativePath, "server1.pem"));
-  auto shared_mu = std::make_shared<std::mutex>();
+  auto shared_mu = std::make_shared<Mutex>();
   std::atomic<bool> cancelled{false};
   std::atomic<bool> destroyed{false};
   std::weak_ptr<PrivateKeySigner> signer_weak;
@@ -1148,7 +1149,7 @@ TEST_P(CertSelectionOffloadTest,
       GetFileContents(absl::StrCat(kTestCredsRelativePath, "server1.key"));
   std::string server_cert =
       GetFileContents(absl::StrCat(kTestCredsRelativePath, "server1.pem"));
-  auto shared_mu = std::make_shared<std::mutex>();
+  auto shared_mu = std::make_shared<Mutex>();
   std::atomic<bool> cancelled{false};
   std::atomic<bool> destroyed{false};
   std::weak_ptr<PrivateKeySigner> signer_weak;
@@ -1188,8 +1189,10 @@ TEST_P(CertSelectionOffloadTest,
   EXPECT_TRUE(destroyed.load());
 
   event_engine_->TickUntilIdle();
-  std::unique_lock<std::mutex> lock(server_state.mu);
-  server_state.cv.wait(lock, [&server_state]() { return server_state.done; });
+  MutexLock lock(server_state.mu);
+  while (!server_state.done) {
+    server_state.cv.Wait(&server_state.mu);
+  }
   EXPECT_EQ(server_state.step.status, TSI_HANDSHAKE_SHUTDOWN);
   EXPECT_EQ(server_state.step.handshaker_result, nullptr);
 }

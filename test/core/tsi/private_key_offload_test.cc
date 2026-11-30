@@ -19,9 +19,7 @@
 #include <grpc/private_key_signer.h>
 
 #include <atomic>
-#include <condition_variable>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +27,7 @@
 #include "src/core/lib/iomgr/timer_manager.h"
 #include "src/core/tsi/ssl_transport_security.h"
 #include "src/core/tsi/transport_security.h"
+#include "src/core/util/sync.h"
 #include "src/core/util/wait_for_single_owner.h"
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h"
 #include "test/core/test_util/test_config.h"
@@ -447,8 +446,8 @@ struct OffloadStepResult {
 };
 
 struct OffloadPendingState {
-  std::mutex mu;
-  std::condition_variable cv;
+  Mutex mu;
+  CondVar cv;
   bool done = false;
   OffloadStepResult step;
 };
@@ -458,7 +457,7 @@ void OnOffloadSteppedNextDone(tsi_result result, void* user_data,
                               size_t bytes_to_send_size,
                               tsi_handshaker_result* handshaker_result) {
   auto* state = static_cast<OffloadPendingState*>(user_data);
-  std::lock_guard<std::mutex> lock(state->mu);
+  MutexLock lock(state->mu);
   state->step.status = result;
   if (bytes_to_send != nullptr && bytes_to_send_size > 0) {
     state->step.bytes_to_send.assign(bytes_to_send,
@@ -466,7 +465,7 @@ void OnOffloadSteppedNextDone(tsi_result result, void* user_data,
   }
   state->step.handshaker_result = handshaker_result;
   state->done = true;
-  state->cv.notify_all();
+  state->cv.SignalAll();
 }
 
 OffloadStepResult StepOffloadHandshaker(
@@ -488,8 +487,10 @@ OffloadStepResult StepOffloadHandshaker(
     return std::move(state.step);
   }
   event_engine->TickUntilIdle();
-  std::unique_lock<std::mutex> lock(state.mu);
-  state.cv.wait(lock, [&state]() { return state.done; });
+  MutexLock lock(state.mu);
+  while (!state.done) {
+    state.cv.Wait(&state.mu);
+  }
   return std::move(state.step);
 }
 
