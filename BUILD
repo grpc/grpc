@@ -289,7 +289,7 @@ g_stands_for = "gannet"  # @unused
 
 core_version = "59.0.0"  # @unused
 
-version = "1.86.0-pre1"  # @unused
+version = "1.86.0"  # @unused
 
 GPR_PUBLIC_HDRS = [
     "include/grpc/support/alloc.h",
