@@ -102,7 +102,6 @@
 #define FEATURE_MASK_IS_CALL_V3 (1 << 16)
 #define FEATURE_MASK_IS_LOCAL_TCP_CREDS (1 << 17)
 #define FEATURE_MASK_IS_PH2_CLIENT (1 << 18)
-#define FEATURE_MASK_IS_VIRTUAL_RPC (1 << 19)
 #define FEATURE_MASK_CHECKS_MAX_MESSAGE_LENGTH_IN_TRANSPORT (1 << 20)
 
 #define FAIL_AUTH_CHECK_SERVER_ARG_NAME "fail_auth_check"
@@ -140,6 +139,39 @@
   "Ph2ClientSimpleSslFullstack"
 #define GRPC_HTTP2_PH2_CLIENT_CHTTP2_SERVER_CONFIG_STATIC_PROVIDER_ASYNC_VERIFIER_TLS13 \
   "Ph2ClientStaticProviderAsyncVerifierTls13"
+
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_RETRY \
+  "Chttp2ClientPh2ServerRetry"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_FAKE_SECURITY \
+  "Chttp2ClientPh2ServerFakeSecurityFullstack"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_INSECURE_CREDENTIALS \
+  "Chttp2ClientPh2ServerInsecureCredentials"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_FULLSTACK_LOCAL_IPV4 \
+  "Chttp2ClientPh2ServerFullstackLocalIpv4"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_FULLSTACK_LOCAL_IPV6 \
+  "Chttp2ClientPh2ServerFullstackLocalIpv6"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_SSL_PROXY \
+  "Chttp2ClientPh2ServerSslProxy"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_SIMPLE_SSL_WITH_OAUTH2_FULLSTACK_TLS12 \
+  "Chttp2ClientPh2ServerSimpleSslWithOauth2FullstackTls12"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_SIMPLE_SSL_WITH_OAUTH2_FULLSTACK_TLS13 \
+  "Chttp2ClientPh2ServerSimpleSslWithOauth2FullstackTls13"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_SIMPLE_SSL_FULLSTACK_TLS12 \
+  "Chttp2ClientPh2ServerSimpleSslFullstackTls12"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_SIMPLE_SSL_FULLSTACK_TLS13 \
+  "Chttp2ClientPh2ServerSimpleSslFullstackTls13"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_SSL_CRED_RELOAD_TLS12 \
+  "Chttp2ClientPh2ServerSslCredReloadTls12"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_SSL_CRED_RELOAD_TLS13 \
+  "Chttp2ClientPh2ServerSslCredReloadTls13"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_CERT_WATCHER_PROVIDER_ASYNC_VERIFIER_TLS13 \
+  "Chttp2ClientPh2ServerCertWatcherProviderAsyncVerifierTls13"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_CERT_WATCHER_PROVIDER_SYNC_VERIFIER_TLS12 \
+  "Chttp2ClientPh2ServerCertWatcherProviderSyncVerifierTls12"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_SIMPLE_SSL_FULLSTACK \
+  "Chttp2ClientPh2ServerSimpleSslFullstack"
+#define GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_STATIC_PROVIDER_ASYNC_VERIFIER_TLS13 \
+  "Chttp2ClientPh2ServerStaticProviderAsyncVerifierTls13"
 
 namespace grpc_core {
 
@@ -816,10 +848,6 @@ inline void DisableLoggingForPH2Tests() {
   if (test_config()->feature_mask & FEATURE_MASK_IS_CALL_V3) { \
     GTEST_SKIP() << "Disabled for initial v3 testing";         \
   }
-
-#define SKIP_IF_VIRTUAL()                                        \
-  if (test_config()->feature_mask & FEATURE_MASK_IS_VIRTUAL_RPC) \
-  GTEST_SKIP() << "Skipping test for vrpc"
 
 inline bool IsTokenInList(absl::string_view list, absl::string_view token) {
   if (list.empty()) return false;
