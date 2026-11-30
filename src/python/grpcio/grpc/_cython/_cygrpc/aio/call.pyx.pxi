@@ -534,7 +534,11 @@ cdef class _AioCall(GrpcCallWrapper):
             receive_status_on_client_op.details(),
             receive_status_on_client_op.trailing_metadata(),
             receive_status_on_client_op.error_string(),
-        ))
+        if self.done():
+            return None
+        
+        cdef grpc_status_code code
+        code = receive_status_on_client_op.code()
 
         if code == StatusCode.ok:
             return receive_message_op.message()
