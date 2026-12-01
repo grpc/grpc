@@ -15,8 +15,10 @@
 #ifndef GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_FRAME_H
 #define GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_FRAME_H
 
+#include <grpc/slice.h>
 #include <grpc/support/port_platform.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <variant>
@@ -26,6 +28,7 @@
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/util/grpc_check.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -274,6 +277,19 @@ http2::ValueOrHttp2Status<GrpcMessageHeader> ExtractGrpcHeader(
 
 void AppendGrpcHeaderToSliceBuffer(SliceBuffer& payload, uint32_t flags,
                                    uint32_t length);
+
+GPR_ATTRIBUTE_ALWAYS_INLINE_FUNCTION inline void
+AppendFramePayloadToSliceBuffer(SliceBuffer& dst_buffer,
+                                SliceBuffer& frame_payload) {
+  const size_t payload_length = frame_payload.Length();
+  if (payload_length > 0u && payload_length < GRPC_SLICE_INLINED_SIZE) {
+    uint8_t* const dst = dst_buffer.AddTiny(payload_length);
+    frame_payload.MoveFirstNBytesIntoBuffer(payload_length, dst);
+  } else {
+    frame_payload.MoveFirstNBytesIntoSliceBuffer(payload_length, dst_buffer);
+  }
+  GRPC_DCHECK_EQ(frame_payload.Length(), 0u);
+}
 
 ///////////////////////////////////////////////////////////////////////////////
 // Frame limits

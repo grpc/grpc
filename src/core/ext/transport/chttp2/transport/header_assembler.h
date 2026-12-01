@@ -102,7 +102,7 @@ class HeaderAssembler {
     GRPC_DCHECK_EQ(stream_id_, frame.stream_id);
 
     // Manage payload
-    frame.payload.MoveFirstNBytesIntoSliceBuffer(current_len, buffer_);
+    AppendFramePayloadToSliceBuffer(buffer_, frame.payload);
     ASSEMBLER_LOG << "HeaderAssembler::AppendFrame HEADERS " << current_len
                   << " Bytes.";
 
@@ -126,7 +126,7 @@ class HeaderAssembler {
 
     // Manage payload
     const size_t current_len = frame.payload.Length();
-    frame.payload.MoveFirstNBytesIntoSliceBuffer(current_len, buffer_);
+    AppendFramePayloadToSliceBuffer(buffer_, frame.payload);
     ASSEMBLER_LOG << "HeaderAssembler::AppendFrame CONTINUATION " << current_len
                   << " Bytes.";
 

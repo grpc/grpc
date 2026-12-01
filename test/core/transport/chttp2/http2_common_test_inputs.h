@@ -20,6 +20,7 @@
 #define GRPC_TEST_CORE_TRANSPORT_CHTTP2_HTTP2_COMMON_TEST_INPUTS_H
 
 #include <grpc/grpc.h>
+#include <grpc/slice.h>
 #include <grpc/support/port_platform.h>
 #include <grpc/support/time.h>
 
@@ -455,6 +456,70 @@ class Http2TransportTest : public util::testing::TransportTest {
     ClientMetadataHandle md = Arena::MakePooledForOverwrite<ClientMetadata>();
     md->Set(HttpPathMetadata(), Slice::FromStaticString("/demo.Service/Step"));
     return md;
+  }
+
+  // Serializes initial HEADERS, a 5-byte gRPC header DATA frame,
+  // `num_payload_frames` 1-byte DATA frames, and (when
+  // `include_trailing_headers` is true) trailing HEADERS into a single
+  // contiguous slice simulating one socket read chunk.
+  transport::testing::EventEngineSlice SerializedSmallDataFramesStream(
+      const uint32_t stream_id, const size_t num_payload_frames,
+      const bool include_trailing_headers,
+      std::string& expected_payload) const {
+    std::vector<Http2Frame> frames;
+    frames.reserve(num_payload_frames + (include_trailing_headers ? 3u : 2u));
+    const absl::string_view encoded_headers(
+        reinterpret_cast<const char*>(kPathDemoServiceStep.data()),
+        kPathDemoServiceStep.size());
+    frames.emplace_back(GenerateHeaderFrame(encoded_headers, stream_id,
+                                            /*end_headers=*/true,
+                                            /*end_stream=*/false));
+
+    SliceBuffer grpc_header;
+    AppendGrpcHeaderToSliceBuffer(grpc_header, kFlags0,
+                                  static_cast<uint32_t>(num_payload_frames));
+    frames.emplace_back(Http2DataFrame{stream_id, /*end_stream=*/false,
+                                       std::move(grpc_header)});
+
+    expected_payload.clear();
+    expected_payload.reserve(num_payload_frames);
+    for (size_t i = 0u; i < num_payload_frames; ++i) {
+      const char ch = static_cast<char>('a' + (i % 26u));
+      expected_payload.push_back(ch);
+      SliceBuffer payload;
+      payload.Append(Slice::FromCopiedBuffer(&ch, 1u));
+      const bool end_stream =
+          !include_trailing_headers && (i + 1u == num_payload_frames);
+      frames.emplace_back(
+          Http2DataFrame{stream_id, end_stream, std::move(payload)});
+    }
+
+    if (include_trailing_headers) {
+      frames.emplace_back(GenerateHeaderFrame(encoded_headers, stream_id,
+                                              /*end_headers=*/true,
+                                              /*end_stream=*/true));
+    }
+
+    return helper_.SerializedFrames(std::move(frames));
+  }
+
+  // Verifies that a message reconstructed from 1-byte DATA frames matches
+  // `expected_payload` and is stored in compact inline slices.
+  static void ExpectCoalescedSmallDataPayload(
+      SliceBuffer& payload, const absl::string_view expected_payload) {
+    EXPECT_EQ(payload.Length(), expected_payload.size());
+    EXPECT_EQ(payload.JoinIntoString(), expected_payload);
+    // The 5-byte gRPC header and all 1-byte payload frames pack sequentially
+    // into GRPC_SLICE_INLINED_SIZE inline slices; stripping the 5-byte header
+    // leaves at most this many inline slices.
+    const size_t max_expected_slices =
+        (kGrpcHeaderSizeInBytes + expected_payload.size() +
+         GRPC_SLICE_INLINED_SIZE - 1u) /
+        GRPC_SLICE_INLINED_SIZE;
+    EXPECT_LE(payload.Count(), max_expected_slices);
+    for (size_t i = 0u; i < payload.Count(); ++i) {
+      EXPECT_EQ(payload.c_slice_at(i).refcount, nullptr);
+    }
   }
 
   transport::testing::Http2FrameTestHelper helper_;

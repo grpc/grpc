@@ -3886,6 +3886,88 @@ TEST_F(Http2ServerTransportTest,
   step2->Wait();
 }
 
+TEST_F(Http2ServerTransportTest, CoalescesManySmallDataFrames) {
+  // Verifies end-to-end that many 1-byte DATA frames read from a single
+  // contiguous socket buffer coalesce in GrpcMessageAssembler, preserving the
+  // payload in compact inline slices.
+  ExecCtx ctx;
+  // Step 1: Initialize transport and exchange initial settings.
+  InitTransport(GetChannelArgs().Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
+  SpawnTransportLoopsAndExchangeSettings();
+
+  // Step 2: Build a contiguous wire slice with initial HEADERS and 200 1-byte
+  // DATA frames (END_STREAM on the last frame).
+  constexpr size_t kNumPayloadFrames = 200u;
+  std::string expected_payload;
+  EventEngineSlice wire_slice = SerializedSmallDataFramesStream(
+      /*stream_id=*/1u, kNumPayloadFrames,
+      /*include_trailing_headers=*/false, expected_payload);
+
+  // Step 3: Register stream handler to pull and verify the coalesced message.
+  StrictMock<MockFunction<void()>> on_done;
+  EXPECT_CALL(on_done, Call());
+
+  AddStream([&on_done, expected_payload](CallHandler call_handler) {
+    return [call_handler, &on_done, expected_payload]() mutable {
+      return TrySeq(
+          call_handler.PullClientInitialMetadata(),
+          [call_handler, &on_done,
+           expected_payload](ClientMetadataHandle) mutable {
+            return Map(call_handler.PullMessage(),
+                       [&on_done, expected_payload](
+                           ClientToServerNextMessage next_msg) -> StatusFlag {
+                         EXPECT_TRUE(next_msg.ok());
+                         EXPECT_TRUE(next_msg.has_value());
+                         if (next_msg.ok() && next_msg.has_value()) {
+                           MessageHandle message = next_msg.TakeValue();
+                           ExpectCoalescedSmallDataPayload(*message->payload(),
+                                                           expected_payload);
+                         }
+                         on_done.Call();
+                         return Success{};
+                       });
+          },
+          [call_handler]() mutable {
+            return call_handler.PushServerInitialMetadata(
+                ServerMetadataFromStatus(absl::OkStatus()));
+          },
+          [call_handler]() mutable {
+            const StatusFlag push_status =
+                call_handler.PushServerTrailingMetadata(
+                    ServerMetadataFromStatus(absl::CancelledError()));
+            EXPECT_TRUE(push_status.ok());
+          });
+    };
+  });
+
+  // Step 4: Feed the contiguous wire slice and verify server response writes.
+  const std::shared_ptr<EventSequenceEndpoint::Step> step =
+      endpoint()->NewStep();
+  step->ThenPerformRead({std::move(wire_slice)});
+  step->ThenExpectWrite({
+      helper_.SerializedWindowUpdateFrame(
+          /*stream_id=*/0u,
+          /*increment=*/static_cast<uint32_t>(kGrpcHeaderSizeInBytes +
+                                              kNumPayloadFrames)),
+      helper_.SerializedHeaderFrame(
+          std::string(kGrpcStatusOK.begin(), kGrpcStatusOK.end()),
+          /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false),
+      helper_.SerializedHeaderFrame(
+          std::string(kGrpcStatusCancelled.begin(), kGrpcStatusCancelled.end()),
+          /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/true),
+      helper_.SerializedResetStreamFrame(
+          /*stream_id=*/1u,
+          /*error_code=*/static_cast<uint32_t>(Http2ErrorCode::kNoError)),
+  });
+  step->Wait();
+
+  // Step 5: Tear down the transport.
+  const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/1u);
+  teardown_step->Wait();
+}
+
 }  // namespace testing
 }  // namespace http2
 }  // namespace grpc_core

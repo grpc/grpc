@@ -52,6 +52,13 @@ class Http2FrameTestHelper {
         Http2DataFrame{stream_id, end_stream, std::move(buffer)});
   }
 
+  // Serializes a sequence of HTTP/2 frames into a single contiguous slice.
+  EventEngineSlice SerializedFrames(std::vector<Http2Frame> frames) const {
+    SliceBuffer buffer;
+    Serialize(absl::Span<Http2Frame>(frames), buffer);
+    return EventEngineSlice(buffer.JoinIntoSlice().TakeCSlice());
+  }
+
   EventEngineSlice SerializedEmptyDataFrame(
       const uint32_t stream_id = 1, const bool end_stream = false) const {
     SliceBuffer buffer;
