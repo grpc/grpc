@@ -4788,6 +4788,8 @@ TEST_F(ExternalAccountCredentialsTest, SuccessWithRabDisabled) {
 }
 
 TEST_F(ExternalAccountCredentialsTest, NonGduUniverseDomainInOptionsSkipsRab) {
+  testing::ScopedExperimentalEnvVar env(
+      "GRPC_EXPERIMENTAL_REGIONAL_ACCESS_BOUNDARY_LOOKUP");
   ExecCtx exec_ctx;
   Json credential_source = Json::FromString("");
   TestExternalAccountCredentials::ServiceAccountImpersonation
@@ -4809,7 +4811,7 @@ TEST_F(ExternalAccountCredentialsTest, NonGduUniverseDomainInOptionsSkipsRab) {
       "test_workforce_pool",              // workforce_pool_id;
       "",                                 // workload_pool_project;
       "",                                 // workload_pool_id;
-      "apis-tpclp.goog",                  // universe_domain;
+      "example.com",                      // universe_domain;
   };
   auto creds = MakeRefCounted<TestExternalAccountCredentials>(
       options, std::vector<std::string>(), event_engine_);
@@ -4826,6 +4828,8 @@ TEST_F(ExternalAccountCredentialsTest, NonGduUniverseDomainInOptionsSkipsRab) {
 }
 
 TEST_F(ExternalAccountCredentialsTest, GduUniverseDomainInOptionsFetchesRab) {
+  testing::ScopedExperimentalEnvVar env(
+      "GRPC_EXPERIMENTAL_REGIONAL_ACCESS_BOUNDARY_LOOKUP");
   ExecCtx exec_ctx;
   Json credential_source = Json::FromString("");
   TestExternalAccountCredentials::ServiceAccountImpersonation
@@ -4873,6 +4877,8 @@ TEST_F(ExternalAccountCredentialsTest, GduUniverseDomainInOptionsFetchesRab) {
 }
 
 TEST_F(ExternalAccountCredentialsTest, CreateFromJsonWithUniverseDomain) {
+  testing::ScopedExperimentalEnvVar env(
+      "GRPC_EXPERIMENTAL_REGIONAL_ACCESS_BOUNDARY_LOOKUP");
   ExecCtx exec_ctx;
   const char* non_gdu_json_str =
       "{\"type\":\"external_account\",\"audience\":\"//iam.googleapis.com/"
@@ -4880,8 +4886,7 @@ TEST_F(ExternalAccountCredentialsTest, CreateFromJsonWithUniverseDomain) {
       "token_type\":\"subject_token_type\",\"token_url\":\"https://foo.com:"
       "5555/token\",\"credential_source\":{\"url\":\"https://foo.com:5555/"
       "generate_subject_token_format_json\"},\"workforce_pool_user_project\":"
-      "\"workforce_pool_user_project\",\"universe_domain\":\"apis-tpclp."
-      "goog\"}";
+      "\"workforce_pool_user_project\",\"universe_domain\":\"example.com\"}";
   auto non_gdu_json = JsonParse(non_gdu_json_str);
   ASSERT_TRUE(non_gdu_json.ok());
   auto non_gdu_creds = ExternalAccountCredentials::Create(
@@ -4910,6 +4915,8 @@ TEST_F(ExternalAccountCredentialsTest, CreateFromJsonWithUniverseDomain) {
 
 TEST_F(ExternalAccountCredentialsTest,
        NonGduServiceAccountImpersonationUrlSkipsRab) {
+  testing::ScopedExperimentalEnvVar env(
+      "GRPC_EXPERIMENTAL_REGIONAL_ACCESS_BOUNDARY_LOOKUP");
   ExecCtx exec_ctx;
   Json credential_source = Json::FromString("");
   TestExternalAccountCredentials::ServiceAccountImpersonation
@@ -4919,7 +4926,7 @@ TEST_F(ExternalAccountCredentialsTest,
       "external_account",    // type;
       "audience",            // audience;
       "subject_token_type",  // subject_token_type;
-      "https://iamcredentials.apis-tpclp.goog/v1/projects/-/serviceAccounts/"
+      "https://iamcredentials.example.com/v1/projects/-/serviceAccounts/"
       "test_service_account@test.com:generateAccessToken",  // service_account_impersonation_url;
       service_account_impersonation,      // service_account_impersonation;
       "https://foo.com:5555/token",       // token_url;
