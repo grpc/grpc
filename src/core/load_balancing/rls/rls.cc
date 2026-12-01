@@ -49,6 +49,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "grpc/lookup/v1/rls.upb.h"
@@ -347,6 +348,8 @@ class RlsLb final : public LoadBalancingPolicy {
     PickResult Pick(PickArgs args) override;
 
    private:
+    void Orphaned() override;
+
     PickResult PickFromDefaultTargetOrFail(const char* reason, PickArgs args,
                                            absl::Status status)
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(&RlsLb::mu_);
@@ -751,6 +754,9 @@ RlsLb::ChildPolicyWrapper::ChildPolicyWrapper(RefCountedPtr<RlsLb> lb_policy,
 }
 
 void RlsLb::ChildPolicyWrapper::Orphaned() {
+#ifndef NDEBUG
+  GRPC_DCHECK(lb_policy_->work_serializer()->RunningInWorkSerializer());
+#endif
   GRPC_TRACE_LOG(rls_lb, INFO)
       << "[rlslb " << lb_policy_.get() << "] ChildPolicyWrapper=" << this
       << " [" << target_ << "]: shutdown";
@@ -966,6 +972,20 @@ RlsLb::Picker::Picker(RefCountedPtr<RlsLb> lb_policy)
   }
 }
 
+void RlsLb::Picker::Orphaned() {
+  // The channel may release the last ref to the picker outside of the
+  // WorkSerializer, but if ours is the last ref to the default child
+  // policy, unreffing it will shut down the child policy and remove it
+  // from child_policy_map_, which must be done in the WorkSerializer.
+  if (default_child_policy_ != nullptr) {
+    lb_policy_->work_serializer()->Run(
+        [default_child_policy = std::move(default_child_policy_)]() mutable {
+          default_child_policy.reset(DEBUG_LOCATION, "Picker");
+        },
+        DEBUG_LOCATION);
+  }
+}
+
 LoadBalancingPolicy::PickResult RlsLb::Picker::Pick(PickArgs args) {
   // Construct key for request.
   RequestKey key = {
@@ -1045,6 +1065,12 @@ LoadBalancingPolicy::PickResult RlsLb::Picker::PickFromDefaultTargetOrFail(
         << "[rlslb " << lb_policy_.get() << "] picker=" << this << ": "
         << reason << "; using default target";
     auto pick_result = default_child_policy_->Pick(args);
+    auto* queue = std::get_if<PickResult::Queue>(&pick_result.result);
+    if (queue != nullptr) {
+      queue->delay_reason =
+          absl::StrCat("rls: default target '", default_child_policy_->target(),
+                       "': ", queue->delay_reason);
+    }
     lb_policy_->MaybeExportPickCount(
         kMetricDefaultTargetPicks, config_->default_target(),
         config_->lookup_service(), pick_result, telemetry_label);
@@ -1916,7 +1942,8 @@ bool EndpointsEqual(
     size_t i = 0;
     bool different = false;
     (*endpoints2)->ForEach([&](const EndpointAddresses& endpoint) {
-      if (endpoint != e1_list[i++]) different = true;
+      if (i >= e1_list.size() || endpoint != e1_list[i]) different = true;
+      ++i;
     });
     if (different) return false;
     if (i != e1_list.size()) return false;

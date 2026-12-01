@@ -41,6 +41,7 @@
 #include "src/core/telemetry/metrics.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/dual_ref_counted.h"
+#include "src/core/util/grpc_check.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/ref_counted_ptr.h"
@@ -455,10 +456,6 @@ class LoadBalancingPolicy : public InternallyRefCounted<LoadBalancingPolicy> {
                 std::string delay_type, std::string delay_reason)
         : parent_(std::move(parent)),
           queue_(std::move(delay_type), std::move(delay_reason)) {}
-
-    QueuePicker(RefCountedPtr<LoadBalancingPolicy> parent,
-                PickResult::Queue queue)
-        : parent_(std::move(parent)), queue_(std::move(queue)) {}
 
     ~QueuePicker() override { parent_.reset(DEBUG_LOCATION, "QueuePicker"); }
 

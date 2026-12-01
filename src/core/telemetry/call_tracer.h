@@ -191,7 +191,7 @@ class CallTracerInterface : public CallTracerAnnotationInterface {
 class ClientCallTracerInterface;
 class ServerCallTracerInterface;
 
-// Interface for a tracer that records activities on a call. Actual attempts for
+// Interface for a tracer that records activities on a call. Attempts for
 // this call are traced with CallAttemptTracer after invoking RecordNewAttempt()
 // on the ClientCallTracer object.
 class ClientCallTracerInterface : public CallTracerAnnotationInterface {
@@ -249,6 +249,11 @@ class ClientCallTracerInterface : public CallTracerAnnotationInterface {
   // RecordEnd() serves as an indication that the call stack is done with all
   // API calls, and the tracer library is free to destroy it after that.
   virtual CallAttemptTracer* StartNewAttempt(bool is_transparent_retry) = 0;
+  // Records the final status of the call when received by the client.
+  // Note: Unlike CallAttemptTracer::RecordEnd(), the tracer library MUST NOT
+  // destroy this object in RecordEnd(). Its lifetime must remain tied to the
+  // call's Arena.
+  virtual void RecordEnd(const absl::Status& status) = 0;
 
   virtual void RecordDelayStart(absl::string_view /*delay_type*/,
                                 absl::string_view /*delay_reason*/) {}
@@ -433,6 +438,8 @@ class ClientCallTracer final : public CallSpan {
     delay_tracker_.RecordDelay(interface_, delay_type, std::move(delay_reason));
   }
   void MaybeRecordDelayEnd() { delay_tracker_.MaybeRecordDelayEnd(interface_); }
+
+  void RecordEnd(const absl::Status& status) { interface_->RecordEnd(status); }
 
  private:
   ClientCallTracerInterface* interface_;
