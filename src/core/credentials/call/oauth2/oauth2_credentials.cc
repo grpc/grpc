@@ -57,6 +57,7 @@
 #include "src/core/util/uri.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -116,7 +117,7 @@ grpc_auth_refresh_token grpc_auth_refresh_token_create_from_json(
     if (it != json.object().end()) {
       if (it->second.type() != Json::Type::kString ||
           it->second.string().empty() ||
-          it->second.string().find('\0') != std::string::npos) {
+          absl::StrContains(it->second.string(), '\0')) {
         LOG(ERROR) << "Invalid universe_domain property in refresh token JSON.";
         goto end;
       }
