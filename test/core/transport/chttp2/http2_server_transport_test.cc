@@ -23,6 +23,7 @@
 #include <grpc/grpc.h>
 #include <grpc/impl/channel_arg_names.h>
 #include <grpc/slice.h>
+#include <grpc/support/time.h>
 
 #include <chrono>
 #include <cstdint>
@@ -55,6 +56,7 @@
 #include "src/core/lib/resource_quota/resource_quota.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted.h"
@@ -3234,6 +3236,312 @@ TEST_F(Http2ServerTransportTest, TestHttp2ServerTransportRecordsStats) {
 
   // Step 9: Teardown the transport.
   const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/1u);
+  teardown_step->Wait();
+}
+
+namespace {
+
+// Test ServerCallTracerInterface capturing structured Http2Annotations recorded
+// by Http2ServerTransport during outbound writes.
+class TestServerCallTracer final : public ServerCallTracerInterface {
+ public:
+  TestServerCallTracer() = delete;
+  explicit TestServerCallTracer(const bool is_sampled)
+      : is_sampled_(is_sampled) {}
+
+  TestServerCallTracer(const TestServerCallTracer&) = delete;
+  TestServerCallTracer& operator=(const TestServerCallTracer&) = delete;
+  TestServerCallTracer(TestServerCallTracer&&) = delete;
+  TestServerCallTracer& operator=(TestServerCallTracer&&) = delete;
+
+  ~TestServerCallTracer() override = default;
+
+  std::string TraceId() override { return "test_server_trace_id"; }
+  std::string SpanId() override { return "test_server_span_id"; }
+  bool IsSampled() override { return is_sampled_; }
+
+  void RecordSendInitialMetadata(
+      grpc_metadata_batch* /*send_initial_metadata*/) override {}
+  void MutateSendInitialMetadata(
+      grpc_metadata_batch* /*send_initial_metadata*/) override {}
+  void RecordSendTrailingMetadata(
+      grpc_metadata_batch* /*send_trailing_metadata*/) override {}
+  void MutateSendTrailingMetadata(
+      grpc_metadata_batch* /*send_trailing_metadata*/) override {}
+  void RecordSendMessage(const Message& /*send_message*/) override {}
+  void RecordSendCompressedMessage(
+      const Message& /*send_compressed_message*/) override {}
+  void RecordReceivedInitialMetadata(
+      grpc_metadata_batch* /*recv_initial_metadata*/) override {}
+  void RecordReceivedMessage(const Message& /*recv_message*/) override {}
+  void RecordReceivedDecompressedMessage(
+      const Message& /*recv_decompressed_message*/) override {}
+  void RecordCancel(grpc_error_handle /*cancel_error*/) override {}
+  void RecordReceivedTrailingMetadata(
+      grpc_metadata_batch* /*recv_trailing_metadata*/) override {}
+  void RecordEnd(const grpc_call_final_info* /*final_info*/) override {}
+  void RecordIncomingBytes(
+      const TransportByteSize& /*transport_byte_size*/) override {}
+  void RecordOutgoingBytes(
+      const TransportByteSize& /*transport_byte_size*/) override {}
+  std::shared_ptr<TcpCallTracer> StartNewTcpTrace() override { return nullptr; }
+
+  void RecordAnnotation(absl::string_view /*annotation*/) override {
+    ++total_annotations_recorded_;
+  }
+
+  void RecordAnnotation(const Annotation& annotation) override {
+    ++total_annotations_recorded_;
+    if (annotation.type() ==
+        CallTracerAnnotationInterface::AnnotationType::kHttp2Transport) {
+      http2_annotations_.push_back(
+          dynamic_cast<const Http2Annotation&>(annotation));
+    }
+  }
+
+  const std::vector<Http2Annotation>& http2_annotations() const {
+    return http2_annotations_;
+  }
+  size_t total_annotations_recorded() const {
+    return total_annotations_recorded_;
+  }
+
+ private:
+  const bool is_sampled_;
+  size_t total_annotations_recorded_ = 0u;
+  std::vector<Http2Annotation> http2_annotations_;
+};
+
+}  // namespace
+
+// Verifies that a sampled server RPC records kStart, kHeadWritten, and kEnd
+// Http2Annotations in order with flow-control snapshots and target_write_size.
+TEST_F(Http2ServerTransportTest, SampledCallRecordsHttp2Annotations) {
+  TestServerCallTracer server_tracer(/*is_sampled=*/true);
+
+  // Step 1: Initialize the server transport and exchange settings.
+  InitTransport(GetChannelArgs());
+  SpawnTransportLoopsAndExchangeSettings();
+
+  // Step 2: Register server handler that attaches the sampled ServerCallTracer
+  // to the call Arena, then sends initial metadata, a message, and trailers.
+  AddStream([&server_tracer](CallHandler call_handler) {
+    Arena* const call_arena = call_handler.arena();
+    call_arena->SetContext<CallTracer>(
+        WrapServerCallTracer(&server_tracer, call_arena));
+    return [call_handler]() mutable {
+      return TrySeq(
+          call_handler.PullClientInitialMetadata(),
+          [call_handler](ClientMetadataHandle /*metadata*/) mutable {
+            return call_handler.PushServerInitialMetadata(
+                ServerMetadataFromStatus(absl::OkStatus()));
+          },
+          [call_handler]() mutable {
+            MessageHandle message = Arena::MakePooled<Message>(
+                SliceBuffer(Slice::FromExternalString(kString1)), 0u);
+            return call_handler.PushMessage(std::move(message));
+          },
+          [call_handler]() mutable {
+            const StatusFlag push_status =
+                call_handler.PushServerTrailingMetadata(
+                    ServerMetadataFromStatus(absl::CancelledError()));
+            EXPECT_TRUE(push_status.ok());
+          });
+    };
+  });
+
+  // Step 3: Client opens stream 1; expect server HEADERS, DATA, trailers, and
+  // RST_STREAM(NO_ERROR).
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+  step->ThenPerformRead({
+      helper_.SerializedHeaderFrame(std::string(kPathDemoServiceStep.begin(),
+                                                kPathDemoServiceStep.end())),
+  });
+  step->ThenExpectWrite(
+      {helper_.SerializedHeaderFrame(
+           std::string(kGrpcStatusOK.begin(), kGrpcStatusOK.end()),
+           /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false),
+       helper_.SerializedDataFrame(
+           std::string(kString1.begin(), kString1.end()),
+           /*stream_id=*/1u, /*end_stream=*/false),
+       helper_.SerializedHeaderFrame(std::string(kGrpcStatusCancelled.begin(),
+                                                 kGrpcStatusCancelled.end()),
+                                     /*stream_id=*/1u, /*end_headers=*/true,
+                                     /*end_stream=*/true),
+       helper_.SerializedResetStreamFrame(
+           /*stream_id=*/1u,
+           /*error_code=*/static_cast<uint32_t>(Http2ErrorCode::kNoError))});
+  step->Wait();
+
+  // Step 4: Verify kStart, kHeadWritten, and kEnd annotations and stats.
+  const std::vector<Http2Annotation>& annotations =
+      server_tracer.http2_annotations();
+  ASSERT_EQ(annotations.size(), 3u);
+
+  const Http2Annotation& start_ann = annotations[0u];
+  EXPECT_EQ(start_ann.type(),
+            CallTracerAnnotationInterface::AnnotationType::kHttp2Transport);
+  EXPECT_EQ(start_ann.http_type(), Http2Annotation::Type::kStart);
+  ASSERT_TRUE(start_ann.transport_stats().has_value());
+  ASSERT_TRUE(start_ann.stream_stats().has_value());
+  EXPECT_FALSE(start_ann.write_stats().has_value());
+  EXPECT_EQ(start_ann.transport_stats()->remote_window,
+            RFC9113::kHttp2InitialWindowSize);
+
+  const Http2Annotation& head_ann = annotations[1u];
+  EXPECT_EQ(head_ann.http_type(), Http2Annotation::Type::kHeadWritten);
+  ASSERT_TRUE(head_ann.transport_stats().has_value());
+  ASSERT_TRUE(head_ann.stream_stats().has_value());
+  ASSERT_TRUE(head_ann.write_stats().has_value());
+  EXPECT_GT(head_ann.write_stats()->target_write_size, 0u);
+  EXPECT_LE(gpr_time_cmp(start_ann.time(), head_ann.time()), 0);
+
+  const Http2Annotation& end_ann = annotations[2u];
+  EXPECT_EQ(end_ann.http_type(), Http2Annotation::Type::kEnd);
+  ASSERT_TRUE(end_ann.transport_stats().has_value());
+  ASSERT_TRUE(end_ann.stream_stats().has_value());
+  EXPECT_FALSE(end_ann.write_stats().has_value());
+  EXPECT_LE(gpr_time_cmp(head_ann.time(), end_ann.time()), 0);
+  // kEnd is recorded after DATA frame flow-control accounting.
+  EXPECT_LT(end_ann.transport_stats()->remote_window,
+            head_ann.transport_stats()->remote_window);
+
+  // Step 5: Teardown the transport cleanly before server_tracer goes out of
+  // scope.
+  std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/1u);
+  teardown_step->Wait();
+}
+
+// Verifies that an unsampled server RPC does not record any Http2Annotations.
+TEST_F(Http2ServerTransportTest, UnsampledCallDoesNotRecordHttp2Annotations) {
+  TestServerCallTracer server_tracer(/*is_sampled=*/false);
+
+  // Step 1: Initialize the server transport and exchange settings.
+  InitTransport(GetChannelArgs());
+  SpawnTransportLoopsAndExchangeSettings();
+
+  // Step 2: Attach an unsampled ServerCallTracer and send a normal response.
+  AddStream([&server_tracer](CallHandler call_handler) {
+    Arena* const call_arena = call_handler.arena();
+    call_arena->SetContext<CallTracer>(
+        WrapServerCallTracer(&server_tracer, call_arena));
+    return [call_handler]() mutable {
+      return TrySeq(
+          call_handler.PullClientInitialMetadata(),
+          [call_handler](ClientMetadataHandle /*metadata*/) mutable {
+            return call_handler.PushServerInitialMetadata(
+                ServerMetadataFromStatus(absl::OkStatus()));
+          },
+          [call_handler]() mutable {
+            MessageHandle message = Arena::MakePooled<Message>(
+                SliceBuffer(Slice::FromExternalString(kString1)), 0u);
+            return call_handler.PushMessage(std::move(message));
+          },
+          [call_handler]() mutable {
+            const StatusFlag push_status =
+                call_handler.PushServerTrailingMetadata(
+                    ServerMetadataFromStatus(absl::CancelledError()));
+            EXPECT_TRUE(push_status.ok());
+          });
+    };
+  });
+
+  // Step 3: Drive the call to completion.
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+  step->ThenPerformRead({
+      helper_.SerializedHeaderFrame(std::string(kPathDemoServiceStep.begin(),
+                                                kPathDemoServiceStep.end())),
+  });
+  step->ThenExpectWrite(
+      {helper_.SerializedHeaderFrame(
+           std::string(kGrpcStatusOK.begin(), kGrpcStatusOK.end()),
+           /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false),
+       helper_.SerializedDataFrame(
+           std::string(kString1.begin(), kString1.end()),
+           /*stream_id=*/1u, /*end_stream=*/false),
+       helper_.SerializedHeaderFrame(std::string(kGrpcStatusCancelled.begin(),
+                                                 kGrpcStatusCancelled.end()),
+                                     /*stream_id=*/1u, /*end_headers=*/true,
+                                     /*end_stream=*/true),
+       helper_.SerializedResetStreamFrame(
+           /*stream_id=*/1u,
+           /*error_code=*/static_cast<uint32_t>(Http2ErrorCode::kNoError))});
+  step->Wait();
+
+  // Step 4: Verify zero annotations were recorded.
+  EXPECT_EQ(server_tracer.total_annotations_recorded(), 0u);
+  EXPECT_TRUE(server_tracer.http2_annotations().empty());
+
+  // Step 5: Teardown the transport cleanly.
+  std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/1u);
+  teardown_step->Wait();
+}
+
+// Verifies that a sampled server Trailers-Only response (skipping initial
+// metadata) still records kStart, kHeadWritten, and kEnd to match CHTTP2.
+TEST_F(Http2ServerTransportTest,
+       SampledTrailersOnlyCallRecordsAllThreeHttp2Annotations) {
+  TestServerCallTracer server_tracer(/*is_sampled=*/true);
+
+  // Step 1: Initialize the server transport and exchange settings.
+  InitTransport(GetChannelArgs());
+  SpawnTransportLoopsAndExchangeSettings();
+
+  // Step 2: Register server handler that skips PushServerInitialMetadata and
+  // immediately pushes trailing metadata (Trailers-Only).
+  AddStream([&server_tracer](CallHandler call_handler) {
+    Arena* const call_arena = call_handler.arena();
+    call_arena->SetContext<CallTracer>(
+        WrapServerCallTracer(&server_tracer, call_arena));
+    return [call_handler]() mutable {
+      return TrySeq(
+          call_handler.PullClientInitialMetadata(),
+          [call_handler](ClientMetadataHandle /*metadata*/) mutable {
+            const StatusFlag push_status =
+                call_handler.PushServerTrailingMetadata(
+                    ServerMetadataFromStatus(absl::CancelledError()));
+            EXPECT_TRUE(push_status.ok());
+          });
+    };
+  });
+
+  // Step 3: Client opens stream 1; expect server Trailers-Only + RST_STREAM.
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+  step->ThenPerformRead({
+      helper_.SerializedHeaderFrame(std::string(kPathDemoServiceStep.begin(),
+                                                kPathDemoServiceStep.end())),
+  });
+  step->ThenExpectWrite(
+      {helper_.SerializedHeaderFrame(std::string(kGrpcStatusCancelled.begin(),
+                                                 kGrpcStatusCancelled.end()),
+                                     /*stream_id=*/1u, /*end_headers=*/true,
+                                     /*end_stream=*/true),
+       helper_.SerializedResetStreamFrame(
+           /*stream_id=*/1u,
+           /*error_code=*/static_cast<uint32_t>(Http2ErrorCode::kNoError))});
+  step->Wait();
+
+  // Step 4: Verify all 3 annotations (kStart, kHeadWritten, kEnd) were recorded
+  // in order with non-decreasing timestamps.
+  const std::vector<Http2Annotation>& annotations =
+      server_tracer.http2_annotations();
+  ASSERT_EQ(annotations.size(), 3u);
+  EXPECT_EQ(annotations[0u].http_type(), Http2Annotation::Type::kStart);
+  EXPECT_EQ(annotations[1u].http_type(), Http2Annotation::Type::kHeadWritten);
+  ASSERT_TRUE(annotations[1u].write_stats().has_value());
+  EXPECT_GT(annotations[1u].write_stats()->target_write_size, 0u);
+  EXPECT_EQ(annotations[2u].http_type(), Http2Annotation::Type::kEnd);
+  EXPECT_LE(gpr_time_cmp(annotations[0u].time(), annotations[1u].time()), 0);
+  EXPECT_LE(gpr_time_cmp(annotations[1u].time(), annotations[2u].time()), 0);
+
+  // Step 5: Teardown the transport cleanly.
+  std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
       endpoint()->NewStep();
   AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/1u);
   teardown_step->Wait();

@@ -21,6 +21,7 @@
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/grpc.h>
 #include <grpc/support/port_platform.h>
+#include <grpc/support/time.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -84,6 +85,7 @@
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/promise_endpoint.h"
 #include "src/core/lib/transport/transport.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/telemetry/metrics.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/grpc_check.h"
@@ -969,6 +971,38 @@ absl::Status Http2ServerTransport::DequeueStreamFrames(
       stream->DequeueFrames(tokens, stream_flow_control_tokens,
                             settings_->peer().max_frame_size(), encoder_,
                             frame_sender);
+  // Record kStart and kHeadWritten before consuming outgoing DATA frame flow
+  // control tokens. For server Trailers-Only responses (where initial metadata
+  // was skipped), record both when trailing metadata is dequeued.
+  CallTracer* const call_tracer = stream->GetCallTracer();
+  const bool is_sampled_call =
+      (call_tracer != nullptr && call_tracer->IsSampled());
+  const bool should_record_start_and_head =
+      result.IsInitialMetadataDequeued() ||
+      (result.IsTrailingMetadataDequeued() &&
+       !stream->HasRecordedHttpHeadWritten());
+  if (GPR_UNLIKELY(is_sampled_call && should_record_start_and_head)) {
+    stream->MarkHttpHeadWrittenRecorded();
+    const chttp2::TransportFlowControl::Stats transport_fc_stats =
+        flow_control_.stats();
+    const chttp2::StreamFlowControl::Stats stream_fc_stats =
+        stream->GetStreamFlowControl().stats();
+    const gpr_timespec now = gpr_now(GPR_CLOCK_REALTIME);
+    GRPC_HTTP2_SERVER_DLOG
+        << "Http2ServerTransport::DequeueStreamFrames Recording kStart and "
+           "kHeadWritten Http2Annotation stream_id = "
+        << stream->GetStreamId();
+    call_tracer->RecordAnnotation(
+        Http2Annotation(Http2Annotation::Type::kStart, now)
+            .Add(transport_fc_stats)
+            .Add(stream_fc_stats));
+    call_tracer->RecordAnnotation(
+        Http2Annotation(Http2Annotation::Type::kHeadWritten, now)
+            .Add(transport_fc_stats)
+            .Add(stream_fc_stats)
+            .Add(
+                Http2Annotation::WriteStats{write_cycle.GetTargetWriteSize()}));
+  }
   ProcessOutgoingDataFrameFlowControl(stream->GetStreamFlowControl(),
                                       result.flow_control_tokens_consumed);
   // Only checks for flow control stalls when the stream still has pending DATA
@@ -1008,6 +1042,17 @@ absl::Status Http2ServerTransport::DequeueStreamFrames(
     GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::DequeueStreamFrames "
                               "TrailingMetadataDequeued stream_id = "
                            << stream->GetStreamId();
+    if (GPR_UNLIKELY(is_sampled_call)) {
+      GRPC_HTTP2_SERVER_DLOG
+          << "Http2ServerTransport::DequeueStreamFrames Recording kEnd "
+             "Http2Annotation stream_id = "
+          << stream->GetStreamId();
+      call_tracer->RecordAnnotation(
+          Http2Annotation(Http2Annotation::Type::kEnd,
+                          gpr_now(GPR_CLOCK_REALTIME))
+              .Add(flow_control_.stats())
+              .Add(stream->GetStreamFlowControl().stats()));
+    }
     // Stream is not marked closed here as TrailingMetadata is always followed
     // by RST_STREAM and we close the stream when we dequeue the RST_STREAM.
   }
