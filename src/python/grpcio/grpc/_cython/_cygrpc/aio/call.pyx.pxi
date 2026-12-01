@@ -336,8 +336,11 @@ cdef class _AioCall(GrpcCallWrapper):
             (),
             error_str,
         ))
-        # Also cancels the RPC in Core, so the peer and pending operations
-        # don't wait on it forever. No-op if Core already has a final status.
+        # Cancels the RPC in Core. Required for streaming-request calls where
+        # the call has already started (initial metadata sent and receive
+        # batches pending) so the peer and pending operations don't hang. For
+        # unstarted unary-request calls, this simply cleans up the Core call
+        # earlier than __dealloc__. No-op if Core already has a final status.
         grpc_call_cancel_with_status(
             self.call, StatusCode.internal, <char *>details_bytes, NULL)
 
@@ -398,8 +401,8 @@ cdef class _AioCall(GrpcCallWrapper):
         cdef tuple ops = (op,)
         await execute_batch(self, ops, self._loop)
 
-        # Halts if the RPC is locally cancelled
-        if self._is_locally_cancelled:
+        # Halts if the RPC is locally cancelled or already finished
+        if self._is_locally_cancelled or self.done():
             return
 
         self._set_status(AioRpcStatus(
@@ -526,6 +529,9 @@ cdef class _AioCall(GrpcCallWrapper):
                             inbound_ops,
                             self._loop)
 
+        if self.done():
+            return None
+
         cdef grpc_status_code code
         code = receive_status_on_client_op.code()
 
@@ -534,11 +540,7 @@ cdef class _AioCall(GrpcCallWrapper):
             receive_status_on_client_op.details(),
             receive_status_on_client_op.trailing_metadata(),
             receive_status_on_client_op.error_string(),
-        if self.done():
-            return None
-        
-        cdef grpc_status_code code
-        code = receive_status_on_client_op.code()
+        ))
 
         if code == StatusCode.ok:
             return receive_message_op.message()

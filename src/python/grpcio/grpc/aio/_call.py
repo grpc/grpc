@@ -380,6 +380,8 @@ class _StreamResponseMixin(Call[RequestType, ResponseType]):
         # Wait for the request being sent
         await self._preparation
 
+        # Stop the call early if it already terminated during preparation
+        # (e.g. in case of a request serialization error).
         if self.done():
             return cygrpc.EOF
 
@@ -505,7 +507,6 @@ class _StreamRequestMixin(Call[RequestType, ResponseType]):
                 details=_SERIALIZATION_ERROR_DETAILS
             )
             await self._raise_for_status()
-            return
         try:
             await self._cython_call.send_serialized_message(serialized_request)
         except cygrpc.InternalError as err:
