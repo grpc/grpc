@@ -42,7 +42,7 @@ namespace grpc_core {
 //
 
 bool HeaderMutationRules::IsMutationAllowed(
-    const std::string& header_name) const {
+    absl::string_view header_name) const {
   // Regardless of the mutation rules, we never allow certain headers.
   if (absl::StartsWith(header_name, ":") ||
       absl::StartsWith(header_name, "grpc-") || header_name == "host") {
@@ -153,7 +153,7 @@ absl::Status ApplyXdsHeaderMutationsRemoval(absl::string_view remove_header,
   bool allowed = true;
   bool disallow_is_error = false;
   if (rules != nullptr) {
-    allowed = rules->IsMutationAllowed(std::string(remove_header));
+    allowed = rules->IsMutationAllowed(remove_header);
     disallow_is_error = rules->disallow_is_error;
   }
   if (allowed) {
@@ -171,7 +171,7 @@ absl::Status ApplyXdsHeaderMutationsAddition(
   bool allowed = true;
   bool disallow_is_error = false;
   if (rules != nullptr) {
-    allowed = rules->IsMutationAllowed(std::string(set_header.header.first));
+    allowed = rules->IsMutationAllowed(set_header.header.first);
     disallow_is_error = rules->disallow_is_error;
   }
   if (allowed) {

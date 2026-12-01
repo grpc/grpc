@@ -235,12 +235,63 @@ std::string ExtAuthzFilter::Config::ToString() const {
 
 namespace {
 
-// Handles failure to talk to the authorization service based on the
-// failure_mode_allow and failure_mode_allow_header_add configurations.
-absl::Status HandleFailure(const ExtAuthzFilter& filter,
-                           const ExtAuthzFilter::Config& config,
-                           ClientMetadata& md,
-                           absl::string_view error_message) {
+// Returns whether the mutation rules allow \a header_name to be mutated.
+// Fails if they don't and they say that's an error. Even the default rules
+// never allow certain headers to be mutated (see gRFC A102). (Additions of
+// these headers are already rejected when parsing the CheckResponse, so in
+// practice this affects only removals.)
+absl::StatusOr<bool> IsMutationAllowed(const HeaderMutationRules& rules,
+                                       absl::string_view header_name,
+                                       absl::string_view mutation_type) {
+  if (rules.IsMutationAllowed(header_name)) return true;
+  if (rules.disallow_is_error) {
+    return absl::InternalError(
+        absl::StrCat("Forbidden header ", mutation_type, ": ", header_name));
+  }
+  return false;
+}
+
+// Removes the header additions (XdsHeaderValueOption) or removals (header
+// names) that the mutation rules don't allow from \a mutations, in place, so
+// that the allowed ones don't need to be copied. Fails if one isn't allowed
+// and the rules say that's an error.
+template <typename Mutation>
+absl::Status RemoveDisallowedMutations(const HeaderMutationRules& rules,
+                                       std::vector<Mutation>& mutations,
+                                       absl::string_view mutation_type) {
+  size_t num_allowed = 0;
+  for (size_t i = 0; i < mutations.size(); ++i) {
+    absl::string_view header_name;
+    if constexpr (std::is_same_v<Mutation, std::string>) {
+      header_name = mutations[i];
+    } else {
+      header_name = mutations[i].header.first;
+    }
+    auto allowed = IsMutationAllowed(rules, header_name, mutation_type);
+    if (!allowed.ok()) return allowed.status();
+    if (!*allowed) continue;
+    if (num_allowed != i) mutations[num_allowed] = std::move(mutations[i]);
+    ++num_allowed;
+  }
+  mutations.erase(mutations.begin() + num_allowed, mutations.end());
+  return absl::OkStatus();
+}
+
+// Adds headers that were already checked by RemoveDisallowedMutations().
+void AddHeaders(const std::vector<XdsHeaderValueOption>& headers,
+                grpc_metadata_batch& md) {
+  for (const auto& header : headers) {
+    // Without mutation rules, this can't fail.
+    ApplyXdsHeaderMutationsAddition(header, /*rules=*/nullptr, md)
+        .IgnoreError();
+  }
+}
+
+}  // namespace
+
+absl::Status ExtAuthzFilter::Call::HandleFailure(
+    const ExtAuthzFilter& filter, const Config& config, ClientMetadata& md,
+    absl::string_view error_message) {
   filter.RecordFailedRpc();
   if (!config.failure_mode_allow) {
     filter.RecordDeniedRpc();
@@ -254,56 +305,6 @@ absl::Status HandleFailure(const ExtAuthzFilter& filter,
   }
   return absl::OkStatus();
 }
-
-// Returns whether the mutation rules allow \a header_name to be mutated.
-// Fails if they don't and they say that's an error. Even the default rules
-// never allow certain headers to be mutated (see gRFC A102). (Additions of
-// these headers are already rejected when parsing the CheckResponse, so in
-// practice this affects only removals.)
-absl::StatusOr<bool> IsMutationAllowed(const HeaderMutationRules& rules,
-                                       absl::string_view header_name,
-                                       absl::string_view mutation_type) {
-  if (rules.IsMutationAllowed(std::string(header_name))) return true;
-  if (rules.disallow_is_error) {
-    return absl::InternalError(
-        absl::StrCat("Forbidden header ", mutation_type, ": ", header_name));
-  }
-  return false;
-}
-
-// Returns the header additions (XdsHeaderValueOption) or removals (header
-// names) that the mutation rules allow, or an error if one isn't allowed and
-// the rules say that's an error.
-template <typename Mutation>
-absl::StatusOr<std::vector<Mutation>> GetAllowedMutations(
-    const HeaderMutationRules& rules, const std::vector<Mutation>& mutations,
-    absl::string_view mutation_type) {
-  std::vector<Mutation> allowed_mutations;
-  for (const Mutation& mutation : mutations) {
-    absl::string_view header_name;
-    if constexpr (std::is_same_v<Mutation, std::string>) {
-      header_name = mutation;
-    } else {
-      header_name = mutation.header.first;
-    }
-    auto allowed = IsMutationAllowed(rules, header_name, mutation_type);
-    if (!allowed.ok()) return allowed.status();
-    if (*allowed) allowed_mutations.push_back(mutation);
-  }
-  return allowed_mutations;
-}
-
-// Adds headers that were already checked by GetAllowedMutations().
-void AddHeaders(const std::vector<XdsHeaderValueOption>& headers,
-                grpc_metadata_batch& md) {
-  for (const auto& header : headers) {
-    // Without mutation rules, this can't fail.
-    ApplyXdsHeaderMutationsAddition(header, /*rules=*/nullptr, md)
-        .IgnoreError();
-  }
-}
-
-}  // namespace
 
 std::string ExtAuthzFilter::Call::DebugTag(const ExtAuthzFilter* filter) const {
   return absl::StrCat(
@@ -338,15 +339,10 @@ ArenaPromise<absl::Status> ExtAuthzFilter::Call::OnClientInitialMetadata(
       return Immediate(absl::OkStatus());
     }
   }
-  // Fail if the ext_authz side-channel or transport is unavailable.
   const RefCountedPtr<ExtAuthzChannel> channel = config.channel();
-  if (channel == nullptr || channel->transport() == nullptr) {
-    return Immediate(HandleFailure(
-        *filter, config, md, "ext_authz channel or transport not available"));
-  }
   // Construct the CheckRequest parameters from client metadata and
   // configuration.
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   if (const auto* path = md.get_pointer(HttpPathMetadata())) {
     params.path = path->as_string_view();
   }
@@ -379,12 +375,13 @@ ArenaPromise<absl::Status> ExtAuthzFilter::Call::OnClientInitialMetadata(
     params.args = &*evaluate_args;
     // Left empty unless the config sets include_peer_certificate.
     params.peer_certificate = filter->peer_certificate_;
+    params.peer_principal = filter->peer_principal_;
   }
   // Serialize the CheckRequest proto payload.
   auto payload = CreateExtAuthzRequest(params);
   if (!payload.ok()) {
     return Immediate(
-        HandleFailure(*filter, config, md, payload.status().message()));
+        HandleFailure(*filter, config, md, payload.status().ToString()));
   }
   // Start the call to the external authorization service.
   GRPC_TRACE_LOG(ext_authz_filter, INFO)
@@ -420,7 +417,7 @@ ArenaPromise<absl::Status> ExtAuthzFilter::Call::OnClientInitialMetadata(
             << "ext_authz call completed: status=" << status;
         const auto& config = *filter->config_;
         if (!status.ok()) {
-          return HandleFailure(*filter, config, md, status.message());
+          return HandleFailure(*filter, config, md, status.ToString());
         }
         if (!check_response_.has_value()) {
           return HandleFailure(*filter, config, md,
@@ -430,68 +427,67 @@ ArenaPromise<absl::Status> ExtAuthzFilter::Call::OnClientInitialMetadata(
         auto response = ExtAuthzResponse::Parse(*check_response_);
         if (!response.ok()) {
           return HandleFailure(*filter, config, md,
-                               response.status().message());
+                               response.status().ToString());
         }
         const HeaderMutationRules& rules = config.decoder_header_mutation_rules;
-        return Match(
-            response->response,
-            [&](const ExtAuthzResponse::DeniedResponse& denied)
-                -> absl::Status {
+        // The parsed response is owned here and not used afterwards, so the
+        // allowed mutations are moved out of it rather than copied.
+        return MatchMutable(
+            &response->response,
+            [&](ExtAuthzResponse::DeniedResponse* denied) -> absl::Status {
               GRPC_TRACE_LOG(ext_authz_filter, INFO)
                   << DebugTag(filter)
-                  << "ext_authz denied request: status=" << denied.status
+                  << "ext_authz denied request: status=" << denied->status
                   << " message=" << response->status_message;
-              auto trailers =
-                  GetAllowedMutations(rules, denied.headers, "mutation");
-              if (!trailers.ok()) {
-                return HandleFailure(*filter, config, md,
-                                     trailers.status().message());
+              absl::Status status =
+                  RemoveDisallowedMutations(rules, denied->headers, "mutation");
+              if (!status.ok()) {
+                return HandleFailure(*filter, config, md, status.ToString());
               }
               // The denied response headers are applied to the trailing
               // metadata in OnServerTrailingMetadata(), which sees the
               // metadata synthesized from the status returned below.
-              response_trailers_to_add_ = std::move(*trailers);
+              response_trailers_to_add_ = std::move(denied->headers);
               filter->RecordDeniedRpc();
               std::string status_message = "ExtAuthz request is denied";
               if (!response->status_message.empty()) {
                 absl::StrAppend(&status_message,
                                 ", error message: ", response->status_message);
               }
-              return absl::Status(static_cast<absl::StatusCode>(denied.status),
+              return absl::Status(static_cast<absl::StatusCode>(denied->status),
                                   status_message);
             },
-            [&](const ExtAuthzResponse::OkResponse& ok_resp) -> absl::Status {
+            [&](ExtAuthzResponse::OkResponse* ok_resp) -> absl::Status {
               GRPC_TRACE_LOG(ext_authz_filter, INFO)
                   << DebugTag(filter) << "ext_authz allowed request";
               // Check all of the mutations before applying any of them, so
               // that none of them are applied if any of them fails.
-              auto additions = GetAllowedMutations(
-                  rules, ok_resp.header_mutation.add_headers, "mutation");
-              if (!additions.ok()) {
-                return HandleFailure(*filter, config, md,
-                                     additions.status().message());
+              absl::Status status = RemoveDisallowedMutations(
+                  rules, ok_resp->header_mutation.add_headers, "mutation");
+              if (!status.ok()) {
+                return HandleFailure(*filter, config, md, status.ToString());
               }
-              auto removals = GetAllowedMutations(
-                  rules, ok_resp.header_mutation.remove_headers, "removal");
-              if (!removals.ok()) {
-                return HandleFailure(*filter, config, md,
-                                     removals.status().message());
+              status = RemoveDisallowedMutations(
+                  rules, ok_resp->header_mutation.remove_headers, "removal");
+              if (!status.ok()) {
+                return HandleFailure(*filter, config, md, status.ToString());
               }
-              auto response_headers = GetAllowedMutations(
-                  rules, ok_resp.response_headers_to_add, "mutation");
-              if (!response_headers.ok()) {
-                return HandleFailure(*filter, config, md,
-                                     response_headers.status().message());
+              status = RemoveDisallowedMutations(
+                  rules, ok_resp->response_headers_to_add, "mutation");
+              if (!status.ok()) {
+                return HandleFailure(*filter, config, md, status.ToString());
               }
               // Apply the request header mutations. Header additions should
               // be applied before header removals.
-              AddHeaders(*additions, md);
-              for (const auto& header : *removals) {
+              AddHeaders(ok_resp->header_mutation.add_headers, md);
+              for (const auto& header :
+                   ok_resp->header_mutation.remove_headers) {
                 md.Remove(absl::string_view(header));
               }
               // Store any response headers to inject into server initial
               // metadata later.
-              response_headers_to_add_ = std::move(*response_headers);
+              response_headers_to_add_ =
+                  std::move(ok_resp->response_headers_to_add);
               filter->RecordAllowedRpc();
               return absl::OkStatus();
             });
@@ -563,6 +559,19 @@ ExtAuthzFilter::ExtAuthzFilter(const ChannelArgs& args,
           !args.GetBool(GRPC_ARG_IS_SERVER_FILTER_STACK).value_or(false)),
       auth_context_(is_client_ ? nullptr
                                : args.GetObjectRef<grpc_auth_context>()),
+      // AttributeContext.source and .destination are populated only for
+      // incoming calls (see gRFC A92), so clients build none of this.
+      per_channel_args_(is_client_
+                            ? std::nullopt
+                            : std::make_optional<EvaluateArgs::PerChannelArgs>(
+                                  auth_context_.get(), args)),
+      peer_principal_(per_channel_args_.has_value()
+                          ? GetPeerPrincipal(*per_channel_args_)
+                          : absl::string_view()),
+      peer_certificate_(
+          !is_client_ && config_->include_peer_certificate
+              ? GetUrlEncodedPemPeerCertificate(auth_context_.get())
+              : std::string()),
       telemetry_storage_([&]() -> TelemetryStorage {
         auto stats_plugin_group =
             args.GetObjectRef<GlobalStatsPluginRegistry::StatsPluginGroup>();
@@ -574,15 +583,7 @@ ExtAuthzFilter::ExtAuthzFilter(const ChannelArgs& args,
         }
         return ClientTelemetryDomain::GetStorage(
             std::move(scope), args.GetString(GRPC_ARG_SERVER_URI).value_or(""));
-      }()) {
-  // AttributeContext.source and .destination are populated only for incoming
-  // calls (see gRFC A92), so clients build none of this.
-  if (is_client_) return;
-  per_channel_args_.emplace(auth_context_.get(), args);
-  if (config_->include_peer_certificate) {
-    peer_certificate_ = GetUrlEncodedPemPeerCertificate(auth_context_.get());
-  }
-}
+      }()) {}
 
 ExtAuthzFilter::~ExtAuthzFilter() = default;
 

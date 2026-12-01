@@ -133,7 +133,7 @@ class CreateExtAuthzRequestTest : public ::testing::Test {
 // On the server side, source and destination are omitted when no EvaluateArgs
 // is supplied.
 TEST_F(CreateExtAuthzRequestTest, WithoutEvaluateArgs) {
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   auto serialized = CreateExtAuthzRequest(params);
@@ -160,10 +160,11 @@ TEST_F(CreateExtAuthzRequestTest, SourceAndDestination) {
           .Set(GRPC_ARG_ENDPOINT_PEER_ADDRESS, kPeerAddressUri)
           .Set(GRPC_ARG_ENDPOINT_LOCAL_ADDRESS, kLocalAddressUri));
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -192,10 +193,11 @@ TEST_F(CreateExtAuthzRequestTest, Ipv6Address) {
           .Set(GRPC_ARG_ENDPOINT_PEER_ADDRESS, kIpv6PeerAddressUri)
           .Set(GRPC_ARG_ENDPOINT_LOCAL_ADDRESS, kIpv6LocalAddressUri));
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -217,10 +219,11 @@ TEST_F(CreateExtAuthzRequestTest, UnixDomainSocketAddressOmitted) {
           .Set(GRPC_ARG_ENDPOINT_PEER_ADDRESS, "unix:/tmp/peer.sock")
           .Set(GRPC_ARG_ENDPOINT_LOCAL_ADDRESS, "unix:/tmp/local.sock"));
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -240,10 +243,11 @@ TEST_F(CreateExtAuthzRequestTest, PeerAddressOnly) {
       &auth_context,
       ChannelArgs().Set(GRPC_ARG_ENDPOINT_PEER_ADDRESS, kPeerAddressUri));
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -262,10 +266,11 @@ TEST_F(CreateExtAuthzRequestTest, LocalAddressOnly) {
       &auth_context,
       ChannelArgs().Set(GRPC_ARG_ENDPOINT_LOCAL_ADDRESS, kLocalAddressUri));
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -283,10 +288,11 @@ TEST_F(CreateExtAuthzRequestTest, PrincipalFallbackToDnsSan) {
   auth_context.add_cstring_property(GRPC_X509_SUBJECT_PROPERTY_NAME, kSubject);
   EvaluateArgs::PerChannelArgs channel_args(&auth_context, ChannelArgs());
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -300,10 +306,11 @@ TEST_F(CreateExtAuthzRequestTest, PrincipalFallbackToSubject) {
   auth_context.add_cstring_property(GRPC_X509_SUBJECT_PROPERTY_NAME, kSubject);
   EvaluateArgs::PerChannelArgs channel_args(&auth_context, ChannelArgs());
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -322,10 +329,11 @@ TEST_F(CreateExtAuthzRequestTest, PrincipalSkipsEmptyUriSan) {
   auth_context.add_cstring_property(GRPC_PEER_DNS_PROPERTY_NAME, kDnsSan);
   EvaluateArgs::PerChannelArgs channel_args(&auth_context, ChannelArgs());
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -342,10 +350,11 @@ TEST_F(CreateExtAuthzRequestTest, PrincipalMultipleUriSansUsesFirst) {
                                     "spiffe://other.com/bar/baz");
   EvaluateArgs::PerChannelArgs channel_args(&auth_context, ChannelArgs());
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -362,10 +371,11 @@ TEST_F(CreateExtAuthzRequestTest, PrincipalSkipsEmptyDnsSan) {
   auth_context.add_cstring_property(GRPC_X509_SUBJECT_PROPERTY_NAME, kSubject);
   EvaluateArgs::PerChannelArgs channel_args(&auth_context, ChannelArgs());
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -383,10 +393,11 @@ TEST_F(CreateExtAuthzRequestTest, PrincipalSkipsAllEmptySans) {
   auth_context.add_cstring_property(GRPC_X509_SUBJECT_PROPERTY_NAME, kSubject);
   EvaluateArgs::PerChannelArgs channel_args(&auth_context, ChannelArgs());
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -404,10 +415,11 @@ TEST_F(CreateExtAuthzRequestTest, PrincipalsNotInterchanged) {
   auth_context.add_cstring_property(GRPC_X509_SUBJECT_PROPERTY_NAME, kSubject);
   EvaluateArgs::PerChannelArgs channel_args(&auth_context, ChannelArgs());
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -425,10 +437,11 @@ TEST_F(CreateExtAuthzRequestTest, SourcePrincipalIgnoresLocalPrincipal) {
                                     kLocalPrincipal);
   EvaluateArgs::PerChannelArgs channel_args(&auth_context, ChannelArgs());
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -447,10 +460,11 @@ TEST_F(CreateExtAuthzRequestTest, WithoutConnectionAttributes) {
   grpc_auth_context auth_context(/*chained=*/nullptr);
   EvaluateArgs::PerChannelArgs channel_args(&auth_context, ChannelArgs());
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -468,10 +482,11 @@ TEST_F(CreateExtAuthzRequestTest, WithPeerCertificate) {
   grpc_auth_context auth_context(/*chained=*/nullptr);
   EvaluateArgs::PerChannelArgs channel_args(&auth_context, ChannelArgs());
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   params.peer_certificate = kEncodedCert;
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
@@ -498,10 +513,11 @@ TEST_F(CreateExtAuthzRequestTest, OmitsSourceAndDestination) {
           .Set(GRPC_ARG_ENDPOINT_PEER_ADDRESS, kPeerAddressUri)
           .Set(GRPC_ARG_ENDPOINT_LOCAL_ADDRESS, kLocalAddressUri));
   EvaluateArgs args(&batch, &channel_args);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
   params.path = kPath;
   params.args = &args;
+  params.peer_principal = GetPeerPrincipal(channel_args);
   params.peer_certificate = kEncodedCert;
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
@@ -514,7 +530,7 @@ TEST_F(CreateExtAuthzRequestTest, OmitsSourceAndDestination) {
 }
 
 TEST_F(CreateExtAuthzRequestTest, HttpFields) {
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
   params.path = kPath;
   auto serialized = CreateExtAuthzRequest(params);
@@ -533,7 +549,7 @@ TEST_F(CreateExtAuthzRequestTest, HttpFields) {
 // falling back to the current time.
 TEST_F(CreateExtAuthzRequestTest, ExplicitStartTime) {
   const Timestamp start_time = Timestamp::Now() - Duration::Hours(1);
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
   params.path = kPath;
   params.start_time = start_time;
@@ -549,7 +565,7 @@ TEST_F(CreateExtAuthzRequestTest, ExplicitStartTime) {
 // Without an explicit start time, the time at which the request is created is
 // used.
 TEST_F(CreateExtAuthzRequestTest, DefaultStartTime) {
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
   params.path = kPath;
   const gpr_timespec before = gpr_now(GPR_CLOCK_REALTIME);
@@ -575,7 +591,7 @@ TEST_F(CreateExtAuthzRequestTest, RequestHeadersBothAllowedAndDisallowedSet) {
                [](absl::string_view, const Slice&) {});
   batch.Append(kAllowPrefixFoo, Slice::FromStaticString(kVal4),
                [](absl::string_view, const Slice&) {});
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
   params.path = kPath;
   params.metadata = &batch;
@@ -609,7 +625,7 @@ TEST_F(CreateExtAuthzRequestTest, RequestHeadersOnlyAllowedSet) {
                [](absl::string_view, const Slice&) {});
   batch.Append(kKey2, Slice::FromStaticString(kVal2),
                [](absl::string_view, const Slice&) {});
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
   params.path = kPath;
   params.metadata = &batch;
@@ -633,7 +649,7 @@ TEST_F(CreateExtAuthzRequestTest, RequestHeadersOnlyDisallowedSet) {
                [](absl::string_view, const Slice&) {});
   batch.Append(kKey2, Slice::FromStaticString(kVal2),
                [](absl::string_view, const Slice&) {});
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
   params.path = kPath;
   params.metadata = &batch;
@@ -660,7 +676,7 @@ TEST_F(CreateExtAuthzRequestTest,
                [](absl::string_view, const Slice&) {});
   batch.Append(kCustomBinKey, Slice::FromStaticString(kCustomBinVal),
                [](absl::string_view, const Slice&) {});
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
   params.path = kPath;
   params.metadata = &batch;
@@ -685,7 +701,7 @@ TEST_F(CreateExtAuthzRequestTest, RequestHeadersPseudoHeaders) {
   batch.Append(kKey2, Slice::FromStaticString(kVal2),
                [](absl::string_view, const Slice&) {});
   batch.Set(HttpPathMetadata(), Slice::FromStaticString(kPath));
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
   params.path = kPath;
   params.metadata = &batch;
@@ -707,7 +723,7 @@ TEST_F(CreateExtAuthzRequestTest, RequestHeadersRepeatedKeys) {
                [](absl::string_view, const Slice&) {});
   batch.Append(kKey1, Slice::FromStaticString(kVal2),
                [](absl::string_view, const Slice&) {});
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
   params.path = kPath;
   params.metadata = &batch;
@@ -734,9 +750,10 @@ TEST(GetUrlEncodedPemPeerCertificateTest, NoPeerCertificate) {
               ::testing::IsEmpty());
 }
 
-// Matches Envoy's Http::Utility::PercentEncoding::urlEncode(): every
-// character other than ALPHA, DIGIT, '*', '-', '.' and '_' is percent-encoded
-// with uppercase hex digits.
+// Every character other than the RFC 3986 unreserved characters (ALPHA,
+// DIGIT, '-', '.', '_' and '~') is percent-encoded with uppercase hex digits.
+// For PEM input, this matches Envoy's
+// Http::Utility::PercentEncoding::urlEncode().
 TEST(GetUrlEncodedPemPeerCertificateTest, ValidPeerCertificate) {
   grpc_auth_context auth_context(/*chained=*/nullptr);
   auth_context.add_cstring_property(GRPC_X509_PEM_CERT_PROPERTY_NAME,
@@ -749,14 +766,14 @@ TEST(GetUrlEncodedPemPeerCertificateTest, ValidPeerCertificate) {
                                "-----END%20CERTIFICATE-----%0A"));
 }
 
-// Characters outside of Envoy's unreserved set are encoded too, including
+// Characters outside of the unreserved set are encoded too, including
 // carriage returns and characters that never appear in a well-formed PEM.
 TEST(GetUrlEncodedPemPeerCertificateTest, EncodesUnusualCharacters) {
   grpc_auth_context auth_context(/*chained=*/nullptr);
   auth_context.add_cstring_property(GRPC_X509_PEM_CERT_PROPERTY_NAME,
-                                    "aZ9*-._\r\n~:%");
+                                    "aZ9~-._\r\n*:%");
   EXPECT_THAT(GetUrlEncodedPemPeerCertificate(&auth_context),
-              ::testing::StrEq("aZ9*-._%0D%0A%7E%3A%25"));
+              ::testing::StrEq("aZ9~-._%0D%0A%2A%3A%25"));
 }
 
 // An empty PEM property is treated the same as no peer certificate.
@@ -775,11 +792,11 @@ TEST(GetUrlEncodedPemPeerCertificateTest, NonAsciiBytes) {
               ::testing::StrEq("%80%FF"));
 }
 
-// Every character in Envoy's unreserved set is left as is, and a space is
-// encoded as "%20" rather than "+".
+// Every unreserved character is left as is, and a space is encoded as "%20"
+// rather than "+".
 TEST(GetUrlEncodedPemPeerCertificateTest, UnreservedCharactersAndSpace) {
   constexpr const char* kUnreserved =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789*-._";
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
   grpc_auth_context auth_context(/*chained=*/nullptr);
   auth_context.add_cstring_property(GRPC_X509_PEM_CERT_PROPERTY_NAME,
                                     kUnreserved);

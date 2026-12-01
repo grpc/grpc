@@ -115,7 +115,7 @@ XdsHttpFilterRegistry GrpcXdsBootstrapBuilder::CreateXdsHttpFilterRegistry(
             "GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_SERVER")) {
       registry.RegisterFilter(std::make_unique<XdsHttpExtAuthzFilterFactory>());
     }
-    MutexLock lock(g_mu);
+    MutexLock lock(*g_mu);
     if (*g_http_filter_factory_test_init != nullptr) {
       (*g_http_filter_factory_test_init)(registry);
     }

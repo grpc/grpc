@@ -74,7 +74,7 @@ void CreateExtAuthzRequestRoundTrips(
     batch.Append(key, Slice::FromCopiedString(value),
                  [](absl::string_view, const Slice&) {});
   }
-  ExtAuthzRequest params;
+  ExtAuthzCheckRequestParams params;
   params.is_client_call = is_client_call;
   params.path = path;
   params.metadata = &batch;

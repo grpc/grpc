@@ -113,7 +113,7 @@ struct ExtAuthzResponse {
 // Parameters used to construct the envoy.service.auth.v3.AttributeContext
 // message within envoy.service.auth.v3.CheckRequest according to gRFC A92
 // specifications.
-struct ExtAuthzRequest {
+struct ExtAuthzCheckRequestParams {
   // True if the call is made on the gRPC client side.
   // When true, source and destination peers are omitted from AttributeContext.
   bool is_client_call = false;
@@ -173,7 +173,29 @@ struct ExtAuthzRequest {
   // computed once per connection, so it is passed by reference rather than
   // copied into this struct on every RPC.)
   absl::string_view peer_certificate;
+
+  // Value for AttributeContext.source.principal, as returned by
+  // GetPeerPrincipal(). Ignored on the client side. This is a non-owning
+  // view; the caller must keep the underlying auth context alive for the
+  // duration of the CreateExtAuthzRequest() call. (The value is computed once
+  // per connection, so it is passed in rather than recomputed on every RPC.)
+  absl::string_view peer_principal;
 };
+
+// Computes the value of the AttributeContext.source.principal field: the
+// peer certificate's first non-empty URI SAN if set, otherwise its first
+// non-empty DNS SAN if set, otherwise its subject. Returns an empty
+// string_view if none of those are available (e.g., TLS is not used or the
+// peer presented no certificate). This is the same precedence rule that the
+// TLS layer uses for EvaluateArgs::PerChannelArgs::local_principal, which is
+// used for AttributeContext.destination.principal.
+//
+// The returned view points into the grpc_auth_context that \a channel_args
+// was constructed from, so the caller must keep that auth context alive.
+// This depends only on the connection, so callers should invoke it once per
+// connection.
+absl::string_view GetPeerPrincipal(
+    const EvaluateArgs::PerChannelArgs& channel_args);
 
 // Computes the value of the AttributeContext.source.certificate field (see
 // gRFC A92): the URL-encoded PEM-encoded peer certificate, which is obtained
@@ -186,7 +208,7 @@ struct ExtAuthzRequest {
 std::string GetUrlEncodedPemPeerCertificate(grpc_auth_context* auth_context);
 
 absl::StatusOr<std::string> CreateExtAuthzRequest(
-    const ExtAuthzRequest& request);
+    const ExtAuthzCheckRequestParams& params);
 
 }  // namespace grpc_core
 

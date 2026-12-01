@@ -707,8 +707,9 @@ TEST_P(XdsExtAuthzTest, ErrorStatusUsesStatusOnError) {
       envoy::type::v3::Unauthorized);
   SetExtAuthzListenerAndStart(ext_authz_config);
   const ExtAuthzCounters before = GetExtAuthzCounters(*stats_plugin);
+  // The message includes the ext_authz call's original status.
   CheckRpcSendFailure(DEBUG_LOCATION, StatusCode::UNAUTHENTICATED,
-                      kUnavailableMessage);
+                      absl::StrCat("UNAVAILABLE: ", kUnavailableMessage));
   EXPECT_EQ(backends_[0]->backend_service()->request_count(), 0);
   EXPECT_THAT(ext_authz_service().requests(), SizeIs(1));
   EXPECT_THAT(
@@ -736,7 +737,7 @@ TEST_P(XdsExtAuthzTest, CheckTimeoutUsesStatusOnError) {
   SetExtAuthzListenerAndStart(ext_authz_config);
   // The default status_on_error is HTTP 403, i.e., PERMISSION_DENIED.
   CheckRpcSendFailure(DEBUG_LOCATION, StatusCode::PERMISSION_DENIED,
-                      "Deadline Exceeded");
+                      "DEADLINE_EXCEEDED: Deadline Exceeded");
   EXPECT_EQ(backends_[0]->backend_service()->request_count(), 0);
   unblock->Notify();
 }
@@ -776,9 +777,12 @@ TEST_P(XdsExtAuthzTest, DeniedWithStatusAndHeaders) {
         AllOf(Contains(Pair(kDeniedTrailerKey, kDeniedTrailerValue)),
               Contains(Pair(kDeniedTrailerKey2, kDeniedTrailerValue2))));
   } else {
-    // When the filter runs on the client and denies the RPC, the call is
-    // aborted locally before sending on the wire, so no server trailing
-    // metadata is received.
+    // gRFC A92 requires the denied response's headers to be added to the
+    // Trailers-Only response on the client too. The filter does this (see
+    // DeniedResponseFails in ext_authz_filter_test), but on the legacy client
+    // stack, the trailing metadata that is generated when a filter fails the
+    // call before it is sent is not propagated to the application.
+    // TODO(rishesh): Expect the denied headers here once that is fixed.
     EXPECT_THAT(rpc.GetServerTrailingMetadata(), IsEmpty());
   }
   EXPECT_EQ(backends_[0]->backend_service()->request_count(), 0);

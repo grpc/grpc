@@ -234,6 +234,7 @@ absl::StatusOr<std::unique_ptr<GrpcXdsBootstrap>> GrpcXdsBootstrap::Create(
     bool IsEnabled(absl::string_view key) const override {
       if (key == "federation") return XdsFederationEnabled();
       if (key == "grpc_service") {
+        // The autosharding LB policy parses a GrpcService (gRFC A119).
         return XdsExtProcOnClientEnabled() || XdsExtProcOnServerEnabled() ||
                AutoshardingLbEnabled() || XdsExtAuthzOnClientEnabled() ||
                XdsExtAuthzOnServerEnabled();

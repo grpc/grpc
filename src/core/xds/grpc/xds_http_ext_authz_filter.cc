@@ -99,7 +99,7 @@ XdsHttpExtAuthzFilterFactory::ParseTopLevelConfig(
             ext_authz);
     if (filter_enabled_proto != nullptr) {
       ValidationErrors::ScopedField field(errors, ".filter_enabled");
-      auto default_value =
+      const auto* default_value =
           envoy_config_core_v3_RuntimeFractionalPercent_default_value(
               filter_enabled_proto);
       if (default_value == nullptr) {

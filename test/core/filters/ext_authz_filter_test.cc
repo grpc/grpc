@@ -73,6 +73,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 
 namespace grpc_core {
@@ -127,8 +128,6 @@ constexpr char kDeniedErrorMessage[] =
     "ExtAuthz request is denied, error message: token expired";
 constexpr char kDeniedNoMessageErrorMessage[] = "ExtAuthz request is denied";
 constexpr char kDisabledErrorMessage[] = "ExtAuthz filter is not enabled";
-constexpr char kChannelUnavailableErrorMessage[] =
-    "ext_authz channel or transport not available";
 constexpr char kFilterConfigMissingErrorMessage[] =
     "ext_authz filter config is missing";
 constexpr char kNoResponseErrorMessage[] = "No response message received";
@@ -219,8 +218,8 @@ class ExtAuthzFilterTest : public FilterTest {
   };
 
   // Builds an ExtAuthzFilter::Config directly, bypassing xDS parsing. Unset
-  // fields keep the Config defaults. Unless WithoutChannel() is called, the
-  // config gets a channel to the fake authorization service.
+  // fields keep the Config defaults. The config gets a channel to the fake
+  // authorization service.
   class ConfigBuilder {
    public:
     ConfigBuilder() : config_(MakeRefCounted<ExtAuthzFilter::Config>()) {}
@@ -263,13 +262,6 @@ class ExtAuthzFilterTest : public FilterTest {
       config_->include_peer_certificate = include;
       return *this;
     }
-    ConfigBuilder& WithoutChannel() {
-      with_channel_ = false;
-      return *this;
-    }
-
-    bool with_channel() const { return with_channel_; }
-
     RefCountedPtr<ExtAuthzFilter::Config> Build(
         RefCountedPtr<ExtAuthzFilter::ExtAuthzChannel> channel) {
       config_->channel_info = std::move(channel);
@@ -278,7 +270,6 @@ class ExtAuthzFilterTest : public FilterTest {
 
    private:
     RefCountedPtr<ExtAuthzFilter::Config> config_;
-    bool with_channel_ = true;
   };
 
   // A pull of the client initial metadata started by
@@ -295,14 +286,11 @@ class ExtAuthzFilterTest : public FilterTest {
           ADD_FAILURE() << "too many pending reads on ext_authz Check call";
         },
         event_engine());
-    RefCountedPtr<ExtAuthzFilter::ExtAuthzChannel> channel;
-    if (builder.with_channel()) {
-      absl::Status status;
-      auto transport = transport_factory_->GetTransport(target_, &status);
-      ASSERT_TRUE(status.ok()) << status;
-      channel = MakeRefCounted<ExtAuthzFilter::ExtAuthzChannel>(
-          target_, std::move(transport));
-    }
+    absl::Status status;
+    auto transport = transport_factory_->GetTransport(target_, &status);
+    ASSERT_TRUE(status.ok()) << status;
+    auto channel = MakeRefCounted<ExtAuthzFilter::ExtAuthzChannel>(
+        target_, std::move(transport));
     absl::Status chain_status = CreateFilterChain<ExtAuthzFilter>(
         args.Set(GRPC_ARG_SERVER_URI, kServerUri),
         builder.Build(std::move(channel)));
@@ -597,36 +585,6 @@ FILTER_TEST(ExtAuthzFilterTest,
 // Check call failure tests (failure_mode_allow)
 //
 
-FILTER_TEST(ExtAuthzFilterTest, MissingChannelWithFailureModeDeny) {
-  Init(ConfigBuilder().WithoutChannel().SetStatusOnError(kStatusOnError));
-  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
-  std::optional<CallHandler> backend = GetNextHandler();
-  ASSERT_TRUE(backend.has_value());
-  EXPECT_FALSE(PullClientInitialMetadata(*backend).ok());
-  EXPECT_EQ(PullServerTrailingStatus(client),
-            absl::UnavailableError(kChannelUnavailableErrorMessage));
-  WaitForAllPendingWork();
-}
-
-FILTER_TEST(ExtAuthzFilterTest, MissingChannelWithFailureModeAllow) {
-  Init(ConfigBuilder()
-           .WithoutChannel()
-           .SetFailureModeAllow(true)
-           .SetFailureModeAllowHeaderAdd(true)
-           .SetStatusOnError(kStatusOnError));
-  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
-  std::optional<CallHandler> backend = GetNextHandler();
-  ASSERT_TRUE(backend.has_value());
-  EXPECT_THAT(
-      PullClientInitialMetadata(*backend),
-      IsOkAndHolds(Pointee(HasMetadataKeyValue(
-          kFailureModeAllowedHeaderKey, kFailureModeAllowedHeaderValue))));
-  PushServerTrailingMetadata(*backend,
-                             ServerMetadataFromStatus(GRPC_STATUS_OK));
-  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
-  WaitForAllPendingWork();
-}
-
 // The status of a failed Check call is not propagated: the RPC fails with
 // status_on_error and counts as both failed and denied.
 FILTER_TEST(ExtAuthzFilterTest, TransportFailureWithFailureModeDeny) {
@@ -643,7 +601,8 @@ FILTER_TEST(ExtAuthzFilterTest, TransportFailureWithFailureModeDeny) {
       absl::InternalError(kTransportErrorMessage));
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
-            absl::UnavailableError(kTransportErrorMessage));
+            absl::UnavailableError(
+                absl::StrCat("INTERNAL: ", kTransportErrorMessage)));
   EXPECT_THAT(stats_plugin,
               HasClientMetrics(ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
                                                /*failed=*/1,
@@ -757,7 +716,8 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseThenCallFailureWithFailureModeDeny) {
       absl::InternalError(kTransportErrorMessage));
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
-            absl::UnavailableError(kTransportErrorMessage));
+            absl::UnavailableError(
+                absl::StrCat("INTERNAL: ", kTransportErrorMessage)));
   WaitForAllPendingWork();
 }
 
@@ -802,8 +762,9 @@ FILTER_TEST(ExtAuthzFilterTest, MalformedResponseWithFailureModeDeny) {
   check_call->SendMessageToClient(kMalformedCheckResponse);
   check_call->MaybeSendStatusToClient(absl::OkStatus());
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
-  EXPECT_EQ(PullServerTrailingStatus(client),
-            absl::UnavailableError(kParseErrorMessage));
+  EXPECT_EQ(
+      PullServerTrailingStatus(client),
+      absl::UnavailableError(absl::StrCat("INTERNAL: ", kParseErrorMessage)));
   WaitForAllPendingWork();
 }
 
@@ -1107,7 +1068,8 @@ FILTER_TEST(ExtAuthzFilterTest,
   check_call->MaybeSendStatusToClient(absl::OkStatus());
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
-            absl::UnavailableError(kForbiddenHeaderMutationErrorMessage));
+            absl::UnavailableError(absl::StrCat(
+                "INTERNAL: ", kForbiddenHeaderMutationErrorMessage)));
   EXPECT_THAT(stats_plugin,
               HasClientMetrics(ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
                                                /*failed=*/1,
@@ -1169,7 +1131,8 @@ FILTER_TEST(ExtAuthzFilterTest, DisallowedRequestHeaderRemovalFailureModeDeny) {
   check_call->MaybeSendStatusToClient(absl::OkStatus());
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
-            absl::UnavailableError(kForbiddenHeaderRemovalErrorMessage));
+            absl::UnavailableError(absl::StrCat(
+                "INTERNAL: ", kForbiddenHeaderRemovalErrorMessage)));
   WaitForAllPendingWork();
 }
 
@@ -1223,7 +1186,8 @@ FILTER_TEST(ExtAuthzFilterTest,
   check_call->MaybeSendStatusToClient(absl::OkStatus());
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
-            absl::UnavailableError(kForbiddenHeaderMutationErrorMessage));
+            absl::UnavailableError(absl::StrCat(
+                "INTERNAL: ", kForbiddenHeaderMutationErrorMessage)));
   WaitForAllPendingWork();
 }
 
@@ -1284,7 +1248,8 @@ FILTER_TEST(ExtAuthzFilterTest,
   check_call->MaybeSendStatusToClient(absl::OkStatus());
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
-            absl::UnavailableError(kForbiddenHeaderMutationErrorMessage));
+            absl::UnavailableError(absl::StrCat(
+                "INTERNAL: ", kForbiddenHeaderMutationErrorMessage)));
   EXPECT_THAT(stats_plugin,
               HasClientMetrics(ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
                                                /*failed=*/1,

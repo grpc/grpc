@@ -22,7 +22,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <optional>
 #include <string>
 #include <utility>
@@ -37,12 +36,11 @@
 #include "src/core/call/evaluate_args.h"
 #include "src/core/call/status_util.h"
 #include "src/core/credentials/transport/tls/tls_utils.h"
-#include "src/core/lib/address_utils/sockaddr_utils.h"
 #include "src/core/lib/iomgr/resolved_address.h"
+#include "src/core/lib/slice/percent_encoding.h"
+#include "src/core/lib/slice/slice.h"
 #include "src/core/lib/surface/validate_metadata.h"
 #include "src/core/lib/transport/status_conversion.h"
-#include "src/core/util/host_port.h"
-#include "src/core/util/matchers.h"
 #include "src/core/util/time.h"
 #include "src/core/util/upb_utils.h"
 #include "src/core/util/validation_errors.h"
@@ -50,120 +48,18 @@
 #include "src/core/xds/grpc/xds_common_types_parser.h"
 #include "upb/mem/arena.h"
 #include "upb/mem/arena.hpp"
-#include "absl/base/attributes.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/ascii.h"
-#include "absl/strings/escaping.h"
-#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/span.h"
 
 namespace grpc_core {
 
 namespace {
 
-// TODO(rishesh): Move UpbHeaderMapEncoder to a common place shared with
-// ext_proc.
-class UpbHeaderMapEncoder {
- public:
-  UpbHeaderMapEncoder(envoy_config_core_v3_HeaderMap* header_map,
-                      upb_Arena* arena,
-                      absl::Span<const StringMatcher> allowed_headers,
-                      absl::Span<const StringMatcher> disallowed_headers)
-      : header_map_(header_map),
-        arena_(arena),
-        allowed_headers_(allowed_headers),
-        disallowed_headers_(disallowed_headers) {}
-
-  void Encode(const Slice& key, const Slice& value) {
-    Append(key.as_string_view(), value.as_string_view());
-  }
-
-  template <typename Which>
-  void Encode(Which, const typename Which::ValueType& value) {
-    Append(Which::key(), Which::Encode(value).as_string_view());
-  }
-
- private:
-  ABSL_ATTRIBUTE_NOINLINE static bool HeaderInMatcher(
-      absl::string_view key, absl::Span<const StringMatcher> matchers) {
-    for (const auto& matcher : matchers) {
-      if (matcher.Match(key)) return true;
-    }
-    return false;
-  }
-
-  ABSL_ATTRIBUTE_NOINLINE bool ShouldForwardHeader(
-      absl::string_view key) const {
-    if (disallowed_headers_.empty()) {
-      return allowed_headers_.empty() || HeaderInMatcher(key, allowed_headers_);
-    }
-    if (HeaderInMatcher(key, disallowed_headers_)) {
-      return false;
-    }
-    return allowed_headers_.empty() || HeaderInMatcher(key, allowed_headers_);
-  }
-
-  ABSL_ATTRIBUTE_NOINLINE void Append(absl::string_view key,
-                                      absl::string_view value) {
-    if (!ShouldForwardHeader(key)) {
-      return;
-    }
-    auto* header =
-        envoy_config_core_v3_HeaderMap_add_headers(header_map_, arena_);
-    envoy_config_core_v3_HeaderValue_set_key(
-        header, CopyStdStringToUpbString(key, arena_));
-    // Per gRFC A102, when writing, we always set the raw_value field and never
-    // the value field, and the values of binary headers are base64-encoded.
-    std::string encoded_value;
-    if (absl::EndsWith(key, "-bin")) {
-      encoded_value = absl::Base64Escape(value);
-      value = encoded_value;
-    }
-    envoy_config_core_v3_HeaderValue_set_raw_value(
-        header, CopyStdStringToUpbString(value, arena_));
-  }
-
-  envoy_config_core_v3_HeaderMap* header_map_;
-  upb_Arena* arena_;
-  absl::Span<const StringMatcher> allowed_headers_;
-  absl::Span<const StringMatcher> disallowed_headers_;
-};
-
-// Returns the value for AttributeContext.Peer.principal, given the identity
-// of one endpoint's certificate: its first URI SAN if set, otherwise its
-// first DNS SAN if set, otherwise its subject. Returns an empty string_view
-// if none of those are available (e.g., TLS is not used or the endpoint
-// presented no certificate). This is applied to the peer's certificate for
-// AttributeContext.source and to this endpoint's own certificate for
-// AttributeContext.destination.
-//
-// Lifetime: the returned view points into whatever the caller's
-// string_views point into -- in practice the grpc_auth_context that
-// EvaluateArgs::PerChannelArgs was constructed from (see
-// GetAuthPropertyArray(), which points each view at a grpc_auth_property's
-// value). In particular, when the caller passes a std::vector returned by
-// value from GetUriSans()/GetDnsSans(), destroying that vector does not
-// invalidate the returned view, because the views point at the auth context
-// rather than at the vector's storage. The caller is responsible for ensuring
-// that the auth context outlives the returned view, which PerChannelArgs
-// already requires.
-absl::string_view GetPrincipal(absl::Span<const absl::string_view> uri_sans,
-                               absl::Span<const absl::string_view> dns_sans,
-                               absl::string_view subject) {
-  for (const absl::string_view uri : uri_sans) {
-    if (!uri.empty()) return uri;
-  }
-  for (const absl::string_view dns : dns_sans) {
-    if (!dns.empty()) return dns;
-  }
-  return subject;
-}
-
-// Converts \a resolved_addr into an envoy.config.core.v3.Address message.
-// Returns nullptr if the address is not set or cannot be converted.
+// Returns an envoy.config.core.v3.Address message for an endpoint, given the
+// host and port that EvaluateArgs::PerChannelArgs parsed once for the
+// connection. Returns nullptr if the endpoint is not an IPv4/IPv6 address.
 //
 // Only the SocketAddress case is implemented, because that is the only thing
 // EvaluateArgs can produce: ParseEndpointUri() in evaluate_args.cc fills in
@@ -171,30 +67,19 @@ absl::string_view GetPrincipal(absl::Span<const absl::string_view> uri_sans,
 // StringToSockaddr(), which accepts only IPv4 and IPv6 host:port
 // strings.  For any other endpoint -- a unix domain socket in particular --
 // StringToSockaddr() fails and EvaluateArgs reports a zero-length sockaddr,
-// so there is nothing to convert and we leave AttributeContext.Peer.address
-// unset.  (Note that it is StringToSockaddr(), not SplitHostPort(), that
-// rejects a socket path: SplitHostPort() succeeds on a colon-free path,
-// treating the whole thing as a bare host name with no port.)  An
-// envoy.config.core.v3.Pipe branch here would therefore be dead code.
+// so we leave AttributeContext.Peer.address unset.  (Note that the host
+// string alone is not enough to tell: SplitHostPort() succeeds on a
+// colon-free socket path, treating the whole thing as a bare host name with
+// no port.)  An envoy.config.core.v3.Pipe branch here would therefore be dead
+// code.
 // TODO(rishesh): Teach EvaluateArgs to expose unix domain socket addresses
 // (i.e., make ParseEndpointUri() in evaluate_args.cc handle the "unix" and
 // "unix-abstract" URI schemes), and then populate Address.pipe here for those
 // connections.
-envoy_config_core_v3_Address* CreateAddress(
-    upb_Arena* arena, const grpc_resolved_address& resolved_addr) {
-  if (resolved_addr.len == 0) return nullptr;
-  const char* scheme = grpc_sockaddr_get_uri_scheme(&resolved_addr);
-  if (scheme == nullptr) return nullptr;
-  if (strcmp(scheme, "ipv4") != 0 && strcmp(scheme, "ipv6") != 0) {
-    return nullptr;
-  }
-  auto host_port =
-      grpc_sockaddr_to_string(&resolved_addr, false /* normalize */);
-  if (!host_port.ok()) return nullptr;
-  std::string host;
-  std::string port_str;
-  if (!SplitHostPort(*host_port, &host, &port_str)) return nullptr;
-  int port = grpc_sockaddr_get_port(&resolved_addr);
+envoy_config_core_v3_Address* CreateAddress(upb_Arena* arena,
+                                            bool is_ip_address,
+                                            absl::string_view host, int port) {
+  if (!is_ip_address || host.empty()) return nullptr;
   auto* socket_address = envoy_config_core_v3_SocketAddress_new(arena);
   envoy_config_core_v3_SocketAddress_set_protocol(
       socket_address, envoy_config_core_v3_SocketAddress_TCP);
@@ -207,37 +92,36 @@ envoy_config_core_v3_Address* CreateAddress(
 }
 
 envoy_service_auth_v3_AttributeContext_Peer* CreateSource(
-    upb_Arena* arena, const ExtAuthzRequest& request) {
-  const EvaluateArgs& args = *request.args;
+    upb_Arena* arena, const ExtAuthzCheckRequestParams& params) {
+  const EvaluateArgs& args = *params.args;
   auto* source = envoy_service_auth_v3_AttributeContext_Peer_new(arena);
-  const grpc_resolved_address peer_address = args.GetPeerAddress();
-  auto* address = CreateAddress(arena, peer_address);
+  auto* address =
+      CreateAddress(arena, /*is_ip_address=*/args.GetPeerAddress().len != 0,
+                    args.GetPeerAddressString(), args.GetPeerPort());
   if (address != nullptr) {
     envoy_service_auth_v3_AttributeContext_Peer_set_address(source, address);
   }
-  const std::vector<absl::string_view> uri_sans = args.GetUriSans();
-  const std::vector<absl::string_view> dns_sans = args.GetDnsSans();
-  absl::string_view principal =
-      GetPrincipal(uri_sans, dns_sans, args.GetSubject());
-  if (!principal.empty()) {
+  // Computed once per connection by the caller; see GetPeerPrincipal().
+  if (!params.peer_principal.empty()) {
     envoy_service_auth_v3_AttributeContext_Peer_set_principal(
-        source, CopyStdStringToUpbString(principal, arena));
+        source, CopyStdStringToUpbString(params.peer_principal, arena));
   }
   // The caller populates this only if the ext_authz config sets
   // include_peer_certificate.
-  if (!request.peer_certificate.empty()) {
+  if (!params.peer_certificate.empty()) {
     envoy_service_auth_v3_AttributeContext_Peer_set_certificate(
-        source, CopyStdStringToUpbString(request.peer_certificate, arena));
+        source, CopyStdStringToUpbString(params.peer_certificate, arena));
   }
   return source;
 }
 
 envoy_service_auth_v3_AttributeContext_Peer* CreateDestination(
-    upb_Arena* arena, const ExtAuthzRequest& request) {
-  const EvaluateArgs& args = *request.args;
+    upb_Arena* arena, const ExtAuthzCheckRequestParams& params) {
+  const EvaluateArgs& args = *params.args;
   auto* destination = envoy_service_auth_v3_AttributeContext_Peer_new(arena);
-  const grpc_resolved_address local_address = args.GetLocalAddress();
-  auto* address = CreateAddress(arena, local_address);
+  auto* address =
+      CreateAddress(arena, /*is_ip_address=*/args.GetLocalAddress().len != 0,
+                    args.GetLocalAddressString(), args.GetLocalPort());
   if (address != nullptr) {
     envoy_service_auth_v3_AttributeContext_Peer_set_address(destination,
                                                             address);
@@ -257,14 +141,14 @@ envoy_service_auth_v3_AttributeContext_Peer* CreateDestination(
 }
 
 envoy_service_auth_v3_AttributeContext_Request* CreateRequest(
-    upb_Arena* arena, const ExtAuthzRequest& request) {
+    upb_Arena* arena, const ExtAuthzCheckRequestParams& params) {
   auto* envoy_request =
       envoy_service_auth_v3_AttributeContext_Request_new(arena);
   // time
   auto* timestamp = envoy_service_auth_v3_AttributeContext_Request_mutable_time(
       envoy_request, arena);
-  if (request.start_time.has_value()) {
-    gpr_timespec ts = request.start_time->as_timespec(GPR_CLOCK_REALTIME);
+  if (params.start_time.has_value()) {
+    gpr_timespec ts = params.start_time->as_timespec(GPR_CLOCK_REALTIME);
     TimestampToUpb(ts, timestamp);
   } else {
     TimestampToUpb(gpr_now(GPR_CLOCK_REALTIME), timestamp);
@@ -278,7 +162,7 @@ envoy_service_auth_v3_AttributeContext_Request* CreateRequest(
       http_request, CopyStdStringToUpbString("POST", arena));
   // path
   envoy_service_auth_v3_AttributeContext_HttpRequest_set_path(
-      http_request, CopyStdStringToUpbString(request.path, arena));
+      http_request, CopyStdStringToUpbString(params.path, arena));
   // size
   envoy_service_auth_v3_AttributeContext_HttpRequest_set_size(http_request, -1);
   // protocol
@@ -286,10 +170,9 @@ envoy_service_auth_v3_AttributeContext_Request* CreateRequest(
       http_request, CopyStdStringToUpbString("HTTP/2", arena));
   // header_map
   auto* header_map = envoy_config_core_v3_HeaderMap_new(arena);
-  if (request.metadata != nullptr) {
-    UpbHeaderMapEncoder encoder(header_map, arena, request.allowed_headers,
-                                request.disallowed_headers);
-    request.metadata->Encode(&encoder);
+  if (params.metadata != nullptr) {
+    PopulateHeaderMap(*params.metadata, params.allowed_headers,
+                      params.disallowed_headers, arena, header_map);
   }
   envoy_service_auth_v3_AttributeContext_HttpRequest_set_header_map(
       http_request, header_map);
@@ -297,20 +180,35 @@ envoy_service_auth_v3_AttributeContext_Request* CreateRequest(
 }
 
 envoy_service_auth_v3_AttributeContext* CreateAttributeContext(
-    upb_Arena* arena, const ExtAuthzRequest& request) {
+    upb_Arena* arena, const ExtAuthzCheckRequestParams& params) {
   auto* attribute_context = envoy_service_auth_v3_AttributeContext_new(arena);
-  if (!request.is_client_call && request.args != nullptr) {
+  if (!params.is_client_call && params.args != nullptr) {
     envoy_service_auth_v3_AttributeContext_set_source(
-        attribute_context, CreateSource(arena, request));
+        attribute_context, CreateSource(arena, params));
     envoy_service_auth_v3_AttributeContext_set_destination(
-        attribute_context, CreateDestination(arena, request));
+        attribute_context, CreateDestination(arena, params));
   }
   envoy_service_auth_v3_AttributeContext_set_request(
-      attribute_context, CreateRequest(arena, request));
+      attribute_context, CreateRequest(arena, params));
   return attribute_context;
 }
 
 }  // namespace
+
+//
+// GetPeerPrincipal()
+//
+
+absl::string_view GetPeerPrincipal(
+    const EvaluateArgs::PerChannelArgs& channel_args) {
+  for (const absl::string_view uri : channel_args.uri_sans) {
+    if (!uri.empty()) return uri;
+  }
+  for (const absl::string_view dns : channel_args.dns_sans) {
+    if (!dns.empty()) return dns;
+  }
+  return channel_args.subject;
+}
 
 //
 // GetUrlEncodedPemPeerCertificate()
@@ -326,27 +224,16 @@ std::string GetUrlEncodedPemPeerCertificate(grpc_auth_context* auth_context) {
       GetAuthPropertyValue(auth_context, GRPC_X509_PEM_CERT_PROPERTY_NAME);
   if (pem_cert.empty()) return "";
   // AttributeContext.Peer.certificate is documented as the peer certificate
-  // "encoded in URL and PEM format". Percent-encode pem_cert the way Envoy's
-  // Http::Utility::PercentEncoding::urlEncode() does: every character other
-  // than ALPHA, DIGIT, '*', '-', '.' and '_' is encoded as %XX using uppercase
-  // hexadecimal digits (see RFC 3986 section 2.1). This ensures that ext_authz
-  // servers see the same value regardless of whether the client is gRPC or
-  // Envoy.
-  static constexpr char kHexDigits[] = "0123456789ABCDEF";
-  std::string encoded;
-  encoded.reserve(pem_cert.size());
-  for (const char c : pem_cert) {
-    const auto byte = static_cast<unsigned char>(c);
-    if (absl::ascii_isalnum(byte) || c == '*' || c == '-' || c == '.' ||
-        c == '_') {
-      encoded.push_back(c);
-    } else {
-      encoded.push_back('%');
-      encoded.push_back(kHexDigits[byte >> 4]);
-      encoded.push_back(kHexDigits[byte & 0x0f]);
-    }
-  }
-  return encoded;
+  // "encoded in URL and PEM format". Percent-encode every character other
+  // than the RFC 3986 unreserved characters (ALPHA, DIGIT, '-', '.', '_' and
+  // '~') as %XX using uppercase hexadecimal digits. Envoy's
+  // Http::Utility::PercentEncoding::urlEncode() differs only in leaving '*'
+  // unencoded and encoding '~', neither of which can appear in a PEM
+  // certificate, so ext_authz servers see the same value regardless of
+  // whether the client is gRPC or Envoy.
+  Slice encoded = PercentEncodeSlice(Slice::FromCopiedString(pem_cert),
+                                     PercentEncodingType::URL);
+  return std::string(encoded.as_string_view());
 }
 
 //
@@ -354,10 +241,10 @@ std::string GetUrlEncodedPemPeerCertificate(grpc_auth_context* auth_context) {
 //
 
 absl::StatusOr<std::string> CreateExtAuthzRequest(
-    const ExtAuthzRequest& request) {
+    const ExtAuthzCheckRequestParams& params) {
   upb::Arena arena;
   auto* check_request = envoy_service_auth_v3_CheckRequest_new(arena.ptr());
-  auto* attribute_context = CreateAttributeContext(arena.ptr(), request);
+  auto* attribute_context = CreateAttributeContext(arena.ptr(), params);
   envoy_service_auth_v3_CheckRequest_set_attributes(check_request,
                                                     attribute_context);
   size_t output_length = 0;

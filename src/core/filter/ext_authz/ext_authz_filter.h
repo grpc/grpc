@@ -77,12 +77,11 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
 
     // The gRPC service configuration (target URI, credentials, timeout)
     // used to establish the side-channel connection to the external authz
-    // server as described in gRFC A102.
-    // Or, a ref-counted handle to the persistent gRPC side-channel
-    // (ExtAuthzChannel) used to communicate with the external authz server
-    // across multiple data plane RPCs.
-    // Holds a null RefCountedPtr when neither is set (e.g. in an empty
-    // override config).
+    // server as described in gRFC A102, as parsed from the filter config.
+    // MergeConfigs() replaces it with a ref-counted handle to the persistent
+    // gRPC side-channel (ExtAuthzChannel) used to communicate with the
+    // external authz server across multiple data plane RPCs, so the filter
+    // always sees the channel.
     std::variant<RefCountedPtr<ExtAuthzChannel>, GrpcXdsServerTarget>
         channel_info;
     // 100% in parts per million.
@@ -162,6 +161,12 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
    private:
     std::string DebugTag(const ExtAuthzFilter* filter) const;
 
+    // Handles failure to talk to the authorization service based on the
+    // failure_mode_allow and failure_mode_allow_header_add configurations.
+    static absl::Status HandleFailure(const ExtAuthzFilter& filter,
+                                      const Config& config, ClientMetadata& md,
+                                      absl::string_view error_message);
+
     // OkResponse.response_headers_to_add, to be applied to the server initial
     // metadata, or to the trailing metadata if the RPC is Trailers-Only.
     std::vector<XdsHeaderValueOption> response_headers_to_add_;
@@ -171,12 +176,6 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
     // held until the side-channel call's status is received.
     std::optional<std::string> check_response_;
   };
-
-  // Metrics, as described in gRFC A92.
-  void RecordAllowedRpc() const;
-  void RecordDeniedRpc() const;
-  void RecordFilterDisabledRpc() const;
-  void RecordFailedRpc() const;
 
  private:
   class ClientTelemetryDomain final
@@ -212,6 +211,12 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
 
   ExtAuthzFilter(const ChannelArgs& args, RefCountedPtr<const Config> config);
 
+  // Metrics, as described in gRFC A92.
+  void RecordAllowedRpc() const;
+  void RecordDeniedRpc() const;
+  void RecordFilterDisabledRpc() const;
+  void RecordFailedRpc() const;
+
   void IncrementCounter(
       ClientTelemetryDomain::CounterHandle client_counter,
       ServerTelemetryDomain::CounterHandle server_counter) const;
@@ -225,13 +230,16 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
   // auth_context_ may be null (a connection need not have one), which
   // PerChannelArgs handles by leaving the credential fields empty.
   const RefCountedPtr<grpc_auth_context> auth_context_;
-  std::optional<EvaluateArgs::PerChannelArgs> per_channel_args_;
+  const std::optional<EvaluateArgs::PerChannelArgs> per_channel_args_;
+  // Value for AttributeContext.source.principal, computed once here rather
+  // than per RPC. Empty on the client side. Points into auth_context_.
+  const absl::string_view peer_principal_;
   // Value for AttributeContext.source.certificate. Empty unless this is the
   // server side and the config sets include_peer_certificate. Computed once
   // here rather than per RPC, since it requires encoding the whole cert.
-  std::string peer_certificate_;
+  const std::string peer_certificate_;
   // Unset if there are no stats plugins.
-  TelemetryStorage telemetry_storage_;
+  const TelemetryStorage telemetry_storage_;
 };
 
 }  // namespace grpc_core
