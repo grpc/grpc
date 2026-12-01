@@ -75,6 +75,7 @@
 #include "src/core/lib/event_engine/extensions/tcp_trace.h"
 #include "src/core/lib/event_engine/query_extensions.h"
 #include "src/core/lib/experiments/experiments.h"
+#include "src/core/lib/iomgr/closure.h"
 #include "src/core/lib/iomgr/combiner.h"
 #include "src/core/lib/iomgr/endpoint.h"
 #include "src/core/lib/iomgr/error.h"
@@ -158,6 +159,8 @@ static bool g_default_server_keepalive_permit_without_calls = false;
 #define MAX_CLIENT_STREAM_ID 0x7fffffffu
 uint32_t g_pending_induced_frames_hard_limit =
     2u * DEFAULT_MAX_PENDING_INDUCED_FRAMES;
+constexpr grpc_core::Duration kGracefulCloseWriteTimeout =
+    grpc_core::Duration::Seconds(5);
 
 // forward declarations of various callbacks that we'll build closures around
 static void write_action_begin_locked(
@@ -197,7 +200,8 @@ static void post_benign_reclaimer(grpc_chttp2_transport* t);
 static void post_destructive_reclaimer(grpc_chttp2_transport* t);
 
 static void close_transport_locked(grpc_chttp2_transport* t,
-                                   grpc_error_handle error);
+                                   grpc_error_handle error,
+                                   bool wait_for_writes = false);
 static void end_all_the_calls(grpc_chttp2_transport* t,
                               grpc_error_handle error);
 
@@ -898,30 +902,70 @@ void grpc_chttp2_transport::Orphan() {
 }
 
 static void close_transport_locked(grpc_chttp2_transport* t,
-                                   grpc_error_handle error) {
+                                   grpc_error_handle error,
+                                   bool wait_for_writes) {
   t->pending_security_frame.reset();
-  end_all_the_calls(t, error);
-  cancel_pings(t, error);
   if (t->transport_framing_endpoint_extension != nullptr) {
     t->transport_framing_endpoint_extension->SetSendFrameCallback(nullptr);
     t->transport_framing_endpoint_extension = nullptr;
   }
+  grpc_error_handle notify_error = error;
   if (t->closed_with_error.ok()) {
-    if (absl::IsUnknown(error)) {
-      error =
-          grpc_core::ReplaceStatusCode(error, absl::StatusCode::kUnavailable);
+    if (absl::IsUnknown(notify_error)) {
+      notify_error = grpc_core::ReplaceStatusCode(
+          notify_error, absl::StatusCode::kUnavailable);
     }
-    if (t->write_state != GRPC_CHTTP2_WRITE_STATE_IDLE) {
+    if (wait_for_writes && t->write_state != GRPC_CHTTP2_WRITE_STATE_IDLE) {
+      end_all_the_calls(t, error);
+      cancel_pings(t, error);
+      if (!t->closed_with_error.ok()) {
+        t->MaybeNotifyOnReceiveSettingsLocked(notify_error);
+        t->MaybeNotifyOnCloseLocked();
+        return;
+      }
       if (t->close_transport_on_writes_finished.ok()) {
         t->close_transport_on_writes_finished =
             GRPC_ERROR_CREATE("Delayed close due to in-progress write");
       }
-      t->close_transport_on_writes_finished =
-          grpc_error_add_child(t->close_transport_on_writes_finished, error);
+      t->close_transport_on_writes_finished = grpc_error_add_child(
+          t->close_transport_on_writes_finished, notify_error);
+      if (t->close_transport_timer_handle == TaskHandle::kInvalid) {
+        t->close_transport_timer_handle = t->event_engine->RunAfter(
+            kGracefulCloseWriteTimeout, [t = t->Ref()]() mutable {
+              grpc_core::ExecCtx exec_ctx;
+              auto* tp = t.get();
+              tp->combiner->Run(
+                  grpc_core::NewClosure([t = std::move(t)](grpc_error_handle) {
+                    t->close_transport_timer_handle = TaskHandle::kInvalid;
+                    if (!t->closed_with_error.ok()) return;
+                    grpc_error_handle err =
+                        std::exchange(t->close_transport_on_writes_finished,
+                                      absl::OkStatus());
+                    if (err.ok()) {
+                      err = GRPC_ERROR_CREATE(
+                          "Timed out waiting for writes to finish");
+                    } else {
+                      err = grpc_error_add_child(
+                          err, GRPC_ERROR_CREATE(
+                                   "Timed out waiting for writes to finish"));
+                    }
+                    close_transport_locked(t.get(), std::move(err),
+                                           /*wait_for_writes=*/false);
+                  }),
+                  absl::OkStatus());
+            });
+      }
       return;
     }
-    GRPC_CHECK(!error.ok());
-    t->closed_with_error = error;
+    GRPC_CHECK(!notify_error.ok());
+    t->closed_with_error = notify_error;
+    t->close_transport_on_writes_finished = absl::OkStatus();
+    if (t->close_transport_timer_handle != TaskHandle::kInvalid) {
+      t->event_engine->Cancel(
+          std::exchange(t->close_transport_timer_handle, TaskHandle::kInvalid));
+    }
+    end_all_the_calls(t, error);
+    cancel_pings(t, error);
     connectivity_state_set(t, GRPC_CHANNEL_SHUTDOWN, absl::Status(),
                            "close_transport");
     // TODO(roth, ctiller): Provide better disconnect info here.
@@ -971,7 +1015,6 @@ static void close_transport_locked(grpc_chttp2_transport* t,
     while (grpc_chttp2_list_pop_writable_stream(t, &s)) {
       GRPC_CHTTP2_STREAM_UNREF(s, "chttp2_writing:close");
     }
-    GRPC_CHECK(t->write_state == GRPC_CHTTP2_WRITE_STATE_IDLE);
     if (t->interested_parties_until_recv_settings != nullptr) {
       grpc_endpoint_delete_from_pollset_set(
           t->ep.get(), t->interested_parties_until_recv_settings);
@@ -979,8 +1022,11 @@ static void close_transport_locked(grpc_chttp2_transport* t,
     }
     grpc_core::MutexLock lock(t->ep_destroy_mu);
     t->ep.reset();
+  } else {
+    end_all_the_calls(t, error);
+    cancel_pings(t, error);
   }
-  t->MaybeNotifyOnReceiveSettingsLocked(error);
+  t->MaybeNotifyOnReceiveSettingsLocked(notify_error);
   t->MaybeNotifyOnCloseLocked();
 }
 
@@ -1151,6 +1197,7 @@ static void set_write_state(grpc_chttp2_transport* t,
 
 void grpc_chttp2_initiate_write(grpc_chttp2_transport* t,
                                 grpc_chttp2_initiate_write_reason reason) {
+  if (!t->closed_with_error.ok()) return;
   switch (t->write_state) {
     case GRPC_CHTTP2_WRITE_STATE_IDLE:
       set_write_state(t, GRPC_CHTTP2_WRITE_STATE_WRITING,
@@ -1217,7 +1264,9 @@ static void write_action_begin_locked(
                               : GRPC_CHTTP2_WRITE_STATE_WRITING,
                     begin_writing_desc(r.partial));
     write_action(t.get(), std::move(r.tcp_call_tracers));
-    if (t->reading_paused_on_pending_induced_frames) {
+    if (t->reading_paused_on_pending_induced_frames &&
+        t->closed_with_error.ok() &&
+        t->close_transport_on_writes_finished.ok()) {
       GRPC_CHECK_EQ(t->num_pending_induced_frames, 0u);
       // We had paused reading, because we had many induced frames (SETTINGS
       // ACK, PINGS ACK and RST_STREAMS) pending in t->qbuf. Now that we have
@@ -1344,7 +1393,7 @@ static void write_action_end_locked(
 
   bool closed = false;
   if (!error.ok()) {
-    close_transport_locked(t.get(), error);
+    close_transport_locked(t.get(), error, /*wait_for_writes=*/false);
     closed = true;
   }
 
@@ -1352,7 +1401,8 @@ static void write_action_end_locked(
     t->sent_goaway_state = GRPC_CHTTP2_FINAL_GOAWAY_SENT;
     closed = true;
     if (t->stream_map.empty()) {
-      close_transport_locked(t.get(), GRPC_ERROR_CREATE("goaway sent"));
+      close_transport_locked(t.get(), GRPC_ERROR_CREATE("goaway sent"),
+                             /*wait_for_writes=*/true);
     }
   }
 
@@ -1363,6 +1413,11 @@ static void write_action_end_locked(
       set_write_state(t.get(), GRPC_CHTTP2_WRITE_STATE_IDLE, "finish writing");
       break;
     case GRPC_CHTTP2_WRITE_STATE_WRITING_WITH_MORE:
+      if (!t->closed_with_error.ok()) {
+        set_write_state(t.get(), GRPC_CHTTP2_WRITE_STATE_IDLE,
+                        "finish writing on closed transport");
+        break;
+      }
       set_write_state(t.get(), GRPC_CHTTP2_WRITE_STATE_WRITING,
                       "continue writing");
       // If the transport is closed, we will retry writing on the endpoint
@@ -1637,7 +1692,8 @@ static void send_initial_metadata_locked(
   }
   if (!s->write_closed) {
     if (t->is_client) {
-      if (t->closed_with_error.ok()) {
+      if (t->closed_with_error.ok() &&
+          t->close_transport_on_writes_finished.ok()) {
         GRPC_CHECK_EQ(s->id, 0u);
         if (t->max_concurrent_streams_reject_on_client &&
             t->stream_map.size() >=
@@ -1658,7 +1714,10 @@ static void send_initial_metadata_locked(
             grpc_core::GrpcStreamNetworkState(),
             grpc_core::GrpcStreamNetworkState::kNotSentOnWire);
         absl::Status status = absl::UnavailableError("Transport closed");
-        grpc_core::StatusAddChild(&status, t->closed_with_error);
+        grpc_core::StatusAddChild(&status,
+                                  !t->closed_with_error.ok()
+                                      ? t->closed_with_error
+                                      : t->close_transport_on_writes_finished);
         grpc_chttp2_cancel_stream(t, s, std::move(status), false);
       }
     } else {
@@ -1984,9 +2043,12 @@ class PingClosureWrapper {
 
 static void send_ping_locked(grpc_chttp2_transport* t,
                              grpc_closure* on_initiate, grpc_closure* on_ack) {
-  if (!t->closed_with_error.ok()) {
-    grpc_core::ExecCtx::Run(DEBUG_LOCATION, on_initiate, t->closed_with_error);
-    grpc_core::ExecCtx::Run(DEBUG_LOCATION, on_ack, t->closed_with_error);
+  const grpc_error_handle& close_error =
+      !t->closed_with_error.ok() ? t->closed_with_error
+                                 : t->close_transport_on_writes_finished;
+  if (!close_error.ok()) {
+    grpc_core::ExecCtx::Run(DEBUG_LOCATION, on_initiate, close_error);
+    grpc_core::ExecCtx::Run(DEBUG_LOCATION, on_ack, close_error);
     return;
   }
   t->ping_callbacks.OnPing(PingClosureWrapper(on_initiate),
@@ -1998,11 +2060,14 @@ static void send_ping_locked(grpc_chttp2_transport* t,
 // instead of waiting for that ping to complete and then starting a new ping.
 static void send_keepalive_ping_locked(
     grpc_core::RefCountedPtr<grpc_chttp2_transport> t) {
-  if (!t->closed_with_error.ok()) {
+  const grpc_error_handle& close_error =
+      !t->closed_with_error.ok() ? t->closed_with_error
+                                 : t->close_transport_on_writes_finished;
+  if (!close_error.ok()) {
     t->combiner->Run(
         grpc_core::InitTransportClosure<finish_keepalive_ping_locked>(
             t->Ref(), &t->finish_keepalive_ping_locked),
-        t->closed_with_error);
+        close_error);
     return;
   }
   t->ping_callbacks.OnPingAck(
@@ -2072,7 +2137,8 @@ void grpc_chttp2_keepalive_timeout(
                 static_cast<intptr_t>(Http2ErrorCode::kEnhanceYourCalm)),
             /*immediate_disconnect_hint=*/true);
         close_transport_locked(t.get(),
-                               absl::UnavailableError("keepalive timeout"));
+                               absl::UnavailableError("keepalive timeout"),
+                               /*wait_for_writes=*/true);
       }),
       absl::OkStatus());
 }
@@ -2090,7 +2156,8 @@ void grpc_chttp2_ping_timeout(
                 grpc_core::StatusIntProperty::kHttp2Error,
                 static_cast<intptr_t>(Http2ErrorCode::kEnhanceYourCalm)),
             /*immediate_disconnect_hint=*/true);
-        close_transport_locked(t.get(), absl::UnavailableError("ping timeout"));
+        close_transport_locked(t.get(), absl::UnavailableError("ping timeout"),
+                               /*wait_for_writes=*/true);
       }),
       absl::OkStatus());
 }
@@ -2109,7 +2176,8 @@ void grpc_chttp2_settings_timeout(
                 static_cast<intptr_t>(Http2ErrorCode::kSettingsTimeout)),
             /*immediate_disconnect_hint=*/true);
         close_transport_locked(t.get(),
-                               absl::UnavailableError("settings timeout"));
+                               absl::UnavailableError("settings timeout"),
+                               /*wait_for_writes=*/true);
       }),
       absl::OkStatus());
 }
@@ -2205,6 +2273,7 @@ class GracefulGoaway : public grpc_core::RefCounted<GracefulGoaway> {
 
 static void send_goaway(grpc_chttp2_transport* t, grpc_error_handle error,
                         const bool immediate_disconnect_hint) {
+  if (!t->closed_with_error.ok()) return;
   Http2ErrorCode http_error;
   std::string message;
   grpc_error_get_status(error, grpc_core::Timestamp::InfFuture(), nullptr,
@@ -2242,7 +2311,8 @@ void grpc_chttp2_exceeded_ping_strikes(grpc_chttp2_transport* t) {
                   static_cast<intptr_t>(Http2ErrorCode::kEnhanceYourCalm)),
               /*immediate_disconnect_hint=*/true);
   // The transport will be closed after the write is done
-  close_transport_locked(t, absl::UnavailableError("Too many pings"));
+  close_transport_locked(t, absl::UnavailableError("Too many pings"),
+                         /*wait_for_writes=*/true);
 }
 
 void grpc_chttp2_reset_ping_clock(grpc_chttp2_transport* t) {
@@ -2297,7 +2367,8 @@ static void perform_transport_op_locked(void* stream_op,
   if (!op->disconnect_with_error.ok()) {
     send_goaway(t.get(), op->disconnect_with_error,
                 /*immediate_disconnect_hint=*/true);
-    close_transport_locked(t.get(), op->disconnect_with_error);
+    close_transport_locked(t.get(), op->disconnect_with_error,
+                           /*wait_for_writes=*/true);
   }
 
   grpc_core::ExecCtx::Run(DEBUG_LOCATION, op->on_consumed, absl::OkStatus());
@@ -2494,8 +2565,10 @@ static grpc_chttp2_transport::RemovedStreamHandle remove_stream(
     post_benign_reclaimer(t);
     if (t->sent_goaway_state == GRPC_CHTTP2_FINAL_GOAWAY_SENT) {
       close_transport_locked(
-          t, GRPC_ERROR_CREATE_REFERENCING(
-                 "Last stream closed after sending GOAWAY", &error, 1));
+          t,
+          GRPC_ERROR_CREATE_REFERENCING(
+              "Last stream closed after sending GOAWAY", &error, 1),
+          /*wait_for_writes=*/true);
     }
   }
   if (grpc_chttp2_list_remove_writable_stream(t, s)) {
@@ -2989,11 +3062,14 @@ static void read_action_parse_loop_locked(
     grpc_error_handle error) {
   GRPC_LATENT_SEE_ALWAYS_ON_SCOPE("read_action_parse_loop_locked");
   bool should_reset_buffer = true;
-  if (t->closed_with_error.ok()) {
+  if (t->closed_with_error.ok() && t->close_transport_on_writes_finished.ok()) {
     grpc_error_handle errors[3] = {error, absl::OkStatus(), absl::OkStatus()};
     size_t requests_started = 0;
     for (size_t i = 0;
-         i < t->read_buffer.count && errors[1] == absl::OkStatus(); i++) {
+         i < t->read_buffer.count && errors[1] == absl::OkStatus() &&
+         t->closed_with_error.ok() &&
+         t->close_transport_on_writes_finished.ok();
+         i++) {
       auto r = grpc_chttp2_perform_read(t.get(), t->read_buffer.slices[i],
                                         requests_started);
       if (auto* partial_read_size = std::get_if<size_t>(&r)) {
@@ -3061,7 +3137,8 @@ static void read_action_parse_loop_locked(
     }
 
     close_transport_locked(t.get(), error);
-  } else if (t->closed_with_error.ok()) {
+  } else if (t->closed_with_error.ok() &&
+             t->close_transport_on_writes_finished.ok()) {
     keep_reading = true;
     // Since we have read a byte, reset the keepalive timer
     if (t->keepalive_state == GRPC_CHTTP2_KEEPALIVE_STATE_WAITING) {
@@ -3293,7 +3370,8 @@ static void init_keepalive_ping_locked(
       t->next_adjusted_keepalive_timestamp, grpc_core::Timestamp::InfPast());
   bool delay_callback = grpc_core::IsKeepAlivePingTimerBatchEnabled() &&
                         adjusted_keepalive_timestamp > now;
-  if (t->destroying || !t->closed_with_error.ok()) {
+  if (t->destroying || !t->closed_with_error.ok() ||
+      !t->close_transport_on_writes_finished.ok()) {
     t->keepalive_state = GRPC_CHTTP2_KEEPALIVE_STATE_DYING;
   } else {
     if (!delay_callback &&
@@ -3329,7 +3407,8 @@ static void finish_keepalive_ping(
 static void finish_keepalive_ping_locked(
     grpc_core::RefCountedPtr<grpc_chttp2_transport> t,
     grpc_error_handle error) {
-  if (t->keepalive_state == GRPC_CHTTP2_KEEPALIVE_STATE_PINGING) {
+  if (t->keepalive_state == GRPC_CHTTP2_KEEPALIVE_STATE_PINGING &&
+      t->closed_with_error.ok() && t->close_transport_on_writes_finished.ok()) {
     if (error.ok()) {
       if (GRPC_TRACE_FLAG_ENABLED(http) ||
           GRPC_TRACE_FLAG_ENABLED(http_keepalive)) {
