@@ -146,8 +146,6 @@ Notes:
 
 *   `end2end_posix` configs are `#ifdef`-gated. Count is for Linux.
 *   Socketpair configs create the CHTTP2 transport directly. No client channel.
-*   `end2end_vrpc` runs VRPC over CHTTP2 with 3 configs. Gated on
-    `event_engine_client` and `event_engine_listener`.
 
 ## PH2 End-to-End Tests
 
