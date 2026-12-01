@@ -910,7 +910,7 @@ int httpcli_get_non_gdu_universe_domain(const grpc_http_request* /*request*/,
       "/computeMetadata/v1/instance/service-accounts/default/email") {
     *response = http_response(200, "foo@bar.com");
   } else if (uri.path() == "/computeMetadata/v1/universe/universe-domain") {
-    *response = http_response(200, "apis-tpclp.goog");
+    *response = http_response(200, "example.com");
   } else {
     *response = http_response(
         200,

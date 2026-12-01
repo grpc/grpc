@@ -5267,7 +5267,7 @@ int compute_engine_non_gdu_httpcli_get_override(
       "/computeMetadata/v1/instance/service-accounts/default/email") {
     *response = http_response(200, "foo@bar.com");
   } else if (uri.path() == "/computeMetadata/v1/universe/universe-domain") {
-    *response = http_response(200, "apis-tpclp.goog");
+    *response = http_response(200, "example.com");
   } else if (uri.path() ==
              "/computeMetadata/v1/instance/service-accounts/default/token") {
     *response = http_response(200, valid_oauth2_json_response);
@@ -5280,6 +5280,8 @@ int compute_engine_non_gdu_httpcli_get_override(
 
 TEST_F(CredentialsTest,
        TestComputeEngineCredsWithNonGduUniverseDomainSkipsRab) {
+  testing::ScopedExperimentalEnvVar env(
+      "GRPC_EXPERIMENTAL_REGIONAL_ACCESS_BOUNDARY_LOOKUP");
   ExecCtx exec_ctx;
   std::string emd = "authorization: Bearer ya29.AHES6ZRN3-HlhAPya30GnW_bHSb_";
   grpc_call_credentials* creds =
