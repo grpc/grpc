@@ -14,7 +14,7 @@
 
 [build-system]
 requires = [
-    "setuptools>=77.0.1",
+    "setuptools>=78.1.1",
     "wheel",
     "protobuf>=7.35.1,<8.0.0"
 ]
