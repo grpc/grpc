@@ -197,7 +197,8 @@ static void post_benign_reclaimer(grpc_chttp2_transport* t);
 static void post_destructive_reclaimer(grpc_chttp2_transport* t);
 
 static void close_transport_locked(grpc_chttp2_transport* t,
-                                   grpc_error_handle error);
+                                   grpc_error_handle error,
+                                   bool allow_goaway_defer);
 static void end_all_the_calls(grpc_chttp2_transport* t,
                               grpc_error_handle error);
 
@@ -696,7 +697,7 @@ void grpc_chttp2_transport::WriteSecurityFrameLocked(
   if (data == nullptr) {
     return;
   }
-  if (!closed_with_error.ok() || !close_transport_on_writes_finished.ok()) {
+  if (IsClosedOrClosing()) {
     return;
   }
   if (!peer_settings_applied) {
@@ -713,9 +714,10 @@ void grpc_chttp2_transport::WriteSecurityFrameLocked(
     return;
   }
   if (!settings.peer().allow_security_frame()) {
-    close_transport_locked(
-        this, absl::FailedPreconditionError(
-                  "Unexpected SECURITY frame scheduled for write"));
+    close_transport_locked(this,
+                           absl::FailedPreconditionError(
+                               "Unexpected SECURITY frame scheduled for write"),
+                           /*allow_goaway_defer=*/false);
     return;
   }
   grpc_core::SliceBuffer security_frame;
@@ -887,7 +889,8 @@ static void destroy_transport_locked(void* tp, grpc_error_handle /*error*/) {
   grpc_core::RefCountedPtr<grpc_chttp2_transport> t(
       static_cast<grpc_chttp2_transport*>(tp));
   t->destroying = 1;
-  close_transport_locked(t.get(), GRPC_ERROR_CREATE("Transport destroyed"));
+  close_transport_locked(t.get(), GRPC_ERROR_CREATE("Transport destroyed"),
+                         /*allow_goaway_defer=*/false);
   t->memory_owner.Reset();
 }
 
@@ -897,10 +900,135 @@ void grpc_chttp2_transport::Orphan() {
                 absl::OkStatus());
 }
 
+static void reset_endpoint_locked(grpc_chttp2_transport* t) {
+  if (t->ep == nullptr) return;
+  if (t->interested_parties_until_recv_settings != nullptr) {
+    grpc_endpoint_delete_from_pollset_set(
+        t->ep.get(), t->interested_parties_until_recv_settings);
+    t->interested_parties_until_recv_settings = nullptr;
+  }
+  grpc_core::MutexLock lock(t->ep_destroy_mu);
+  t->ep.reset();
+}
+
+static bool should_defer_endpoint_reset_on_close(grpc_chttp2_transport* t,
+                                                 bool allow_goaway_defer) {
+  if (t->destroying) return false;
+  // Do not reset t->ep while grpc_chttp2_begin_write is serializing frames
+  // into outbuf before handing them to grpc_endpoint_write.
+  if (t->in_begin_write) return true;
+  if (!allow_goaway_defer) return false;
+  // Keep the endpoint open while a final GOAWAY or post-GOAWAY qbuf flush
+  // (for example, follow-up GOAWAY or closing-stream RST_STREAM) is queued in
+  // qbuf or actively in flight in outbuf.
+  return t->sent_goaway_state == GRPC_CHTTP2_FINAL_GOAWAY_SEND_SCHEDULED ||
+         (t->sent_goaway_state == GRPC_CHTTP2_FINAL_GOAWAY_SENT &&
+          (t->qbuf.count > 0 || t->writing_deferred_goaway_flush));
+}
+
+static void begin_close_transport_locked(grpc_chttp2_transport* t,
+                                         grpc_error_handle error) {
+  if (t->close_started) return;
+  t->close_started = true;
+  GRPC_CHECK(!error.ok());
+  connectivity_state_set(t, GRPC_CHANNEL_SHUTDOWN, absl::Status(),
+                         "close_transport");
+  // TODO(roth, ctiller): Provide better disconnect info here.
+  grpc_core::Transport::StateWatcher::DisconnectInfo disconnect_info;
+  if (t->sent_goaway_state == GRPC_CHTTP2_FINAL_GOAWAY_SENT) {
+    disconnect_info.reason = grpc_core::Transport::StateWatcher::kGoaway;
+  }
+  t->NotifyStateWatcherOnDisconnectLocked(error, disconnect_info);
+  if (t->goaway_flush_timer_handle != TaskHandle::kInvalid) {
+    t->event_engine->Cancel(
+        std::exchange(t->goaway_flush_timer_handle, TaskHandle::kInvalid));
+  }
+  if (t->keepalive_ping_timeout_handle != TaskHandle::kInvalid) {
+    t->event_engine->Cancel(
+        std::exchange(t->keepalive_ping_timeout_handle, TaskHandle::kInvalid));
+  }
+  if (t->settings_ack_watchdog != TaskHandle::kInvalid) {
+    t->event_engine->Cancel(
+        std::exchange(t->settings_ack_watchdog, TaskHandle::kInvalid));
+  }
+  if (t->delayed_ping_timer_handle != TaskHandle::kInvalid &&
+      t->event_engine->Cancel(t->delayed_ping_timer_handle)) {
+    t->delayed_ping_timer_handle = TaskHandle::kInvalid;
+  }
+  if (t->next_bdp_ping_timer_handle != TaskHandle::kInvalid &&
+      t->event_engine->Cancel(t->next_bdp_ping_timer_handle)) {
+    t->next_bdp_ping_timer_handle = TaskHandle::kInvalid;
+  }
+  switch (t->keepalive_state) {
+    case GRPC_CHTTP2_KEEPALIVE_STATE_WAITING:
+    case GRPC_CHTTP2_KEEPALIVE_STATE_PINGING:
+      if (t->keepalive_ping_timer_handle != TaskHandle::kInvalid &&
+          t->event_engine->Cancel(t->keepalive_ping_timer_handle)) {
+        t->keepalive_ping_timer_handle = TaskHandle::kInvalid;
+      }
+      break;
+    case GRPC_CHTTP2_KEEPALIVE_STATE_DYING:
+    case GRPC_CHTTP2_KEEPALIVE_STATE_DISABLED:
+      // keepalive timers are not set in these two states
+      break;
+  }
+
+  // Flush writable stream list to avoid dangling references.
+  grpc_chttp2_stream* s;
+  while (grpc_chttp2_list_pop_writable_stream(t, &s)) {
+    GRPC_CHTTP2_STREAM_UNREF(s, "chttp2_writing:close");
+  }
+}
+
+static void finish_close_transport_locked(grpc_chttp2_transport* t,
+                                          grpc_error_handle error) {
+  begin_close_transport_locked(t, error);
+  GRPC_CHECK(!error.ok());
+  GRPC_CHECK(t->write_state == GRPC_CHTTP2_WRITE_STATE_IDLE);
+  t->closed_with_error = error;
+  grpc_chttp2_stream* s;
+  while (grpc_chttp2_list_pop_writable_stream(t, &s)) {
+    GRPC_CHTTP2_STREAM_UNREF(s, "chttp2_writing:close");
+  }
+  reset_endpoint_locked(t);
+  t->MaybeNotifyOnReceiveSettingsLocked(error);
+  t->MaybeNotifyOnCloseLocked();
+}
+
+static void schedule_goaway_flush_timeout_locked(grpc_chttp2_transport* t) {
+  if (t->goaway_flush_timer_handle != TaskHandle::kInvalid) return;
+  const grpc_core::Duration timeout =
+      std::clamp(t->ping_timeout, grpc_core::Duration::Milliseconds(100),
+                 grpc_core::Duration::Seconds(5));
+  t->goaway_flush_timer_handle =
+      t->event_engine->RunAfter(timeout, [t = t->Ref()]() mutable {
+        grpc_core::ExecCtx exec_ctx;
+        auto* tp = t.get();
+        tp->combiner->Run(
+            grpc_core::NewClosure([t = std::move(t)](grpc_error_handle) {
+              t->goaway_flush_timer_handle = TaskHandle::kInvalid;
+              if (!t->close_started && t->closed_with_error.ok() &&
+                  !t->close_transport_on_writes_finished.ok() &&
+                  !t->in_begin_write) {
+                begin_close_transport_locked(
+                    t.get(), t->close_transport_on_writes_finished);
+                reset_endpoint_locked(t.get());
+              }
+            }),
+            absl::OkStatus());
+      });
+}
+
 static void close_transport_locked(grpc_chttp2_transport* t,
-                                   grpc_error_handle error) {
+                                   grpc_error_handle error,
+                                   bool allow_goaway_defer) {
   t->pending_security_frame.reset();
-  end_all_the_calls(t, error);
+  {
+    const bool prev_defer =
+        std::exchange(t->defer_close_on_stream_removal, true);
+    end_all_the_calls(t, error);
+    t->defer_close_on_stream_removal = prev_defer;
+  }
   cancel_pings(t, error);
   if (t->transport_framing_endpoint_extension != nullptr) {
     t->transport_framing_endpoint_extension->SetSendFrameCallback(nullptr);
@@ -911,6 +1039,7 @@ static void close_transport_locked(grpc_chttp2_transport* t,
       error =
           grpc_core::ReplaceStatusCode(error, absl::StatusCode::kUnavailable);
     }
+    GRPC_CHECK(!error.ok());
     if (t->write_state != GRPC_CHTTP2_WRITE_STATE_IDLE) {
       if (t->close_transport_on_writes_finished.ok()) {
         t->close_transport_on_writes_finished =
@@ -918,67 +1047,25 @@ static void close_transport_locked(grpc_chttp2_transport* t,
       }
       t->close_transport_on_writes_finished =
           grpc_error_add_child(t->close_transport_on_writes_finished, error);
+      // Defer both shutdown notifications (which can make Server::ChannelData
+      // synchronously Orphan the transport) and endpoint reset while a queued
+      // GOAWAY or active begin_write still needs the endpoint, unless read
+      // failure or active-write timeout forces immediate teardown. A bounded
+      // timer guarantees stalled GOAWAY writes still tear down the endpoint.
+      if (!should_defer_endpoint_reset_on_close(t, allow_goaway_defer)) {
+        begin_close_transport_locked(t, error);
+        t->MaybeNotifyOnReceiveSettingsLocked(error);
+        reset_endpoint_locked(t);
+      } else {
+        if (!t->in_begin_write && !t->close_started) {
+          schedule_goaway_flush_timeout_locked(t);
+        }
+        t->MaybeNotifyOnReceiveSettingsLocked(error);
+      }
       return;
     }
-    GRPC_CHECK(!error.ok());
-    t->closed_with_error = error;
-    connectivity_state_set(t, GRPC_CHANNEL_SHUTDOWN, absl::Status(),
-                           "close_transport");
-    // TODO(roth, ctiller): Provide better disconnect info here.
-    grpc_core::Transport::StateWatcher::DisconnectInfo disconnect_info;
-    if (t->sent_goaway_state == GRPC_CHTTP2_FINAL_GOAWAY_SENT) {
-      disconnect_info.reason = grpc_core::Transport::StateWatcher::kGoaway;
-    }
-    t->NotifyStateWatcherOnDisconnectLocked(t->closed_with_error,
-                                            disconnect_info);
-    if (t->keepalive_ping_timeout_handle != TaskHandle::kInvalid) {
-      t->event_engine->Cancel(std::exchange(t->keepalive_ping_timeout_handle,
-                                            TaskHandle::kInvalid));
-    }
-    if (t->settings_ack_watchdog != TaskHandle::kInvalid) {
-      t->event_engine->Cancel(
-          std::exchange(t->settings_ack_watchdog, TaskHandle::kInvalid));
-    }
-    if (t->delayed_ping_timer_handle != TaskHandle::kInvalid &&
-        t->event_engine->Cancel(t->delayed_ping_timer_handle)) {
-      t->delayed_ping_timer_handle = TaskHandle::kInvalid;
-    }
-    if (t->next_bdp_ping_timer_handle != TaskHandle::kInvalid &&
-        t->event_engine->Cancel(t->next_bdp_ping_timer_handle)) {
-      t->next_bdp_ping_timer_handle = TaskHandle::kInvalid;
-    }
-    switch (t->keepalive_state) {
-      case GRPC_CHTTP2_KEEPALIVE_STATE_WAITING:
-        if (t->keepalive_ping_timer_handle != TaskHandle::kInvalid &&
-            t->event_engine->Cancel(t->keepalive_ping_timer_handle)) {
-          t->keepalive_ping_timer_handle = TaskHandle::kInvalid;
-        }
-        break;
-      case GRPC_CHTTP2_KEEPALIVE_STATE_PINGING:
-        if (t->keepalive_ping_timer_handle != TaskHandle::kInvalid &&
-            t->event_engine->Cancel(t->keepalive_ping_timer_handle)) {
-          t->keepalive_ping_timer_handle = TaskHandle::kInvalid;
-        }
-        break;
-      case GRPC_CHTTP2_KEEPALIVE_STATE_DYING:
-      case GRPC_CHTTP2_KEEPALIVE_STATE_DISABLED:
-        // keepalive timers are not set in these two states
-        break;
-    }
-
-    // flush writable stream list to avoid dangling references
-    grpc_chttp2_stream* s;
-    while (grpc_chttp2_list_pop_writable_stream(t, &s)) {
-      GRPC_CHTTP2_STREAM_UNREF(s, "chttp2_writing:close");
-    }
-    GRPC_CHECK(t->write_state == GRPC_CHTTP2_WRITE_STATE_IDLE);
-    if (t->interested_parties_until_recv_settings != nullptr) {
-      grpc_endpoint_delete_from_pollset_set(
-          t->ep.get(), t->interested_parties_until_recv_settings);
-      t->interested_parties_until_recv_settings = nullptr;
-    }
-    grpc_core::MutexLock lock(t->ep_destroy_mu);
-    t->ep.reset();
+    finish_close_transport_locked(t, error);
+    return;
   }
   t->MaybeNotifyOnReceiveSettingsLocked(error);
   t->MaybeNotifyOnCloseLocked();
@@ -1144,7 +1231,7 @@ static void set_write_state(grpc_chttp2_transport* t,
     if (!t->close_transport_on_writes_finished.ok()) {
       grpc_error_handle err = t->close_transport_on_writes_finished;
       t->close_transport_on_writes_finished = absl::OkStatus();
-      close_transport_locked(t, err);
+      finish_close_transport_locked(t, err);
     }
   }
 }
@@ -1187,7 +1274,7 @@ void grpc_chttp2_initiate_write(grpc_chttp2_transport* t,
 
 void grpc_chttp2_mark_stream_writable(grpc_chttp2_transport* t,
                                       grpc_chttp2_stream* s) {
-  if (t->closed_with_error.ok() && grpc_chttp2_list_add_writable_stream(t, s)) {
+  if (!t->IsClosedOrClosing() && grpc_chttp2_list_add_writable_stream(t, s)) {
     GRPC_CHTTP2_STREAM_REF(s, "chttp2_writing:become");
   }
 }
@@ -1206,10 +1293,18 @@ static void write_action_begin_locked(
   GRPC_LATENT_SEE_ALWAYS_ON_SCOPE("write_action_begin_locked");
   GRPC_CHECK(t->write_state != GRPC_CHTTP2_WRITE_STATE_IDLE);
   grpc_chttp2_begin_write_result r;
-  if (!t->closed_with_error.ok()) {
+  if (!t->closed_with_error.ok() || t->ep == nullptr) {
     r.writing = false;
+    t->writing_deferred_goaway_flush = false;
   } else {
+    const bool has_deferred_goaway_flush =
+        t->sent_goaway_state == GRPC_CHTTP2_FINAL_GOAWAY_SEND_SCHEDULED ||
+        (t->sent_goaway_state == GRPC_CHTTP2_FINAL_GOAWAY_SENT &&
+         t->qbuf.count > 0);
+    t->in_begin_write = true;
     r = grpc_chttp2_begin_write(t.get());
+    t->in_begin_write = false;
+    t->writing_deferred_goaway_flush = r.writing && has_deferred_goaway_flush;
   }
   if (r.writing) {
     set_write_state(t.get(),
@@ -1217,7 +1312,11 @@ static void write_action_begin_locked(
                               : GRPC_CHTTP2_WRITE_STATE_WRITING,
                     begin_writing_desc(r.partial));
     write_action(t.get(), std::move(r.tcp_call_tracers));
-    if (t->reading_paused_on_pending_induced_frames) {
+    if (!t->close_transport_on_writes_finished.ok() && !t->close_started) {
+      schedule_goaway_flush_timeout_locked(t.get());
+    }
+    if (!t->IsClosedOrClosing() &&
+        t->reading_paused_on_pending_induced_frames) {
       GRPC_CHECK_EQ(t->num_pending_induced_frames, 0u);
       // We had paused reading, because we had many induced frames (SETTINGS
       // ACK, PINGS ACK and RST_STREAMS) pending in t->qbuf. Now that we have
@@ -1340,11 +1439,12 @@ static void write_action_end(grpc_core::RefCountedPtr<grpc_chttp2_transport> t,
 static void write_action_end_locked(
     grpc_core::RefCountedPtr<grpc_chttp2_transport> t,
     grpc_error_handle error) {
+  t->writing_deferred_goaway_flush = false;
   t->write_size_policy.EndWrite(error.ok());
 
   bool closed = false;
   if (!error.ok()) {
-    close_transport_locked(t.get(), error);
+    close_transport_locked(t.get(), error, /*allow_goaway_defer=*/false);
     closed = true;
   }
 
@@ -1352,7 +1452,8 @@ static void write_action_end_locked(
     t->sent_goaway_state = GRPC_CHTTP2_FINAL_GOAWAY_SENT;
     closed = true;
     if (t->stream_map.empty()) {
-      close_transport_locked(t.get(), GRPC_ERROR_CREATE("goaway sent"));
+      close_transport_locked(t.get(), GRPC_ERROR_CREATE("goaway sent"),
+                             /*allow_goaway_defer=*/true);
     }
   }
 
@@ -1637,7 +1738,7 @@ static void send_initial_metadata_locked(
   }
   if (!s->write_closed) {
     if (t->is_client) {
-      if (t->closed_with_error.ok()) {
+      if (!t->IsClosedOrClosing()) {
         GRPC_CHECK_EQ(s->id, 0u);
         if (t->max_concurrent_streams_reject_on_client &&
             t->stream_map.size() >=
@@ -1647,7 +1748,7 @@ static void send_initial_metadata_locked(
               grpc_core::GrpcStreamNetworkState::kNotSentOnWire);
           absl::Status status =
               absl::ResourceExhaustedError("Too many streams");
-          grpc_core::StatusAddChild(&status, t->closed_with_error);
+          grpc_core::StatusAddChild(&status, t->ClosingError());
           grpc_chttp2_cancel_stream(t, s, std::move(status), false);
         } else {
           grpc_chttp2_list_add_waiting_for_concurrency(t, s);
@@ -1658,7 +1759,7 @@ static void send_initial_metadata_locked(
             grpc_core::GrpcStreamNetworkState(),
             grpc_core::GrpcStreamNetworkState::kNotSentOnWire);
         absl::Status status = absl::UnavailableError("Transport closed");
-        grpc_core::StatusAddChild(&status, t->closed_with_error);
+        grpc_core::StatusAddChild(&status, t->ClosingError());
         grpc_chttp2_cancel_stream(t, s, std::move(status), false);
       }
     } else {
@@ -1984,9 +2085,10 @@ class PingClosureWrapper {
 
 static void send_ping_locked(grpc_chttp2_transport* t,
                              grpc_closure* on_initiate, grpc_closure* on_ack) {
-  if (!t->closed_with_error.ok()) {
-    grpc_core::ExecCtx::Run(DEBUG_LOCATION, on_initiate, t->closed_with_error);
-    grpc_core::ExecCtx::Run(DEBUG_LOCATION, on_ack, t->closed_with_error);
+  if (t->IsClosedOrClosing()) {
+    grpc_error_handle err = t->ClosingError();
+    grpc_core::ExecCtx::Run(DEBUG_LOCATION, on_initiate, err);
+    grpc_core::ExecCtx::Run(DEBUG_LOCATION, on_ack, err);
     return;
   }
   t->ping_callbacks.OnPing(PingClosureWrapper(on_initiate),
@@ -1998,11 +2100,11 @@ static void send_ping_locked(grpc_chttp2_transport* t,
 // instead of waiting for that ping to complete and then starting a new ping.
 static void send_keepalive_ping_locked(
     grpc_core::RefCountedPtr<grpc_chttp2_transport> t) {
-  if (!t->closed_with_error.ok()) {
+  if (t->IsClosedOrClosing()) {
     t->combiner->Run(
         grpc_core::InitTransportClosure<finish_keepalive_ping_locked>(
             t->Ref(), &t->finish_keepalive_ping_locked),
-        t->closed_with_error);
+        t->ClosingError());
     return;
   }
   t->ping_callbacks.OnPingAck(
@@ -2055,7 +2157,7 @@ grpc_error_handle grpc_chttp2_increase_num_pending_induced_frames(
 
 void grpc_chttp2_close_transport_locked(grpc_chttp2_transport* t,
                                         grpc_error_handle error) {
-  close_transport_locked(t, error);
+  close_transport_locked(t, error, /*allow_goaway_defer=*/false);
 }
 
 void grpc_chttp2_keepalive_timeout(
@@ -2064,6 +2166,8 @@ void grpc_chttp2_keepalive_timeout(
       grpc_core::NewClosure([t](grpc_error_handle) {
         GRPC_TRACE_LOG(http, INFO) << t->peer_string.as_string_view()
                                    << ": Keepalive timeout. Closing transport.";
+        const bool write_was_idle =
+            t->write_state == GRPC_CHTTP2_WRITE_STATE_IDLE;
         send_goaway(
             t.get(),
             grpc_error_set_int(
@@ -2072,7 +2176,8 @@ void grpc_chttp2_keepalive_timeout(
                 static_cast<intptr_t>(Http2ErrorCode::kEnhanceYourCalm)),
             /*immediate_disconnect_hint=*/true);
         close_transport_locked(t.get(),
-                               absl::UnavailableError("keepalive timeout"));
+                               absl::UnavailableError("keepalive timeout"),
+                               /*allow_goaway_defer=*/write_was_idle);
       }),
       absl::OkStatus());
 }
@@ -2083,6 +2188,8 @@ void grpc_chttp2_ping_timeout(
       grpc_core::NewClosure([t](grpc_error_handle) {
         GRPC_TRACE_LOG(http, INFO) << t->peer_string.as_string_view()
                                    << ": Ping timeout. Closing transport.";
+        const bool write_was_idle =
+            t->write_state == GRPC_CHTTP2_WRITE_STATE_IDLE;
         send_goaway(
             t.get(),
             grpc_error_set_int(
@@ -2090,7 +2197,8 @@ void grpc_chttp2_ping_timeout(
                 grpc_core::StatusIntProperty::kHttp2Error,
                 static_cast<intptr_t>(Http2ErrorCode::kEnhanceYourCalm)),
             /*immediate_disconnect_hint=*/true);
-        close_transport_locked(t.get(), absl::UnavailableError("ping timeout"));
+        close_transport_locked(t.get(), absl::UnavailableError("ping timeout"),
+                               /*allow_goaway_defer=*/write_was_idle);
       }),
       absl::OkStatus());
 }
@@ -2101,6 +2209,8 @@ void grpc_chttp2_settings_timeout(
       grpc_core::NewClosure([t](grpc_error_handle) {
         GRPC_TRACE_LOG(http, INFO) << t->peer_string.as_string_view()
                                    << ": Settings timeout. Closing transport.";
+        const bool write_was_idle =
+            t->write_state == GRPC_CHTTP2_WRITE_STATE_IDLE;
         send_goaway(
             t.get(),
             grpc_error_set_int(
@@ -2109,7 +2219,8 @@ void grpc_chttp2_settings_timeout(
                 static_cast<intptr_t>(Http2ErrorCode::kSettingsTimeout)),
             /*immediate_disconnect_hint=*/true);
         close_transport_locked(t.get(),
-                               absl::UnavailableError("settings timeout"));
+                               absl::UnavailableError("settings timeout"),
+                               /*allow_goaway_defer=*/write_was_idle);
       }),
       absl::OkStatus());
 }
@@ -2158,7 +2269,7 @@ class GracefulGoaway : public grpc_core::RefCounted<GracefulGoaway> {
       // We already sent the final GOAWAY.
       return;
     }
-    if (t_->destroying || !t_->closed_with_error.ok()) {
+    if (t_->destroying || t_->IsClosedOrClosing()) {
       GRPC_TRACE_LOG(http, INFO) << "transport:" << t_.get() << " "
                                  << (t_->is_client ? "CLIENT" : "SERVER")
                                  << " peer:" << t_->peer_string.as_string_view()
@@ -2242,7 +2353,8 @@ void grpc_chttp2_exceeded_ping_strikes(grpc_chttp2_transport* t) {
                   static_cast<intptr_t>(Http2ErrorCode::kEnhanceYourCalm)),
               /*immediate_disconnect_hint=*/true);
   // The transport will be closed after the write is done
-  close_transport_locked(t, absl::UnavailableError("Too many pings"));
+  close_transport_locked(t, absl::UnavailableError("Too many pings"),
+                         /*allow_goaway_defer=*/true);
 }
 
 void grpc_chttp2_reset_ping_clock(grpc_chttp2_transport* t) {
@@ -2297,7 +2409,8 @@ static void perform_transport_op_locked(void* stream_op,
   if (!op->disconnect_with_error.ok()) {
     send_goaway(t.get(), op->disconnect_with_error,
                 /*immediate_disconnect_hint=*/true);
-    close_transport_locked(t.get(), op->disconnect_with_error);
+    close_transport_locked(t.get(), op->disconnect_with_error,
+                           /*allow_goaway_defer=*/true);
   }
 
   grpc_core::ExecCtx::Run(DEBUG_LOCATION, op->on_consumed, absl::OkStatus());
@@ -2492,10 +2605,13 @@ static grpc_chttp2_transport::RemovedStreamHandle remove_stream(
 
   if (t->stream_map.empty()) {
     post_benign_reclaimer(t);
-    if (t->sent_goaway_state == GRPC_CHTTP2_FINAL_GOAWAY_SENT) {
+    if (!t->defer_close_on_stream_removal &&
+        t->sent_goaway_state == GRPC_CHTTP2_FINAL_GOAWAY_SENT) {
       close_transport_locked(
-          t, GRPC_ERROR_CREATE_REFERENCING(
-                 "Last stream closed after sending GOAWAY", &error, 1));
+          t,
+          GRPC_ERROR_CREATE_REFERENCING(
+              "Last stream closed after sending GOAWAY", &error, 1),
+          /*allow_goaway_defer=*/true);
     }
   }
   if (grpc_chttp2_list_remove_writable_stream(t, s)) {
@@ -2514,25 +2630,43 @@ namespace grpc_core {
 namespace {
 
 template <typename F>
-void MaybeTarpit(grpc_chttp2_transport* t, bool tarpit, F fn) {
-  if (!tarpit || !t->allow_tarpit || t->is_client) {
-    fn(t);
+void CloseStreamMaybeTarpit(grpc_chttp2_transport* t, grpc_chttp2_stream* s,
+                            grpc_error_handle due_to_error, bool tarpit, F fn) {
+  const bool sync = !tarpit || !t->allow_tarpit || t->is_client;
+  const bool prev_defer =
+      sync ? std::exchange(t->defer_close_on_stream_removal, true) : false;
+  auto remove_stream_handle =
+      grpc_chttp2_mark_stream_closed(t, s, 1, 1, due_to_error);
+  if (sync) {
+    fn(t, std::move(remove_stream_handle));
+    t->defer_close_on_stream_removal = prev_defer;
+    if (!prev_defer && !t->IsClosedOrClosing() && t->stream_map.empty() &&
+        t->sent_goaway_state == GRPC_CHTTP2_FINAL_GOAWAY_SENT) {
+      close_transport_locked(
+          t,
+          GRPC_ERROR_CREATE_REFERENCING(
+              "Last stream closed after sending GOAWAY", &due_to_error, 1),
+          /*allow_goaway_defer=*/true);
+    }
     return;
   }
   const auto duration =
       TarpitDuration(t->min_tarpit_duration_ms, t->max_tarpit_duration_ms);
-  t->event_engine->RunAfter(
-      duration, [t = t->Ref(), fn = std::move(fn)]() mutable {
-        ExecCtx exec_ctx;
-        t->combiner->Run(
-            NewClosure([t, fn = std::move(fn)](grpc_error_handle) mutable {
-              // TODO(ctiller): this can result in not sending RST_STREAMS if a
-              // request gets tarpit behind a transport close.
-              if (!t->closed_with_error.ok()) return;
-              fn(t.get());
-            }),
-            absl::OkStatus());
-      });
+  t->event_engine->RunAfter(duration, [t = t->Ref(),
+                                       remove_stream_handle =
+                                           std::move(remove_stream_handle),
+                                       fn = std::move(fn)]() mutable {
+    ExecCtx exec_ctx;
+    t->combiner->Run(
+        NewClosure([t, remove_stream_handle = std::move(remove_stream_handle),
+                    fn = std::move(fn)](grpc_error_handle) mutable {
+          // TODO(ctiller): this can result in not sending RST_STREAMS if a
+          // request gets tarpit behind a transport close.
+          if (t->IsClosedOrClosing()) return;
+          fn(t.get(), std::move(remove_stream_handle));
+        }),
+        absl::OkStatus());
+  });
 }
 
 }  // namespace
@@ -2560,14 +2694,13 @@ void grpc_chttp2_cancel_stream(
       Http2ErrorCode http_error;
       grpc_error_get_status(due_to_error, s->deadline, nullptr, nullptr,
                             &http_error, nullptr);
-      grpc_core::MaybeTarpit(
-          t, tarpit,
-          // Capture the individual fields of the stream by value, since the
-          // stream state might have been deleted by the time we run the lambda.
-          [id = s->id, sent_initial_metadata = s->sent_initial_metadata,
-           http_error,
-           remove_stream_handle = grpc_chttp2_mark_stream_closed(
-               t, s, 1, 1, due_to_error)](grpc_chttp2_transport* t) {
+      const uint32_t id = s->id;
+      const bool sent_initial_metadata = s->sent_initial_metadata;
+      grpc_core::CloseStreamMaybeTarpit(
+          t, s, due_to_error, tarpit,
+          [id, sent_initial_metadata, http_error](
+              grpc_chttp2_transport* t,
+              grpc_chttp2_transport::RemovedStreamHandle /*rsh*/) {
             // Do not send RST_STREAM from the client for a stream that hasn't
             // sent headers yet (still in "idle" state). Note that since we have
             // marked the stream closed above, we won't be writing to it
@@ -2752,14 +2885,14 @@ static void close_from_api(
   GRPC_CHECK_GE(grpc_status, 0);
   GRPC_CHECK_LT((int)grpc_status, 100);
 
-  auto remove_stream_handle = grpc_chttp2_mark_stream_closed(t, s, 1, 1, error);
-  grpc_core::MaybeTarpit(
-      t, tarpit,
-      [sent_initial_metadata = s->sent_initial_metadata, id = s->id,
-       grpc_status, message = std::move(message),
-       send_trailing_metadata = std::move(send_trailing_metadata),
-       remove_stream_handle =
-           std::move(remove_stream_handle)](grpc_chttp2_transport* t) mutable {
+  const bool sent_initial_metadata = s->sent_initial_metadata;
+  const uint32_t id = s->id;
+  grpc_core::CloseStreamMaybeTarpit(
+      t, s, error, tarpit,
+      [sent_initial_metadata, id, grpc_status, message = std::move(message),
+       send_trailing_metadata = std::move(send_trailing_metadata)](
+          grpc_chttp2_transport* t,
+          grpc_chttp2_transport::RemovedStreamHandle /*rsh*/) mutable {
         grpc_slice hdr;
         grpc_slice http_status_hdr;
         grpc_slice content_type_hdr;
@@ -2989,11 +3122,12 @@ static void read_action_parse_loop_locked(
     grpc_error_handle error) {
   GRPC_LATENT_SEE_ALWAYS_ON_SCOPE("read_action_parse_loop_locked");
   bool should_reset_buffer = true;
-  if (t->closed_with_error.ok()) {
+  if (!t->IsClosedOrClosing()) {
     grpc_error_handle errors[3] = {error, absl::OkStatus(), absl::OkStatus()};
     size_t requests_started = 0;
-    for (size_t i = 0;
-         i < t->read_buffer.count && errors[1] == absl::OkStatus(); i++) {
+    for (size_t i = 0; i < t->read_buffer.count &&
+                       errors[1] == absl::OkStatus() && !t->IsClosedOrClosing();
+         i++) {
       auto r = grpc_chttp2_perform_read(t.get(), t->read_buffer.slices[i],
                                         requests_started);
       if (auto* partial_read_size = std::get_if<size_t>(&r)) {
@@ -3035,7 +3169,7 @@ static void read_action_parse_loop_locked(
     }
 
     if (t->initial_window_update != 0) {
-      if (t->initial_window_update > 0) {
+      if (!t->IsClosedOrClosing() && t->initial_window_update > 0) {
         grpc_chttp2_stream* s;
         while (grpc_chttp2_list_pop_stalled_by_stream(t.get(), &s)) {
           grpc_chttp2_mark_stream_writable(t.get(), s);
@@ -3049,9 +3183,11 @@ static void read_action_parse_loop_locked(
   }
 
   bool keep_reading = false;
-  if (error.ok() && !t->closed_with_error.ok()) {
-    error = GRPC_ERROR_CREATE_REFERENCING("Transport closed",
-                                          &t->closed_with_error, 1);
+  const bool had_read_or_parse_error = !error.ok();
+  if (error.ok() && t->IsClosedOrClosing()) {
+    grpc_error_handle closing_error = t->ClosingError();
+    error =
+        GRPC_ERROR_CREATE_REFERENCING("Transport closed", &closing_error, 1);
   }
   if (!error.ok()) {
     // If a goaway frame was received, this might be the reason why the read
@@ -3060,8 +3196,9 @@ static void read_action_parse_loop_locked(
       error = grpc_error_add_child(error, t->goaway_error);
     }
 
-    close_transport_locked(t.get(), error);
-  } else if (t->closed_with_error.ok()) {
+    close_transport_locked(t.get(), error,
+                           /*allow_goaway_defer=*/!had_read_or_parse_error);
+  } else if (!t->IsClosedOrClosing()) {
     keep_reading = true;
     // Since we have read a byte, reset the keepalive timer
     if (t->keepalive_state == GRPC_CHTTP2_KEEPALIVE_STATE_WAITING) {
@@ -3155,7 +3292,7 @@ static void start_bdp_ping_locked(
   GRPC_TRACE_LOG(http, INFO)
       << t->peer_string.as_string_view()
       << ": Start BDP ping err=" << grpc_core::StatusToString(error);
-  if (!error.ok() || !t->closed_with_error.ok()) {
+  if (!error.ok() || t->IsClosedOrClosing()) {
     return;
   }
   // Reset the keepalive ping timer
@@ -3180,7 +3317,7 @@ static void finish_bdp_ping_locked(
   GRPC_TRACE_LOG(http, INFO)
       << t->peer_string.as_string_view()
       << ": Complete BDP ping err=" << grpc_core::StatusToString(error);
-  if (!error.ok() || !t->closed_with_error.ok()) {
+  if (!error.ok() || t->IsClosedOrClosing()) {
     return;
   }
   if (!t->bdp_ping_started) {
@@ -3293,7 +3430,7 @@ static void init_keepalive_ping_locked(
       t->next_adjusted_keepalive_timestamp, grpc_core::Timestamp::InfPast());
   bool delay_callback = grpc_core::IsKeepAlivePingTimerBatchEnabled() &&
                         adjusted_keepalive_timestamp > now;
-  if (t->destroying || !t->closed_with_error.ok()) {
+  if (t->destroying || t->IsClosedOrClosing()) {
     t->keepalive_state = GRPC_CHTTP2_KEEPALIVE_STATE_DYING;
   } else {
     if (!delay_callback &&
@@ -3330,7 +3467,9 @@ static void finish_keepalive_ping_locked(
     grpc_core::RefCountedPtr<grpc_chttp2_transport> t,
     grpc_error_handle error) {
   if (t->keepalive_state == GRPC_CHTTP2_KEEPALIVE_STATE_PINGING) {
-    if (error.ok()) {
+    if (t->IsClosedOrClosing()) {
+      t->keepalive_state = GRPC_CHTTP2_KEEPALIVE_STATE_DYING;
+    } else if (error.ok()) {
       if (GRPC_TRACE_FLAG_ENABLED(http) ||
           GRPC_TRACE_FLAG_ENABLED(http_keepalive)) {
         LOG(INFO) << t->peer_string.as_string_view()
@@ -3619,9 +3758,14 @@ void grpc_chttp2_transport_start_reading(
             interested_parties_until_recv_settings;
         t->notify_on_receive_settings = std::move(notify_on_receive_settings);
         t->notify_on_close = std::move(notify_on_close);
-        if (!t->closed_with_error.ok()) {
-          t->MaybeNotifyOnReceiveSettingsLocked(t->closed_with_error);
-          t->MaybeNotifyOnCloseLocked();
+        if (t->IsClosedOrClosing()) {
+          if (t->ep == nullptr) {
+            t->interested_parties_until_recv_settings = nullptr;
+          }
+          t->MaybeNotifyOnReceiveSettingsLocked(t->ClosingError());
+          if (!t->closed_with_error.ok()) {
+            t->MaybeNotifyOnCloseLocked();
+          }
           return;
         }
         read_action_locked(std::move(t), absl::OkStatus());
@@ -3643,9 +3787,9 @@ void grpc_chttp2_transport::StartWatch(
           }
         }
         t->watcher = std::move(watcher);
-        if (!t->closed_with_error.ok()) {
+        if (t->IsClosedOrClosing()) {
           // TODO(roth, ctiller): Provide better disconnect info here.
-          t->NotifyStateWatcherOnDisconnectLocked(t->closed_with_error, {});
+          t->NotifyStateWatcherOnDisconnectLocked(t->ClosingError(), {});
         } else {
           t->NotifyStateWatcherOnPeerMaxConcurrentStreamsUpdateLocked();
         }

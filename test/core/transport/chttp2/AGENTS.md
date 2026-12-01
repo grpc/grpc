@@ -121,6 +121,7 @@ Notes:
 
 | File | BUILD Target |
 |---|---|
+| `chttp2_close_transport_test.cc` | `chttp2_close_transport_test` |
 | `graceful_shutdown_test.cc` | `graceful_shutdown_test` |
 | `ping_configuration_test.cc` | `ping_configuration_test` |
 | `remove_stream_from_stalled_lists_test.cc` | `remove_stream_from_stalled_lists_test` |
