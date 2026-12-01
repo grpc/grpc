@@ -256,7 +256,9 @@ class TokenWithMetadataFetcher final
   void AddTokenToClientInitialMetadata(
       grpc_core::ClientMetadata& metadata) override {
     Token::AddTokenToClientInitialMetadata(metadata);
-    metadata_fetcher_->Fetch(token().as_string_view(), metadata);
+    if (metadata_fetcher_ != nullptr) {
+      metadata_fetcher_->Fetch(token().as_string_view(), metadata);
+    }
   }
 
  private:
@@ -267,12 +269,10 @@ class grpc_compute_engine_token_fetcher_credentials
     : public grpc_core::HttpTokenFetcherCredentials {
  public:
   grpc_compute_engine_token_fetcher_credentials()
-      : metadata_fetcher_(
-            grpc_core::MakeRefCounted<grpc_core::MetadataFetcher>()) {}
+      : metadata_fetcher_(grpc_core::MetadataFetcher::Create()) {}
   explicit grpc_compute_engine_token_fetcher_credentials(
       std::vector<grpc_core::URI::QueryParam> query_params)
-      : metadata_fetcher_(
-            grpc_core::MakeRefCounted<grpc_core::MetadataFetcher>()),
+      : metadata_fetcher_(grpc_core::MetadataFetcher::Create()),
         query_params_(std::move(query_params)) {}
 
   std::string debug_string() override {
@@ -288,7 +288,7 @@ class grpc_compute_engine_token_fetcher_credentials
   grpc_core::OrphanablePtr<grpc_core::HttpRequest> StartHttpRequest(
       grpc_polling_entity* pollent, grpc_core::Timestamp deadline,
       grpc_http_response* response, grpc_closure* on_complete) override {
-    metadata_fetcher_->StartMetadataFetch();
+    if (metadata_fetcher_ != nullptr) metadata_fetcher_->StartMetadataFetch();
     memset(response, 0, sizeof(*response));
     grpc_http_header header = {const_cast<char*>("Metadata-Flavor"),
                                const_cast<char*>("Google")};
