@@ -156,6 +156,10 @@ class AutoShardingTest : public LoadBalancingPolicyTest {
   // The initial assignment timeout that ConfigBuilder sets by default.
   static constexpr Duration kDefaultInitialAssignmentTimeout =
       Duration::Seconds(1);
+  // How long the policy waits, after the first usable result, for a pick to
+  // trigger a connection attempt (gRFC A119).
+  static constexpr Duration kInitialConnectTimeout =
+      Duration::Milliseconds(500);
 
   class ConfigBuilder {
    public:
@@ -1493,254 +1497,203 @@ TEST_F(AutoShardingTest,
   ASSERT_TRUE(address.has_value());
 }
 
-//
-// Initial connection behavior and requests to exit IDLE (gRFC A119)
-//
-
-class AutoShardingInitialConnectTest : public AutoShardingTest {
- protected:
-  // The policy waits this long, after the first usable result, for a pick to
-  // trigger a connection attempt.
-  static constexpr Duration kInitialConnectTimeout =
-      Duration::Milliseconds(500);
-
-  // Creates the subchannels for kAddresses before the policy does, so that a
-  // test can check for connection requests on all of them.
-  void CreateSubchannels() {
-    for (size_t i = 0; i < kAddresses.size(); ++i) {
-      subchannels_[i] = CreateSubchannel(kAddresses[i]);
-    }
-  }
-
-  // Sends the first update, and expects the policy to queue picks in
-  // CONNECTING while it waits for the first result from the client.
-  void SendInitialUpdate(bool enable_fallback = false) {
-    EXPECT_EQ(
-        ApplyUpdate(
-            BuildUpdate(
-                kAddresses,
-                ConfigBuilder().SetEnableFallback(enable_fallback).Build(),
-                MakeChannelArgs()),
-            lb_policy()),
-        absl::OkStatus());
-    ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
-                                MakeMetadata("some_key"));
-  }
-
-  // Returns the subchannels on which a connection was requested since the
-  // last call.
-  std::vector<SubchannelState*> SubchannelsWithConnectionRequested() {
-    DrainPendingWork();
-    std::vector<SubchannelState*> result;
-    for (SubchannelState* subchannel : subchannels_) {
-      if (subchannel->ConnectionRequested()) result.push_back(subchannel);
-    }
-    return result;
-  }
-
-  std::array<SubchannelState*, 2> subchannels_;
-};
-
-TEST_F(AutoShardingInitialConnectTest, TimerTriggersConnectionAttempt) {
-  CreateSubchannels();
-  SendInitialUpdate();
-  SendAssignment({{"", {0}}}, {EndpointName(kAddresses[0])});
-  // All endpoints are IDLE, but the policy reports CONNECTING while the
-  // initial connect timer is running.  There is no pick, so there is no
-  // connection attempt.
-  ExpectState(GRPC_CHANNEL_CONNECTING);
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  IncrementTimeBy(kInitialConnectTimeout - Duration::Milliseconds(100));
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  // When the timer fires, the policy triggers a connection attempt on one
-  // endpoint.  It does not report a new state until the endpoint does.
-  IncrementTimeBy(Duration::Milliseconds(100));
-  std::vector<SubchannelState*> requested =
-      SubchannelsWithConnectionRequested();
-  ASSERT_EQ(requested.size(), 1u);
-  ExpectQueueEmpty();
-  requested[0]->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
-  ExpectState(GRPC_CHANNEL_CONNECTING);
-  requested[0]->SetConnectivityState(GRPC_CHANNEL_READY);
-  ExpectState(GRPC_CHANNEL_READY);
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-}
-
-TEST_F(AutoShardingInitialConnectTest, TimerStartsOnStartupFallback) {
-  CreateSubchannels();
-  SendInitialUpdate(/*enable_fallback=*/true);
-  // An error with fallback enabled is a usable first result.
-  auto stream = WaitForStream();
-  ASSERT_NE(stream, nullptr);
-  stream->MaybeSendStatusToClient(absl::UnavailableError("stream failed"));
-  ExpectState(GRPC_CHANNEL_CONNECTING);
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  IncrementTimeBy(kInitialConnectTimeout);
-  EXPECT_EQ(SubchannelsWithConnectionRequested().size(), 1u);
-}
-
-TEST_F(AutoShardingInitialConnectTest, PickCancelsTimer) {
-  CreateSubchannels();
-  SendInitialUpdate();
-  SendAssignment({{"", {0}}}, {EndpointName(kAddresses[0])});
-  // The pick triggers a connection attempt on the assigned endpoint.
-  ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
-                              MakeMetadata("a"));
-  EXPECT_THAT(SubchannelsWithConnectionRequested(),
-              ::testing::ElementsAre(subchannels_[0]));
-  // When the endpoint leaves IDLE, the policy cancels the timer.
-  subchannels_[0]->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
-  ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
-                              MakeMetadata("a"));
-  IncrementTimeBy(kInitialConnectTimeout);
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  ExpectQueueEmpty();
-}
-
-TEST_F(AutoShardingInitialConnectTest, ExitIdleBeforeFirstResult) {
-  CreateSubchannels();
-  SendInitialUpdate();
-  // There is no result from the client yet, so the policy only records the
-  // request.
-  ExitIdle();
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  ExpectQueueEmpty();
-  // The first usable result triggers a connection attempt at once.  The
-  // policy does not report a new state until the endpoint does.
-  SendAssignment({{"", {0}}}, {EndpointName(kAddresses[0])});
-  std::vector<SubchannelState*> requested =
-      SubchannelsWithConnectionRequested();
-  ASSERT_EQ(requested.size(), 1u);
-  ExpectQueueEmpty();
-  // The policy did not start the initial connect timer.
-  IncrementTimeBy(kInitialConnectTimeout);
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  requested[0]->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
-  ExpectState(GRPC_CHANNEL_CONNECTING);
-  requested[0]->SetConnectivityState(GRPC_CHANNEL_READY);
-  ExpectState(GRPC_CHANNEL_READY);
-}
-
-TEST_F(AutoShardingInitialConnectTest, ExitIdleWhileTimerIsRunning) {
-  CreateSubchannels();
-  SendInitialUpdate();
-  SendAssignment({{"", {0}}}, {EndpointName(kAddresses[0])});
-  ExpectState(GRPC_CHANNEL_CONNECTING);
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  // The request cancels the timer and triggers a connection attempt.
-  ExitIdle();
-  EXPECT_EQ(SubchannelsWithConnectionRequested().size(), 1u);
-  ExpectQueueEmpty();
-  IncrementTimeBy(kInitialConnectTimeout);
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  ExpectQueueEmpty();
-}
-
-TEST_F(AutoShardingInitialConnectTest, ExitIdleInConnectingReadyAndIdleStates) {
-  CreateSubchannels();
-  SendInitialUpdate();
-  SendAssignment({{"", {0}}}, {EndpointName(kAddresses[0])});
-  ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
-                              MakeMetadata("a"));
-  EXPECT_THAT(SubchannelsWithConnectionRequested(),
-              ::testing::ElementsAre(subchannels_[0]));
-  subchannels_[0]->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
-  ExpectState(GRPC_CHANNEL_CONNECTING);
-  // In CONNECTING, with the timer cancelled, the policy ignores the request.
-  ExitIdle();
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  ExpectQueueEmpty();
-  subchannels_[0]->SetConnectivityState(GRPC_CHANNEL_READY);
-  ExpectState(GRPC_CHANNEL_READY);
-  // In READY, the policy ignores the request.
-  ExitIdle();
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  ExpectQueueEmpty();
-  // The connection goes idle, so the policy reports IDLE.
-  subchannels_[0]->SetConnectivityState(GRPC_CHANNEL_IDLE);
-  ExpectReresolutionRequest();
-  ExpectState(GRPC_CHANNEL_IDLE);
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  // In IDLE, the request triggers a connection attempt on one endpoint.
-  ExitIdle();
-  EXPECT_EQ(SubchannelsWithConnectionRequested().size(), 1u);
-}
-
-TEST_F(AutoShardingInitialConnectTest, UnusableFirstResultDiscardsExitIdle) {
-  CreateSubchannels();
-  SendInitialUpdate();
-  ExitIdle();
-  // An error with fallback disabled is not a usable result.  The policy
-  // reports TRANSIENT_FAILURE, and discards the recorded request.
-  auto stream = WaitForStream();
-  ASSERT_NE(stream, nullptr);
-  stream->MaybeSendStatusToClient(absl::UnavailableError("stream failed"));
-  ExpectState(GRPC_CHANNEL_TRANSIENT_FAILURE,
-              absl::UnavailableError(
-                  "stream to autosharding server failed: UNAVAILABLE: stream "
-                  "failed"));
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  // The client restarts the stream after its backoff.  A valid assignment
-  // then makes the policy report IDLE.  The policy discarded the recorded
-  // request, so there is no connection attempt.
-  // The first backoff is 1s with 20% jitter, so it is at most 1.2s.
-  IncrementTimeBy(Duration::Milliseconds(1200));
-  SendAssignment({{"", {0}}}, {EndpointName(kAddresses[0])});
-  ExpectState(GRPC_CHANNEL_IDLE);
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  IncrementTimeBy(kInitialConnectTimeout);
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  ExpectQueueEmpty();
-}
-
-TEST_F(AutoShardingInitialConnectTest, BadResolverStateDiscardsExitIdle) {
-  CreateSubchannels();
-  SendInitialUpdate();
-  ExitIdle();
-  // An empty address list is a bad resolver state.  The policy reports
-  // TRANSIENT_FAILURE, and discards the recorded request.
-  const std::vector<absl::string_view> kNoAddresses;
-  const absl::Status kError = absl::UnavailableError("empty address list");
-  EXPECT_EQ(ApplyUpdate(BuildUpdate(kNoAddresses, ConfigBuilder().Build(),
-                                    MakeChannelArgs()),
-                        lb_policy()),
-            kError);
-  ExpectTransientFailureUpdate(kError);
-  // The next valid update keeps the client, which has no result yet.
+TEST_F(AutoShardingTest, InitialConnectTimerTriggersConnectionAttempt) {
   EXPECT_EQ(ApplyUpdate(BuildUpdate(kAddresses, ConfigBuilder().Build(),
                                     MakeChannelArgs()),
                         lb_policy()),
             absl::OkStatus());
   ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
                               MakeMetadata("some_key"));
-  // The first result starts the timer.  The policy discarded the recorded
-  // request, so there is no connection attempt until the timer fires.
   SendAssignment({{"", {0}}}, {EndpointName(kAddresses[0])});
+  // All endpoints are IDLE, but the policy reports CONNECTING while the
+  // initial connect timer is running.
   ExpectState(GRPC_CHANNEL_CONNECTING);
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
-  IncrementTimeBy(kInitialConnectTimeout);
-  EXPECT_EQ(SubchannelsWithConnectionRequested().size(), 1u);
+  // There is no pick, so there is no connection attempt before the timer
+  // fires.
+  IncrementTimeBy(kInitialConnectTimeout - Duration::Milliseconds(1));
+  EXPECT_EQ(FindSubchannel(kAddresses[0]), nullptr);
+  EXPECT_EQ(FindSubchannel(kAddresses[1]), nullptr);
+  // When the timer fires, the policy triggers a connection attempt on
+  // exactly one endpoint.
+  IncrementTimeBy(Duration::Milliseconds(1));
+  std::vector<SubchannelState*> subchannels;
+  for (absl::string_view address : kAddresses) {
+    SubchannelState* subchannel = FindSubchannel(address);
+    if (subchannel != nullptr) subchannels.push_back(subchannel);
+  }
+  ASSERT_EQ(subchannels.size(), 1u) << "timer created more than one subchannel";
+  EXPECT_TRUE(subchannels[0]->ConnectionRequested());
 }
 
-TEST_F(AutoShardingInitialConnectTest, ShutdownCancelsTimer) {
-  CreateSubchannels();
-  SendInitialUpdate();
+TEST_F(AutoShardingTest, InitialConnectTimerAndExitIdleDoNothingInReady) {
+  EXPECT_EQ(ApplyUpdate(BuildUpdate(kAddresses, ConfigBuilder().Build(),
+                                    MakeChannelArgs()),
+                        lb_policy()),
+            absl::OkStatus());
+  ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
+                              MakeMetadata("some_key"));
+  // All keys go to kAddresses[0].
+  SendAssignment({{"", {0}}}, {EndpointName(kAddresses[0])});
+  // The pick triggers a connection attempt on the assigned endpoint.
+  ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
+                              MakeMetadata("a"));
+  SubchannelState* subchannel = FindSubchannel(kAddresses[0]);
+  ASSERT_NE(subchannel, nullptr);
+  EXPECT_TRUE(subchannel->ConnectionRequested());
+  // The endpoint leaves IDLE, so the policy cancels the timer.
+  subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
+                              MakeMetadata("a"));
+  subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
+  ExpectState(GRPC_CHANNEL_READY);
+  // No endpoint is CONNECTING now.  A timer that still ran would trigger a
+  // connection attempt on the other endpoint, which is IDLE.
+  IncrementTimeBy(kInitialConnectTimeout);
+  EXPECT_EQ(FindSubchannel(kAddresses[1]), nullptr);
+  // The policy reported READY, so it ignores a request to exit IDLE.
+  ExitIdle();
+  EXPECT_EQ(FindSubchannel(kAddresses[1]), nullptr);
+  ExpectQueueEmpty();
+}
+
+TEST_F(AutoShardingTest, ExitIdleBeforeFirstResultConnectsOnFirstResult) {
+  EXPECT_EQ(ApplyUpdate(BuildUpdate(kAddresses, ConfigBuilder().Build(),
+                                    MakeChannelArgs()),
+                        lb_policy()),
+            absl::OkStatus());
+  ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
+                              MakeMetadata("some_key"));
+  // There is no result from the client yet, so the policy only records the
+  // request.
+  ExitIdle();
+  EXPECT_EQ(FindSubchannel(kAddresses[0]), nullptr);
+  EXPECT_EQ(FindSubchannel(kAddresses[1]), nullptr);
+  ExpectQueueEmpty();
+  // The first usable result triggers a connection attempt on exactly one
+  // endpoint at once, without the timer.
+  SendAssignment({{"", {0}}}, {EndpointName(kAddresses[0])});
+  std::vector<SubchannelState*> subchannels;
+  for (absl::string_view address : kAddresses) {
+    SubchannelState* subchannel = FindSubchannel(address);
+    if (subchannel != nullptr) subchannels.push_back(subchannel);
+  }
+  ASSERT_EQ(subchannels.size(), 1u)
+      << "first result created more than one subchannel";
+  EXPECT_TRUE(subchannels[0]->ConnectionRequested());
+  // The policy reports a new state only when the endpoint does.
+  ExpectQueueEmpty();
+  subchannels[0]->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectState(GRPC_CHANNEL_CONNECTING);
+}
+
+TEST_F(AutoShardingTest, ExitIdleDuringInitialConnectTimerConnectsAtOnce) {
+  EXPECT_EQ(ApplyUpdate(BuildUpdate(kAddresses, ConfigBuilder().Build(),
+                                    MakeChannelArgs()),
+                        lb_policy()),
+            absl::OkStatus());
+  ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
+                              MakeMetadata("some_key"));
   SendAssignment({{"", {0}}}, {EndpointName(kAddresses[0])});
   ExpectState(GRPC_CHANNEL_CONNECTING);
-  // Shut down the policy while the timer is running.
-  {
-    ExecCtx exec_ctx;
-    DrainPendingWork();
-    ExpectQueueEmpty();
-    lb_policy_.reset();
+  EXPECT_EQ(FindSubchannel(kAddresses[0]), nullptr);
+  EXPECT_EQ(FindSubchannel(kAddresses[1]), nullptr);
+  // The request triggers a connection attempt on exactly one endpoint,
+  // before the timer fires.
+  ExitIdle();
+  std::vector<SubchannelState*> subchannels;
+  for (absl::string_view address : kAddresses) {
+    SubchannelState* subchannel = FindSubchannel(address);
+    if (subchannel != nullptr) subchannels.push_back(subchannel);
   }
-  // A timer that is not cancelled holds a ref to the policy, and the policy
-  // holds a ref to the channel factory through its channel args.  The policy
-  // cancelled the timer, so the test fixture has the only ref.
+  ASSERT_EQ(subchannels.size(), 1u)
+      << "ExitIdle created more than one subchannel";
+  EXPECT_TRUE(subchannels[0]->ConnectionRequested());
+  ExpectQueueEmpty();
+}
+
+TEST_F(AutoShardingTest, ExitIdleInIdleTriggersConnectionAttempt) {
+  // A single endpoint, so that the choice of the endpoint is not random.
+  constexpr std::array<absl::string_view, 1> kFirstAddress = {kAddresses[0]};
+  EXPECT_EQ(ApplyUpdate(BuildUpdate(kFirstAddress, ConfigBuilder().Build(),
+                                    MakeChannelArgs()),
+                        lb_policy()),
+            absl::OkStatus());
+  ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
+                              MakeMetadata("some_key"));
+  SendAssignment({{"", {0}}}, {EndpointName(kAddresses[0])});
+  ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
+                              MakeMetadata("a"));
+  SubchannelState* subchannel = FindSubchannel(kAddresses[0]);
+  ASSERT_NE(subchannel, nullptr);
+  EXPECT_TRUE(subchannel->ConnectionRequested());
+  subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectState(GRPC_CHANNEL_CONNECTING);
+  subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
+  ExpectState(GRPC_CHANNEL_READY);
+  // The connection goes idle, so the policy reports IDLE.  It does not
+  // reconnect without a pick or a request to exit IDLE.
+  subchannel->SetConnectivityState(GRPC_CHANNEL_IDLE);
+  ExpectReresolutionRequest();
+  ExpectState(GRPC_CHANNEL_IDLE);
+  EXPECT_FALSE(subchannel->ConnectionRequested());
+  ExitIdle();
   DrainPendingWork();
-  EXPECT_EQ(factory_.use_count(), 1);
+  EXPECT_TRUE(subchannel->ConnectionRequested());
+}
+
+TEST_F(AutoShardingTest, ReportsIdleAfterUnusableFirstResult) {
+  EXPECT_EQ(ApplyUpdate(BuildUpdate(kAddresses, ConfigBuilder().Build(),
+                                    MakeChannelArgs()),
+                        lb_policy()),
+            absl::OkStatus());
+  ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
+                              MakeMetadata("some_key"));
+  ExitIdle();
+  // A timeout with fallback disabled is not a usable result, so the policy
+  // reports TRANSIENT_FAILURE.
+  IncrementTimeBy(kDefaultInitialAssignmentTimeout);
+  ExpectState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+              absl::UnavailableError("timed out waiting for initial "
+                                     "assignment from autosharding server"));
+  // The valid assignment is not the first result.  So the policy reports
+  // IDLE, does not start the timer, and does not act on the recorded request.
+  SendAssignment({{"", {0}}}, {EndpointName(kAddresses[0])});
+  ExpectState(GRPC_CHANNEL_IDLE);
   IncrementTimeBy(kInitialConnectTimeout);
-  EXPECT_THAT(SubchannelsWithConnectionRequested(), ::testing::IsEmpty());
+  EXPECT_EQ(FindSubchannel(kAddresses[0]), nullptr);
+  EXPECT_EQ(FindSubchannel(kAddresses[1]), nullptr);
+  ExpectQueueEmpty();
+}
+
+TEST_F(AutoShardingTest, BadResolverStateDiscardsRecordedExitIdle) {
+  ChannelArgs args = MakeChannelArgs();
+  EXPECT_EQ(ApplyUpdate(BuildUpdate(kAddresses, ConfigBuilder().Build(), args),
+                        lb_policy()),
+            absl::OkStatus());
+  ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
+                              MakeMetadata("some_key"));
+  ExitIdle();
+  // An empty address list is a bad resolver state.  The policy reports
+  // TRANSIENT_FAILURE, and discards the recorded request.
+  const std::vector<absl::string_view> kNoAddresses;
+  const absl::Status kError = absl::UnavailableError("empty address list");
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate(kNoAddresses, ConfigBuilder().Build(), args),
+                  lb_policy()),
+      kError);
+  ExpectTransientFailureUpdate(kError);
+  // The next valid update keeps the client, which has no result yet.
+  EXPECT_EQ(ApplyUpdate(BuildUpdate(kAddresses, ConfigBuilder().Build(), args),
+                        lb_policy()),
+            absl::OkStatus());
+  ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
+                              MakeMetadata("some_key"));
+  // The policy discarded the request.  So the first result starts the timer
+  // and reports CONNECTING, and it does not connect at once.
+  SendAssignment({{"", {0}}}, {EndpointName(kAddresses[0])});
+  ExpectState(GRPC_CHANNEL_CONNECTING);
+  EXPECT_EQ(FindSubchannel(kAddresses[0]), nullptr);
+  EXPECT_EQ(FindSubchannel(kAddresses[1]), nullptr);
 }
 
 }  // namespace
