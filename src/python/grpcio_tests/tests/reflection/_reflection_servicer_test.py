@@ -23,12 +23,16 @@ from grpc_reflection.v1alpha import reflection_pb2
 from grpc_reflection.v1alpha import reflection_pb2_grpc
 
 from src.proto.grpc.testing import empty_pb2
+from src.proto.grpc.testing import messages_pb2
+from src.proto.grpc.testing import test_pb2
 from src.proto.grpc.testing.proto2 import empty2_extensions_pb2
 from src.proto.grpc.testing.proto2 import empty2_pb2
 from tests.unit import test_common
 
 _EMPTY_PROTO_FILE_NAME = "src/proto/grpc/testing/empty.proto"
 _EMPTY_PROTO_SYMBOL_NAME = "grpc.testing.Empty"
+_TEST_SERVICE_SYMBOL_NAME = "grpc.testing.TestService"
+_TEST_METHOD_SYMBOL_NAME = "grpc.testing.TestService.EmptyCall"
 _SERVICE_NAMES = (
     "Angstrom",
     "Bohr",
@@ -126,6 +130,54 @@ class ReflectionServicerTest(unittest.TestCase):
                     error_message=grpc.StatusCode.NOT_FOUND.value[1].encode(),
                 ),
                 original_request=requests[1],
+            ),
+        )
+        self.assertEqual(expected_responses, responses)
+
+    def testFileByMethodSymbol(self):
+        # Regression test for https://github.com/grpc/grpc/issues/34743.
+        requests = (
+            reflection_pb2.ServerReflectionRequest(
+                file_containing_symbol=_TEST_SERVICE_SYMBOL_NAME
+            ),
+            reflection_pb2.ServerReflectionRequest(
+                file_containing_symbol=_TEST_METHOD_SYMBOL_NAME
+            ),
+            reflection_pb2.ServerReflectionRequest(
+                file_containing_symbol=_TEST_SERVICE_SYMBOL_NAME
+                + ".DoesNotExist"
+            ),
+        )
+        responses = tuple(self._stub.ServerReflectionInfo(iter(requests)))
+        # A method resolves to the same file (plus transitive dependencies)
+        # as the service that defines it.
+        test_proto_file_descriptor_response = (
+            reflection_pb2.FileDescriptorResponse(
+                file_descriptor_proto=(
+                    _file_descriptor_to_proto(test_pb2.DESCRIPTOR),
+                    _file_descriptor_to_proto(empty_pb2.DESCRIPTOR),
+                    _file_descriptor_to_proto(messages_pb2.DESCRIPTOR),
+                )
+            )
+        )
+        expected_responses = (
+            reflection_pb2.ServerReflectionResponse(
+                valid_host="",
+                file_descriptor_response=test_proto_file_descriptor_response,
+                original_request=requests[0],
+            ),
+            reflection_pb2.ServerReflectionResponse(
+                valid_host="",
+                file_descriptor_response=test_proto_file_descriptor_response,
+                original_request=requests[1],
+            ),
+            reflection_pb2.ServerReflectionResponse(
+                valid_host="",
+                error_response=reflection_pb2.ErrorResponse(
+                    error_code=grpc.StatusCode.NOT_FOUND.value[0],
+                    error_message=grpc.StatusCode.NOT_FOUND.value[1].encode(),
+                ),
+                original_request=requests[2],
             ),
         )
         self.assertEqual(expected_responses, responses)
