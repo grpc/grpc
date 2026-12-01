@@ -129,13 +129,13 @@ TEST(JsonTokenTest, ParseJsonKeyWithUniverseDomainSuccess) {
       "com\", \"client_id\": "
       "\"777-abaslkan11hlb6nmim3bpspl31ud.apps.googleusercontent."
       "com\", \"type\": \"service_account\", "
-      "\"universe_domain\": \"apis-tpclp.goog\" }";
+      "\"universe_domain\": \"example.com\" }";
   char* json_string = test_json_key_str(universe_domain_part3);
   grpc_auth_json_key json_key =
       grpc_auth_json_key_create_from_string(json_string);
   ASSERT_TRUE(grpc_auth_json_key_is_valid(&json_key));
   ASSERT_NE(json_key.universe_domain, nullptr);
-  EXPECT_STREQ(json_key.universe_domain, "apis-tpclp.goog");
+  EXPECT_STREQ(json_key.universe_domain, "example.com");
   gpr_free(json_string);
   grpc_auth_json_key_destruct(&json_key);
 }

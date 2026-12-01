@@ -1588,13 +1588,15 @@ TEST_F(CredentialsTest, TestJwtCredsWithInvalidRabUri) {
 }
 
 TEST_F(CredentialsTest, TestJwtCredsWithNonGduUniverseDomainInJsonSkipsRab) {
+  testing::ScopedExperimentalEnvVar env(
+      "GRPC_EXPERIMENTAL_REGIONAL_ACCESS_BOUNDARY_LOOKUP");
   char* original_json_key = test_json_key_str();
   ExecCtx exec_ctx;
   std::string json_key_str = absl::StrReplaceAll(
       original_json_key,
       {{"\"type\": \"service_account\"",
         "\"type\": \"service_account\", \"universe_domain\": "
-        "\"apis-tpclp.goog\""}});
+        "\"example.com\""}});
   gpr_free(original_json_key);
   grpc_call_credentials* creds =
       grpc_service_account_jwt_access_credentials_create(
@@ -1615,6 +1617,8 @@ TEST_F(CredentialsTest, TestJwtCredsWithNonGduUniverseDomainInJsonSkipsRab) {
 }
 
 TEST_F(CredentialsTest, TestJwtCredsWithGduUniverseDomainInJsonFetchesRab) {
+  testing::ScopedExperimentalEnvVar env(
+      "GRPC_EXPERIMENTAL_REGIONAL_ACCESS_BOUNDARY_LOOKUP");
   char* original_json_key = test_json_key_str();
   ExecCtx exec_ctx;
   std::string json_key_str = absl::StrReplaceAll(
