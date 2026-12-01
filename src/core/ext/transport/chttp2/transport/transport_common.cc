@@ -19,14 +19,21 @@
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
 
 #include <grpc/impl/channel_arg_names.h>
+#include <grpc/support/time.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
 
 #include "src/core/lib/channel/channel_args.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/shared_bit_gen.h"
+#include "src/core/util/string.h"
 #include "src/core/util/time.h"
+#include "absl/functional/function_ref.h"
 #include "absl/random/random.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 
 namespace grpc_core {
 
@@ -80,6 +87,48 @@ void SetHttp2KeepaliveDefaultsFromChannelArgs(
   defaults.keepalive_permit_without_calls =
       new_default_args.GetBool(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS)
           .value_or(defaults.keepalive_permit_without_calls);
+}
+
+HttpAnnotation::HttpAnnotation(Type type, gpr_timespec time)
+    : CallTracerAnnotationInterface::Annotation(
+          CallTracerAnnotationInterface::AnnotationType::kHttpTransport),
+      type_(type),
+      time_(time) {}
+
+std::string HttpAnnotation::ToString() const {
+  std::string s = "HttpAnnotation type: ";
+  switch (type_) {
+    case Type::kStart:
+      absl::StrAppend(&s, "Start");
+      break;
+    case Type::kHeadWritten:
+      absl::StrAppend(&s, "HeadWritten");
+      break;
+    case Type::kEnd:
+      absl::StrAppend(&s, "End");
+      break;
+    default:
+      absl::StrAppend(&s, "Unknown");
+  }
+  absl::StrAppend(&s, " time: ", gpr_format_timespec(time_));
+  if (transport_stats_.has_value()) {
+    absl::StrAppend(&s, " transport:[", transport_stats_->ToString(), "]");
+  }
+  if (stream_stats_.has_value()) {
+    absl::StrAppend(&s, " stream:[", stream_stats_->ToString(), "]");
+  }
+  return s;
+}
+
+void HttpAnnotation::ForEachKeyValue(
+    absl::FunctionRef<void(absl::string_view, ValueType)> f) const {
+  f("type", static_cast<int64_t>(type_));
+  f("time_sec", static_cast<int64_t>(time_.tv_sec));
+  f("time_nsec", static_cast<int64_t>(time_.tv_nsec));
+  if (write_stats_.has_value()) {
+    f("target_write_size",
+      static_cast<int64_t>(write_stats_->target_write_size));
+  }
 }
 
 }  // namespace grpc_core
