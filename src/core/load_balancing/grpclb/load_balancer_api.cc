@@ -26,8 +26,8 @@
 
 #include "google/protobuf/duration.upb.h"
 #include "google/protobuf/timestamp.upb.h"
+#include "grpc/lb/v1/load_balancer.upb.h"
 #include "src/core/util/memory.h"
-#include "src/proto/grpc/lb/v1/load_balancer.upb.h"
 #include "upb/base/string_view.h"
 #include "absl/log/log.h"
 
@@ -167,6 +167,7 @@ bool GrpcLbResponseParse(const grpc_slice& serialized_response,
           reinterpret_cast<const char*>(
               GRPC_SLICE_START_PTR(serialized_response)),
           GRPC_SLICE_LENGTH(serialized_response), arena);
+  if (response == nullptr) return false;
   // Handle serverlist responses.
   if (ParseServerList(*response, &result->serverlist)) {
     result->type = result->SERVERLIST;

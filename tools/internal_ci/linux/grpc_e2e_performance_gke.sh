@@ -151,6 +151,7 @@ declare -A useLanguage=(
   [java]=1
   [node]=1
   [python]=1
+  [python_asyncio]=1
   [ruby]=1
   [rust]=1
   [php8]=1
@@ -209,6 +210,13 @@ if [[ -v "useLanguage[python]" ]]; then
   runnerLangArgs+=(-l "python:${GRPC_CORE_REPO}:${GRPC_CORE_COMMIT}")
 fi
 
+# python_asyncio
+if [[ -v "useLanguage[python_asyncio]" ]]; then
+  configLangArgs8core+=(-l python_asyncio)
+  configLangArgs32core+=(-l python_asyncio)
+  runnerLangArgs+=(-l "python_asyncio:${GRPC_CORE_REPO}:${GRPC_CORE_COMMIT}")
+fi
+
 # ruby
 if [[ -v "useLanguage[ruby]" ]]; then
   configLangArgs8core+=(-l ruby) # 8-core only.
@@ -238,6 +246,7 @@ fi
 # IMPORTANT: Scenario names are case-sensitive.
 declare -a disabledTests8core=(
   cpp_protobuf_async_client_unary_1channel_64wide_128Breq_8MBresp_insecure
+  cpp_protobuf_async_client_unary_1channel_64wide_128Breq_8MBresp_secure
 )
 declare -a disabledTests32core=()
 

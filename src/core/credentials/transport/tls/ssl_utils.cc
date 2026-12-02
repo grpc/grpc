@@ -21,6 +21,7 @@
 #include <grpc/credentials.h>
 #include <grpc/grpc.h>
 #include <grpc/grpc_crl_provider.h>
+#include <grpc/grpc_security_constants.h>
 #include <grpc/impl/channel_arg_names.h>
 #include <grpc/support/alloc.h>
 #include <grpc/support/port_platform.h>
@@ -36,6 +37,7 @@
 #include "src/core/config/config_vars.h"
 #include "src/core/credentials/transport/tls/grpc_tls_certificate_selector.h"
 #include "src/core/credentials/transport/tls/load_system_roots.h"
+#include "src/core/credentials/transport/tls/tls_utils.h"
 #include "src/core/ext/transport/chttp2/alpn/alpn.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/transport/auth_context.h"
@@ -308,6 +310,19 @@ grpc_core::RefCountedPtr<grpc_auth_context> grpc_ssl_peer_to_auth_context(
       grpc_auth_context_add_property(
           ctx.get(), GRPC_SSL_NEGOTIATED_KEY_EXCHANGE_GROUP_PROPERTY_NAME,
           prop->value.data, prop->value.length);
+    } else if (strcmp(prop->name,
+                      TSI_SSL_REQUESTED_SERVER_NAME_PEER_PROPERTY) == 0) {
+      grpc_auth_context_add_property(
+          ctx.get(), GRPC_SSL_REQUESTED_SERVER_NAME_PROPERTY_NAME,
+          prop->value.data, prop->value.length);
+    } else if (strcmp(prop->name, TSI_SSL_TLS_VERSION_PEER_PROPERTY) == 0) {
+      grpc_auth_context_add_property(ctx.get(),
+                                     GRPC_SSL_TLS_VERSION_PROPERTY_NAME,
+                                     prop->value.data, prop->value.length);
+    } else if (strcmp(prop->name, TSI_SSL_EXPORTED_KEYING_MATERIAL) == 0) {
+      grpc_auth_context_add_property(
+          ctx.get(), GRPC_SSL_EXPORTED_KEYING_MATERIAL_PROPERTY_NAME,
+          prop->value.data, prop->value.length);
     } else if (strcmp(prop->name, TSI_SECURITY_LEVEL_PEER_PROPERTY) == 0) {
       grpc_auth_context_add_property(
           ctx.get(), GRPC_TRANSPORT_SECURITY_LEVEL_PROPERTY_NAME,
@@ -330,6 +345,11 @@ grpc_core::RefCountedPtr<grpc_auth_context> grpc_ssl_peer_to_auth_context(
                                      prop->value.data, prop->value.length);
     } else if (strcmp(prop->name, TSI_X509_IP_PEER_PROPERTY) == 0) {
       grpc_auth_context_add_property(ctx.get(), GRPC_PEER_IP_PROPERTY_NAME,
+                                     prop->value.data, prop->value.length);
+    } else if (strcmp(prop->name, TSI_X509_LOCAL_PRINCIPAL_PEER_PROPERTY) ==
+               0) {
+      grpc_auth_context_add_property(ctx.get(),
+                                     GRPC_X509_LOCAL_PRINCIPAL_PROPERTY_NAME,
                                      prop->value.data, prop->value.length);
     }
   }
@@ -431,6 +451,9 @@ grpc_security_status grpc_ssl_tsi_client_handshaker_factory_init(
     const char* crl_directory,
     std::shared_ptr<grpc_core::experimental::CrlProvider> crl_provider,
     const std::vector<grpc_tls_key_exchange_group>& key_exchange_groups,
+    const std::vector<grpc_tls_signature_algorithm>& signature_algorithms,
+    std::string exported_keying_material_label,
+    size_t exported_keying_material_length,
     tsi_ssl_client_handshaker_factory** handshaker_factory) {
   absl::string_view root_certs;
   const tsi_ssl_root_certs_store* root_store = nullptr;
@@ -467,6 +490,10 @@ grpc_security_status grpc_ssl_tsi_client_handshaker_factory_init(
   options.crl_directory = crl_directory;
   options.crl_provider = std::move(crl_provider);
   options.key_exchange_groups = key_exchange_groups;
+  options.signature_algorithms = signature_algorithms;
+  options.exported_keying_material_label =
+      std::move(exported_keying_material_label);
+  options.exported_keying_material_length = exported_keying_material_length;
   const tsi_result result =
       tsi_create_ssl_client_handshaker_factory_with_options(&options,
                                                             handshaker_factory);
@@ -488,6 +515,9 @@ grpc_security_status grpc_ssl_tsi_server_handshaker_factory_init(
     const char* crl_directory, bool send_client_ca_list,
     std::shared_ptr<grpc_core::experimental::CrlProvider> crl_provider,
     const std::vector<grpc_tls_key_exchange_group>& key_exchange_groups,
+    const std::vector<grpc_tls_signature_algorithm>& signature_algorithms,
+    std::string exported_keying_material_label,
+    size_t exported_keying_material_length,
     tsi_ssl_server_handshaker_factory** handshaker_factory) {
   size_t num_alpn_protocols = 0;
   const char** alpn_protocol_strings =
@@ -507,6 +537,10 @@ grpc_security_status grpc_ssl_tsi_server_handshaker_factory_init(
   options.send_client_ca_list = send_client_ca_list;
   options.root_cert_info = std::move(root_cert_info);
   options.key_exchange_groups = key_exchange_groups;
+  options.signature_algorithms = signature_algorithms;
+  options.exported_keying_material_label =
+      std::move(exported_keying_material_label);
+  options.exported_keying_material_length = exported_keying_material_length;
   const tsi_result result =
       tsi_create_ssl_server_handshaker_factory_with_options(&options,
                                                             handshaker_factory);

@@ -179,7 +179,7 @@ CollectionScope::CollectionScope(
     if (parent != nullptr) {
       labels_of_interest_.Merge(parent->labels_of_interest_);
       auto& shard = parent->child_shard(this);
-      MutexLock lock(&shard.mu);
+      MutexLock lock(shard.mu);
       shard.children.insert(this);
     }
   }
@@ -189,7 +189,7 @@ CollectionScope::~CollectionScope() {
   for (const auto& parent : parents_) {
     if (parent != nullptr) {
       auto& shard = parent->child_shard(this);
-      MutexLock lock(&shard.mu);
+      MutexLock lock(shard.mu);
       shard.children.erase(this);
     }
   }
@@ -197,7 +197,7 @@ CollectionScope::~CollectionScope() {
     // TODO(ctiller): Consider a different entry point than GetDomainStorage
     // for this post-aggregation. We ought to be able to do this step without
     // accessing full_labels.
-    MutexLock lock(&shard.mu);
+    MutexLock lock(shard.mu);
     for (auto& storage_pair : shard.storage) {
       for (const auto& parent : parents_) {
         if (parent != nullptr) {
@@ -213,7 +213,7 @@ CollectionScope::~CollectionScope() {
 size_t CollectionScope::TestOnlyCountStorageHeld() const {
   size_t count = 0;
   for (const auto& shard : storage_shards_) {
-    MutexLock lock(&shard.mu);
+    MutexLock lock(shard.mu);
     count += shard.storage.size();
   }
   return count;
@@ -229,7 +229,7 @@ void CollectionScope::ForEachUniqueStorage(
     absl::FunctionRef<void(instrument_detail::DomainStorage*)> cb,
     absl::flat_hash_set<instrument_detail::DomainStorage*>& visited) {
   for (auto& shard : storage_shards_) {
-    MutexLock lock(&shard.mu);
+    MutexLock lock(shard.mu);
     for (const auto& s : shard.storage) {
       if (visited.insert(s.second.get()).second) {
         cb(s.second.get());
@@ -237,7 +237,7 @@ void CollectionScope::ForEachUniqueStorage(
     }
   }
   for (auto& shard : child_shards_) {
-    MutexLock lock(&shard.mu);
+    MutexLock lock(shard.mu);
     for (auto* child : shard.children) {
       child->ForEachUniqueStorage(cb, visited);
     }
@@ -246,11 +246,11 @@ void CollectionScope::ForEachUniqueStorage(
 
 void CollectionScope::TestOnlyReset() {
   for (auto& shard : storage_shards_) {
-    MutexLock lock(&shard.mu);
+    MutexLock lock(shard.mu);
     shard.storage.clear();
   }
   for (auto& shard : child_shards_) {
-    MutexLock lock(&shard.mu);
+    MutexLock lock(shard.mu);
     shard.children.clear();
   }
 }
@@ -341,12 +341,26 @@ void MetricsQuery::Run(RefCountedPtr<CollectionScope> scope,
     const auto& storages = pair.second.storage;
     GRPC_CHECK(!metrics.empty());
     if (storages.empty()) continue;
+    const InstrumentLabelList domain_labels = domain->label_names();
+    InstrumentLabelList label_keys;
+    for (size_t i = 0; i < domain_labels.size(); ++i) {
+      if (scope->ObservesLabel(domain_labels[i])) {
+        label_keys.Append(domain_labels[i]);
+      }
+    }
     this->Apply(
-        domain->label_names(),
+        label_keys,
         [&](MetricsSink& sink) {
+          std::vector<std::string> label_values;
+          label_values.reserve(label_keys.size());
           for (auto& storage : storages) {
-            const auto label_values = storage->label();
-            const auto label_keys = domain->label_names();
+            label_values.clear();
+            const auto storage_labels = storage->label();
+            for (size_t i = 0; i < domain_labels.size(); ++i) {
+              if (scope->ObservesLabel(domain_labels[i])) {
+                label_values.emplace_back(storage_labels[i]);
+              }
+            }
             instrument_detail::GaugeStorage gauge_storage(storage->domain());
             storage->FillGaugeStorage(gauge_storage);
             for (const auto* metric : metrics) {
@@ -414,10 +428,7 @@ void MetricsQuery::Run(RefCountedPtr<CollectionScope> scope,
 void MetricsQuery::Apply(InstrumentLabelList label_names,
                          absl::FunctionRef<void(MetricsSink&)> fn,
                          MetricsSink& sink) const {
-  if (collapsed_labels_.empty()) {
-    ApplyLabelChecks(label_names, fn, sink);
-    return;
-  }
+  // Compute the labels that survive the query (i.e. are not collapsed).
   std::vector<size_t> include_labels;
   InstrumentLabelList label_keys;
   for (size_t i = 0; i < label_names.size(); ++i) {
@@ -426,15 +437,22 @@ void MetricsQuery::Apply(InstrumentLabelList label_names,
       label_keys.Append(label_names[i]);
     }
   }
-  if (include_labels.size() == label_names.size()) {
-    ApplyLabelChecks(label_names, fn, sink);
-    return;
-  }
+  const bool collapsing = include_labels.size() != label_names.size();
+  // Counters and histograms are *always* aggregated by (label values, name)
+  // before being published, even when no label is collapsed. A scope's
+  // children (e.g. one per channel) can each own a storage whose observed
+  // labels are identical to a sibling's, so forwarding storages one by one
+  // would hand the sink several rows for the same key.
+  //
+  // Gauges are not aggregatable: when nothing is collapsed they are forwarded
+  // to `sink` unchanged; when labels are collapsed they are dropped.
   class Filter final : public MetricsSink {
    public:
     explicit Filter(absl::Span<const size_t> include_labels,
-                    InstrumentLabelList label_keys)
-        : include_labels_(include_labels), label_keys_(label_keys) {}
+                    InstrumentLabelList label_keys, MetricsSink* gauge_sink)
+        : include_labels_(include_labels),
+          label_keys_(label_keys),
+          gauge_sink_(gauge_sink) {}
 
     void Counter(InstrumentLabelList /* label_keys */,
                  absl::Span<const std::string> label_values,
@@ -492,20 +510,26 @@ void MetricsQuery::Apply(InstrumentLabelList label_names,
       }
     }
 
-    void DoubleGauge(InstrumentLabelList /* label_keys */,
-                     absl::Span<const std::string>, absl::string_view,
-                     double) override {
-      // Not aggregatable
+    void DoubleGauge(InstrumentLabelList label_keys,
+                     absl::Span<const std::string> label_values,
+                     absl::string_view name, double value) override {
+      // Not aggregatable.
+      if (gauge_sink_ == nullptr) return;
+      gauge_sink_->DoubleGauge(label_keys, label_values, name, value);
     }
-    void IntGauge(InstrumentLabelList /* label_keys */,
-                  absl::Span<const std::string>, absl::string_view,
-                  int64_t) override {
-      // Not aggregatable
+    void IntGauge(InstrumentLabelList label_keys,
+                  absl::Span<const std::string> label_values,
+                  absl::string_view name, int64_t value) override {
+      // Not aggregatable.
+      if (gauge_sink_ == nullptr) return;
+      gauge_sink_->IntGauge(label_keys, label_values, name, value);
     }
-    void UintGauge(InstrumentLabelList /* label_keys */,
-                   absl::Span<const std::string>, absl::string_view,
-                   uint64_t) override {
-      // Not aggregatable
+    void UintGauge(InstrumentLabelList label_keys,
+                   absl::Span<const std::string> label_values,
+                   absl::string_view name, uint64_t value) override {
+      // Not aggregatable.
+      if (gauge_sink_ == nullptr) return;
+      gauge_sink_->UintGauge(label_keys, label_values, name, value);
     }
 
     void Publish(MetricsSink& sink) const {
@@ -540,6 +564,8 @@ void MetricsQuery::Apply(InstrumentLabelList label_names,
 
     absl::Span<const size_t> include_labels_;
     InstrumentLabelList label_keys_;
+    // Receives gauge readings verbatim; nullptr when labels are collapsed.
+    MetricsSink* gauge_sink_;
     absl::flat_hash_map<std::tuple<std::vector<std::string>, absl::string_view>,
                         uint64_t>
         uint64_counters_;
@@ -567,7 +593,7 @@ void MetricsQuery::Apply(InstrumentLabelList label_names,
                         DoubleHistogramValue>
         double_histograms_;
   };
-  Filter filter(include_labels, label_keys);
+  Filter filter(include_labels, label_keys, collapsing ? nullptr : &sink);
   ApplyLabelChecks(label_names, fn, filter);
   filter.Publish(sink);
 }
@@ -859,7 +885,7 @@ void QueryableDomain::ForEachInstrument(
 size_t QueryableDomain::TestOnlyCountStorageHeld() const {
   size_t count = 0;
   for (size_t i = 0; i < map_shards_size_; ++i) {
-    MutexLock lock(&map_shards_[i].mu);
+    MutexLock lock(map_shards_[i].mu);
     map_shards_[i].storage_map.ForEach(
         [&count](const auto&, const auto&) { count++; });
   }
@@ -981,7 +1007,7 @@ RefCountedPtr<DomainStorage> QueryableDomain::GetDomainStorage(
   }
   size_t shard_idx = absl::HashOf(key_labels) % scope->storage_shards_.size();
   auto& shard = scope->storage_shards_[shard_idx];
-  MutexLock lock(&shard.mu);
+  MutexLock lock(shard.mu);
   auto it = shard.storage.find({this, key_labels});
   if (it != shard.storage.end()) {
     return it->second;
@@ -1044,7 +1070,7 @@ class GlobalCollectionScopeManager {
   RefCountedPtr<CollectionScope> CreateRootScope(InstrumentLabelSet labels,
                                                  size_t child_shards_count,
                                                  size_t storage_shards_count) {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     if (auto* building = std::get_if<Building>(&state_); building != nullptr) {
       auto scope = CreateCollectionScope({}, labels, child_shards_count,
                                          storage_shards_count);
@@ -1085,7 +1111,7 @@ class GlobalCollectionScopeManager {
   }
 
   RefCountedPtr<CollectionScope> GetGlobalScope() {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     if (auto* building = std::get_if<Building>(&state_); building != nullptr) {
       auto global_scope = CreateCollectionScope(building->root_scopes,
                                                 InstrumentLabelSet(), 32, 32);
@@ -1098,7 +1124,7 @@ class GlobalCollectionScopeManager {
 
   void TestOnlyReset() {
     std::variant<Building, Published> state;
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     state = std::exchange(state_, Building{});
     if (auto* published = std::get_if<Published>(&state);
         published != nullptr) {
