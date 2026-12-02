@@ -45,6 +45,7 @@
 #include "src/core/util/time.h"
 #include "src/core/util/upb_utils.h"
 #include "src/core/util/validation_errors.h"
+#include "src/core/xds/grpc/xds_bootstrap_grpc.h"
 #include "src/core/xds/grpc/xds_common_types.h"
 #include "src/core/xds/grpc/xds_common_types_parser.h"
 #include "src/core/xds/grpc/xds_grpc_service_parser.h"
@@ -105,14 +106,10 @@ XdsHttpFilterRegistry GrpcXdsBootstrapBuilder::CreateXdsHttpFilterRegistry(
       registry.RegisterFilter(
           std::make_unique<XdsHttpCompositeFilterFactory>());
     }
-    if (IsExperimentEnvVarEnabled("GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_CLIENT") ||
-        IsExperimentEnvVarEnabled("GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_SERVER")) {
+    if (XdsExtProcOnClientEnabled() || XdsExtProcOnServerEnabled()) {
       registry.RegisterFilter(std::make_unique<XdsHttpExtProcFilterFactory>());
     }
-    if (IsExperimentEnvVarEnabled(
-            "GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_CLIENT") ||
-        IsExperimentEnvVarEnabled(
-            "GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_SERVER")) {
+    if (XdsExtAuthzOnClientEnabled() || XdsExtAuthzOnServerEnabled()) {
       registry.RegisterFilter(std::make_unique<XdsHttpExtAuthzFilterFactory>());
     }
     MutexLock lock(*g_mu);

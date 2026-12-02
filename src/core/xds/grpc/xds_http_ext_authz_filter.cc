@@ -33,6 +33,7 @@
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/validation_errors.h"
 #include "src/core/xds/grpc/blackboard.h"
+#include "src/core/xds/grpc/xds_bootstrap_grpc.h"
 #include "src/core/xds/grpc/xds_common_types.h"
 #include "src/core/xds/grpc/xds_common_types_parser.h"
 #include "src/core/xds/grpc/xds_grpc_service_parser.h"
@@ -272,6 +273,14 @@ RefCountedPtr<const FilterConfig> XdsHttpExtAuthzFilterFactory::MergeConfigs(
         });
   }
   return config;
+}
+
+bool XdsHttpExtAuthzFilterFactory::IsSupportedOnClients() const {
+  return XdsExtAuthzOnClientEnabled();
+}
+
+bool XdsHttpExtAuthzFilterFactory::IsSupportedOnServers() const {
+  return XdsExtAuthzOnServerEnabled();
 }
 
 }  // namespace grpc_core

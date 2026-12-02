@@ -6911,6 +6911,7 @@ grpc_cc_library(
         "status_conversion",
         "upb_utils",
         "validation_errors",
+        "xds_bootstrap_grpc",
         "xds_common_types",
         "xds_common_types_parser",
         "xds_grpc_service_parser",

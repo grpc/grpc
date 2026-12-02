@@ -3583,18 +3583,38 @@ TEST_F(XdsHttpFilterTest, ExtAuthzFilterNotRegisteredByDefault) {
   EXPECT_EQ(GetFactory(extension.type), nullptr);
 }
 
+// Each env var registers the filter, but enables it only on its own side.
 TEST_F(XdsHttpFilterTest, ExtAuthzFilterRegistrationClientEnvVar) {
   ScopedExperimentalEnvVar env("GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_CLIENT");
   Reset();
   XdsExtension extension = MakeXdsExtension(ExtAuthz());
-  EXPECT_NE(GetFactory(extension.type), nullptr);
+  const XdsHttpFilterFactory* factory = GetFactory(extension.type);
+  ASSERT_NE(factory, nullptr);
+  EXPECT_TRUE(factory->IsSupportedOnClients());
+  EXPECT_FALSE(factory->IsSupportedOnServers());
 }
 
 TEST_F(XdsHttpFilterTest, ExtAuthzFilterRegistrationServerEnvVar) {
   ScopedExperimentalEnvVar env("GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_SERVER");
   Reset();
   XdsExtension extension = MakeXdsExtension(ExtAuthz());
-  EXPECT_NE(GetFactory(extension.type), nullptr);
+  const XdsHttpFilterFactory* factory = GetFactory(extension.type);
+  ASSERT_NE(factory, nullptr);
+  EXPECT_FALSE(factory->IsSupportedOnClients());
+  EXPECT_TRUE(factory->IsSupportedOnServers());
+}
+
+TEST_F(XdsHttpFilterTest, ExtAuthzFilterRegistrationBothEnvVars) {
+  ScopedExperimentalEnvVar client_env(
+      "GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_CLIENT");
+  ScopedExperimentalEnvVar server_env(
+      "GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_SERVER");
+  Reset();
+  XdsExtension extension = MakeXdsExtension(ExtAuthz());
+  const XdsHttpFilterFactory* factory = GetFactory(extension.type);
+  ASSERT_NE(factory, nullptr);
+  EXPECT_TRUE(factory->IsSupportedOnClients());
+  EXPECT_TRUE(factory->IsSupportedOnServers());
 }
 
 // gRFC A102 requires the env var guard to also cover reading
@@ -3672,8 +3692,9 @@ TEST_F(XdsExtAuthzFilterTest, Accessors) {
             "envoy.extensions.filters.http.ext_authz.v3.ExtAuthz");
   EXPECT_EQ(factory_->OverrideConfigProtoName(),
             "envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute");
+  // The fixture enables the filter only on clients.
   EXPECT_TRUE(factory_->IsSupportedOnClients());
-  EXPECT_TRUE(factory_->IsSupportedOnServers());
+  EXPECT_FALSE(factory_->IsSupportedOnServers());
   EXPECT_FALSE(factory_->IsTerminalFilter());
 }
 
