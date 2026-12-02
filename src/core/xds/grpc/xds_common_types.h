@@ -69,6 +69,9 @@ struct HeaderMutationRules {
                        other.disallow_expression.get()) &&
            is_re_equal(allow_expression.get(), other.allow_expression.get());
   }
+  bool operator!=(const HeaderMutationRules& other) const {
+    return !(*this == other);
+  }
 };
 
 struct XdsHeaderValueOption {

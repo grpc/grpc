@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "src/core/call/evaluate_args.h"
+#include "src/core/filter/ext_authz/ext_authz_messages.h"
 #include "src/core/filter/filter_args.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/channel/channel_fwd.h"
@@ -160,6 +161,33 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
    private:
     std::string DebugTag(const ExtAuthzFilter* filter) const;
 
+    // Returns the status for an RPC on which the filter is disabled by the
+    // filter_enabled sampling.
+    absl::Status OnFilterDisabled(const ExtAuthzFilter* filter) const;
+
+    // Sends a CheckRequest for the RPC to the authorization service, and
+    // returns a promise for the status resulting from applying its response.
+    auto Authorize(ClientMetadata& md, ExtAuthzFilter* filter);
+
+    // Returns a promise that runs the side-channel call to the authorization
+    // service with the serialized CheckRequest \a payload and then applies the
+    // response.
+    auto SendCheckRequest(std::string payload, ClientMetadata& md,
+                          ExtAuthzFilter* filter);
+
+    // Handles the completion of the side-channel call with \a status, applying
+    // the serialized CheckResponse \a check_response if the call succeeded.
+    absl::Status OnCheckCallComplete(
+        absl::Status status, const std::optional<std::string>& check_response,
+        ClientMetadata& md, const ExtAuthzFilter* filter);
+
+    // Applies an OK or denied response from the authorization service.
+    absl::Status OnOkResponse(ExtAuthzResponse::OkResponse& response,
+                              ClientMetadata& md, const ExtAuthzFilter* filter);
+    absl::Status OnDeniedResponse(ExtAuthzResponse::DeniedResponse& response,
+                                  ClientMetadata& md,
+                                  const ExtAuthzFilter* filter);
+
     // Handles failure to talk to the authorization service based on the
     // failure_mode_allow and failure_mode_allow_header_add configurations.
     static absl::Status HandleFailure(const ExtAuthzFilter& filter,
@@ -171,9 +199,6 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
     std::vector<XdsHeaderValueOption> response_headers_to_add_;
     // DeniedResponse.headers, to be applied to the trailing metadata.
     std::vector<XdsHeaderValueOption> response_trailers_to_add_;
-    // The serialized CheckResponse received from the authorization service,
-    // held until the side-channel call's status is received.
-    std::optional<std::string> check_response_;
   };
 
  private:

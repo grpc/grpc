@@ -39,6 +39,8 @@
 #include "src/core/lib/promise/activity.h"
 #include "src/core/lib/promise/arena_promise.h"
 #include "src/core/lib/promise/context.h"
+#include "src/core/lib/promise/if.h"
+#include "src/core/lib/promise/map.h"
 #include "src/core/lib/promise/promise.h"
 #include "src/core/lib/promise/seq.h"
 #include "src/core/lib/promise/status_flag.h"
@@ -196,7 +198,7 @@ std::string ExtAuthzFilter::Config::ToString() const {
     StrAppend(result, "include_peer_certificate=true");
     is_first = false;
   }
-  if (!(decoder_header_mutation_rules == HeaderMutationRules())) {
+  if (decoder_header_mutation_rules != HeaderMutationRules()) {
     if (!is_first) StrAppend(result, ", ");
     StrAppend(result, "decoder_header_mutation_rules=");
     StrAppend(result, decoder_header_mutation_rules.ToString());
@@ -277,6 +279,17 @@ absl::Status RemoveDisallowedMutations(const HeaderMutationRules& rules,
   return absl::OkStatus();
 }
 
+// Returns true if the filter is enabled for an RPC, based on the
+// filter_enabled sampling.
+bool IsEnabledForRpc(const ExtAuthzFilter::Config& config) {
+  if (config.filter_enabled >= ExtAuthzFilter::Config::kFilterEnabledMax) {
+    return true;
+  }
+  return absl::Uniform<uint32_t>(SharedBitGen(), 0,
+                                 ExtAuthzFilter::Config::kFilterEnabledMax) <
+         config.filter_enabled;
+}
+
 // Adds headers that were already checked by RemoveDisallowedMutations().
 void AddHeaders(const std::vector<XdsHeaderValueOption>& headers,
                 grpc_metadata_batch& md) {
@@ -294,10 +307,8 @@ absl::Status ExtAuthzFilter::Call::HandleFailure(
     absl::string_view error_message) {
   filter.RecordFailedRpc();
   if (!config.failure_mode_allow) {
-    filter.RecordDeniedRpc();
     return absl::Status(config.status_on_error, error_message);
   }
-  filter.RecordAllowedRpc();
   if (config.failure_mode_allow_header_add) {
     md.Set(XEnvoyAuthFailureModeAllowedMetadata(),
            Slice::FromStaticString("true"));
@@ -314,30 +325,150 @@ std::string ExtAuthzFilter::Call::DebugTag(const ExtAuthzFilter* filter) const {
       " ext_authz_call=0x", absl::Hex(reinterpret_cast<uintptr_t>(this)), "] ");
 }
 
-ArenaPromise<absl::Status> ExtAuthzFilter::Call::OnClientInitialMetadata(
-    ClientMetadata& md, ExtAuthzFilter* filter) {
+absl::Status ExtAuthzFilter::Call::OnFilterDisabled(
+    const ExtAuthzFilter* filter) const {
   const auto& config = *filter->config_;
-  // Check runtime filter enablement sampling.
-  if (config.filter_enabled < Config::kFilterEnabledMax) {
-    uint32_t random_number =
-        absl::Uniform<uint32_t>(SharedBitGen(), 0, Config::kFilterEnabledMax);
-    if (random_number >= config.filter_enabled) {
-      GRPC_TRACE_LOG(ext_authz_filter, INFO)
-          << DebugTag(filter)
-          << "filter disabled, deny_at_disable=" << config.deny_at_disable;
-      filter->RecordFilterDisabledRpc();
-      // If the filter is disabled, deny the request if configured to do so.
-      if (config.deny_at_disable) {
-        filter->RecordDeniedRpc();
-        return Immediate(absl::Status(config.status_on_error,
-                                      "ExtAuthz filter is not enabled"));
-      }
-      // Otherwise, allow the request to pass through without authorization.
-      filter->RecordAllowedRpc();
-      return Immediate(absl::OkStatus());
-    }
+  GRPC_TRACE_LOG(ext_authz_filter, INFO)
+      << DebugTag(filter)
+      << "filter disabled, deny_at_disable=" << config.deny_at_disable;
+  filter->RecordFilterDisabledRpc();
+  // If the filter is disabled, deny the request if configured to do so.
+  // Otherwise, allow the request to pass through without authorization.
+  if (config.deny_at_disable) {
+    return absl::Status(config.status_on_error,
+                        "ExtAuthz filter is not enabled");
   }
-  const RefCountedPtr<ExtAuthzChannel> channel = config.channel();
+  return absl::OkStatus();
+}
+
+absl::Status ExtAuthzFilter::Call::OnDeniedResponse(
+    ExtAuthzResponse::DeniedResponse& response, ClientMetadata& md,
+    const ExtAuthzFilter* filter) {
+  GRPC_TRACE_LOG(ext_authz_filter, INFO)
+      << DebugTag(filter)
+      << "ext_authz denied request: status=" << response.status;
+  const auto& config = *filter->config_;
+  absl::Status status = RemoveDisallowedMutations(
+      config.decoder_header_mutation_rules, response.headers, "mutation");
+  if (!status.ok()) {
+    return HandleFailure(*filter, config, md, status.ToString());
+  }
+  // The denied response headers are applied to the trailing metadata in
+  // OnServerTrailingMetadata(), which sees the metadata synthesized from the
+  // status returned below.
+  response_trailers_to_add_ = std::move(response.headers);
+  return std::move(response.status);
+}
+
+absl::Status ExtAuthzFilter::Call::OnOkResponse(
+    ExtAuthzResponse::OkResponse& response, ClientMetadata& md,
+    const ExtAuthzFilter* filter) {
+  GRPC_TRACE_LOG(ext_authz_filter, INFO)
+      << DebugTag(filter) << "ext_authz allowed request";
+  const auto& config = *filter->config_;
+  const HeaderMutationRules& rules = config.decoder_header_mutation_rules;
+  // Check all of the mutations before applying any of them, so that none of
+  // them are applied if any of them fails.
+  absl::Status status = RemoveDisallowedMutations(
+      rules, response.header_mutation.add_headers, "mutation");
+  if (!status.ok()) {
+    return HandleFailure(*filter, config, md, status.ToString());
+  }
+  status = RemoveDisallowedMutations(
+      rules, response.header_mutation.remove_headers, "removal");
+  if (!status.ok()) {
+    return HandleFailure(*filter, config, md, status.ToString());
+  }
+  status = RemoveDisallowedMutations(rules, response.response_headers_to_add,
+                                     "mutation");
+  if (!status.ok()) {
+    return HandleFailure(*filter, config, md, status.ToString());
+  }
+  // Apply the request header mutations. Header additions should be applied
+  // before header removals.
+  AddHeaders(response.header_mutation.add_headers, md);
+  for (const auto& header : response.header_mutation.remove_headers) {
+    md.Remove(absl::string_view(header));
+  }
+  // Store any response headers to inject into server initial metadata later.
+  response_headers_to_add_ = std::move(response.response_headers_to_add);
+  return absl::OkStatus();
+}
+
+absl::Status ExtAuthzFilter::Call::OnCheckCallComplete(
+    absl::Status status, const std::optional<std::string>& check_response,
+    ClientMetadata& md, const ExtAuthzFilter* filter) {
+  GRPC_TRACE_LOG(ext_authz_filter, INFO)
+      << DebugTag(filter) << "ext_authz call completed: status=" << status;
+  const auto& config = *filter->config_;
+  if (!status.ok()) {
+    return HandleFailure(*filter, config, md, status.ToString());
+  }
+  if (!check_response.has_value()) {
+    return HandleFailure(*filter, config, md, "No response message received");
+  }
+  // Parse the received CheckResponse.
+  auto response = ExtAuthzResponse::Parse(*check_response);
+  if (!response.ok()) {
+    return HandleFailure(*filter, config, md, response.status().ToString());
+  }
+  // The parsed response is owned here and not used afterwards, so the allowed
+  // mutations are moved out of it rather than copied.
+  return MatchMutable(
+      &response->response,
+      [&](ExtAuthzResponse::DeniedResponse* denied) {
+        return OnDeniedResponse(*denied, md, filter);
+      },
+      [&](ExtAuthzResponse::OkResponse* ok) {
+        return OnOkResponse(*ok, md, filter);
+      });
+}
+
+auto ExtAuthzFilter::Call::SendCheckRequest(std::string payload,
+                                            ClientMetadata& md,
+                                            ExtAuthzFilter* filter) {
+  GRPC_TRACE_LOG(ext_authz_filter, INFO)
+      << DebugTag(filter) << "starting ext_authz call";
+  // Pass the data plane RPC's tracing context, so that the ext_authz call is
+  // traced as its child.
+  auto call = MakeRefCounted<XdsStreamingCallPromiseWrapper>(
+      *filter->config_->channel()->transport(),
+      "/envoy.service.auth.v3.Authorization/Check",
+      XdsTransport::CallOptions()
+          .set_start_upon_send_message(true)
+          .set_parent_census_context(
+              GetContext<Arena>()->GetContext<census_context>()));
+  // The send, the message receive, and the status receive are all started up
+  // front: the status receive when the call is created, the message receive
+  // by PullMessage() below, and the send by PushMessage(). The Seq only orders
+  // when their completions are observed, so it adds no latency.
+  // The read is started before the send, so that it is already pending when
+  // the response arrives. Otherwise, the call's status could be received
+  // first, in which case PullMessage() would not read the response.
+  auto pull_message = call->PullMessage();
+  return Seq(
+      call->PushMessage(std::move(payload), /*send_half_close=*/true),
+      // The send result is ignored: if the send failed, the call fails, and
+      // its status is handled below.
+      [pull_message = std::move(pull_message)](StatusFlag) mutable {
+        return std::move(pull_message);
+      },
+      // Waits for the call's status, and then handles the response.
+      [this, &md, filter, call](std::optional<std::string> result) {
+        return Map(call->PullServerTrailingMetadata(),
+                   // Holds a ref to call until its status is received, since
+                   // dropping the last ref cancels it.
+                   [this, &md, filter, call,
+                    result = std::move(result)](absl::Status status) {
+                     return OnCheckCallComplete(std::move(status), result, md,
+                                                filter);
+                   });
+      });
+}
+
+auto ExtAuthzFilter::Call::Authorize(ClientMetadata& md,
+                                     ExtAuthzFilter* filter) {
+  const auto& config = *filter->config_;
   // Construct the CheckRequest parameters from client metadata and
   // configuration.
   ExtAuthzCheckRequestParams params;
@@ -373,111 +504,33 @@ ArenaPromise<absl::Status> ExtAuthzFilter::Call::OnClientInitialMetadata(
   params.peer_certificate = filter->peer_certificate_;
   // Serialize the CheckRequest proto payload.
   auto payload = CreateExtAuthzRequest(params);
-  if (!payload.ok()) {
-    return Immediate(
-        HandleFailure(*filter, config, md, payload.status().ToString()));
-  }
-  // Start the call to the external authorization service.
-  GRPC_TRACE_LOG(ext_authz_filter, INFO)
-      << DebugTag(filter) << "starting ext_authz call";
-  // Pass the data plane RPC's tracing context, so that the ext_authz call is
-  // traced as its child.
-  auto call = MakeRefCounted<XdsStreamingCallPromiseWrapper>(
-      *channel->transport(), "/envoy.service.auth.v3.Authorization/Check",
-      XdsTransport::CallOptions()
-          .set_start_upon_send_message(true)
-          .set_parent_census_context(
-              GetContext<Arena>()->GetContext<census_context>()));
-  // Start the read before the send, so that a read is already pending when
-  // the response arrives.
-  auto pull_message = call->PullMessage();
-  return Seq(
-      call->PushMessage(std::move(*payload), /*send_half_close=*/true),
-      // The send result is ignored: if the send failed, the call fails, and
-      // its status is handled below.
-      [pull_message = std::move(pull_message)](StatusFlag) mutable {
-        return std::move(pull_message);
-      },
-      // Stores the response until the call's status is received.
-      [this, call](std::optional<std::string> result) {
-        check_response_ = std::move(result);
-        return call->PullServerTrailingMetadata();
-      },
-      // Holds a ref to call until its status is received, since dropping the
-      // last ref cancels it.
-      [this, &md, filter, call](absl::Status status) -> absl::Status {
-        GRPC_TRACE_LOG(ext_authz_filter, INFO)
-            << DebugTag(filter)
-            << "ext_authz call completed: status=" << status;
-        const auto& config = *filter->config_;
-        if (!status.ok()) {
-          return HandleFailure(*filter, config, md, status.ToString());
+  // The branch is chosen (and its promise created) immediately, so capturing
+  // payload by reference is safe.
+  return If(
+      payload.ok(),
+      [&]() { return SendCheckRequest(std::move(*payload), md, filter); },
+      [&]() {
+        return Immediate(
+            HandleFailure(*filter, config, md, payload.status().ToString()));
+      });
+}
+
+ArenaPromise<absl::Status> ExtAuthzFilter::Call::OnClientInitialMetadata(
+    ClientMetadata& md, ExtAuthzFilter* filter) {
+  return Map(
+      If(
+          IsEnabledForRpc(*filter->config_),
+          [this, &md, filter]() { return Authorize(md, filter); },
+          [this, filter]() { return Immediate(OnFilterDisabled(filter)); }),
+      // Every path ends here, so that allowed and denied RPCs are recorded in
+      // one place.
+      [filter](absl::Status status) {
+        if (status.ok()) {
+          filter->RecordAllowedRpc();
+        } else {
+          filter->RecordDeniedRpc();
         }
-        if (!check_response_.has_value()) {
-          return HandleFailure(*filter, config, md,
-                               "No response message received");
-        }
-        // Parse the received CheckResponse.
-        auto response = ExtAuthzResponse::Parse(*check_response_);
-        if (!response.ok()) {
-          return HandleFailure(*filter, config, md,
-                               response.status().ToString());
-        }
-        const HeaderMutationRules& rules = config.decoder_header_mutation_rules;
-        // The parsed response is owned here and not used afterwards, so the
-        // allowed mutations are moved out of it rather than copied.
-        return MatchMutable(
-            &response->response,
-            [&](ExtAuthzResponse::DeniedResponse* denied) -> absl::Status {
-              GRPC_TRACE_LOG(ext_authz_filter, INFO)
-                  << DebugTag(filter)
-                  << "ext_authz denied request: status=" << denied->status;
-              absl::Status status =
-                  RemoveDisallowedMutations(rules, denied->headers, "mutation");
-              if (!status.ok()) {
-                return HandleFailure(*filter, config, md, status.ToString());
-              }
-              // The denied response headers are applied to the trailing
-              // metadata in OnServerTrailingMetadata(), which sees the
-              // metadata synthesized from the status returned below.
-              response_trailers_to_add_ = std::move(denied->headers);
-              filter->RecordDeniedRpc();
-              return std::move(denied->status);
-            },
-            [&](ExtAuthzResponse::OkResponse* ok_resp) -> absl::Status {
-              GRPC_TRACE_LOG(ext_authz_filter, INFO)
-                  << DebugTag(filter) << "ext_authz allowed request";
-              // Check all of the mutations before applying any of them, so
-              // that none of them are applied if any of them fails.
-              absl::Status status = RemoveDisallowedMutations(
-                  rules, ok_resp->header_mutation.add_headers, "mutation");
-              if (!status.ok()) {
-                return HandleFailure(*filter, config, md, status.ToString());
-              }
-              status = RemoveDisallowedMutations(
-                  rules, ok_resp->header_mutation.remove_headers, "removal");
-              if (!status.ok()) {
-                return HandleFailure(*filter, config, md, status.ToString());
-              }
-              status = RemoveDisallowedMutations(
-                  rules, ok_resp->response_headers_to_add, "mutation");
-              if (!status.ok()) {
-                return HandleFailure(*filter, config, md, status.ToString());
-              }
-              // Apply the request header mutations. Header additions should
-              // be applied before header removals.
-              AddHeaders(ok_resp->header_mutation.add_headers, md);
-              for (const auto& header :
-                   ok_resp->header_mutation.remove_headers) {
-                md.Remove(absl::string_view(header));
-              }
-              // Store any response headers to inject into server initial
-              // metadata later.
-              response_headers_to_add_ =
-                  std::move(ok_resp->response_headers_to_add);
-              filter->RecordAllowedRpc();
-              return absl::OkStatus();
-            });
+        return status;
       });
 }
 
