@@ -17,8 +17,6 @@
 #ifndef GRPC_SRC_CORE_FILTER_EXT_AUTHZ_EXT_AUTHZ_FILTER_H
 #define GRPC_SRC_CORE_FILTER_EXT_AUTHZ_EXT_AUTHZ_FILTER_H
 
-#include <grpc/status.h>
-
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,6 +30,7 @@
 #include "src/core/lib/channel/promise_based_filter.h"
 #include "src/core/lib/promise/arena_promise.h"
 #include "src/core/telemetry/instrument.h"
+#include "src/core/telemetry/metrics.h"
 #include "src/core/util/matchers.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/ref_counted_ptr.h"
@@ -109,7 +108,7 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
     // status code determined using the normal HTTP-to-gRPC status conversion
     // rules, except that HTTP 200 (which is not in that mapping) is converted
     // to UNKNOWN, so it is never OK.
-    grpc_status_code status_on_error = GRPC_STATUS_PERMISSION_DENIED;
+    absl::StatusCode status_on_error = absl::StatusCode::kPermissionDenied;
     // Matchers for client request headers that are allowed to be forwarded to
     // the authorization server. An empty list is treated the same as unset.
     std::vector<StringMatcher> allowed_headers;
@@ -183,7 +182,7 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
    public:
     using Backend = HighContentionBackend;
     static constexpr absl::string_view kName = "client_ext_authz";
-    GRPC_INSTRUMENT_DOMAIN_LABELS("grpc.target");
+    GRPC_INSTRUMENT_DOMAIN_LABELS(kMetricLabelTarget);
 
     static CounterHandle kAllowedRpcs;
     static CounterHandle kDeniedRpcs;

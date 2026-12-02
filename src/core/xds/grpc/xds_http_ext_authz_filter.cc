@@ -142,13 +142,14 @@ XdsHttpExtAuthzFilterFactory::ParseTopLevelConfig(
         envoy_extensions_filters_http_ext_authz_v3_ExtAuthz_status_on_error(
             ext_authz);
     if (status_on_error_proto != nullptr) {
-      config->status_on_error = grpc_http2_status_to_grpc_status(
+      grpc_status_code status_on_error = grpc_http2_status_to_grpc_status(
           envoy_type_v3_HttpStatus_code(status_on_error_proto));
       // HTTP 200 is not in the HTTP-to-gRPC status mapping, and the RPC must
       // never be failed with OK, which would let it through instead.
-      if (config->status_on_error == GRPC_STATUS_OK) {
-        config->status_on_error = GRPC_STATUS_UNKNOWN;
+      if (status_on_error == GRPC_STATUS_OK) {
+        status_on_error = GRPC_STATUS_UNKNOWN;
       }
+      config->status_on_error = static_cast<absl::StatusCode>(status_on_error);
     }
   }
   // include_peer_certificate

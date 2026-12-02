@@ -3764,7 +3764,7 @@ TEST_F(XdsExtAuthzFilterTest, ParseTopLevelConfigStatusOnErrorHttpOk) {
   ASSERT_NE(config, nullptr);
   ASSERT_EQ(config->type(), ExtAuthzFilter::Config::Type());
   EXPECT_EQ(DownCast<const ExtAuthzFilter::Config&>(*config).status_on_error,
-            GRPC_STATUS_UNKNOWN);
+            absl::StatusCode::kUnknown);
 }
 
 // An empty list of matchers is treated the same as an unset list.

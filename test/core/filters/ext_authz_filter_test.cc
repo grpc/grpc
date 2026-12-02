@@ -106,7 +106,7 @@ constexpr char kPath[] = "/package.Service/Method";
 // Status on error for the configs that set one. It differs from both the
 // default status_on_error and the status of a denied response, so that the
 // expected status of a failed RPC shows where it came from.
-constexpr grpc_status_code kStatusOnError = GRPC_STATUS_UNAVAILABLE;
+constexpr absl::StatusCode kStatusOnError = absl::StatusCode::kUnavailable;
 
 // Headers.
 constexpr char kFailureModeAllowedHeaderKey[] =
@@ -240,7 +240,7 @@ class ExtAuthzFilterTest : public FilterTest {
       config_->failure_mode_allow_header_add = header_add;
       return *this;
     }
-    ConfigBuilder& SetStatusOnError(grpc_status_code status) {
+    ConfigBuilder& SetStatusOnError(absl::StatusCode status) {
       config_->status_on_error = status;
       return *this;
     }

@@ -185,7 +185,7 @@ std::string ExtAuthzFilter::Config::ToString() const {
     StrAppend(result, "failure_mode_allow_header_add=true");
     is_first = false;
   }
-  if (status_on_error != GRPC_STATUS_PERMISSION_DENIED) {
+  if (status_on_error != absl::StatusCode::kPermissionDenied) {
     if (!is_first) StrAppend(result, ", ");
     StrAppend(result, "status_on_error=");
     StrAppend(result, std::to_string(static_cast<int>(status_on_error)));
@@ -295,8 +295,7 @@ absl::Status ExtAuthzFilter::Call::HandleFailure(
   filter.RecordFailedRpc();
   if (!config.failure_mode_allow) {
     filter.RecordDeniedRpc();
-    return absl::Status(static_cast<absl::StatusCode>(config.status_on_error),
-                        error_message);
+    return absl::Status(config.status_on_error, error_message);
   }
   filter.RecordAllowedRpc();
   if (config.failure_mode_allow_header_add) {
@@ -330,9 +329,8 @@ ArenaPromise<absl::Status> ExtAuthzFilter::Call::OnClientInitialMetadata(
       // If the filter is disabled, deny the request if configured to do so.
       if (config.deny_at_disable) {
         filter->RecordDeniedRpc();
-        return Immediate(
-            absl::Status(static_cast<absl::StatusCode>(config.status_on_error),
-                         "ExtAuthz filter is not enabled"));
+        return Immediate(absl::Status(config.status_on_error,
+                                      "ExtAuthz filter is not enabled"));
       }
       // Otherwise, allow the request to pass through without authorization.
       filter->RecordAllowedRpc();
