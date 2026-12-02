@@ -82,8 +82,8 @@ envoy_config_core_v3_Address* CreateAddress(upb_Arena* arena,
   auto* socket_address = envoy_config_core_v3_SocketAddress_new(arena);
   envoy_config_core_v3_SocketAddress_set_protocol(
       socket_address, envoy_config_core_v3_SocketAddress_TCP);
-  envoy_config_core_v3_SocketAddress_set_address(
-      socket_address, CopyStdStringToUpbString(host, arena));
+  envoy_config_core_v3_SocketAddress_set_address(socket_address,
+                                                 StdStringToUpbString(host));
   envoy_config_core_v3_SocketAddress_set_port_value(socket_address, port);
   auto* address = envoy_config_core_v3_Address_new(arena);
   envoy_config_core_v3_Address_set_socket_address(address, socket_address);
@@ -103,13 +103,13 @@ envoy_service_auth_v3_AttributeContext_Peer* CreateSource(
   absl::string_view principal = args.GetPeerPrincipal();
   if (!principal.empty()) {
     envoy_service_auth_v3_AttributeContext_Peer_set_principal(
-        source, CopyStdStringToUpbString(principal, arena));
+        source, StdStringToUpbString(principal));
   }
   // The caller populates this only if the ext_authz config sets
   // include_peer_certificate.
   if (!params.peer_certificate.empty()) {
     envoy_service_auth_v3_AttributeContext_Peer_set_certificate(
-        source, CopyStdStringToUpbString(params.peer_certificate, arena));
+        source, StdStringToUpbString(params.peer_certificate));
   }
   return source;
 }
@@ -134,7 +134,7 @@ envoy_service_auth_v3_AttributeContext_Peer* CreateDestination(
   absl::string_view principal = args.GetLocalPrincipal();
   if (!principal.empty()) {
     envoy_service_auth_v3_AttributeContext_Peer_set_principal(
-        destination, CopyStdStringToUpbString(principal, arena));
+        destination, StdStringToUpbString(principal));
   }
   return destination;
 }
@@ -146,27 +146,24 @@ envoy_service_auth_v3_AttributeContext_Request* CreateRequest(
   // time
   auto* timestamp = envoy_service_auth_v3_AttributeContext_Request_mutable_time(
       envoy_request, arena);
-  if (params.start_time.has_value()) {
-    gpr_timespec ts = params.start_time->as_timespec(GPR_CLOCK_REALTIME);
-    TimestampToUpb(ts, timestamp);
-  } else {
-    TimestampToUpb(gpr_now(GPR_CLOCK_REALTIME), timestamp);
-  }
+  gpr_timespec ts = params.start_time.value_or(Timestamp::Now())
+                        .as_timespec(GPR_CLOCK_REALTIME);
+  TimestampToUpb(ts, timestamp);
   // http_request
   auto* http_request =
       envoy_service_auth_v3_AttributeContext_Request_mutable_http(envoy_request,
                                                                   arena);
   // method
   envoy_service_auth_v3_AttributeContext_HttpRequest_set_method(
-      http_request, CopyStdStringToUpbString("POST", arena));
+      http_request, StdStringToUpbString("POST"));
   // size
   envoy_service_auth_v3_AttributeContext_HttpRequest_set_size(http_request, -1);
   // protocol
   envoy_service_auth_v3_AttributeContext_HttpRequest_set_protocol(
-      http_request, CopyStdStringToUpbString("HTTP/2", arena));
+      http_request, StdStringToUpbString("HTTP/2"));
   // path
   envoy_service_auth_v3_AttributeContext_HttpRequest_set_path(
-      http_request, CopyStdStringToUpbString(params.args->GetPath(), arena));
+      http_request, StdStringToUpbString(params.args->GetPath()));
   // header_map
   auto* header_map = envoy_config_core_v3_HeaderMap_new(arena);
   PopulateHeaderMap(*params.args->metadata(), params.allowed_headers,
@@ -225,6 +222,9 @@ std::string GetUrlEncodedPemPeerCertificate(grpc_auth_context* auth_context) {
 absl::StatusOr<std::string> CreateExtAuthzRequest(
     const ExtAuthzCheckRequestParams& params) {
   upb::Arena arena;
+  // The request is serialized before this function returns, while all of the
+  // data that params refers to is still alive, so strings are not copied onto
+  // the arena.
   auto* check_request = envoy_service_auth_v3_CheckRequest_new(arena.ptr());
   auto* attribute_context = CreateAttributeContext(arena.ptr(), params);
   envoy_service_auth_v3_CheckRequest_set_attributes(check_request,
@@ -286,7 +286,7 @@ absl::StatusOr<ExtAuthzResponse> ExtAuthzResponse::Parse(
   // ok_response or denied_response
   ExtAuthzResponse ext_authz_response;
   if (status_code == GRPC_STATUS_OK) {
-    OkResponse ok_response;
+    OkResponse& ok_response = ext_authz_response.response.emplace<OkResponse>();
     if (const auto* ok_resp =
             envoy_service_auth_v3_CheckResponse_ok_response(response);
         ok_resp != nullptr) {
@@ -320,9 +320,9 @@ absl::StatusOr<ExtAuthzResponse> ExtAuthzResponse::Parse(
       }
       ok_response.response_headers_to_add = std::move(*response_headers_to_add);
     }
-    ext_authz_response.response = std::move(ok_response);
   } else {
-    DeniedResponse denied_response;
+    DeniedResponse& denied_response =
+        ext_authz_response.response.emplace<DeniedResponse>();
     // Per Envoy's default HTTP 403 Forbidden.
     grpc_status_code denied_code = GRPC_STATUS_PERMISSION_DENIED;
     if (const auto* denied =
@@ -352,7 +352,6 @@ absl::StatusOr<ExtAuthzResponse> ExtAuthzResponse::Parse(
     }
     denied_response.status = absl::Status(
         static_cast<absl::StatusCode>(denied_code), denied_message);
-    ext_authz_response.response = std::move(denied_response);
   }
   return ext_authz_response;
 }

@@ -535,8 +535,10 @@ TEST_F(CreateExtAuthzRequestTest, DefaultStartTime) {
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
   EXPECT_TRUE(request.attributes().request().has_time());
-  EXPECT_GE(request.attributes().request().time().seconds(), before.tv_sec);
-  EXPECT_LE(request.attributes().request().time().seconds(), after.tv_sec);
+  // Timestamp has millisecond granularity and converting it to the realtime
+  // clock is not exact, so allow a small tolerance.
+  EXPECT_GE(request.attributes().request().time().seconds(), before.tv_sec - 1);
+  EXPECT_LE(request.attributes().request().time().seconds(), after.tv_sec + 1);
 }
 
 // kAllowPrefixDeny is matched by an allowed matcher, so it is excluded only
