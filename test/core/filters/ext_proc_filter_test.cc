@@ -50,6 +50,7 @@
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/time.h"
 #include "src/core/xds/grpc/xds_server_grpc.h"
+#include "src/core/xds/grpc/xds_side_channel.h"
 #include "test/core/filters/ext_proc_test_util.h"
 #include "test/core/filters/filter_matchers.h"
 #include "test/core/filters/filter_test.h"
@@ -207,7 +208,7 @@ class ExtProcFilterTest : public FilterTest {
     }
 
     RefCountedPtr<ExtProcFilter::Config> Build(
-        RefCountedPtr<ExtProcFilter::ExtProcChannel> channel) {
+        RefCountedPtr<XdsSideChannel> channel) {
       config_->channel_info = std::move(channel);
       return std::move(config_);
     }
@@ -244,8 +245,8 @@ class ExtProcFilterTest : public FilterTest {
     absl::Status chain_status = CreateFilterChain<ExtProcFilter>(
         args.Set(GRPC_ARG_USE_V3_STACK, true)
             .Set(GRPC_ARG_SERVER_URI, kServerUri),
-        builder.Build(MakeRefCounted<ExtProcFilter::ExtProcChannel>(
-            target_, std::move(transport))));
+        builder.Build(
+            MakeRefCounted<XdsSideChannel>(target_, std::move(transport))));
     ASSERT_TRUE(chain_status.ok()) << chain_status;
   }
 

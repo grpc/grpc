@@ -38,6 +38,7 @@
 #include "src/core/xds/grpc/xds_common_types_parser.h"
 #include "src/core/xds/grpc/xds_grpc_service_parser.h"
 #include "src/core/xds/grpc/xds_server_grpc.h"
+#include "src/core/xds/grpc/xds_side_channel.h"
 #include "src/core/xds/xds_client/xds_resource_type.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -403,12 +404,11 @@ RefCountedPtr<const FilterConfig> XdsHttpExtProcFilterFactory::MergeConfigs(
   if (const auto* target =
           std::get_if<GrpcXdsServerTarget>(&config->channel_info);
       target != nullptr) {
-    config->channel_info = blackboard.GetOrSet<ExtProcFilter::ExtProcChannel>(
-        target->Key(), [&]() {
+    config->channel_info =
+        blackboard.GetOrSet<XdsSideChannel>(target->Key(), [&]() {
           absl::Status status;
           auto transport = transport_factory.GetTransport(*target, &status);
-          return MakeRefCounted<ExtProcFilter::ExtProcChannel>(
-              *target, std::move(transport));
+          return MakeRefCounted<XdsSideChannel>(*target, std::move(transport));
         });
   }
   return config;

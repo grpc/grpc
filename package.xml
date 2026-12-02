@@ -2294,6 +2294,8 @@
     <file baseinstalldir="/" name="src/core/xds/grpc/xds_server_grpc.cc" role="src" />
     <file baseinstalldir="/" name="src/core/xds/grpc/xds_server_grpc.h" role="src" />
     <file baseinstalldir="/" name="src/core/xds/grpc/xds_server_grpc_interface.h" role="src" />
+    <file baseinstalldir="/" name="src/core/xds/grpc/xds_side_channel.cc" role="src" />
+    <file baseinstalldir="/" name="src/core/xds/grpc/xds_side_channel.h" role="src" />
     <file baseinstalldir="/" name="src/core/xds/grpc/xds_tls_context.cc" role="src" />
     <file baseinstalldir="/" name="src/core/xds/grpc/xds_tls_context.h" role="src" />
     <file baseinstalldir="/" name="src/core/xds/grpc/xds_tls_context_parser.cc" role="src" />
