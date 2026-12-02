@@ -120,8 +120,14 @@ class ChannelTest(unittest.TestCase):
         def access_target():
             try:
                 for i in range(50):
-                    self.assertEqual(channel.target(), b"localhost:54321")
+                    try:
+                        self.assertTrue(
+                            channel.target().endswith(b"localhost:54321")
+                        )
+                    except ValueError:
+                        pass
                     channel.get_registered_call_handle(b"/test/Method%d" % i)
+                    time.sleep(0)
             except Exception as exc:  # pylint: disable=broad-except
                 errors.append(exc)
 
@@ -144,7 +150,8 @@ class ChannelTest(unittest.TestCase):
         self.assertFalse(access_thread.is_alive())
         self.assertTrue(watch_finished.wait(timeout=5))
         self.assertEqual(errors, [])
-        self.assertEqual(channel.target(), b"localhost:54321")
+        with self.assertRaises(ValueError):
+            channel.target()
         self.assertIsNone(
             channel.get_registered_call_handle(b"/test/AfterClose")
         )

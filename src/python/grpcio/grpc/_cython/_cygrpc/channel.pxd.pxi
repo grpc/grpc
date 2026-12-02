@@ -33,20 +33,18 @@ cdef class _CallState:
   cdef void delete_call(self) except *
 
 
+cdef enum _ChannelStatus:
+  _CHANNEL_OPEN
+  _CHANNEL_CLOSING
+  _CHANNEL_CLOSED
+
+
 cdef class _ChannelState:
 
   cdef bytes target
   cdef object condition
   cdef grpc_channel *c_channel
-  # A boolean field indicating that the channel is open (if True) or is being
-  # closed (i.e. a call to close is currently executing) or is closed (if
-  # False).
-  # TODO(https://github.com/grpc/grpc/issues/3064): Eliminate "is being closed"
-  # a state in which condition may be acquired by any thread, eliminate this
-  # field and just use the NULLness of c_channel as an indication that the
-  # channel is closed.
-  cdef object open
-  cdef bint closed
+  cdef _ChannelStatus status
   cdef object closed_reason
 
   # A dict from _BatchOperationTag to _CallState
