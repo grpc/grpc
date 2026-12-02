@@ -1329,7 +1329,6 @@ TEST_F(PartyTest, SpawnSerializerSpawnWaitable) {
   // 1. Is not started until the promises previously spawned on the same
   //    SpawnSerializer have resolved.
   // 2. Returns a promise that resolves to the result of the spawned promise in
-  //    the activity that spawned it.
   // 3. Holds back promises spawned after it on the same SpawnSerializer until
   //    it has resolved.
   std::string execution_order;
@@ -1342,15 +1341,15 @@ TEST_F(PartyTest, SpawnSerializerSpawnWaitable) {
   party1->Spawn(
       "party1_main",
       [serializer, &latch, &execution_order, &third_promise_done]() {
-        serializer->Spawn([&latch, &execution_order]() {
-          return Seq(latch.Wait(), [&execution_order]() {
-            absl::StrAppend(&execution_order, "1");
-            return Empty{};
-          });
+        serializer->Spawn([&execution_order]() {
+          absl::StrAppend(&execution_order, "1");
+          return Empty{};
         });
-        auto waitable = serializer->SpawnWaitable([&execution_order]() {
-          absl::StrAppend(&execution_order, "2");
-          return 42;
+        auto waitable = serializer->SpawnWaitable([&latch, &execution_order]() {
+          return Seq(latch.Wait(), [&execution_order]() {
+            absl::StrAppend(&execution_order, "2");
+            return 42;
+          });
         });
         serializer->Spawn([&execution_order, &third_promise_done]() {
           absl::StrAppend(&execution_order, "3");
