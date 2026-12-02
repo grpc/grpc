@@ -646,6 +646,437 @@ TEST_F(MatcherTest, MatcherListFieldUnsupportedPredicate) {
             "predicate type]");
 }
 
+TEST_F(MatcherTest, MatcherListNullPredicateOmitted) {
+  auto make_action = [](auto* field_matcher) {
+    auto* action = field_matcher->mutable_on_match()->mutable_action();
+    action->set_name("type.googleapis.com/google.protobuf.StringValue");
+    StringValue string_value;
+    string_value.set_value("foobar");
+    ASSERT_TRUE(action->mutable_typed_config()->PackFrom(string_value));
+  };
+  auto check_empty_list_safe = [](const XdsMatcher* matcher) {
+    ASSERT_NE(matcher, nullptr);
+    EXPECT_EQ(matcher->ToString(), "XdsMatcherList{}");
+    EXPECT_TRUE(matcher->Equals(*matcher));
+    grpc_metadata_batch md;
+    RpcMatchContext ctx(&md);
+    XdsMatcher::Result result;
+    EXPECT_FALSE(matcher->FindMatches(ctx, result));
+    EXPECT_TRUE(result.empty());
+    size_t action_count = 0;
+    matcher->ForEachAction(
+        [&](const XdsMatcher::Action&) { ++action_count; });
+    EXPECT_EQ(action_count, 0u);
+  };
+  // Case 1: absent predicate and absent on_match.
+  {
+    Matcher matcher_proto;
+    matcher_proto.mutable_matcher_list()->add_matchers();
+    ValidationErrors errors;
+    auto matcher = ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                                   action_registry_, RpcMatchContext::Type(),
+                                   true, &errors);
+    EXPECT_FALSE(errors.ok());
+    EXPECT_EQ(
+        errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+        ": [field:matcher_list.matchers[0].on_match error:field not present; "
+        "field:matcher_list.matchers[0].predicate error:field not present]");
+    check_empty_list_safe(matcher.get());
+  }
+  // Case 2: absent predicate with valid on_match.
+  {
+    Matcher matcher_proto;
+    auto* field_matcher = matcher_proto.mutable_matcher_list()->add_matchers();
+    make_action(field_matcher);
+    ValidationErrors errors;
+    auto matcher = ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                                   action_registry_, RpcMatchContext::Type(),
+                                   true, &errors);
+    EXPECT_FALSE(errors.ok());
+    EXPECT_EQ(errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+              ": [field:matcher_list.matchers[0].predicate error:field not "
+              "present]");
+    check_empty_list_safe(matcher.get());
+  }
+  // Case 3: unsupported/empty predicate oneof with valid on_match.
+  {
+    Matcher matcher_proto;
+    auto* field_matcher = matcher_proto.mutable_matcher_list()->add_matchers();
+    field_matcher->mutable_predicate();
+    make_action(field_matcher);
+    ValidationErrors errors;
+    auto matcher = ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                                   action_registry_, RpcMatchContext::Type(),
+                                   true, &errors);
+    EXPECT_FALSE(errors.ok());
+    EXPECT_EQ(errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+              ": [field:matcher_list.matchers[0].predicate error:unsupported "
+              "predicate type]");
+    check_empty_list_safe(matcher.get());
+  }
+  // Case 4: not_matcher wrapping an empty/invalid child predicate.
+  {
+    Matcher matcher_proto;
+    auto* field_matcher = matcher_proto.mutable_matcher_list()->add_matchers();
+    field_matcher->mutable_predicate()->mutable_not_matcher();
+    make_action(field_matcher);
+    ValidationErrors errors;
+    auto matcher = ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                                   action_registry_, RpcMatchContext::Type(),
+                                   true, &errors);
+    EXPECT_FALSE(errors.ok());
+    EXPECT_EQ(errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+              ": [field:matcher_list.matchers[0].predicate.not_matcher "
+              "error:unsupported predicate type]");
+    check_empty_list_safe(matcher.get());
+  }
+  // Case 5: single_predicate with value_match but absent input.
+  {
+    Matcher matcher_proto;
+    auto* field_matcher = matcher_proto.mutable_matcher_list()->add_matchers();
+    field_matcher->mutable_predicate()
+        ->mutable_single_predicate()
+        ->mutable_value_match()
+        ->set_exact("bar");
+    make_action(field_matcher);
+    ValidationErrors errors;
+    auto matcher = ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                                   action_registry_, RpcMatchContext::Type(),
+                                   true, &errors);
+    EXPECT_FALSE(errors.ok());
+    EXPECT_EQ(
+        errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+        ": [field:matcher_list.matchers[0].predicate.single_predicate.input "
+        "error:field not present]");
+    check_empty_list_safe(matcher.get());
+  }
+}
+
+TEST_F(MatcherTest, MatcherListInvalidOnMatchOmitted) {
+  auto make_valid_predicate = [](auto* field_matcher) {
+    auto* single_predicate =
+        field_matcher->mutable_predicate()->mutable_single_predicate();
+    auto* input = single_predicate->mutable_input();
+    input->set_name("foo");
+    HttpRequestHeaderMatchInput header_input;
+    header_input.set_header_name("foo");
+    ASSERT_TRUE(input->mutable_typed_config()->PackFrom(header_input));
+    single_predicate->mutable_value_match()->set_exact("bar");
+  };
+  auto check_empty_list_safe = [](const XdsMatcher* matcher) {
+    ASSERT_NE(matcher, nullptr);
+    EXPECT_EQ(matcher->ToString(), "XdsMatcherList{}");
+    EXPECT_TRUE(matcher->Equals(*matcher));
+    grpc_metadata_batch md;
+    md.Append("foo", Slice::FromStaticString("bar"),
+              [](absl::string_view, const Slice&) { FAIL(); });
+    RpcMatchContext ctx(&md);
+    XdsMatcher::Result result;
+    EXPECT_FALSE(matcher->FindMatches(ctx, result));
+    EXPECT_TRUE(result.empty());
+    size_t action_count = 0;
+    matcher->ForEachAction(
+        [&](const XdsMatcher::Action&) { ++action_count; });
+    EXPECT_EQ(action_count, 0u);
+  };
+  // Case 1: valid predicate with empty on_match (neither action nor matcher).
+  {
+    Matcher matcher_proto;
+    auto* field_matcher = matcher_proto.mutable_matcher_list()->add_matchers();
+    make_valid_predicate(field_matcher);
+    field_matcher->mutable_on_match();
+    ValidationErrors errors;
+    auto matcher = ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                                   action_registry_, RpcMatchContext::Type(),
+                                   true, &errors);
+    EXPECT_FALSE(errors.ok());
+    EXPECT_EQ(errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+              ": [field:matcher_list.matchers[0].on_match error:One of action "
+              "or matcher should be present]");
+    check_empty_list_safe(matcher.get());
+  }
+  // Case 2: valid predicate with empty nested on_match.matcher.
+  {
+    Matcher matcher_proto;
+    auto* field_matcher = matcher_proto.mutable_matcher_list()->add_matchers();
+    make_valid_predicate(field_matcher);
+    field_matcher->mutable_on_match()->mutable_matcher();
+    ValidationErrors errors;
+    auto matcher = ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                                   action_registry_, RpcMatchContext::Type(),
+                                   true, &errors);
+    EXPECT_FALSE(errors.ok());
+    EXPECT_EQ(errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+              ": [field:matcher_list.matchers[0].on_match.matcher error:no "
+              "matcher_list or matcher_tree specified.]");
+    check_empty_list_safe(matcher.get());
+  }
+  // Case 3: valid predicate with absent on_match.
+  {
+    Matcher matcher_proto;
+    auto* field_matcher = matcher_proto.mutable_matcher_list()->add_matchers();
+    make_valid_predicate(field_matcher);
+    ValidationErrors errors;
+    auto matcher = ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                                   action_registry_, RpcMatchContext::Type(),
+                                   true, &errors);
+    EXPECT_FALSE(errors.ok());
+    EXPECT_EQ(errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+              ": [field:matcher_list.matchers[0].on_match error:field not "
+              "present]");
+    check_empty_list_safe(matcher.get());
+  }
+  // Case 4: valid predicate with unsupported action in on_match.
+  {
+    Matcher matcher_proto;
+    auto* field_matcher = matcher_proto.mutable_matcher_list()->add_matchers();
+    make_valid_predicate(field_matcher);
+    HttpRequestHeaderMatchInput invalid_action_proto;
+    invalid_action_proto.set_header_name("foo");
+    auto* action = field_matcher->mutable_on_match()->mutable_action();
+    action->set_name("invalid_action");
+    ASSERT_TRUE(action->mutable_typed_config()->PackFrom(invalid_action_proto));
+    ValidationErrors errors;
+    auto matcher = ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                                   action_registry_, RpcMatchContext::Type(),
+                                   true, &errors);
+    EXPECT_FALSE(errors.ok());
+    EXPECT_EQ(
+        errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+        ": [field:matcher_list.matchers[0].on_match.action.value[envoy.type."
+        "matcher.v3.HttpRequestHeaderMatchInput] "
+        "error:Unsupported Action. Not found in registry]");
+    check_empty_list_safe(matcher.get());
+  }
+  // Case 5: valid FieldMatcher with invalid on_no_match omitted.
+  {
+    Matcher matcher_proto;
+    auto* field_matcher = matcher_proto.mutable_matcher_list()->add_matchers();
+    make_valid_predicate(field_matcher);
+    auto* action = field_matcher->mutable_on_match()->mutable_action();
+    action->set_name("type.googleapis.com/google.protobuf.StringValue");
+    StringValue string_value;
+    string_value.set_value("foobar");
+    ASSERT_TRUE(action->mutable_typed_config()->PackFrom(string_value));
+    matcher_proto.mutable_on_no_match();
+    ValidationErrors errors;
+    auto matcher = ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                                   action_registry_, RpcMatchContext::Type(),
+                                   true, &errors);
+    EXPECT_FALSE(errors.ok());
+    EXPECT_EQ(errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+              ": [field:on_no_match error:One of action or matcher should be "
+              "present]");
+    ASSERT_NE(matcher, nullptr);
+    EXPECT_EQ(
+        matcher->ToString(),
+        "XdsMatcherList{{predicate=SinglePredicate{input=MetadataInput("
+        "key=foo), matcher=StringMatcher{exact=bar}}, "
+        "on_match={action=StringAction{str=foobar}, keep_matching=false}}}");
+    EXPECT_TRUE(matcher->Equals(*matcher));
+    grpc_metadata_batch md;
+    RpcMatchContext ctx(&md);
+    XdsMatcher::Result result;
+    EXPECT_FALSE(matcher->FindMatches(ctx, result));
+    EXPECT_TRUE(result.empty());
+    size_t action_count = 0;
+    matcher->ForEachAction(
+        [&](const XdsMatcher::Action&) { ++action_count; });
+    EXPECT_EQ(action_count, 1u);
+  }
+}
+
+TEST_F(MatcherTest, MatcherListInvalidEntriesFollowedByValidMatcher) {
+  Matcher matcher_proto;
+  // First entry has absent predicate.
+  auto* invalid_pred_fm = matcher_proto.mutable_matcher_list()->add_matchers();
+  {
+    auto* action = invalid_pred_fm->mutable_on_match()->mutable_action();
+    action->set_name("type.googleapis.com/google.protobuf.StringValue");
+    StringValue string_value;
+    string_value.set_value("skipped");
+    ASSERT_TRUE(action->mutable_typed_config()->PackFrom(string_value));
+  }
+  // Second entry has valid predicate but empty on_match.
+  auto* invalid_on_match_fm =
+      matcher_proto.mutable_matcher_list()->add_matchers();
+  {
+    auto* predicate =
+        invalid_on_match_fm->mutable_predicate()->mutable_single_predicate();
+    auto* input = predicate->mutable_input();
+    input->set_name("foo");
+    HttpRequestHeaderMatchInput header_input;
+    header_input.set_header_name("foo");
+    ASSERT_TRUE(input->mutable_typed_config()->PackFrom(header_input));
+    predicate->mutable_value_match()->set_exact("bar");
+    invalid_on_match_fm->mutable_on_match();
+  }
+  // Third entry is valid and must be retained.
+  auto* valid_fm = matcher_proto.mutable_matcher_list()->add_matchers();
+  {
+    auto* predicate =
+        valid_fm->mutable_predicate()->mutable_single_predicate();
+    auto* input = predicate->mutable_input();
+    input->set_name("foo");
+    HttpRequestHeaderMatchInput header_input;
+    header_input.set_header_name("foo");
+    ASSERT_TRUE(input->mutable_typed_config()->PackFrom(header_input));
+    predicate->mutable_value_match()->set_exact("bar");
+    auto* action = valid_fm->mutable_on_match()->mutable_action();
+    action->set_name("type.googleapis.com/google.protobuf.StringValue");
+    StringValue string_value;
+    string_value.set_value("foobar");
+    ASSERT_TRUE(action->mutable_typed_config()->PackFrom(string_value));
+  }
+  ValidationErrors errors;
+  auto matcher =
+      ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                      action_registry_, RpcMatchContext::Type(), true, &errors);
+  EXPECT_FALSE(errors.ok());
+  EXPECT_EQ(
+      errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+      ": [field:matcher_list.matchers[0].predicate error:field not present; "
+      "field:matcher_list.matchers[1].on_match error:One of action or matcher "
+      "should be present]");
+  ASSERT_NE(matcher, nullptr);
+  EXPECT_EQ(
+      matcher->ToString(),
+      "XdsMatcherList{{predicate=SinglePredicate{input=MetadataInput(key=foo), "
+      "matcher=StringMatcher{exact=bar}}, "
+      "on_match={action=StringAction{str=foobar}, keep_matching=false}}}");
+  EXPECT_TRUE(matcher->Equals(*matcher));
+  grpc_metadata_batch md;
+  md.Append("foo", Slice::FromStaticString("bar"),
+            [](absl::string_view, const Slice&) { FAIL(); });
+  RpcMatchContext ctx(&md);
+  XdsMatcher::Result result;
+  EXPECT_TRUE(matcher->FindMatches(ctx, result));
+  ASSERT_EQ(result.size(), 1u);
+  EXPECT_EQ(result[0]->ToString(), "StringAction{str=foobar}");
+  size_t action_count = 0;
+  matcher->ForEachAction([&](const XdsMatcher::Action&) { ++action_count; });
+  EXPECT_EQ(action_count, 1u);
+}
+
+TEST_F(MatcherTest, MatcherTreeInvalidInputAndOnMatchHandledSafely) {
+  auto set_tree_input = [](auto* tree) {
+    auto* input = tree->mutable_input();
+    input->set_name("my-input");
+    HttpRequestHeaderMatchInput header_input;
+    header_input.set_header_name("my-header");
+    ASSERT_TRUE(input->mutable_typed_config()->PackFrom(header_input));
+  };
+  auto set_string_action = [](auto* on_match, const std::string& val) {
+    auto* action = on_match->mutable_action();
+    action->set_name("type.googleapis.com/google.protobuf.StringValue");
+    StringValue string_value;
+    string_value.set_value(val);
+    ASSERT_TRUE(action->mutable_typed_config()->PackFrom(string_value));
+  };
+  // Case 1: exact_match_map with absent input returns nullptr while preserving
+  // both map and input validation errors.
+  {
+    Matcher matcher_proto;
+    matcher_proto.mutable_matcher_tree()->mutable_exact_match_map();
+    ValidationErrors errors;
+    auto matcher = ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                                   action_registry_, RpcMatchContext::Type(),
+                                   true, &errors);
+    EXPECT_FALSE(errors.ok());
+    EXPECT_EQ(errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+              ": [field:matcher_tree.exact_match_map error:map is empty; "
+              "field:matcher_tree.input error:field not present]");
+    EXPECT_EQ(matcher, nullptr);
+  }
+  // Case 2: prefix_match_map with absent input returns nullptr while
+  // preserving validation errors.
+  {
+    Matcher matcher_proto;
+    auto* map = matcher_proto.mutable_matcher_tree()
+                    ->mutable_prefix_match_map()
+                    ->mutable_map();
+    set_string_action(&(*map)["/foo"], "matched");
+    ValidationErrors errors;
+    auto matcher = ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                                   action_registry_, RpcMatchContext::Type(),
+                                   true, &errors);
+    EXPECT_FALSE(errors.ok());
+    EXPECT_EQ(errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+              ": [field:matcher_tree.input error:field not present]");
+    EXPECT_EQ(matcher, nullptr);
+  }
+  // Case 3: exact_match_map with valid input omits invalid on_match entries
+  // and retains valid ones.
+  {
+    Matcher matcher_proto;
+    auto* tree = matcher_proto.mutable_matcher_tree();
+    set_tree_input(tree);
+    auto* map = tree->mutable_exact_match_map()->mutable_map();
+    (*map)["bad"];  // empty OnMatch
+    set_string_action(&(*map)["good"], "ok");
+    ValidationErrors errors;
+    auto matcher = ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                                   action_registry_, RpcMatchContext::Type(),
+                                   true, &errors);
+    EXPECT_FALSE(errors.ok());
+    EXPECT_EQ(errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+              ": [field:matcher_tree.exact_match_map.on_match error:One of "
+              "action or matcher should be present]");
+    ASSERT_NE(matcher, nullptr);
+    EXPECT_EQ(matcher->ToString(),
+              "XdsMatcherExactMap{input=MetadataInput(key=my-header), "
+              "map={{\"good\": {action=StringAction{str=ok}, "
+              "keep_matching=false}}}}");
+    EXPECT_TRUE(matcher->Equals(*matcher));
+    grpc_metadata_batch md;
+    md.Append("my-header", Slice::FromStaticString("bad"),
+              [](absl::string_view, const Slice&) { FAIL(); });
+    RpcMatchContext ctx(&md);
+    XdsMatcher::Result result;
+    EXPECT_FALSE(matcher->FindMatches(ctx, result));
+    EXPECT_TRUE(result.empty());
+    size_t action_count = 0;
+    matcher->ForEachAction(
+        [&](const XdsMatcher::Action&) { ++action_count; });
+    EXPECT_EQ(action_count, 1u);
+  }
+  // Case 4: prefix_match_map with valid input omits invalid nested-matcher
+  // entries and retains valid ones.
+  {
+    Matcher matcher_proto;
+    auto* tree = matcher_proto.mutable_matcher_tree();
+    set_tree_input(tree);
+    auto* map = tree->mutable_prefix_match_map()->mutable_map();
+    (*map)["/bad"].mutable_matcher();  // empty nested matcher
+    set_string_action(&(*map)["/good"], "ok");
+    ValidationErrors errors;
+    auto matcher = ParseXdsMatcher(decode_context_, ConvertToUpb(matcher_proto),
+                                   action_registry_, RpcMatchContext::Type(),
+                                   true, &errors);
+    EXPECT_FALSE(errors.ok());
+    EXPECT_EQ(errors.status(absl::StatusCode::kInvalidArgument, "").message(),
+              ": [field:matcher_tree.prefix_match_map.on_match.matcher "
+              "error:no matcher_list or matcher_tree specified.]");
+    ASSERT_NE(matcher, nullptr);
+    EXPECT_EQ(matcher->ToString(),
+              "XdsMatcherPrefixMap{input=MetadataInput(key=my-header), "
+              "map={{\"/good\": {action=StringAction{str=ok}, "
+              "keep_matching=false}}}}");
+    EXPECT_TRUE(matcher->Equals(*matcher));
+    grpc_metadata_batch md;
+    md.Append("my-header", Slice::FromStaticString("/bad/sub"),
+              [](absl::string_view, const Slice&) { FAIL(); });
+    RpcMatchContext ctx(&md);
+    XdsMatcher::Result result;
+    EXPECT_FALSE(matcher->FindMatches(ctx, result));
+    EXPECT_TRUE(result.empty());
+    size_t action_count = 0;
+    matcher->ForEachAction(
+        [&](const XdsMatcher::Action&) { ++action_count; });
+    EXPECT_EQ(action_count, 1u);
+  }
+}
+
 TEST_F(MatcherTest, MatcherListEmptyPredicateList) {
   // IF list is empty for AND/OR Matcher
   Matcher matcher_proto;
