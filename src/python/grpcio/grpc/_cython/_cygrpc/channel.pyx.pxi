@@ -101,7 +101,7 @@ cdef class _ChannelState:
   def __cinit__(self, target):
     self.target = target
     self.condition = threading.Condition()
-    self.open = True
+    self.status = _CHANNEL_OPEN
     self.integrated_call_states = {}
     self.segregated_call_states = set()
     self.connectivity_due = set()
@@ -265,7 +265,7 @@ cdef void _call(
   cdef tuple error_and_wrapper_tag
   cdef _BatchOperationTag wrapper_tag
   with channel_state.condition:
-    if channel_state.open:
+    if channel_state.status == _CHANNEL_OPEN:
       method_slice = _slice_from_bytes(method)
       if host is None:
         host_slice_ptr = NULL
@@ -406,7 +406,7 @@ cdef SegregatedCall _segregated_call(
     state.segregated_call_states.add(call_state)
 
   with state.condition:
-    if state.open:
+    if state.status == _CHANNEL_OPEN:
       c_completion_queue = (grpc_completion_queue_create_for_next(NULL))
     else:
       raise ValueError('Cannot invoke RPC on closed channel!')
@@ -430,7 +430,7 @@ cdef object _watch_connectivity_state(
     object deadline):
   cdef _ConnectivityTag tag = _ConnectivityTag(object())
   with state.condition:
-    if state.open:
+    if state.status == _CHANNEL_OPEN:
       cpython.Py_INCREF(tag)
       grpc_channel_watch_connectivity_state(
           state.c_channel, last_observed_state, _timespec_from_time(deadline),
@@ -455,8 +455,8 @@ cdef _close(Channel channel, grpc_status_code code, object details,
   cdef grpc_channel* c_channel
   encoded_details = _encode(details)
   with state.condition:
-    if state.open:
-      state.open = False
+    if state.status == _CHANNEL_OPEN:
+      state.status = _CHANNEL_CLOSING
       state.closed_reason = details
       for call_state in set(state.integrated_call_states.values()):
         grpc_call_cancel_with_status(
@@ -464,9 +464,6 @@ cdef _close(Channel channel, grpc_status_code code, object details,
       for call_state in state.segregated_call_states:
         grpc_call_cancel_with_status(
             call_state.c_call, code, encoded_details, NULL)
-      # TODO(https://github.com/grpc/grpc/issues/3064): Cancel connectivity
-      # watching.
-
       if drain_calls:
         while not _calls_drained(state):
           event = channel.next_call_event()
@@ -476,31 +473,36 @@ cdef _close(Channel channel, grpc_status_code code, object details,
       else:
         while state.integrated_call_states:
           state.condition.wait()
+
+      c_channel = state.c_channel
+      state.c_channel = NULL
+      if c_channel != NULL:
+        with nogil:
+          grpc_channel_destroy(c_channel)
+
+      if not drain_calls:
         while state.connectivity_due:
           state.condition.wait()
 
-      # Releasing the GIL is required here: destroying the channel (and
-      # shutting down gRPC) may block until gRPC's internal threads finish
+      # Releasing the GIL is required here: destroying completion queues and
+      # shutting down gRPC may block until gRPC's internal threads finish
       # their work, and those threads may need the GIL to run Python
       # callbacks (e.g. cleanup of call credentials plugins). Holding the
       # GIL while waiting for them would deadlock.
       c_call_cq = state.c_call_completion_queue
       c_conn_cq = state.c_connectivity_completion_queue
-      c_channel = state.c_channel
-      state.c_channel = NULL
       state.c_call_completion_queue = NULL
       state.c_connectivity_completion_queue = NULL
       with nogil:
         _destroy_c_completion_queue(c_call_cq)
         _destroy_c_completion_queue(c_conn_cq)
-        if c_channel != NULL:
-          grpc_channel_destroy(c_channel)
         grpc_shutdown()
+      state.status = _CHANNEL_CLOSED
       state.condition.notify_all()
     else:
       # Another call to close already completed in the past or is currently
       # being executed in another thread.
-      while state.c_channel != NULL:
+      while state.status != _CHANNEL_CLOSED:
         state.condition.wait()
 
 
@@ -551,6 +553,9 @@ cdef class Channel:
   def target(self):
     cdef char *c_target
     with self._state.condition:
+      if self._state.status != _CHANNEL_OPEN:
+        raise ValueError(
+            'Cannot get target of closed channel: %s' % self._state.closed_reason)
       c_target = grpc_channel_get_target(self._state.c_channel)
       target = <bytes>c_target
       gpr_free(c_target)
@@ -588,7 +593,7 @@ cdef class Channel:
 
   def check_connectivity_state(self, bint try_to_connect):
     with self._state.condition:
-      if self._state.open:
+      if self._state.status == _CHANNEL_OPEN:
         return grpc_channel_check_connectivity_state(
             self._state.c_channel, try_to_connect)
       else:
@@ -617,9 +622,14 @@ cdef class Channel:
       method: Required, the method name for the RPC.
 
     Returns:
-      The registered call handle pointer in the form of a Python Long.
+      The registered call handle pointer in the form of a Python Long, or None
+      if the channel is closed.
     """
     if method not in self._registered_call_handles:
-      self._registered_call_handles[method] = CallHandle(
-        cpython.PyLong_FromVoidPtr(self._state.c_channel), method)
+      with self._state.condition:
+        if method not in self._registered_call_handles:
+          if self._state.status != _CHANNEL_OPEN:
+            return None
+          self._registered_call_handles[method] = CallHandle(
+            cpython.PyLong_FromVoidPtr(self._state.c_channel), method)
     return self._registered_call_handles[method].call_handle
