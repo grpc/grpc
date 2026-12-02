@@ -46,6 +46,7 @@ cdef class _ChannelState:
   # field and just use the NULLness of c_channel as an indication that the
   # channel is closed.
   cdef object open
+  cdef bint closed
   cdef object closed_reason
 
   # A dict from _BatchOperationTag to _CallState

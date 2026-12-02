@@ -94,6 +94,61 @@ class ChannelTest(unittest.TestCase):
         self.assertTrue(channel_closed.wait(timeout=5))
         self.assertTrue(watch_finished.wait(timeout=5))
 
+    def test_concurrent_close_and_access_with_connectivity_watch(self):
+        channel = _channel()
+        connectivity = channel.check_connectivity_state(False)
+        watch_finished = threading.Event()
+        errors = []
+
+        def watch_target():
+            try:
+                channel.watch_connectivity_state(
+                    connectivity, time.time() + 300
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                errors.append(exc)
+            finally:
+                watch_finished.set()
+
+        watch_thread = threading.Thread(target=watch_target)
+        watch_thread.daemon = True
+        watch_thread.start()
+
+        # Allow the watch to be armed in Core.
+        time.sleep(0.1)
+
+        def access_target():
+            try:
+                for i in range(50):
+                    self.assertEqual(channel.target(), b"localhost:54321")
+                    channel.get_registered_call_handle(b"/test/Method%d" % i)
+            except Exception as exc:  # pylint: disable=broad-except
+                errors.append(exc)
+
+        def close_target():
+            channel.close(cygrpc.StatusCode.ok, "Channel close!")
+
+        access_thread = threading.Thread(target=access_target)
+        close_threads = [
+            threading.Thread(target=close_target) for _ in range(2)
+        ]
+        access_thread.start()
+        for t in close_threads:
+            t.start()
+
+        access_thread.join(timeout=5)
+        for t in close_threads:
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+
+        self.assertFalse(access_thread.is_alive())
+        self.assertTrue(watch_finished.wait(timeout=5))
+        self.assertEqual(errors, [])
+        self.assertEqual(channel.target(), b"localhost:54321")
+        self.assertIsNone(
+            channel.get_registered_call_handle(b"/test/AfterClose")
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

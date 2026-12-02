@@ -102,6 +102,7 @@ cdef class _ChannelState:
     self.target = target
     self.condition = threading.Condition()
     self.open = True
+    self.closed = False
     self.integrated_call_states = {}
     self.segregated_call_states = set()
     self.connectivity_due = set()
@@ -475,6 +476,7 @@ cdef _close(Channel channel, grpc_status_code code, object details,
           state.condition.wait()
 
       c_channel = state.c_channel
+      state.c_channel = NULL
       if c_channel != NULL:
         with nogil:
           grpc_channel_destroy(c_channel)
@@ -489,18 +491,18 @@ cdef _close(Channel channel, grpc_status_code code, object details,
       # GIL while waiting for them would deadlock.
       c_call_cq = state.c_call_completion_queue
       c_conn_cq = state.c_connectivity_completion_queue
-      state.c_channel = NULL
       state.c_call_completion_queue = NULL
       state.c_connectivity_completion_queue = NULL
       with nogil:
         _destroy_c_completion_queue(c_call_cq)
         _destroy_c_completion_queue(c_conn_cq)
         grpc_shutdown()
+      state.closed = True
       state.condition.notify_all()
     else:
       # Another call to close already completed in the past or is currently
       # being executed in another thread.
-      while state.c_channel != NULL:
+      while not state.closed:
         state.condition.wait()
 
 
@@ -551,6 +553,8 @@ cdef class Channel:
   def target(self):
     cdef char *c_target
     with self._state.condition:
+      if not self._state.open:
+        return self._state.target
       c_target = grpc_channel_get_target(self._state.c_channel)
       target = <bytes>c_target
       gpr_free(c_target)
@@ -617,9 +621,14 @@ cdef class Channel:
       method: Required, the method name for the RPC.
 
     Returns:
-      The registered call handle pointer in the form of a Python Long.
+      The registered call handle pointer in the form of a Python Long, or None
+      if the channel is closed.
     """
     if method not in self._registered_call_handles:
-      self._registered_call_handles[method] = CallHandle(
-        cpython.PyLong_FromVoidPtr(self._state.c_channel), method)
+      with self._state.condition:
+        if method not in self._registered_call_handles:
+          if not self._state.open:
+            return None
+          self._registered_call_handles[method] = CallHandle(
+            cpython.PyLong_FromVoidPtr(self._state.c_channel), method)
     return self._registered_call_handles[method].call_handle
