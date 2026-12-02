@@ -1330,34 +1330,44 @@ TEST_F(PartyTest, SpawnSerializerSpawnWaitable) {
   //    SpawnSerializer have resolved.
   // 2. Returns a promise that resolves to the result of the spawned promise in
   //    the activity that spawned it.
+  // 3. Holds back promises spawned after it on the same SpawnSerializer until
+  //    it has resolved.
   std::string execution_order;
   auto party1 = MakeParty();
   auto party2 = MakeParty();
   Party::SpawnSerializer* serializer = party2->MakeSpawnSerializer();
   InterActivityLatch<void> latch;
   Notification test_done;
+  Notification third_promise_done;
   party1->Spawn(
       "party1_main",
-      [serializer, &latch, &execution_order]() {
+      [serializer, &latch, &execution_order, &third_promise_done]() {
         serializer->Spawn([&latch, &execution_order]() {
           return Seq(latch.Wait(), [&execution_order]() {
             absl::StrAppend(&execution_order, "1");
             return Empty{};
           });
         });
-        return serializer->SpawnWaitable([&execution_order]() {
+        auto waitable = serializer->SpawnWaitable([&execution_order]() {
           absl::StrAppend(&execution_order, "2");
           return 42;
         });
+        serializer->Spawn([&execution_order, &third_promise_done]() {
+          absl::StrAppend(&execution_order, "3");
+          third_promise_done.Notify();
+          return Empty{};
+        });
+        return waitable;
       },
-      [&test_done, &execution_order](int result) {
+      [&test_done](int result) {
         EXPECT_EQ(result, 42);
-        absl::StrAppend(&execution_order, "3");
         test_done.Notify();
       });
   EXPECT_FALSE(test_done.HasBeenNotified());
+  EXPECT_FALSE(third_promise_done.HasBeenNotified());
   latch.Set();
   test_done.WaitForNotification();
+  third_promise_done.WaitForNotification();
   EXPECT_EQ(execution_order, "123");
 }
 
