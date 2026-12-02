@@ -231,9 +231,6 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
   // PerChannelArgs handles by leaving the credential fields empty.
   const RefCountedPtr<grpc_auth_context> auth_context_;
   const std::optional<EvaluateArgs::PerChannelArgs> per_channel_args_;
-  // Value for AttributeContext.source.principal, computed once here rather
-  // than per RPC. Empty on the client side. Points into auth_context_.
-  const absl::string_view peer_principal_;
   // Value for AttributeContext.source.certificate. Empty unless this is the
   // server side and the config sets include_peer_certificate. Computed once
   // here rather than per RPC, since it requires encoding the whole cert.

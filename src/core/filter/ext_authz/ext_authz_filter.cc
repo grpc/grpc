@@ -343,11 +343,17 @@ ArenaPromise<absl::Status> ExtAuthzFilter::Call::OnClientInitialMetadata(
   // Construct the CheckRequest parameters from client metadata and
   // configuration.
   ExtAuthzCheckRequestParams params;
-  if (const auto* path = md.get_pointer(HttpPathMetadata())) {
-    params.path = path->as_string_view();
-  }
-  params.metadata = &md;
   params.is_client_call = filter->is_client_;
+  params.allowed_headers = config.allowed_headers;
+  params.disallowed_headers = config.disallowed_headers;
+  // Per-channel args are present only on the server side; EvaluateArgs leaves
+  // the connection information empty without them.
+  // Note that this must outlive the CreateExtAuthzRequest() call below, which
+  // reads through params.args.
+  EvaluateArgs evaluate_args(&md, filter->per_channel_args_.has_value()
+                                      ? &*filter->per_channel_args_
+                                      : nullptr);
+  params.args = &evaluate_args;
   // AttributeContext.Request.time is the RPC's start time if it is recorded;
   // otherwise, CreateExtAuthzRequest() uses the current time.
   // Note that we compute the start time from the time elapsed since the call
@@ -364,19 +370,9 @@ ArenaPromise<absl::Status> ExtAuthzFilter::Call::OnClientInitialMetadata(
         Timestamp::FromTimespecRoundDown(gpr_now(GPR_CLOCK_MONOTONIC)) -
         elapsed;
   }
-  params.allowed_headers = config.allowed_headers;
-  params.disallowed_headers = config.disallowed_headers;
-  // Populates AttributeContext.source and .destination on the server side.
-  // Note that this must outlive the CreateExtAuthzRequest() call below, which
-  // reads through params.args.
-  std::optional<EvaluateArgs> evaluate_args;
-  if (filter->per_channel_args_.has_value()) {
-    evaluate_args.emplace(&md, &*filter->per_channel_args_);
-    params.args = &*evaluate_args;
-    // Left empty unless the config sets include_peer_certificate.
-    params.peer_certificate = filter->peer_certificate_;
-    params.peer_principal = filter->peer_principal_;
-  }
+  // Used to populate AttributeContext.source on the server side.
+  // Left empty unless the config sets include_peer_certificate.
+  params.peer_certificate = filter->peer_certificate_;
   // Serialize the CheckRequest proto payload.
   auto payload = CreateExtAuthzRequest(params);
   if (!payload.ok()) {
@@ -437,8 +433,7 @@ ArenaPromise<absl::Status> ExtAuthzFilter::Call::OnClientInitialMetadata(
             [&](ExtAuthzResponse::DeniedResponse* denied) -> absl::Status {
               GRPC_TRACE_LOG(ext_authz_filter, INFO)
                   << DebugTag(filter)
-                  << "ext_authz denied request: status=" << denied->status
-                  << " message=" << response->status_message;
+                  << "ext_authz denied request: status=" << denied->status;
               absl::Status status =
                   RemoveDisallowedMutations(rules, denied->headers, "mutation");
               if (!status.ok()) {
@@ -449,13 +444,7 @@ ArenaPromise<absl::Status> ExtAuthzFilter::Call::OnClientInitialMetadata(
               // metadata synthesized from the status returned below.
               response_trailers_to_add_ = std::move(denied->headers);
               filter->RecordDeniedRpc();
-              std::string status_message = "ExtAuthz request is denied";
-              if (!response->status_message.empty()) {
-                absl::StrAppend(&status_message,
-                                ", error message: ", response->status_message);
-              }
-              return absl::Status(static_cast<absl::StatusCode>(denied->status),
-                                  status_message);
+              return std::move(denied->status);
             },
             [&](ExtAuthzResponse::OkResponse* ok_resp) -> absl::Status {
               GRPC_TRACE_LOG(ext_authz_filter, INFO)
@@ -565,9 +554,6 @@ ExtAuthzFilter::ExtAuthzFilter(const ChannelArgs& args,
                             ? std::nullopt
                             : std::make_optional<EvaluateArgs::PerChannelArgs>(
                                   auth_context_.get(), args)),
-      peer_principal_(per_channel_args_.has_value()
-                          ? GetPeerPrincipal(*per_channel_args_)
-                          : absl::string_view()),
       peer_certificate_(
           !is_client_ && config_->include_peer_certificate
               ? GetUrlEncodedPemPeerCertificate(auth_context_.get())

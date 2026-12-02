@@ -246,4 +246,17 @@ absl::string_view EvaluateArgs::GetLocalPrincipal() const {
   return channel_args_->local_principal;
 }
 
+absl::string_view EvaluateArgs::GetPeerPrincipal() const {
+  if (channel_args_ == nullptr) {
+    return "";
+  }
+  for (const absl::string_view uri : channel_args_->uri_sans) {
+    if (!uri.empty()) return uri;
+  }
+  for (const absl::string_view dns : channel_args_->dns_sans) {
+    if (!dns.empty()) return dns;
+  }
+  return channel_args_->subject;
+}
+
 }  // namespace grpc_core

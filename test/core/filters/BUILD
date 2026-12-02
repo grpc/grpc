@@ -535,6 +535,7 @@ grpc_fuzz_test(
     ],
     deps = [
         "//:grpc",
+        "//src/core:evaluate_args",
         "//src/core:ext_authz_messages",
         "//src/core:metadata_batch",
         "//src/core:slice",

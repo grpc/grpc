@@ -42,6 +42,7 @@
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 
 namespace grpc_core {
@@ -130,22 +131,6 @@ class CreateExtAuthzRequestTest : public ::testing::Test {
 // Server request tests
 //
 
-// On the server side, source and destination are omitted when no EvaluateArgs
-// is supplied.
-TEST_F(CreateExtAuthzRequestTest, WithoutEvaluateArgs) {
-  ExtAuthzCheckRequestParams params;
-  params.is_client_call = false;
-  params.path = kPath;
-  auto serialized = CreateExtAuthzRequest(params);
-  ASSERT_TRUE(serialized.ok()) << serialized.status();
-  auto request = ParseRequest(*serialized);
-  EXPECT_TRUE(request.has_attributes());
-  const auto& attr = request.attributes();
-  EXPECT_TRUE(attr.has_request());
-  EXPECT_FALSE(attr.has_source());
-  EXPECT_FALSE(attr.has_destination());
-}
-
 TEST_F(CreateExtAuthzRequestTest, SourceAndDestination) {
   grpc_metadata_batch batch;
   grpc_auth_context auth_context(/*chained=*/nullptr);
@@ -162,9 +147,7 @@ TEST_F(CreateExtAuthzRequestTest, SourceAndDestination) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -195,9 +178,7 @@ TEST_F(CreateExtAuthzRequestTest, Ipv6Address) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -221,9 +202,7 @@ TEST_F(CreateExtAuthzRequestTest, UnixDomainSocketAddressOmitted) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -245,9 +224,7 @@ TEST_F(CreateExtAuthzRequestTest, PeerAddressOnly) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -268,9 +245,7 @@ TEST_F(CreateExtAuthzRequestTest, LocalAddressOnly) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -290,9 +265,7 @@ TEST_F(CreateExtAuthzRequestTest, PrincipalFallbackToDnsSan) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -308,9 +281,7 @@ TEST_F(CreateExtAuthzRequestTest, PrincipalFallbackToSubject) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -331,9 +302,7 @@ TEST_F(CreateExtAuthzRequestTest, PrincipalSkipsEmptyUriSan) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -352,9 +321,7 @@ TEST_F(CreateExtAuthzRequestTest, PrincipalMultipleUriSansUsesFirst) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -373,9 +340,7 @@ TEST_F(CreateExtAuthzRequestTest, PrincipalSkipsEmptyDnsSan) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -395,9 +360,7 @@ TEST_F(CreateExtAuthzRequestTest, PrincipalSkipsAllEmptySans) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -417,9 +380,7 @@ TEST_F(CreateExtAuthzRequestTest, PrincipalsNotInterchanged) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -439,9 +400,7 @@ TEST_F(CreateExtAuthzRequestTest, SourcePrincipalIgnoresLocalPrincipal) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -462,9 +421,7 @@ TEST_F(CreateExtAuthzRequestTest, WithoutConnectionAttributes) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -484,9 +441,7 @@ TEST_F(CreateExtAuthzRequestTest, WithPeerCertificate) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = false;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   params.peer_certificate = kEncodedCert;
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
@@ -515,9 +470,7 @@ TEST_F(CreateExtAuthzRequestTest, OmitsSourceAndDestination) {
   EvaluateArgs args(&batch, &channel_args);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
-  params.path = kPath;
   params.args = &args;
-  params.peer_principal = GetPeerPrincipal(channel_args);
   params.peer_certificate = kEncodedCert;
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
@@ -530,9 +483,12 @@ TEST_F(CreateExtAuthzRequestTest, OmitsSourceAndDestination) {
 }
 
 TEST_F(CreateExtAuthzRequestTest, HttpFields) {
+  grpc_metadata_batch batch;
+  batch.Set(HttpPathMetadata(), Slice::FromStaticString(kPath));
+  EvaluateArgs args(&batch, /*channel_args=*/nullptr);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
-  params.path = kPath;
+  params.args = &args;
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -542,16 +498,19 @@ TEST_F(CreateExtAuthzRequestTest, HttpFields) {
   EXPECT_THAT(http.protocol(), ::testing::StrEq(kProtocolHttp2));
   EXPECT_THAT(http.size(), ::testing::Eq(-1));
   EXPECT_TRUE(http.has_header_map());
-  EXPECT_THAT(http.header_map().headers(), ::testing::IsEmpty());
+  EXPECT_THAT(http.header_map().headers(),
+              ::testing::ElementsAre(IsHeaderValue(kPathHeader, kPath)));
 }
 
 // The start time is far enough in the past that the test cannot pass by
 // falling back to the current time.
 TEST_F(CreateExtAuthzRequestTest, ExplicitStartTime) {
   const Timestamp start_time = Timestamp::Now() - Duration::Hours(1);
+  grpc_metadata_batch batch;
+  EvaluateArgs args(&batch, /*channel_args=*/nullptr);
   ExtAuthzCheckRequestParams params;
+  params.args = &args;
   params.is_client_call = true;
-  params.path = kPath;
   params.start_time = start_time;
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
@@ -565,9 +524,11 @@ TEST_F(CreateExtAuthzRequestTest, ExplicitStartTime) {
 // Without an explicit start time, the time at which the request is created is
 // used.
 TEST_F(CreateExtAuthzRequestTest, DefaultStartTime) {
+  grpc_metadata_batch batch;
+  EvaluateArgs args(&batch, /*channel_args=*/nullptr);
   ExtAuthzCheckRequestParams params;
+  params.args = &args;
   params.is_client_call = true;
-  params.path = kPath;
   const gpr_timespec before = gpr_now(GPR_CLOCK_REALTIME);
   auto serialized = CreateExtAuthzRequest(params);
   const gpr_timespec after = gpr_now(GPR_CLOCK_REALTIME);
@@ -591,10 +552,10 @@ TEST_F(CreateExtAuthzRequestTest, RequestHeadersBothAllowedAndDisallowedSet) {
                [](absl::string_view, const Slice&) {});
   batch.Append(kAllowPrefixFoo, Slice::FromStaticString(kVal4),
                [](absl::string_view, const Slice&) {});
+  EvaluateArgs args(&batch, /*channel_args=*/nullptr);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
-  params.path = kPath;
-  params.metadata = &batch;
+  params.args = &args;
   const std::vector<StringMatcher> disallowed_headers = {
       StringMatcher::Create(StringMatcher::Type::kExact, kAllowPrefixDeny,
                             /*case_sensitive=*/false)
@@ -625,10 +586,10 @@ TEST_F(CreateExtAuthzRequestTest, RequestHeadersOnlyAllowedSet) {
                [](absl::string_view, const Slice&) {});
   batch.Append(kKey2, Slice::FromStaticString(kVal2),
                [](absl::string_view, const Slice&) {});
+  EvaluateArgs args(&batch, /*channel_args=*/nullptr);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
-  params.path = kPath;
-  params.metadata = &batch;
+  params.args = &args;
   const std::vector<StringMatcher> allowed_headers = {
       StringMatcher::Create(StringMatcher::Type::kExact, kKey1,
                             /*case_sensitive=*/false)
@@ -649,10 +610,10 @@ TEST_F(CreateExtAuthzRequestTest, RequestHeadersOnlyDisallowedSet) {
                [](absl::string_view, const Slice&) {});
   batch.Append(kKey2, Slice::FromStaticString(kVal2),
                [](absl::string_view, const Slice&) {});
+  EvaluateArgs args(&batch, /*channel_args=*/nullptr);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
-  params.path = kPath;
-  params.metadata = &batch;
+  params.args = &args;
   const std::vector<StringMatcher> disallowed_headers = {
       StringMatcher::Create(StringMatcher::Type::kExact, kKey1,
                             /*case_sensitive=*/false)
@@ -676,10 +637,10 @@ TEST_F(CreateExtAuthzRequestTest,
                [](absl::string_view, const Slice&) {});
   batch.Append(kCustomBinKey, Slice::FromStaticString(kCustomBinVal),
                [](absl::string_view, const Slice&) {});
+  EvaluateArgs args(&batch, /*channel_args=*/nullptr);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
-  params.path = kPath;
-  params.metadata = &batch;
+  params.args = &args;
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -701,10 +662,10 @@ TEST_F(CreateExtAuthzRequestTest, RequestHeadersPseudoHeaders) {
   batch.Append(kKey2, Slice::FromStaticString(kVal2),
                [](absl::string_view, const Slice&) {});
   batch.Set(HttpPathMetadata(), Slice::FromStaticString(kPath));
+  EvaluateArgs args(&batch, /*channel_args=*/nullptr);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
-  params.path = kPath;
-  params.metadata = &batch;
+  params.args = &args;
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -723,10 +684,10 @@ TEST_F(CreateExtAuthzRequestTest, RequestHeadersRepeatedKeys) {
                [](absl::string_view, const Slice&) {});
   batch.Append(kKey1, Slice::FromStaticString(kVal2),
                [](absl::string_view, const Slice&) {});
+  EvaluateArgs args(&batch, /*channel_args=*/nullptr);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = true;
-  params.path = kPath;
-  params.metadata = &batch;
+  params.args = &args;
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   auto request = ParseRequest(*serialized);
@@ -854,6 +815,7 @@ constexpr absl::string_view kRespHeaderVal = "val-resp-1";
 constexpr absl::string_view kDenyReasonHeaderKey = "x-deny-reason";
 constexpr absl::string_view kDenyReasonHeaderVal = "bad-token";
 constexpr absl::string_view kUnauthenticatedRpc = "unauthenticated rpc";
+constexpr absl::string_view kDenied = "ExtAuthz request is denied";
 
 class ParseExtAuthzResponseTest : public ::testing::Test {
  protected:
@@ -898,8 +860,6 @@ TEST_F(ParseExtAuthzResponseTest, ResponseInvalid) {
 TEST_F(ParseExtAuthzResponseTest, ResponseEmpty) {
   auto parsed = ExtAuthzResponse::Parse("");
   ASSERT_TRUE(parsed.ok()) << parsed.status();
-  EXPECT_THAT(parsed->status_code, ::testing::Eq(GRPC_STATUS_OK));
-  EXPECT_THAT(parsed->status_message, ::testing::IsEmpty());
   EXPECT_THAT(
       parsed->response,
       IsOkResponse(IsHeaderMutation(::testing::IsEmpty(), ::testing::IsEmpty()),
@@ -913,7 +873,6 @@ TEST_F(ParseExtAuthzResponseTest, StatusMissing) {
   response.mutable_denied_response();
   auto parsed = ParseResponse(response);
   ASSERT_TRUE(parsed.ok()) << parsed.status();
-  EXPECT_THAT(parsed->status_code, ::testing::Eq(GRPC_STATUS_OK));
   EXPECT_THAT(
       parsed->response,
       IsOkResponse(IsHeaderMutation(::testing::IsEmpty(), ::testing::IsEmpty()),
@@ -926,10 +885,10 @@ TEST_F(ParseExtAuthzResponseTest, StatusInvalidCode) {
   response.mutable_status()->set_code(99);
   auto parsed = ParseResponse(response);
   ASSERT_TRUE(parsed.ok()) << parsed.status();
-  EXPECT_THAT(parsed->status_code, ::testing::Eq(GRPC_STATUS_UNKNOWN));
-  EXPECT_THAT(parsed->response,
-              IsDeniedResponse(::testing::Eq(GRPC_STATUS_PERMISSION_DENIED),
-                               ::testing::IsEmpty()));
+  EXPECT_THAT(
+      parsed->response,
+      IsDeniedResponse(::testing::Eq(absl::PermissionDeniedError(kDenied)),
+                       ::testing::IsEmpty()));
 }
 
 TEST_F(ParseExtAuthzResponseTest, OkResponseNoHeaders) {
@@ -938,7 +897,6 @@ TEST_F(ParseExtAuthzResponseTest, OkResponseNoHeaders) {
   response.mutable_ok_response();
   auto parsed = ParseResponse(response);
   ASSERT_TRUE(parsed.ok()) << parsed.status();
-  EXPECT_THAT(parsed->status_code, ::testing::Eq(GRPC_STATUS_OK));
   EXPECT_THAT(
       parsed->response,
       IsOkResponse(IsHeaderMutation(::testing::IsEmpty(), ::testing::IsEmpty()),
@@ -959,8 +917,6 @@ TEST_F(ParseExtAuthzResponseTest, OkResponseHeaderMutations) {
       CreateHeaderValueOption(kRespHeaderKey, kRespHeaderVal);
   auto parsed = ParseResponse(response);
   ASSERT_TRUE(parsed.ok()) << parsed.status();
-  EXPECT_THAT(parsed->status_code, ::testing::Eq(GRPC_STATUS_OK));
-  EXPECT_THAT(parsed->status_message, ::testing::StrEq(kAllGood));
   EXPECT_THAT(
       parsed->response,
       IsOkResponse(
@@ -1019,10 +975,10 @@ TEST_F(ParseExtAuthzResponseTest, DeniedResponseMissing) {
   response.mutable_status()->set_code(GRPC_STATUS_UNAUTHENTICATED);
   auto parsed = ParseResponse(response);
   ASSERT_TRUE(parsed.ok()) << parsed.status();
-  EXPECT_THAT(parsed->status_code, ::testing::Eq(GRPC_STATUS_UNAUTHENTICATED));
-  EXPECT_THAT(parsed->response,
-              IsDeniedResponse(::testing::Eq(GRPC_STATUS_PERMISSION_DENIED),
-                               ::testing::IsEmpty()));
+  EXPECT_THAT(
+      parsed->response,
+      IsDeniedResponse(::testing::Eq(absl::PermissionDeniedError(kDenied)),
+                       ::testing::IsEmpty()));
 }
 
 // The status field alone determines whether the RPC is allowed, so an explicit
@@ -1036,7 +992,6 @@ TEST_F(ParseExtAuthzResponseTest, StatusOkWithDeniedResponse) {
   *denied->add_headers() = CreateHeaderValueOption("grpc-status", "0");
   auto parsed = ParseResponse(response);
   ASSERT_TRUE(parsed.ok()) << parsed.status();
-  EXPECT_THAT(parsed->status_code, ::testing::Eq(GRPC_STATUS_OK));
   EXPECT_THAT(
       parsed->response,
       IsOkResponse(IsHeaderMutation(::testing::IsEmpty(), ::testing::IsEmpty()),
@@ -1051,11 +1006,10 @@ TEST_F(ParseExtAuthzResponseTest, StatusNotOkWithOkResponse) {
   response.mutable_ok_response()->add_headers_to_remove(std::string(kKey1));
   auto parsed = ParseResponse(response);
   ASSERT_TRUE(parsed.ok()) << parsed.status();
-  EXPECT_THAT(parsed->status_code,
-              ::testing::Eq(GRPC_STATUS_PERMISSION_DENIED));
-  EXPECT_THAT(parsed->response,
-              IsDeniedResponse(::testing::Eq(GRPC_STATUS_PERMISSION_DENIED),
-                               ::testing::IsEmpty()));
+  EXPECT_THAT(
+      parsed->response,
+      IsDeniedResponse(::testing::Eq(absl::PermissionDeniedError(kDenied)),
+                       ::testing::IsEmpty()));
 }
 
 // Denied response headers are added to the trailers, where a grpc-* header
@@ -1081,12 +1035,10 @@ TEST_F(ParseExtAuthzResponseTest, DeniedResponse) {
       CreateHeaderValueOption(kDenyReasonHeaderKey, kDenyReasonHeaderVal);
   auto parsed = ParseResponse(response);
   ASSERT_TRUE(parsed.ok()) << parsed.status();
-  EXPECT_THAT(parsed->status_code,
-              ::testing::Eq(GRPC_STATUS_PERMISSION_DENIED));
   EXPECT_THAT(
       parsed->response,
       IsDeniedResponse(
-          ::testing::Eq(GRPC_STATUS_UNAUTHENTICATED),
+          ::testing::Eq(absl::UnauthenticatedError(kDenied)),
           ::testing::ElementsAre(IsHeaderValueOption(
               kDenyReasonHeaderKey, kDenyReasonHeaderVal,
               XdsHeaderValueOption::AppendAction::kAppendIfExistsOrAdd))));
@@ -1102,22 +1054,24 @@ TEST_F(ParseExtAuthzResponseTest, DeniedResponseHttpStatusOkMapsToUnknown) {
   auto parsed = ParseResponse(response);
   ASSERT_TRUE(parsed.ok()) << parsed.status();
   EXPECT_THAT(parsed->response,
-              IsDeniedResponse(::testing::Eq(GRPC_STATUS_UNKNOWN),
+              IsDeniedResponse(::testing::Eq(absl::UnknownError(kDenied)),
                                ::testing::IsEmpty()));
 }
 
-TEST_F(ParseExtAuthzResponseTest, DeniedResponsePreservesStatus) {
+// The message from CheckResponse.status is included in the denied status,
+// but its code is not used.
+TEST_F(ParseExtAuthzResponseTest, DeniedResponseIncludesStatusMessage) {
   CheckResponse response;
   response.mutable_status()->set_code(GRPC_STATUS_UNAUTHENTICATED);
   response.mutable_status()->set_message(std::string(kUnauthenticatedRpc));
   response.mutable_denied_response();
   auto parsed = ParseResponse(response);
   ASSERT_TRUE(parsed.ok()) << parsed.status();
-  EXPECT_THAT(parsed->status_code, ::testing::Eq(GRPC_STATUS_UNAUTHENTICATED));
-  EXPECT_THAT(parsed->status_message, ::testing::StrEq(kUnauthenticatedRpc));
-  EXPECT_THAT(parsed->response,
-              IsDeniedResponse(::testing::Eq(GRPC_STATUS_PERMISSION_DENIED),
-                               ::testing::IsEmpty()));
+  EXPECT_THAT(
+      parsed->response,
+      IsDeniedResponse(::testing::Eq(absl::PermissionDeniedError(absl::StrCat(
+                           kDenied, ", error message: ", kUnauthenticatedRpc))),
+                       ::testing::IsEmpty()));
 }
 
 // Removals of valid header names that gRPC never allows to be mutated, such
@@ -1148,7 +1102,6 @@ TEST_F(ParseExtAuthzResponseTest, ErrorResponseIgnoredWithOkStatus) {
       CreateHeaderValueOption(kDenyReasonHeaderKey, kDenyReasonHeaderVal);
   auto parsed = ParseResponse(response);
   ASSERT_TRUE(parsed.ok()) << parsed.status();
-  EXPECT_THAT(parsed->status_code, ::testing::Eq(GRPC_STATUS_OK));
   EXPECT_THAT(
       parsed->response,
       IsOkResponse(IsHeaderMutation(::testing::IsEmpty(), ::testing::IsEmpty()),
@@ -1166,10 +1119,10 @@ TEST_F(ParseExtAuthzResponseTest, ErrorResponseIgnoredWithNonOkStatus) {
       CreateHeaderValueOption(kDenyReasonHeaderKey, kDenyReasonHeaderVal);
   auto parsed = ParseResponse(response);
   ASSERT_TRUE(parsed.ok()) << parsed.status();
-  EXPECT_THAT(parsed->status_code, ::testing::Eq(GRPC_STATUS_UNAVAILABLE));
-  EXPECT_THAT(parsed->response,
-              IsDeniedResponse(::testing::Eq(GRPC_STATUS_PERMISSION_DENIED),
-                               ::testing::IsEmpty()));
+  EXPECT_THAT(
+      parsed->response,
+      IsDeniedResponse(::testing::Eq(absl::PermissionDeniedError(kDenied)),
+                       ::testing::IsEmpty()));
 }
 
 }  // namespace

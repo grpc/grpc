@@ -217,6 +217,16 @@ class UpbHeaderMapEncoder {
            /*copy_value=*/true);
   }
 
+  // A te header with any value other than "trailers" is stored in the batch
+  // as kInvalid, which TeMetadata::Encode() cannot encode, so it is skipped
+  // (as the HPACK encoder does).
+  void Encode(TeMetadata, TeMetadata::ValueType value) {
+    if (value != TeMetadata::kTrailers) return;
+    // TeMetadata::Encode() returns a static string, so it is not copied.
+    Append(TeMetadata::key(), TeMetadata::Encode(value).as_string_view(),
+           /*copy_value=*/false);
+  }
+
  private:
   ABSL_ATTRIBUTE_NOINLINE static bool HeaderInMatcher(
       absl::string_view key, absl::Span<const StringMatcher> matchers) {

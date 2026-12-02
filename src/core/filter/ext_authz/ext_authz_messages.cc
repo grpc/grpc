@@ -21,7 +21,6 @@
 #include <grpc/support/time.h>
 
 #include <cstddef>
-#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
@@ -101,10 +100,10 @@ envoy_service_auth_v3_AttributeContext_Peer* CreateSource(
   if (address != nullptr) {
     envoy_service_auth_v3_AttributeContext_Peer_set_address(source, address);
   }
-  // Computed once per connection by the caller; see GetPeerPrincipal().
-  if (!params.peer_principal.empty()) {
+  absl::string_view principal = args.GetPeerPrincipal();
+  if (!principal.empty()) {
     envoy_service_auth_v3_AttributeContext_Peer_set_principal(
-        source, CopyStdStringToUpbString(params.peer_principal, arena));
+        source, CopyStdStringToUpbString(principal, arena));
   }
   // The caller populates this only if the ext_authz config sets
   // include_peer_certificate.
@@ -160,20 +159,18 @@ envoy_service_auth_v3_AttributeContext_Request* CreateRequest(
   // method
   envoy_service_auth_v3_AttributeContext_HttpRequest_set_method(
       http_request, CopyStdStringToUpbString("POST", arena));
-  // path
-  envoy_service_auth_v3_AttributeContext_HttpRequest_set_path(
-      http_request, CopyStdStringToUpbString(params.path, arena));
   // size
   envoy_service_auth_v3_AttributeContext_HttpRequest_set_size(http_request, -1);
   // protocol
   envoy_service_auth_v3_AttributeContext_HttpRequest_set_protocol(
       http_request, CopyStdStringToUpbString("HTTP/2", arena));
+  // path
+  envoy_service_auth_v3_AttributeContext_HttpRequest_set_path(
+      http_request, CopyStdStringToUpbString(params.args->GetPath(), arena));
   // header_map
   auto* header_map = envoy_config_core_v3_HeaderMap_new(arena);
-  if (params.metadata != nullptr) {
-    PopulateHeaderMap(*params.metadata, params.allowed_headers,
-                      params.disallowed_headers, arena, header_map);
-  }
+  PopulateHeaderMap(*params.args->metadata(), params.allowed_headers,
+                    params.disallowed_headers, arena, header_map);
   envoy_service_auth_v3_AttributeContext_HttpRequest_set_header_map(
       http_request, header_map);
   return envoy_request;
@@ -182,7 +179,7 @@ envoy_service_auth_v3_AttributeContext_Request* CreateRequest(
 envoy_service_auth_v3_AttributeContext* CreateAttributeContext(
     upb_Arena* arena, const ExtAuthzCheckRequestParams& params) {
   auto* attribute_context = envoy_service_auth_v3_AttributeContext_new(arena);
-  if (!params.is_client_call && params.args != nullptr) {
+  if (!params.is_client_call) {
     envoy_service_auth_v3_AttributeContext_set_source(
         attribute_context, CreateSource(arena, params));
     envoy_service_auth_v3_AttributeContext_set_destination(
@@ -194,21 +191,6 @@ envoy_service_auth_v3_AttributeContext* CreateAttributeContext(
 }
 
 }  // namespace
-
-//
-// GetPeerPrincipal()
-//
-
-absl::string_view GetPeerPrincipal(
-    const EvaluateArgs::PerChannelArgs& channel_args) {
-  for (const absl::string_view uri : channel_args.uri_sans) {
-    if (!uri.empty()) return uri;
-  }
-  for (const absl::string_view dns : channel_args.dns_sans) {
-    if (!dns.empty()) return dns;
-  }
-  return channel_args.subject;
-}
 
 //
 // GetUrlEncodedPemPeerCertificate()
@@ -289,18 +271,21 @@ absl::StatusOr<ExtAuthzResponse> ExtAuthzResponse::Parse(
   // allowed: OK allows it and anything else denies it. As in Envoy, an unset
   // status is treated as a google.rpc.Status with its default code, which is
   // OK, and a code that is not a valid gRPC status code denies the RPC.
-  ExtAuthzResponse ext_authz_response;
+  // The message is not used directly: it is only included in the status with
+  // which a denied RPC is failed.
+  grpc_status_code status_code = GRPC_STATUS_OK;
+  absl::string_view status_message;
   if (const auto* status = envoy_service_auth_v3_CheckResponse_status(response);
       status != nullptr) {
-    int32_t code_int = google_rpc_Status_code(status);
-    if (!grpc_status_code_from_int(code_int, &ext_authz_response.status_code)) {
-      ext_authz_response.status_code = GRPC_STATUS_UNKNOWN;
+    if (!grpc_status_code_from_int(google_rpc_Status_code(status),
+                                   &status_code)) {
+      status_code = GRPC_STATUS_UNKNOWN;
     }
-    ext_authz_response.status_message =
-        UpbStringToStdString(google_rpc_Status_message(status));
+    status_message = UpbStringToAbsl(google_rpc_Status_message(status));
   }
   // ok_response or denied_response
-  if (ext_authz_response.status_code == GRPC_STATUS_OK) {
+  ExtAuthzResponse ext_authz_response;
+  if (status_code == GRPC_STATUS_OK) {
     OkResponse ok_response;
     if (const auto* ok_resp =
             envoy_service_auth_v3_CheckResponse_ok_response(response);
@@ -338,6 +323,8 @@ absl::StatusOr<ExtAuthzResponse> ExtAuthzResponse::Parse(
     ext_authz_response.response = std::move(ok_response);
   } else {
     DeniedResponse denied_response;
+    // Per Envoy's default HTTP 403 Forbidden.
+    grpc_status_code denied_code = GRPC_STATUS_PERMISSION_DENIED;
     if (const auto* denied =
             envoy_service_auth_v3_CheckResponse_denied_response(response);
         denied != nullptr) {
@@ -345,13 +332,11 @@ absl::StatusOr<ExtAuthzResponse> ExtAuthzResponse::Parse(
       if (const auto* http_status =
               envoy_service_auth_v3_DeniedHttpResponse_status(denied);
           http_status != nullptr) {
-        denied_response.status = grpc_http2_status_to_grpc_status(
+        denied_code = grpc_http2_status_to_grpc_status(
             envoy_type_v3_HttpStatus_code(http_status));
         // HTTP 200 is not in the HTTP-to-gRPC status mapping, and a denied RPC
         // must never be failed with OK, which would let it through instead.
-        if (denied_response.status == GRPC_STATUS_OK) {
-          denied_response.status = GRPC_STATUS_UNKNOWN;
-        }
+        if (denied_code == GRPC_STATUS_OK) denied_code = GRPC_STATUS_UNKNOWN;
       }
       // headers
       size_t size = 0;
@@ -361,6 +346,12 @@ absl::StatusOr<ExtAuthzResponse> ExtAuthzResponse::Parse(
       if (!headers.ok()) return headers.status();
       denied_response.headers = std::move(*headers);
     }
+    std::string denied_message = "ExtAuthz request is denied";
+    if (!status_message.empty()) {
+      absl::StrAppend(&denied_message, ", error message: ", status_message);
+    }
+    denied_response.status = absl::Status(
+        static_cast<absl::StatusCode>(denied_code), denied_message);
     ext_authz_response.response = std::move(denied_response);
   }
   return ext_authz_response;

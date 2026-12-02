@@ -100,6 +100,16 @@ class EvaluateArgs final {
   // Describes the LOCAL endpoint's certificate, not the peer's; see
   // PerChannelArgs::local_principal.
   absl::string_view GetLocalPrincipal() const;
+  // Returns the identity asserted by the peer's certificate: its first
+  // non-empty URI SAN if set, otherwise its first non-empty DNS SAN if set,
+  // otherwise its subject in RFC 2253 format. This is the same precedence rule
+  // that the TLS layer uses for PerChannelArgs::local_principal. Returns an
+  // empty string_view if none of those are available (e.g., TLS is not used or
+  // the peer presented no certificate).
+  absl::string_view GetPeerPrincipal() const;
+  // Returns the metadata batch that this was constructed with, which may be
+  // null.
+  const grpc_metadata_batch* metadata() const { return metadata_; }
   // Iterates over all metadata entries, invoking encoder->Encode() for each
   // one.  See grpc_metadata_batch::Encode() for details.
   template <typename Encoder>

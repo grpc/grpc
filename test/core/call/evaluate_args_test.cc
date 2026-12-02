@@ -178,6 +178,7 @@ TEST_F(EvaluateArgsTest, EmptyAuthContext) {
   EXPECT_TRUE(args.GetRequestedServerName().empty());
   EXPECT_TRUE(args.GetTlsVersion().empty());
   EXPECT_TRUE(args.GetLocalPrincipal().empty());
+  EXPECT_TRUE(args.GetPeerPrincipal().empty());
 }
 
 TEST_F(EvaluateArgsTest, GetTransportSecurityTypeSuccessOneProperty) {
@@ -309,6 +310,7 @@ TEST_F(EvaluateArgsTest, PeerAccessorsIgnoreLocalPrincipal) {
   EXPECT_TRUE(args.GetUriSans().empty());
   EXPECT_TRUE(args.GetDnsSans().empty());
   EXPECT_TRUE(args.GetSubject().empty());
+  EXPECT_TRUE(args.GetPeerPrincipal().empty());
 }
 
 TEST_F(EvaluateArgsTest, GetLocalPrincipalFailDuplicateProperty) {
@@ -318,6 +320,48 @@ TEST_F(EvaluateArgsTest, GetLocalPrincipalFailDuplicateProperty) {
                                  "uri2");
   EvaluateArgs args = util_.MakeEvaluateArgs();
   EXPECT_TRUE(args.GetLocalPrincipal().empty());
+}
+
+// The first non-empty URI SAN takes precedence over DNS SANs and the subject.
+TEST_F(EvaluateArgsTest, GetPeerPrincipalPrefersUriSan) {
+  util_.AddPropertyToAuthContext(GRPC_PEER_URI_PROPERTY_NAME, "");
+  util_.AddPropertyToAuthContext(GRPC_PEER_URI_PROPERTY_NAME,
+                                 "spiffe://foo.com/client");
+  util_.AddPropertyToAuthContext(GRPC_PEER_URI_PROPERTY_NAME,
+                                 "spiffe://foo.com/other");
+  util_.AddPropertyToAuthContext(GRPC_PEER_DNS_PROPERTY_NAME,
+                                 "client.example.com");
+  util_.AddPropertyToAuthContext(GRPC_X509_SUBJECT_PROPERTY_NAME,
+                                 "CN=client,OU=Google");
+  EvaluateArgs args = util_.MakeEvaluateArgs();
+  EXPECT_EQ(args.GetPeerPrincipal(), "spiffe://foo.com/client");
+}
+
+// The first non-empty DNS SAN is used if there is no non-empty URI SAN.
+TEST_F(EvaluateArgsTest, GetPeerPrincipalFallsBackToDnsSan) {
+  util_.AddPropertyToAuthContext(GRPC_PEER_URI_PROPERTY_NAME, "");
+  util_.AddPropertyToAuthContext(GRPC_PEER_DNS_PROPERTY_NAME, "");
+  util_.AddPropertyToAuthContext(GRPC_PEER_DNS_PROPERTY_NAME,
+                                 "client.example.com");
+  util_.AddPropertyToAuthContext(GRPC_X509_SUBJECT_PROPERTY_NAME,
+                                 "CN=client,OU=Google");
+  EvaluateArgs args = util_.MakeEvaluateArgs();
+  EXPECT_EQ(args.GetPeerPrincipal(), "client.example.com");
+}
+
+// The subject is used if there are no non-empty SANs.
+TEST_F(EvaluateArgsTest, GetPeerPrincipalFallsBackToSubject) {
+  util_.AddPropertyToAuthContext(GRPC_PEER_DNS_PROPERTY_NAME, "");
+  util_.AddPropertyToAuthContext(GRPC_X509_SUBJECT_PROPERTY_NAME,
+                                 "CN=client,OU=Google");
+  EvaluateArgs args = util_.MakeEvaluateArgs();
+  EXPECT_EQ(args.GetPeerPrincipal(), "CN=client,OU=Google");
+}
+
+TEST_F(EvaluateArgsTest, GetPeerPrincipalWithoutChannelArgs) {
+  grpc_metadata_batch metadata;
+  EvaluateArgs args(&metadata, /*channel_args=*/nullptr);
+  EXPECT_TRUE(args.GetPeerPrincipal().empty());
 }
 
 }  // namespace grpc_core

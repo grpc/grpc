@@ -21,6 +21,7 @@
 
 #include "envoy/service/auth/v3/external_auth.pb.h"
 #include "fuzztest/fuzztest.h"
+#include "src/core/call/evaluate_args.h"
 #include "src/core/call/metadata_batch.h"
 #include "src/core/filter/ext_authz/ext_authz_messages.h"
 #include "src/core/lib/slice/slice.h"
@@ -35,19 +36,13 @@ namespace {
 using ::envoy::service::auth::v3::CheckRequest;
 using ::envoy::service::auth::v3::CheckResponse;
 
-// Checks the invariants of a successfully parsed CheckResponse: per gRFC
-// A92, the status alone decides whether the RPC is allowed, and a denied RPC
-// is never failed with OK.
+// Checks the invariant of a successfully parsed CheckResponse: a denied RPC is
+// never failed with OK.
 void CheckParsedResponse(const ExtAuthzResponse& response) {
-  if (response.status_code == GRPC_STATUS_OK) {
-    EXPECT_TRUE(std::holds_alternative<ExtAuthzResponse::OkResponse>(
-        response.response));
-    return;
-  }
   const auto* denied =
       std::get_if<ExtAuthzResponse::DeniedResponse>(&response.response);
-  ASSERT_NE(denied, nullptr);
-  EXPECT_NE(denied->status, GRPC_STATUS_OK);
+  if (denied == nullptr) return;
+  EXPECT_FALSE(denied->status.ok());
 }
 
 // Parsing arbitrary bytes as a CheckResponse never crashes.
@@ -57,10 +52,15 @@ void ParseArbitraryBytes(std::string serialized) {
 }
 FUZZ_TEST(ExtAuthzMessageFuzzer, ParseArbitraryBytes);
 
-// Parsing an arbitrary CheckResponse never crashes.
+// Parsing an arbitrary CheckResponse never crashes, and per gRFC A92, its
+// status alone decides whether the RPC is allowed.
 void ParseArbitraryCheckResponse(const CheckResponse& check_response) {
   auto response = ExtAuthzResponse::Parse(check_response.SerializeAsString());
-  if (response.ok()) CheckParsedResponse(*response);
+  if (!response.ok()) return;
+  CheckParsedResponse(*response);
+  EXPECT_EQ(
+      std::holds_alternative<ExtAuthzResponse::OkResponse>(response->response),
+      check_response.status().code() == GRPC_STATUS_OK);
 }
 FUZZ_TEST(ExtAuthzMessageFuzzer, ParseArbitraryCheckResponse);
 
@@ -74,10 +74,11 @@ void CreateExtAuthzRequestRoundTrips(
     batch.Append(key, Slice::FromCopiedString(value),
                  [](absl::string_view, const Slice&) {});
   }
+  batch.Set(HttpPathMetadata(), Slice::FromCopiedString(path));
+  EvaluateArgs args(&batch, /*channel_args=*/nullptr);
   ExtAuthzCheckRequestParams params;
   params.is_client_call = is_client_call;
-  params.path = path;
-  params.metadata = &batch;
+  params.args = &args;
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   CheckRequest request;
