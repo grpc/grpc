@@ -66,27 +66,27 @@ struct ExtProcProcessingMode {
 
 // Flow control window increments sent by client/server to external processor.
 struct ExtProcClientWindowUpdate {
-  int64_t window_increment_sidestream_to_upstream = 0;
-  int64_t window_increment_sidestream_to_downstream = 0;
+  int64_t increment_sidestream_to_upstream = 0;
+  int64_t increment_sidestream_to_downstream = 0;
 
   bool operator==(const ExtProcClientWindowUpdate& other) const {
-    return window_increment_sidestream_to_upstream ==
-               other.window_increment_sidestream_to_upstream &&
-           window_increment_sidestream_to_downstream ==
-               other.window_increment_sidestream_to_downstream;
+    return increment_sidestream_to_upstream ==
+               other.increment_sidestream_to_upstream &&
+           increment_sidestream_to_downstream ==
+               other.increment_sidestream_to_downstream;
   }
 };
 
 // Flow control window increments received from external processor.
 struct ExtProcServerWindowUpdate {
-  int64_t window_increment_downstream_to_sidestream = 0;
-  int64_t window_increment_upstream_to_sidestream = 0;
+  int64_t increment_downstream_to_sidestream = 0;
+  int64_t increment_upstream_to_sidestream = 0;
 
   bool operator==(const ExtProcServerWindowUpdate& other) const {
-    return window_increment_downstream_to_sidestream ==
-               other.window_increment_downstream_to_sidestream &&
-           window_increment_upstream_to_sidestream ==
-               other.window_increment_upstream_to_sidestream;
+    return increment_downstream_to_sidestream ==
+               other.increment_downstream_to_sidestream &&
+           increment_upstream_to_sidestream ==
+               other.increment_upstream_to_sidestream;
   }
 };
 

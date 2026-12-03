@@ -298,7 +298,6 @@ TEST_F(CreateExtProcRequestTest, FlowControlInit) {
                                         processing_mode)
           .value();
   auto parsed_default = ParseRequest(serialized_default);
-  ASSERT_TRUE(parsed_default.has_flow_control_init());
   EXPECT_EQ(parsed_default.flow_control_init()
                 .initial_window_downstream_to_sidestream(),
             kExtProcInitialWindowSize);
@@ -323,12 +322,11 @@ TEST_F(CreateExtProcRequestTest, FlowControlInit) {
 TEST_F(CreateExtProcRequestTest, StandaloneClientWindowUpdateRequest) {
   upb::Arena arena;
   ExtProcClientWindowUpdate update;
-  update.window_increment_sidestream_to_upstream = 16384;
-  update.window_increment_sidestream_to_downstream = 32768;
+  update.increment_sidestream_to_upstream = 16384;
+  update.increment_sidestream_to_downstream = 32768;
   std::string serialized =
       CreateExtProcClientWindowUpdateRequest(arena.ptr(), update).value();
   auto parsed = ParseRequest(serialized);
-  ASSERT_TRUE(parsed.has_client_window_update());
   EXPECT_EQ(
       parsed.client_window_update().window_increment_sidestream_to_upstream(),
       16384);
@@ -343,15 +341,14 @@ TEST_F(CreateExtProcRequestTest, PiggybackedClientWindowUpdateClientHeaders) {
   upb::Arena arena;
   grpc_metadata_batch client_headers;
   ExtProcClientWindowUpdate update;
-  update.window_increment_sidestream_to_upstream = 4096;
-  update.window_increment_sidestream_to_downstream = 8192;
+  update.increment_sidestream_to_upstream = 4096;
+  update.increment_sidestream_to_downstream = 8192;
   std::string serialized = CreateExtProcClientHeadersRequest(
                                arena.ptr(), &client_headers, {}, {}, nullptr,
                                /*observability_mode=*/false,
                                /*processing_mode=*/std::nullopt, update)
                                .value();
   auto parsed = ParseRequest(serialized);
-  ASSERT_TRUE(parsed.has_client_window_update());
   EXPECT_EQ(
       parsed.client_window_update().window_increment_sidestream_to_upstream(),
       4096);
@@ -363,8 +360,8 @@ TEST_F(CreateExtProcRequestTest, PiggybackedClientWindowUpdateClientHeaders) {
 TEST_F(CreateExtProcRequestTest, PiggybackedClientWindowUpdateClientBody) {
   upb::Arena arena;
   ExtProcClientWindowUpdate update;
-  update.window_increment_sidestream_to_upstream = 4096;
-  update.window_increment_sidestream_to_downstream = 8192;
+  update.increment_sidestream_to_upstream = 4096;
+  update.increment_sidestream_to_downstream = 8192;
   std::string serialized =
       CreateExtProcClientBodyRequest(
           arena.ptr(), "test-payload", nullptr, /*observability_mode=*/false,
@@ -373,7 +370,6 @@ TEST_F(CreateExtProcRequestTest, PiggybackedClientWindowUpdateClientBody) {
           update)
           .value();
   auto parsed = ParseRequest(serialized);
-  ASSERT_TRUE(parsed.has_client_window_update());
   EXPECT_EQ(
       parsed.client_window_update().window_increment_sidestream_to_upstream(),
       4096);
@@ -385,8 +381,8 @@ TEST_F(CreateExtProcRequestTest, PiggybackedClientWindowUpdateClientBody) {
 TEST_F(CreateExtProcRequestTest, PiggybackedClientWindowUpdateServerBody) {
   upb::Arena arena;
   ExtProcClientWindowUpdate update;
-  update.window_increment_sidestream_to_upstream = 4096;
-  update.window_increment_sidestream_to_downstream = 8192;
+  update.increment_sidestream_to_upstream = 4096;
+  update.increment_sidestream_to_downstream = 8192;
   std::string serialized =
       CreateExtProcServerBodyRequest(arena.ptr(), "test-payload", nullptr,
                                      /*observability_mode=*/false,
@@ -394,7 +390,6 @@ TEST_F(CreateExtProcRequestTest, PiggybackedClientWindowUpdateServerBody) {
                                      /*drain_complete=*/false, update)
           .value();
   auto parsed = ParseRequest(serialized);
-  ASSERT_TRUE(parsed.has_client_window_update());
   EXPECT_EQ(
       parsed.client_window_update().window_increment_sidestream_to_upstream(),
       4096);
@@ -407,15 +402,14 @@ TEST_F(CreateExtProcRequestTest, PiggybackedClientWindowUpdateServerTrailers) {
   upb::Arena arena;
   grpc_metadata_batch trailers;
   ExtProcClientWindowUpdate update;
-  update.window_increment_sidestream_to_upstream = 4096;
-  update.window_increment_sidestream_to_downstream = 8192;
+  update.increment_sidestream_to_upstream = 4096;
+  update.increment_sidestream_to_downstream = 8192;
   std::string serialized = CreateExtProcServerTrailersRequest(
                                arena.ptr(), &trailers, {}, {}, nullptr,
                                /*observability_mode=*/false,
                                /*processing_mode=*/std::nullopt, update)
                                .value();
   auto parsed = ParseRequest(serialized);
-  ASSERT_TRUE(parsed.has_client_window_update());
   EXPECT_EQ(
       parsed.client_window_update().window_increment_sidestream_to_upstream(),
       4096);
@@ -428,8 +422,8 @@ TEST_F(CreateExtProcRequestTest, PiggybackedClientWindowUpdateServerHeaders) {
   upb::Arena arena;
   grpc_metadata_batch server_headers;
   ExtProcClientWindowUpdate update;
-  update.window_increment_sidestream_to_upstream = 4096;
-  update.window_increment_sidestream_to_downstream = 8192;
+  update.increment_sidestream_to_upstream = 4096;
+  update.increment_sidestream_to_downstream = 8192;
   std::string serialized =
       CreateExtProcServerHeadersRequest(
           arena.ptr(), &server_headers, {}, {}, nullptr,
@@ -437,7 +431,6 @@ TEST_F(CreateExtProcRequestTest, PiggybackedClientWindowUpdateServerHeaders) {
           /*end_of_stream=*/false, update)
           .value();
   auto parsed = ParseRequest(serialized);
-  ASSERT_TRUE(parsed.has_client_window_update());
   EXPECT_EQ(
       parsed.client_window_update().window_increment_sidestream_to_upstream(),
       4096);
@@ -1192,12 +1185,10 @@ TEST_F(ParseExtProcResponseTest, ServerWindowUpdate) {
   auto parsed = ParseResponse(response);
   ASSERT_TRUE(parsed.ok()) << parsed.status();
   ASSERT_TRUE(parsed->server_window_update.has_value());
-  EXPECT_EQ(
-      parsed->server_window_update->window_increment_downstream_to_sidestream,
-      10000);
-  EXPECT_EQ(
-      parsed->server_window_update->window_increment_upstream_to_sidestream,
-      20000);
+  EXPECT_EQ(parsed->server_window_update->increment_downstream_to_sidestream,
+            10000);
+  EXPECT_EQ(parsed->server_window_update->increment_upstream_to_sidestream,
+            20000);
 }
 
 TEST_F(ParseExtProcResponseTest, NegativeServerWindowUpdate) {
@@ -1208,12 +1199,10 @@ TEST_F(ParseExtProcResponseTest, NegativeServerWindowUpdate) {
   auto parsed = ParseResponse(response);
   ASSERT_TRUE(parsed.ok()) << parsed.status();
   ASSERT_TRUE(parsed->server_window_update.has_value());
-  EXPECT_EQ(
-      parsed->server_window_update->window_increment_downstream_to_sidestream,
-      -10000);
-  EXPECT_EQ(
-      parsed->server_window_update->window_increment_upstream_to_sidestream,
-      -20000);
+  EXPECT_EQ(parsed->server_window_update->increment_downstream_to_sidestream,
+            -10000);
+  EXPECT_EQ(parsed->server_window_update->increment_upstream_to_sidestream,
+            -20000);
 }
 
 TEST_F(ParseExtProcResponseTest, UnsupportedResponseCaseRequestTrailers) {

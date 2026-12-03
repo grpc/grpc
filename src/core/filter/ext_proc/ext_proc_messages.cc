@@ -192,21 +192,18 @@ absl::StatusOr<ExtProcResponse> ExtProcResponse::Parse(
   ext_proc_response.request_drain_responses =
       envoy_service_ext_proc_v3_ProcessingResponse_request_drain_responses(
           response);
-  if (envoy_service_ext_proc_v3_ProcessingResponse_has_server_window_update(
-          response)) {
-    const auto* server_window_update =
-        envoy_service_ext_proc_v3_ProcessingResponse_server_window_update(
-            response);
-    if (server_window_update != nullptr) {
-      ExtProcServerWindowUpdate window_update;
-      window_update.window_increment_downstream_to_sidestream =
-          envoy_service_ext_proc_v3_ProcessingResponse_ServerWindowUpdate_window_increment_downstream_to_sidestream(
-              server_window_update);
-      window_update.window_increment_upstream_to_sidestream =
-          envoy_service_ext_proc_v3_ProcessingResponse_ServerWindowUpdate_window_increment_upstream_to_sidestream(
-              server_window_update);
-      ext_proc_response.server_window_update = window_update;
-    }
+  const auto* server_window_update =
+      envoy_service_ext_proc_v3_ProcessingResponse_server_window_update(
+          response);
+  if (server_window_update != nullptr) {
+    ExtProcServerWindowUpdate& window_update =
+        ext_proc_response.server_window_update.emplace();
+    window_update.increment_downstream_to_sidestream =
+        envoy_service_ext_proc_v3_ProcessingResponse_ServerWindowUpdate_window_increment_downstream_to_sidestream(
+            server_window_update);
+    window_update.increment_upstream_to_sidestream =
+        envoy_service_ext_proc_v3_ProcessingResponse_ServerWindowUpdate_window_increment_upstream_to_sidestream(
+            server_window_update);
   }
   switch (
       envoy_service_ext_proc_v3_ProcessingResponse_response_case(response)) {
@@ -433,9 +430,9 @@ void SetExtProcClientWindowUpdate(
       envoy_service_ext_proc_v3_ProcessingRequest_mutable_client_window_update(
           request, arena);
   envoy_service_ext_proc_v3_ProcessingRequest_ClientWindowUpdate_set_window_increment_sidestream_to_upstream(
-      update_msg, update.window_increment_sidestream_to_upstream);
+      update_msg, update.increment_sidestream_to_upstream);
   envoy_service_ext_proc_v3_ProcessingRequest_ClientWindowUpdate_set_window_increment_sidestream_to_downstream(
-      update_msg, update.window_increment_sidestream_to_downstream);
+      update_msg, update.increment_sidestream_to_downstream);
 }
 
 absl::StatusOr<std::string> SerializeExtProcMessage(

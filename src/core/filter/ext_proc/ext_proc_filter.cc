@@ -474,12 +474,18 @@ class ExtProcFilter::ExtProcCall final : public DualRefCounted<ExtProcCall> {
   // Read-from-client event handlers
   auto HandleInitialMetadataFromClient(ClientMetadataHandle metadata);
   auto HandleMessageFromClient(MessageHandle message);
+  // Called by HandleMessageFromClient() once the message can be sent to the
+  // side-stream right away (or once it will not be sent to the side-stream).
+  auto ProcessMessageFromClient(MessageHandle message);
   auto HandleHalfCloseFromClient();
 
   // Read-from-server event handlers
   auto HandleInitialMetadataFromServer(
       std::optional<ServerMetadataHandle> metadata);
   auto HandleMessageFromServer(MessageHandle message);
+  // Called by HandleMessageFromServer() once the message can be sent to the
+  // side-stream right away (or once it will not be sent to the side-stream).
+  auto ProcessMessageFromServer(MessageHandle message);
   auto HandleTrailingMetadataFromServer(ServerMetadataHandle metadata);
 
   // Read-from-sidestream event handlers
@@ -508,22 +514,24 @@ class ExtProcFilter::ExtProcCall final : public DualRefCounted<ExtProcCall> {
   // Coordinates client-side and server-side message sources within the handler_
   // activity so that only one send is in-flight on streaming_call_ at a time,
   // using a single Waker without any queue or vector allocations.
-  //
-  // For body events (messages and half-close), `drain_state` may be set to the
-  // drain state of their direction. Per gRFC A93, the ext_proc server echoes
-  // back only the body events it receives before drain_complete, so if a drain
-  // has started in that direction by the time the event would be sent, it is
-  // not sent and this resolves to Failure; the caller must then forward the
-  // event on the data plane once the drain completes. Otherwise, this always
-  // resolves to Success; side-stream errors are handled by
-  // HandleSideStreamStatus().
-  auto SendMessageToSideStream(std::string payload,
-                               const BodyDrainState* drain_state = nullptr);
+  auto SendMessageToSideStream(std::string payload);
 
   // Wait for an in-flight request or response body drain to complete.
   // Resolve to Failure if the drain did not complete successfully.
   auto WaitForRequestBodyDrain();
   auto WaitForResponseBodyDrain();
+
+  // Wait until a client or server message can be sent on the side-stream
+  // right away: the downstream_to_sidestream or upstream_to_sidestream window
+  // is positive and no other send is in flight. Also resolve if the message
+  // will not be sent on the side-stream because the side-stream has failed or
+  // a body drain has started in that direction. Always resolves to Success.
+  //
+  // Waiting for both conditions before deciding whether to send the message
+  // on the side-stream means that once the caller decides to send it, the send
+  // starts immediately, so it cannot be overtaken by a drain_complete message.
+  auto WaitToSendClientMessageToSideStream();
+  auto WaitToSendServerMessageToSideStream();
 
   // Parses and processes an incoming response message payload from the
   // side-stream, then waits for any resulting pushes onto the call to complete
@@ -558,9 +566,15 @@ class ExtProcFilter::ExtProcCall final : public DualRefCounted<ExtProcCall> {
   // outbound request.
   std::optional<ExtProcClientWindowUpdate> MaybeGetClientWindowUpdate();
 
-  // Dispatches a standalone ClientWindowUpdate if pending increments cross the
-  // threshold or if send windows are exhausted with pending increments.
-  void MaybeSendStandaloneWindowUpdate();
+  // If a pending increment has reached the threshold, consumes the pending
+  // increments and returns a serialized standalone ClientWindowUpdate request.
+  // Otherwise, returns nullopt.
+  std::optional<std::string> MaybeCreateStandaloneWindowUpdate();
+
+  // Returns a promise that sends `payload` on the side-stream if it is set.
+  // Always resolves to Success; side-stream errors are handled by
+  // HandleSideStreamStatus().
+  auto MaybeSendMessageToSideStream(std::optional<std::string> payload);
 
   // Fails the intercepted data plane RPC with the given error status by
   // pushing error trailing metadata downstream to the client.
@@ -688,11 +702,6 @@ class ExtProcFilter::ExtProcCall final : public DualRefCounted<ExtProcCall> {
   int64_t upstream_to_sidestream_window_ = kExtProcInitialWindowSize;
   int64_t pending_increment_sidestream_to_upstream_ = 0;
   int64_t pending_increment_sidestream_to_downstream_ = 0;
-  // Flow control windows granted to the ext_proc server for sending messages
-  // back to the filter, in bytes, as seen by the filter. Used to detect an
-  // ext_proc server that does not respect flow control.
-  int64_t sidestream_to_upstream_window_ = kExtProcInitialWindowSize;
-  int64_t sidestream_to_downstream_window_ = kExtProcInitialWindowSize;
   Waker downstream_to_sidestream_waker_;
   Waker upstream_to_sidestream_waker_;
 
@@ -764,29 +773,19 @@ ExtProcFilter::ExtProcCall::~ExtProcCall() {
 // - if a message is already in progress then wait for the in flight message to
 // get complete and then send the previous one if the stream is not closed
 // - Handle the failure mode allow
-// - if `drain_state` is non-null, skip sending if a drain has started in that
-// direction
-auto ExtProcFilter::ExtProcCall::SendMessageToSideStream(
-    std::string payload, const BodyDrainState* drain_state) {
+auto ExtProcFilter::ExtProcCall::SendMessageToSideStream(std::string payload) {
   return Map(
       TrySeq(
-          // Wait until no other send is in flight, then mark kSendInFlight,
-          // unless the side-stream can no longer be used or a drain has
-          // started. The drain check must happen here, when the send is
-          // claimed, since that determines the order of this message relative
-          // to drain_complete on the side-stream.
-          [self = WeakRef(), drain_state]() -> Poll<StatusFlag> {
-            if (self->ext_proc_send_state_ ==
-                SideStreamSendState::kSendInFlight) {
-              return self->ext_proc_send_waiter_.pending();
-            }
+          // Wait until send state is kIdle, then mark kSendInFlight.
+          [self = WeakRef()]() -> Poll<StatusFlag> {
             if (self->streaming_call_ == nullptr ||
                 self->ext_proc_send_state_ ==
                     SideStreamSendState::kSendFailed ||
-                self->side_stream_closed_latch_.is_set() ||
-                (drain_state != nullptr &&
-                 *drain_state != BodyDrainState::kNotDraining)) {
+                self->side_stream_closed_latch_.is_set()) {
               return Failure{};
+            }
+            if (self->ext_proc_send_state_ != SideStreamSendState::kIdle) {
+              return self->ext_proc_send_waiter_.pending();
             }
             self->ext_proc_send_state_ = SideStreamSendState::kSendInFlight;
             return Success{};
@@ -795,18 +794,8 @@ auto ExtProcFilter::ExtProcCall::SendMessageToSideStream(
           [self = WeakRef(), payload = std::move(payload)]() mutable {
             return self->streaming_call_->PushMessage(std::move(payload));
           }),
-      [self = WeakRef(), drain_state](StatusFlag status) -> StatusFlag {
-        // If the send was not claimed, the message was not sent. Return
-        // Failure if that is because a drain has started, so that the caller
-        // forwards the event on the data plane.
-        if (self->ext_proc_send_state_ != SideStreamSendState::kSendInFlight) {
-          if (drain_state != nullptr &&
-              *drain_state != BodyDrainState::kNotDraining) {
-            return Failure{};
-          }
-          return Success{};
-        }
-        // Reset send state and wake up any waiting senders.
+      // Reset send state and wake up any waiting senders.
+      [self = WeakRef()](StatusFlag status) -> StatusFlag {
         self->ext_proc_send_state_ =
             status.ok() && !self->side_stream_closed_latch_.is_set()
                 ? SideStreamSendState::kIdle
@@ -842,6 +831,44 @@ auto ExtProcFilter::ExtProcCall::WaitForResponseBodyDrain() {
       });
 }
 
+auto ExtProcFilter::ExtProcCall::WaitToSendClientMessageToSideStream() {
+  return [self = WeakRef()]() -> Poll<StatusFlag> {
+    if (self->side_stream_closed_latch_.is_set() ||
+        self->ext_proc_send_state_ == SideStreamSendState::kSendFailed ||
+        self->request_body_drain_state_ != BodyDrainState::kNotDraining) {
+      return Success{};
+    }
+    if (self->downstream_to_sidestream_window_ <= 0) {
+      self->downstream_to_sidestream_waker_ =
+          GetContext<Activity>()->MakeNonOwningWaker();
+      return Pending{};
+    }
+    if (self->ext_proc_send_state_ != SideStreamSendState::kIdle) {
+      return self->ext_proc_send_waiter_.pending();
+    }
+    return Success{};
+  };
+}
+
+auto ExtProcFilter::ExtProcCall::WaitToSendServerMessageToSideStream() {
+  return [self = WeakRef()]() -> Poll<StatusFlag> {
+    if (self->side_stream_closed_latch_.is_set() ||
+        self->ext_proc_send_state_ == SideStreamSendState::kSendFailed ||
+        self->response_body_drain_state_ != BodyDrainState::kNotDraining) {
+      return Success{};
+    }
+    if (self->upstream_to_sidestream_window_ <= 0) {
+      self->upstream_to_sidestream_waker_ =
+          GetContext<Activity>()->MakeNonOwningWaker();
+      return Pending{};
+    }
+    if (self->ext_proc_send_state_ != SideStreamSendState::kIdle) {
+      return self->ext_proc_send_waiter_.pending();
+    }
+    return Success{};
+  };
+}
+
 std::optional<ExtProcClientWindowUpdate>
 ExtProcFilter::ExtProcCall::MaybeGetClientWindowUpdate() {
   if (pending_increment_sidestream_to_upstream_ == 0 &&
@@ -849,48 +876,51 @@ ExtProcFilter::ExtProcCall::MaybeGetClientWindowUpdate() {
     return std::nullopt;
   }
   ExtProcClientWindowUpdate update;
-  update.window_increment_sidestream_to_upstream =
+  update.increment_sidestream_to_upstream =
       std::exchange(pending_increment_sidestream_to_upstream_, 0);
-  update.window_increment_sidestream_to_downstream =
+  update.increment_sidestream_to_downstream =
       std::exchange(pending_increment_sidestream_to_downstream_, 0);
-  sidestream_to_upstream_window_ +=
-      update.window_increment_sidestream_to_upstream;
-  sidestream_to_downstream_window_ +=
-      update.window_increment_sidestream_to_downstream;
   return update;
 }
 
-void ExtProcFilter::ExtProcCall::MaybeSendStandaloneWindowUpdate() {
-  // Send a standalone update only if a pending increment has reached the
-  // threshold, or if either window is non-positive, since then there may be no
-  // upcoming payload to piggyback the update on.
+std::optional<std::string>
+ExtProcFilter::ExtProcCall::MaybeCreateStandaloneWindowUpdate() {
+  // Send a standalone update only once half of the window has been consumed;
+  // otherwise, the update is piggybacked on the next message that we send on
+  // the side-stream.
   if (pending_increment_sidestream_to_upstream_ <
           kExtProcWindowUpdateThreshold &&
       pending_increment_sidestream_to_downstream_ <
-          kExtProcWindowUpdateThreshold &&
-      downstream_to_sidestream_window_ > 0 &&
-      upstream_to_sidestream_window_ > 0) {
-    return;
+          kExtProcWindowUpdateThreshold) {
+    return std::nullopt;
   }
   std::optional<ExtProcClientWindowUpdate> update =
       MaybeGetClientWindowUpdate();
-  if (!update.has_value()) return;
+  if (!update.has_value()) return std::nullopt;
   upb::Arena arena;
   auto payload = CreateExtProcClientWindowUpdateRequest(arena.ptr(), *update);
   if (!payload.ok()) {
     HandleSideStreamStatus(payload.status());
-    return;
+    return std::nullopt;
   }
   GRPC_TRACE_LOG(ext_proc_filter, INFO)
       << DebugTag()
       << "Sending standalone ClientWindowUpdate: sidestream_to_upstream="
-      << update->window_increment_sidestream_to_upstream
+      << update->increment_sidestream_to_upstream
       << ", sidestream_to_downstream="
-      << update->window_increment_sidestream_to_downstream;
-  handler_.SpawnGuarded("send_client_window_update",
-                        [self = WeakRef(), payload = std::move(*payload)]() {
-                          return self->SendMessageToSideStream(payload);
-                        });
+      << update->increment_sidestream_to_downstream;
+  return std::move(*payload);
+}
+
+auto ExtProcFilter::ExtProcCall::MaybeSendMessageToSideStream(
+    std::optional<std::string> payload) {
+  const bool has_payload = payload.has_value();
+  return If(
+      has_payload,
+      [self = WeakRef(), payload = std::move(payload)]() mutable {
+        return self->SendMessageToSideStream(std::move(*payload));
+      },
+      []() { return StatusFlag(Success{}); });
 }
 
 // Spawns the read-from-server loop on initiator_.
@@ -1020,15 +1050,6 @@ auto ExtProcFilter::ExtProcCall::HandleClientMessageFromSidestream(
     if (!response.mutation.end_of_stream ||
         !response.mutation.end_of_stream_without_message) {
       message_size = static_cast<int64_t>(response.mutation.body.size());
-      // Per gRFC A93, the ext_proc server may send a message only while its
-      // flow control window is positive.
-      if (sidestream_to_upstream_window_ <= 0) {
-        CancelCallWithError(absl::InternalError(
-            "External processor exceeded flow control window for client "
-            "messages"));
-        return Failure{};
-      }
-      sidestream_to_upstream_window_ -= message_size;
       auto slice = Slice::FromCopiedString(response.mutation.body);
       new_msg = initiator_.arena()->MakePooled<Message>(
           SliceBuffer(std::move(slice)), /*flags=*/0);
@@ -1062,15 +1083,13 @@ auto ExtProcFilter::ExtProcCall::HandleClientMessageFromSidestream(
             // ext_proc server only once the message has passed flow control
             // upstream. The returned promise resolves on handler_'s party,
             // which is where the window state lives.
-            return Map(
+            return TrySeq(
                 initiator_.SpawnPushMessageWithWaiting(std::move(new_msg)),
-                [self = WeakRef(), message_size](StatusFlag pushed) {
-                  if (pushed.ok()) {
-                    self->pending_increment_sidestream_to_upstream_ +=
-                        message_size;
-                    self->MaybeSendStandaloneWindowUpdate();
-                  }
-                  return pushed;
+                [self = WeakRef(), message_size]() {
+                  self->pending_increment_sidestream_to_upstream_ +=
+                      message_size;
+                  return self->MaybeSendMessageToSideStream(
+                      self->MaybeCreateStandaloneWindowUpdate());
                 });
           },
           Immediate(status)),
@@ -1194,15 +1213,6 @@ auto ExtProcFilter::ExtProcCall::HandleServerMessageFromSidestream(
     GRPC_TRACE_LOG(ext_proc_filter, INFO)
         << DebugTag()
         << "Processing external processor response for server body";
-    // Per gRFC A93, the ext_proc server may send a message only while its
-    // flow control window is positive.
-    if (sidestream_to_downstream_window_ <= 0) {
-      CancelCallWithError(absl::InternalError(
-          "External processor exceeded flow control window for server "
-          "messages"));
-      return Failure{};
-    }
-    sidestream_to_downstream_window_ -= message_size;
     auto slice = Slice::FromCopiedString(response.mutation.body);
     new_msg = handler_.arena()->MakePooled<Message>(
         SliceBuffer(std::move(slice)), /*flags=*/0);
@@ -1217,15 +1227,13 @@ auto ExtProcFilter::ExtProcCall::HandleServerMessageFromSidestream(
         // ext_proc server only once the message has passed flow control
         // downstream. The returned promise resolves on handler_'s party,
         // which is where the window state lives.
-        return Map(handler_.SpawnPushMessageWithWaiting(std::move(new_msg)),
-                   [self = WeakRef(), message_size](StatusFlag pushed) {
-                     if (pushed.ok()) {
-                       self->pending_increment_sidestream_to_downstream_ +=
-                           message_size;
-                       self->MaybeSendStandaloneWindowUpdate();
-                     }
-                     return pushed;
-                   });
+        return TrySeq(handler_.SpawnPushMessageWithWaiting(std::move(new_msg)),
+                      [self = WeakRef(), message_size]() {
+                        self->pending_increment_sidestream_to_downstream_ +=
+                            message_size;
+                        return self->MaybeSendMessageToSideStream(
+                            self->MaybeCreateStandaloneWindowUpdate());
+                      });
       },
       Immediate(status));
 }
@@ -1323,22 +1331,25 @@ auto ExtProcFilter::ExtProcCall::ProcessSideStreamResponse(
       GRPC_TRACE_LOG(ext_proc_filter, INFO)
           << DebugTag()
           << "Processing ServerWindowUpdate: downstream_to_sidestream="
-          << update.window_increment_downstream_to_sidestream
+          << update.increment_downstream_to_sidestream
           << ", upstream_to_sidestream="
-          << update.window_increment_upstream_to_sidestream;
-      downstream_to_sidestream_window_ =
-          SaturatingAdd(downstream_to_sidestream_window_,
-                        update.window_increment_downstream_to_sidestream);
-      if (downstream_to_sidestream_window_ > 0) {
+          << update.increment_upstream_to_sidestream;
+      // A sender may be blocked only while its window is non-positive, so
+      // wake it up only if the window went from non-positive to positive.
+      if (std::exchange(
+              downstream_to_sidestream_window_,
+              SaturatingAdd(downstream_to_sidestream_window_,
+                            update.increment_downstream_to_sidestream)) <= 0 &&
+          downstream_to_sidestream_window_ > 0) {
         downstream_to_sidestream_waker_.Wakeup();
       }
-      upstream_to_sidestream_window_ =
-          SaturatingAdd(upstream_to_sidestream_window_,
-                        update.window_increment_upstream_to_sidestream);
-      if (upstream_to_sidestream_window_ > 0) {
+      if (std::exchange(
+              upstream_to_sidestream_window_,
+              SaturatingAdd(upstream_to_sidestream_window_,
+                            update.increment_upstream_to_sidestream)) <= 0 &&
+          upstream_to_sidestream_window_ > 0) {
         upstream_to_sidestream_waker_.Wakeup();
       }
-      MaybeSendStandaloneWindowUpdate();
     }
     // Handle request body drain initiation.
     if (parsed_response->request_drain_requests &&
@@ -1384,16 +1395,6 @@ auto ExtProcFilter::ExtProcCall::ProcessSideStreamResponse(
     response_value = std::move(parsed_response->response);
     return Success{};
   }();
-  // Send any drain messages to the side-stream.
-  auto maybe_send = [self = WeakRef()](std::optional<std::string> message) {
-    const bool has_message = message.has_value();
-    return If(
-        has_message,
-        [self, message = std::move(message)]() mutable {
-          return self->SendMessageToSideStream(std::move(*message));
-        },
-        []() { return StatusFlag(Success{}); });
-  };
   // If parsing failed, nothing is dispatched or sent.
   return If(!status.ok(), Immediate(StatusFlag(Failure{})), [&]() {
     // Dispatch the parsed response to the appropriate handler based on the
@@ -1425,9 +1426,10 @@ auto ExtProcFilter::ExtProcCall::ProcessSideStreamResponse(
     // TryJoin polls the handler's promise first, so if the handler fails,
     // no drain messages are sent.
     return Map(
-        TryJoin<ValueOrFailure>(std::move(handle_response),
-                                TrySeq(maybe_send(std::move(request_drain)),
-                                       maybe_send(std::move(response_drain)))),
+        TryJoin<ValueOrFailure>(
+            std::move(handle_response),
+            TrySeq(MaybeSendMessageToSideStream(std::move(request_drain)),
+                   MaybeSendMessageToSideStream(std::move(response_drain)))),
         [](auto x) { return x.status(); });
   });
 }
@@ -1588,7 +1590,7 @@ auto ExtProcFilter::ExtProcCall::HandleInitialMetadataFromClient(
               })));
 }
 
-auto ExtProcFilter::ExtProcCall::HandleMessageFromClient(
+auto ExtProcFilter::ExtProcCall::ProcessMessageFromClient(
     MessageHandle message) {
   const bool send_request_body =
       processing_mode().send_request_body &&
@@ -1623,12 +1625,11 @@ auto ExtProcFilter::ExtProcCall::HandleMessageFromClient(
     message_size = static_cast<int64_t>(message_bytes.size());
     if (!config().observability_mode) {
       ++outstanding_c2s_messages_;
-      // If we are about to block on flow control, flush any pending client
-      // window update now rather than piggybacking it on this payload, which
-      // would hold it back until the window opens.
-      if (downstream_to_sidestream_window_ <= 0) {
-        MaybeSendStandaloneWindowUpdate();
-      }
+      // HandleMessageFromClient() has already waited for the window to be
+      // positive. Per gRFC A93, in GRPC body send mode a single message may be
+      // sent whenever the window is positive, even if the message is larger
+      // than the window, so the window may go negative.
+      downstream_to_sidestream_window_ -= message_size;
     }
     std::optional<ExtProcProcessingMode> processing_mode;
     if (IsFirstMessageOnSideStream()) {
@@ -1655,36 +1656,6 @@ auto ExtProcFilter::ExtProcCall::HandleMessageFromClient(
               request_body_drain_state_ == BodyDrainState::kDrainInFlight,
               [self = WeakRef()]() { return self->WaitForRequestBodyDrain(); },
               Immediate(StatusFlag(Success{}))),
-          // Wait for downstream_to_sidestream_window_ to be positive (or for
-          // flow control to no longer apply), then charge this message
-          // against the window. Per gRFC A93, in GRPC body send mode a single
-          // message may be sent whenever the window is positive, even if the
-          // message is larger than the window, so the window may go negative.
-          // ext_proc-level flow control does not apply in observability mode.
-          If(
-              send_to_sidestream && !config().observability_mode,
-              [self = WeakRef(), message_size]() -> Poll<StatusFlag> {
-                // If the side-stream has failed or a drain has started, this
-                // message will not be sent on the side-stream.
-                if (self->side_stream_closed_latch_.is_set() ||
-                    self->request_body_drain_state_ !=
-                        BodyDrainState::kNotDraining ||
-                    self->ext_proc_send_state_ ==
-                        SideStreamSendState::kSendFailed) {
-                  return Success{};
-                }
-                if (self->downstream_to_sidestream_window_ <= 0) {
-                  self->downstream_to_sidestream_waker_ =
-                      GetContext<Activity>()->MakeNonOwningWaker();
-                  return Pending{};
-                }
-                self->downstream_to_sidestream_window_ -= message_size;
-                if (self->downstream_to_sidestream_window_ <= 0) {
-                  self->MaybeSendStandaloneWindowUpdate();
-                }
-                return Success{};
-              },
-              Immediate(StatusFlag(Success{}))),
           // Send client message payload to the side-stream, then forward it to
           // the backend if not waiting for side-stream or running in
           // observability mode. In observability mode, per gRFC A93, the
@@ -1698,57 +1669,61 @@ auto ExtProcFilter::ExtProcCall::HandleMessageFromClient(
            message = std::move(message), send_to_sidestream,
            forward =
                !send_to_sidestream || config().observability_mode]() mutable {
-            return Seq(
+            return TrySeq(
                 If(
                     send_to_sidestream,
                     [self, payload = std::move(payload)]() mutable {
                       self->first_body_message_sent_ = true;
-                      // Drains do not apply in observability mode.
-                      const BodyDrainState* drain_state = nullptr;
                       if (self->config().observability_mode) {
                         GRPC_TRACE_LOG(ext_proc_filter, INFO)
                             << self->DebugTag()
                             << "Client message observability mode";
-                      } else {
-                        drain_state = &self->request_body_drain_state_;
                       }
-                      return self->SendMessageToSideStream(std::move(*payload),
-                                                           drain_state);
+                      return self->SendMessageToSideStream(std::move(*payload));
                     },
                     Immediate(StatusFlag(Success{}))),
-                // Failure means the message was not sent because a request
-                // body drain started after it was read. The ext_proc server
-                // will not echo it back, so forward it once the drain
-                // completes, after any messages that the ext_proc server does
-                // echo back.
-                [self, message = std::move(message),
-                 forward](StatusFlag sent) mutable {
-                  if (!sent.ok()) --self->outstanding_c2s_messages_;
-                  return TrySeq(
-                      If(
-                          !sent.ok(),
-                          [self]() { return self->WaitForRequestBodyDrain(); },
-                          Immediate(StatusFlag(Success{}))),
-                      // Wait for the child call to be started before
-                      // forwarding, since the message may be read before the
-                      // ext_proc server has responded to the request headers.
-                      [self, message = std::move(message),
-                       forward = forward || !sent.ok()]() mutable {
-                        return If(
-                            forward,
-                            [self, message = std::move(message)]() mutable {
-                              return Seq(self->child_call_started_latch_.Wait(),
-                                         [self, message = std::move(message)](
-                                             Empty) mutable {
-                                           return self->initiator_
-                                               .SpawnPushMessageWithWaiting(
-                                                   std::move(message));
-                                         });
-                            },
-                            Immediate(StatusFlag(Success{})));
-                      });
+                // Wait for the child call to be started before forwarding,
+                // since the message may be read before the ext_proc server has
+                // responded to the request headers.
+                [self, message = std::move(message), forward]() mutable {
+                  return If(
+                      forward,
+                      [self, message = std::move(message)]() mutable {
+                        return Seq(self->child_call_started_latch_.Wait(),
+                                   [self, message = std::move(message)](
+                                       Empty) mutable {
+                                     return self->initiator_
+                                         .SpawnPushMessageWithWaiting(
+                                             std::move(message));
+                                   });
+                      },
+                      Immediate(StatusFlag(Success{})));
                 });
           }));
+}
+
+auto ExtProcFilter::ExtProcCall::HandleMessageFromClient(
+    MessageHandle message) {
+  // If the message is going to be sent to the side-stream, first wait until it
+  // can be sent right away (see WaitToSendClientMessageToSideStream()).
+  // ext_proc-level flow control does not apply in observability mode, and
+  // drains do not apply either. Once the wait completes,
+  // ProcessMessageFromClient() decides whether to send the message to the
+  // side-stream or directly on the data plane, since a drain may have started
+  // or the side-stream may have failed in the interim.
+  const bool wait_to_send =
+      !config().observability_mode && processing_mode().send_request_body &&
+      !ext_proc_closed_c2s_ && !side_stream_closed_latch_.is_set() &&
+      request_body_drain_state_ == BodyDrainState::kNotDraining;
+  return TrySeq(If(
+                    wait_to_send,
+                    [self = WeakRef()]() {
+                      return self->WaitToSendClientMessageToSideStream();
+                    },
+                    Immediate(StatusFlag(Success{}))),
+                [self = WeakRef(), message = std::move(message)]() mutable {
+                  return self->ProcessMessageFromClient(std::move(message));
+                });
 }
 
 auto ExtProcFilter::ExtProcCall::HandleHalfCloseFromClient() {
@@ -1811,42 +1786,15 @@ auto ExtProcFilter::ExtProcCall::HandleHalfCloseFromClient() {
                 Immediate(StatusFlag(Success{})));
           },
           // Send client half-close payload to the side-stream.
-          [self = WeakRef(), payload = std::move(payload),
-           send_to_sidestream]() mutable {
-            return Seq(If(
-                           send_to_sidestream,
-                           [self, payload = std::move(payload)]() mutable {
-                             self->first_body_message_sent_ = true;
-                             // Drains do not apply in observability mode.
-                             const BodyDrainState* drain_state = nullptr;
-                             if (!self->config().observability_mode) {
-                               drain_state = &self->request_body_drain_state_;
-                             }
-                             return self->SendMessageToSideStream(
-                                 std::move(*payload), drain_state);
-                           },
-                           Immediate(StatusFlag(Success{}))),
-                       // Failure means the half-close was not sent because a
-                       // request body drain started after it was read. The
-                       // ext_proc server will not echo it back, so forward it
-                       // once the drain completes.
-                       [self](StatusFlag sent) {
-                         if (!sent.ok()) --self->outstanding_c2s_messages_;
-                         return If(
-                             !sent.ok(),
-                             [self]() {
-                               return TrySeq(
-                                   self->WaitForRequestBodyDrain(), [self]() {
-                                     return Map(
-                                         self->child_call_started_latch_.Wait(),
-                                         [self](Empty) {
-                                           self->initiator_.SpawnFinishSends();
-                                           return StatusFlag(Success{});
-                                         });
-                                   });
-                             },
-                             Immediate(StatusFlag(Success{})));
-                       });
+          [self = WeakRef(), send_to_sidestream,
+           payload = std::move(payload)]() mutable {
+            return If(
+                send_to_sidestream,
+                [self, payload = std::move(payload)]() mutable {
+                  self->first_body_message_sent_ = true;
+                  return self->SendMessageToSideStream(std::move(*payload));
+                },
+                Immediate(StatusFlag(Success{})));
           }));
 }
 
@@ -2028,7 +1976,7 @@ auto ExtProcFilter::ExtProcCall::HandleTrailingMetadataFromServer(
 // ExtProcFilter::ExtProcCall Server Message Processing
 //
 
-auto ExtProcFilter::ExtProcCall::HandleMessageFromServer(
+auto ExtProcFilter::ExtProcCall::ProcessMessageFromServer(
     MessageHandle message) {
   const bool send_body =
       processing_mode().send_response_body &&
@@ -2051,12 +1999,11 @@ auto ExtProcFilter::ExtProcCall::HandleMessageFromServer(
     message_size = static_cast<int64_t>(message_bytes.size());
     if (!config().observability_mode) {
       ++outstanding_s2c_messages_;
-      // If we are about to block on flow control, flush any pending client
-      // window update now rather than piggybacking it on this payload, which
-      // would hold it back until the window opens.
-      if (upstream_to_sidestream_window_ <= 0) {
-        MaybeSendStandaloneWindowUpdate();
-      }
+      // HandleMessageFromServer() has already waited for the window to be
+      // positive. Per gRFC A93, in GRPC body send mode a single message may be
+      // sent whenever the window is positive, even if the message is larger
+      // than the window, so the window may go negative.
+      upstream_to_sidestream_window_ -= message_size;
     }
     std::optional<ExtProcProcessingMode> processing_mode;
     if (IsFirstMessageOnSideStream()) {
@@ -2080,36 +2027,6 @@ auto ExtProcFilter::ExtProcCall::HandleMessageFromServer(
               response_body_drain_state_ == BodyDrainState::kDrainInFlight,
               [self = WeakRef()]() { return self->WaitForResponseBodyDrain(); },
               Immediate(StatusFlag(Success{}))),
-          // Wait for upstream_to_sidestream_window_ to be positive (or for
-          // flow control to no longer apply), then charge this message
-          // against the window. Per gRFC A93, in GRPC body send mode a single
-          // message may be sent whenever the window is positive, even if the
-          // message is larger than the window, so the window may go negative.
-          // ext_proc-level flow control does not apply in observability mode.
-          If(
-              send_to_sidestream && !config().observability_mode,
-              [self = WeakRef(), message_size]() -> Poll<StatusFlag> {
-                // If the side-stream has failed or a drain has started, this
-                // message will not be sent on the side-stream.
-                if (self->side_stream_closed_latch_.is_set() ||
-                    self->response_body_drain_state_ !=
-                        BodyDrainState::kNotDraining ||
-                    self->ext_proc_send_state_ ==
-                        SideStreamSendState::kSendFailed) {
-                  return Success{};
-                }
-                if (self->upstream_to_sidestream_window_ <= 0) {
-                  self->upstream_to_sidestream_waker_ =
-                      GetContext<Activity>()->MakeNonOwningWaker();
-                  return Pending{};
-                }
-                self->upstream_to_sidestream_window_ -= message_size;
-                if (self->upstream_to_sidestream_window_ <= 0) {
-                  self->MaybeSendStandaloneWindowUpdate();
-                }
-                return Success{};
-              },
-              Immediate(StatusFlag(Success{}))),
           // Send server message payload to the side-stream, then forward it
           // downstream to client if not waiting for side-stream or running in
           // observability mode. In observability mode, per gRFC A93, the
@@ -2124,49 +2041,52 @@ auto ExtProcFilter::ExtProcCall::HandleMessageFromServer(
            message = std::move(message), send_to_sidestream,
            forward =
                !send_to_sidestream || config().observability_mode]() mutable {
-            return Seq(
+            return TrySeq(
                 If(
                     send_to_sidestream,
                     [self, payload = std::move(payload)]() mutable {
                       self->first_body_message_sent_ = true;
-                      // Drains do not apply in observability mode.
-                      const BodyDrainState* drain_state = nullptr;
                       if (self->config().observability_mode) {
                         GRPC_TRACE_LOG(ext_proc_filter, INFO)
                             << self->DebugTag()
                             << "Server message observability mode";
-                      } else {
-                        drain_state = &self->response_body_drain_state_;
                       }
-                      return self->SendMessageToSideStream(std::move(*payload),
-                                                           drain_state);
+                      return self->SendMessageToSideStream(std::move(*payload));
                     },
                     Immediate(StatusFlag(Success{}))),
-                // Failure means the message was not sent because a response
-                // body drain started after it was read. The ext_proc server
-                // will not echo it back, so forward it once the drain
-                // completes, after any messages that the ext_proc server does
-                // echo back.
-                [self, message = std::move(message),
-                 forward](StatusFlag sent) mutable {
-                  if (!sent.ok()) --self->outstanding_s2c_messages_;
-                  return TrySeq(
-                      If(
-                          !sent.ok(),
-                          [self]() { return self->WaitForResponseBodyDrain(); },
-                          Immediate(StatusFlag(Success{}))),
-                      [self, message = std::move(message),
-                       forward = forward || !sent.ok()]() mutable {
-                        return If(
-                            forward,
-                            [self, message = std::move(message)]() mutable {
-                              return self->handler_.PushMessage(
-                                  std::move(message));
-                            },
-                            Immediate(StatusFlag(Success{})));
-                      });
+                [self, message = std::move(message), forward]() mutable {
+                  return If(
+                      forward,
+                      [self, message = std::move(message)]() mutable {
+                        return self->handler_.PushMessage(std::move(message));
+                      },
+                      Immediate(StatusFlag(Success{})));
                 });
           }));
+}
+
+auto ExtProcFilter::ExtProcCall::HandleMessageFromServer(
+    MessageHandle message) {
+  // If the message is going to be sent to the side-stream, first wait until it
+  // can be sent right away (see WaitToSendServerMessageToSideStream()).
+  // ext_proc-level flow control does not apply in observability mode, and
+  // drains do not apply either. Once the wait completes,
+  // ProcessMessageFromServer() decides whether to send the message to the
+  // side-stream or directly on the data plane, since a drain may have started
+  // or the side-stream may have failed in the interim.
+  const bool wait_to_send =
+      !config().observability_mode && processing_mode().send_response_body &&
+      !side_stream_closed_latch_.is_set() &&
+      response_body_drain_state_ == BodyDrainState::kNotDraining;
+  return TrySeq(If(
+                    wait_to_send,
+                    [self = WeakRef()]() {
+                      return self->WaitToSendServerMessageToSideStream();
+                    },
+                    Immediate(StatusFlag(Success{}))),
+                [self = WeakRef(), message = std::move(message)]() mutable {
+                  return self->ProcessMessageFromServer(std::move(message));
+                });
 }
 
 // Handle the read-from-client loop on handler_.
