@@ -51,17 +51,15 @@ class ExtProcFilter final : public V3InterceptorToV2Bridge<ExtProcFilter> {
       return GRPC_UNIQUE_TYPE_NAME_HERE("ext_proc_channel");
     }
     ExtProcChannel(GrpcXdsServerTarget server,
-                   RefCountedPtr<XdsTransportFactory::XdsTransport> transport);
+                   RefCountedPtr<XdsTransport> transport);
     ~ExtProcChannel() override;
     const GrpcXdsServerTarget& server() const { return server_; }
 
-    RefCountedPtr<XdsTransportFactory::XdsTransport> transport() const {
-      return transport_;
-    }
+    RefCountedPtr<XdsTransport> transport() const { return transport_; }
 
    private:
     GrpcXdsServerTarget server_;
-    RefCountedPtr<XdsTransportFactory::XdsTransport> transport_;
+    RefCountedPtr<XdsTransport> transport_;
   };
 
   using ProcessingMode = ExtProcProcessingMode;
@@ -215,6 +213,8 @@ class ExtProcFilter final : public V3InterceptorToV2Bridge<ExtProcFilter> {
   RefCountedPtr<grpc_auth_context> auth_context_;
   std::optional<EvaluateArgs::PerChannelArgs> per_channel_evaluate_args_;
   std::string sha256_peer_certificate_digest_;
+  std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
+      stats_plugin_group_;
   TelemetryStorage telemetry_storage_;
 };
 
