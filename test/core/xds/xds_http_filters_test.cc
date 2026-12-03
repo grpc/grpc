@@ -3583,35 +3583,37 @@ TEST_F(XdsHttpFilterTest, ExtAuthzFilterNotRegisteredByDefault) {
   EXPECT_EQ(GetFactory(extension.type), nullptr);
 }
 
-// Each env var registers the filter, but enables it only on its own side.
-TEST_F(XdsHttpFilterTest, ExtAuthzFilterRegistrationClientEnvVar) {
+TEST_F(XdsHttpFilterTest, ExtAuthzSupportedOnClientsOnlyWithClientEnvVar) {
   ScopedExperimentalEnvVar env("GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_CLIENT");
+  // Recreate the XdsClient so that the filter registry sees the env var.
   Reset();
-  XdsExtension extension = MakeXdsExtension(ExtAuthz());
-  const XdsHttpFilterFactory* factory = GetFactory(extension.type);
+  const XdsHttpFilterFactory* factory =
+      GetFactory(MakeXdsExtension(ExtAuthz()).type);
   ASSERT_NE(factory, nullptr);
   EXPECT_TRUE(factory->IsSupportedOnClients());
   EXPECT_FALSE(factory->IsSupportedOnServers());
 }
 
-TEST_F(XdsHttpFilterTest, ExtAuthzFilterRegistrationServerEnvVar) {
+TEST_F(XdsHttpFilterTest, ExtAuthzSupportedOnServersOnlyWithServerEnvVar) {
   ScopedExperimentalEnvVar env("GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_SERVER");
+  // Recreate the XdsClient so that the filter registry sees the env var.
   Reset();
-  XdsExtension extension = MakeXdsExtension(ExtAuthz());
-  const XdsHttpFilterFactory* factory = GetFactory(extension.type);
+  const XdsHttpFilterFactory* factory =
+      GetFactory(MakeXdsExtension(ExtAuthz()).type);
   ASSERT_NE(factory, nullptr);
   EXPECT_FALSE(factory->IsSupportedOnClients());
   EXPECT_TRUE(factory->IsSupportedOnServers());
 }
 
-TEST_F(XdsHttpFilterTest, ExtAuthzFilterRegistrationBothEnvVars) {
+TEST_F(XdsHttpFilterTest, ExtAuthzSupportedOnBothWithBothEnvVars) {
   ScopedExperimentalEnvVar client_env(
       "GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_CLIENT");
   ScopedExperimentalEnvVar server_env(
       "GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_SERVER");
+  // Recreate the XdsClient so that the filter registry sees the env vars.
   Reset();
-  XdsExtension extension = MakeXdsExtension(ExtAuthz());
-  const XdsHttpFilterFactory* factory = GetFactory(extension.type);
+  const XdsHttpFilterFactory* factory =
+      GetFactory(MakeXdsExtension(ExtAuthz()).type);
   ASSERT_NE(factory, nullptr);
   EXPECT_TRUE(factory->IsSupportedOnClients());
   EXPECT_TRUE(factory->IsSupportedOnServers());

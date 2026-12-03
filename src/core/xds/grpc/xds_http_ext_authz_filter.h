@@ -54,7 +54,6 @@ class XdsHttpExtAuthzFilterFactory final : public XdsHttpFilterFactory {
       RefCountedPtr<const FilterConfig> cluster_weight_override_config,
       XdsTransportFactory& transport_factory,
       Blackboard& blackboard) const override;
-  // Each side is supported only if its experimental env var is enabled.
   bool IsSupportedOnClients() const override;
   bool IsSupportedOnServers() const override;
 };
