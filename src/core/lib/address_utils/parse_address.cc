@@ -26,6 +26,7 @@
 #include <linux/vm_sockets.h>
 #endif
 
+#include <optional>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -393,6 +394,169 @@ absl::StatusOr<grpc_resolved_address> StringToSockaddr(
 absl::StatusOr<grpc_resolved_address> StringToSockaddr(
     absl::string_view address, int port) {
   return StringToSockaddr(JoinHostPort(address, port));
+}
+
+namespace {
+
+// Parses one dotted part as an unsigned number in the given base.
+// Returns false on empty input, a non-digit, or overflow past 0xffffffff.
+bool ParseNumericPart(absl::string_view part, int base, uint64_t* out) {
+  if (part.empty()) return false;
+  uint64_t value = 0;
+  for (char c : part) {
+    int digit;
+    if (c >= '0' && c <= '9') {
+      digit = c - '0';
+    } else if (c >= 'a' && c <= 'f') {
+      digit = c - 'a' + 10;
+    } else if (c >= 'A' && c <= 'F') {
+      digit = c - 'A' + 10;
+    } else {
+      return false;
+    }
+    if (digit >= base) return false;
+    value = value * static_cast<uint64_t>(base) +
+            static_cast<uint64_t>(digit);
+    if (value > 0xffffffffULL) return false;
+  }
+  *out = value;
+  return true;
+}
+
+// Parses a 1-4 part dotted IPv4 spelling with inet_aton part rules
+// (0x prefix: hex; leading 0: octal; otherwise decimal), or, when
+// decimal_only is set, with every part read as decimal (the c-ares
+// reading). Returns the address in host byte order, or nullopt.
+std::optional<uint32_t> ParseLegacyV4(absl::string_view host,
+                                      bool decimal_only) {
+  if (host.empty()) return std::nullopt;
+  size_t part_count = 1;
+  for (char c : host) {
+    if (c == '.') ++part_count;
+  }
+  if (part_count > 4) return std::nullopt;
+  uint64_t parts[4] = {0, 0, 0, 0};
+  size_t index = 0;
+  size_t start = 0;
+  for (size_t i = 0; i <= host.size(); ++i) {
+    if (i == host.size() || host[i] == '.') {
+      absl::string_view part = host.substr(start, i - start);
+      int base = 10;
+      absl::string_view digits = part;
+      if (!decimal_only && part.size() > 2 && part[0] == '0' &&
+          (part[1] == 'x' || part[1] == 'X')) {
+        base = 16;
+        digits = part.substr(2);
+      } else if (!decimal_only && part.size() > 1 && part[0] == '0') {
+        base = 8;
+      }
+      if (!ParseNumericPart(digits, base, &parts[index])) {
+        return std::nullopt;
+      }
+      ++index;
+      start = i + 1;
+    }
+  }
+  uint64_t value = 0;
+  switch (part_count) {
+    case 4:
+      if (parts[0] > 255 || parts[1] > 255 || parts[2] > 255 ||
+          parts[3] > 255) {
+        return std::nullopt;
+      }
+      value =
+          (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+      break;
+    case 3:
+      if (parts[0] > 255 || parts[1] > 255 || parts[2] > 65535) {
+        return std::nullopt;
+      }
+      value = (parts[0] << 24) | (parts[1] << 16) | parts[2];
+      break;
+    case 2:
+      if (parts[0] > 255 || parts[1] > 16777215) return std::nullopt;
+      value = (parts[0] << 24) | parts[1];
+      break;
+    default:
+      value = parts[0];
+      break;
+  }
+  return static_cast<uint32_t>(value);
+}
+
+}  // namespace
+
+bool ParseNonCanonicalIpLiteral(absl::string_view host,
+                                grpc_resolved_address* addr) {
+  absl::string_view bare = host;
+  if (size_t pct = bare.find('%'); pct != absl::string_view::npos) {
+    bare = bare.substr(0, pct);
+  }
+  if (bare.empty()) return false;
+  // A canonical literal is not non-canonical, whatever the legacy parser
+  // would make of it (it would read "127.0.0.1" as 2130706433).
+  const std::string bare_str(bare);
+  grpc_sockaddr_in in4;
+  if (grpc_inet_pton(GRPC_AF_INET, bare_str.c_str(), &in4.sin_addr) == 1) {
+    return false;
+  }
+  grpc_sockaddr_in6 in6;
+  if (grpc_inet_pton(GRPC_AF_INET6, bare_str.c_str(), &in6.sin6_addr) == 1) {
+    return false;
+  }
+  std::optional<uint32_t> v4 = ParseLegacyV4(bare, /*decimal_only=*/false);
+  if (!v4.has_value()) v4 = ParseLegacyV4(bare, /*decimal_only=*/true);
+  if (v4.has_value()) {
+    memset(addr, 0, sizeof(*addr));
+    addr->len = static_cast<socklen_t>(sizeof(grpc_sockaddr_in));
+    auto* in = reinterpret_cast<grpc_sockaddr_in*>(addr->addr);
+    in->sin_family = GRPC_AF_INET;
+    in->sin_addr.s_addr = grpc_htonl(*v4);
+    return true;
+  }
+  // IPv6 literal with a dotted embedded-v4 tail.
+  if (bare.find(':') != absl::string_view::npos) {
+    const size_t last_colon = bare.rfind(':');
+    absl::string_view tail = bare.substr(last_colon + 1);
+    if (tail.find('.') != absl::string_view::npos) {
+      std::optional<uint32_t> tail_v4 =
+          ParseLegacyV4(tail, /*decimal_only=*/false);
+      if (!tail_v4.has_value()) {
+        tail_v4 = ParseLegacyV4(tail, /*decimal_only=*/true);
+      }
+      if (tail_v4.has_value()) {
+        // The prefix must itself be a valid IPv6 prefix: probe it with a
+        // canonical tail, then overwrite the last four bytes.
+        std::string probe = absl::StrCat(bare.substr(0, last_colon + 1),
+                                         "0.0.0.0");
+        grpc_sockaddr_in6 in6;
+        memset(&in6, 0, sizeof(in6));
+        if (grpc_inet_pton(GRPC_AF_INET6, probe.c_str(), &in6.sin6_addr) ==
+            1) {
+          memset(addr, 0, sizeof(*addr));
+          addr->len = static_cast<socklen_t>(sizeof(grpc_sockaddr_in6));
+          auto* out6 = reinterpret_cast<grpc_sockaddr_in6*>(addr->addr);
+          out6->sin6_family = GRPC_AF_INET6;
+          out6->sin6_addr = in6.sin6_addr;
+          const uint32_t v = *tail_v4;
+          out6->sin6_addr.s6_addr[12] =
+              static_cast<uint8_t>((v >> 24) & 0xff);
+          out6->sin6_addr.s6_addr[13] =
+              static_cast<uint8_t>((v >> 16) & 0xff);
+          out6->sin6_addr.s6_addr[14] =
+              static_cast<uint8_t>((v >> 8) & 0xff);
+          out6->sin6_addr.s6_addr[15] = static_cast<uint8_t>(v & 0xff);
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool IsNonCanonicalIpLiteral(absl::string_view host) {
+  grpc_resolved_address addr;
+  return ParseNonCanonicalIpLiteral(host, &addr);
 }
 
 }  // namespace grpc_core

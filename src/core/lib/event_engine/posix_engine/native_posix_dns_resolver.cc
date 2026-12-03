@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "src/core/lib/event_engine/posix_engine/native_posix_dns_resolver.h"
+#include "src/core/lib/address_utils/parse_address.h"
 #include "src/core/util/host_port.h"
 #include "src/core/util/useful.h"
 #include "absl/functional/any_invocable.h"
@@ -55,6 +56,16 @@ LookupHostnameBlocking(absl::string_view name, absl::string_view default_port) {
           absl::StrFormat("No port in name %s or default_port argument", name));
     }
     port = std::string(default_port);
+  }
+  // Non-canonical IP literals (inet_aton spellings like "2130706433" or
+  // "127.1") must not reach getaddrinfo: glibc reads them as addresses
+  // while gRPC's own literal check does not, so a target the caller meant
+  // as a name could silently dial an internal address. The caller must
+  // write the canonical dotted-quad or IPv6 form.
+  if (grpc_core::IsNonCanonicalIpLiteral(host)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Non-canonical IP literal in name: ", name,
+        ". Write the canonical dotted-quad or IPv6 form"));
   }
   // Call getaddrinfo
   memset(&hints, 0, sizeof(hints));

@@ -17,6 +17,7 @@
 //
 
 #include "src/core/lib/address_utils/parse_address.h"
+#include "src/core/lib/address_utils/sockaddr_utils.h"
 #ifdef GRPC_HAVE_UNIX_SOCKET
 #ifdef GPR_WINDOWS
 // clang-format off
@@ -184,6 +185,61 @@ TEST(ParseAddressTest, MainTest) {
       "25v6:45%25x$1*");
 
   grpc_shutdown();
+}
+
+TEST(ParseAddressTest, NonCanonicalIpLiteral) {
+  // Non-canonical spellings an inet_aton or c-ares decimal-lenient parser
+  // reads as an address, but which are not the canonical dotted-quad or
+  // IPv6 form. All must be recognised (and rejected by the resolvers).
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("2130706433"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("127.1"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("127.0.1"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("0x7f.0.0.1"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("0x7f000001"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("0X7f000001"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("0177.0.0.1"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("127.000.0.1"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("0127.0.0.1"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("127.0.0.01"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("0"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("0x0"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("1.2.3"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("09.0.0.1"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("::ffff:127.1"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("::ffff:127.000.0.1"));
+  EXPECT_TRUE(grpc_core::IsNonCanonicalIpLiteral("::ffff:0177.0.0.1"));
+  // Canonical literals, hostnames and trailing-dot numerics are not
+  // non-canonical and must keep resolving normally.
+  EXPECT_FALSE(grpc_core::IsNonCanonicalIpLiteral("127.0.0.1"));
+  EXPECT_FALSE(grpc_core::IsNonCanonicalIpLiteral("::1"));
+  EXPECT_FALSE(grpc_core::IsNonCanonicalIpLiteral("::ffff:127.0.0.1"));
+  EXPECT_FALSE(grpc_core::IsNonCanonicalIpLiteral("localhost"));
+  EXPECT_FALSE(grpc_core::IsNonCanonicalIpLiteral("example.com"));
+  EXPECT_FALSE(grpc_core::IsNonCanonicalIpLiteral("127.0.0.1."));
+  EXPECT_FALSE(grpc_core::IsNonCanonicalIpLiteral("0.0.0.0"));
+  EXPECT_FALSE(grpc_core::IsNonCanonicalIpLiteral("::ffff:7f00:1"));
+  EXPECT_FALSE(grpc_core::IsNonCanonicalIpLiteral("2001:db8::1"));
+  EXPECT_FALSE(grpc_core::IsNonCanonicalIpLiteral("fe80::1%eth0"));
+  EXPECT_FALSE(grpc_core::IsNonCanonicalIpLiteral("256.0.0.1"));
+  EXPECT_FALSE(grpc_core::IsNonCanonicalIpLiteral("1.2.3.4.5"));
+  EXPECT_FALSE(grpc_core::IsNonCanonicalIpLiteral(""));
+  EXPECT_FALSE(grpc_core::IsNonCanonicalIpLiteral("0x100000000"));
+  // The parsed address is the one the legacy parser would dial.
+  grpc_resolved_address addr;
+  ASSERT_TRUE(grpc_core::ParseNonCanonicalIpLiteral("2130706433", &addr));
+  auto addr_str = grpc_sockaddr_to_string(&addr, false);
+  ASSERT_TRUE(addr_str.ok());
+  EXPECT_EQ(*addr_str, "127.0.0.1");
+  ASSERT_TRUE(grpc_core::ParseNonCanonicalIpLiteral("::ffff:127.1", &addr));
+  addr_str = grpc_sockaddr_to_string(&addr, false);
+  ASSERT_TRUE(addr_str.ok());
+  EXPECT_EQ(*addr_str, "::ffff:127.0.0.1");
+  ASSERT_TRUE(grpc_core::ParseNonCanonicalIpLiteral("0177.0.0.1", &addr));
+  addr_str = grpc_sockaddr_to_string(&addr, false);
+  ASSERT_TRUE(addr_str.ok());
+  EXPECT_EQ(*addr_str, "127.0.0.1");
+  ASSERT_FALSE(grpc_core::ParseNonCanonicalIpLiteral("127.0.0.1", &addr));
+  ASSERT_FALSE(grpc_core::ParseNonCanonicalIpLiteral("example.com", &addr));
 }
 
 int main(int argc, char** argv) {

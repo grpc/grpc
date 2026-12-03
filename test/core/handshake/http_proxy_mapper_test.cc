@@ -182,6 +182,108 @@ TEST(NoProxyTest, InvalidCIDREntries) {
   EXPECT_EQ(args.GetString(GRPC_ARG_HTTP_CONNECT_SERVER), "192.168.1.0:443");
 }
 
+// Non-canonical IP literals (inet_aton spellings) as targets must still be
+// recognised by the no_proxy list: a proxy would resolve them to the
+// internal address, so they must go direct when the canonical form's
+// network is listed.
+TEST(NoProxyTest, NonCanonicalIpLiteralTargets) {
+  ScopedEnvVar no_proxy(kNoProxyVarName, "127.0.0.0/8");
+  auto args = ChannelArgs().Set(GRPC_ARG_HTTP_PROXY, "http://proxy.google.com");
+  // Each of these is read as 127.0.0.1 by an inet_aton-style parser.
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///2130706433:443", &args),
+            std::nullopt);
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///127.1:443", &args),
+            std::nullopt);
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///0x7f.0.0.1:443", &args),
+            std::nullopt);
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///0177.0.0.1:443", &args),
+            std::nullopt);
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///127.000.0.1:443", &args),
+            std::nullopt);
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///0127.0.0.1:443", &args),
+            std::nullopt);
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///127.0.0.01:443", &args),
+            std::nullopt);
+  // ... but still proxied when the network is not listed.
+  ScopedEnvVar no_proxy_other(kNoProxyVarName, "10.0.0.0/8");
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///2130706433:443", &args),
+            "proxy.google.com");
+  EXPECT_EQ(args.GetString(GRPC_ARG_HTTP_CONNECT_SERVER), "2130706433:443");
+}
+
+// A non-loopback legacy literal is direct when its network is listed.
+TEST(NoProxyTest, NonCanonicalIpLiteralNonLoopback) {
+  ScopedEnvVar no_proxy(kNoProxyVarName, "192.168.0.0/16");
+  auto args = ChannelArgs().Set(GRPC_ARG_HTTP_PROXY, "http://proxy.google.com");
+  // 3232235521 is 192.168.0.1 as a single integer.
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///3232235521:443", &args),
+            std::nullopt);
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///2130706433:443", &args),
+            "proxy.google.com");
+}
+
+// IPv4-mapped spellings of a listed address must match it, in both
+// directions.
+TEST(NoProxyTest, MappedSpellingTargets) {
+  ScopedEnvVar no_proxy(kNoProxyVarName, "127.0.0.0/8");
+  auto args = ChannelArgs().Set(GRPC_ARG_HTTP_PROXY, "http://proxy.google.com");
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///[::ffff:7f00:1]:443", &args),
+            std::nullopt);
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///[::ffff:127.0.0.1]:443", &args),
+            std::nullopt);
+  // Mapped spelling with a legacy embedded-v4 tail.
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///[::ffff:127.1]:443", &args),
+            std::nullopt);
+  // A genuine IPv6 address is unaffected.
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///[::1]:443", &args),
+            "proxy.google.com");
+}
+
+// A bare-IP no_proxy entry matches the mapped spelling of the same
+// address, and vice versa.
+TEST(NoProxyTest, BareIpExactLegMappedEntry) {
+  ScopedEnvVar no_proxy(kNoProxyVarName, "::ffff:127.0.0.1");
+  auto args = ChannelArgs().Set(GRPC_ARG_HTTP_PROXY, "http://proxy.google.com");
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///127.0.0.1:443", &args),
+            std::nullopt);
+  ScopedEnvVar no_proxy_v4(kNoProxyVarName, "127.0.0.1");
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///[::ffff:127.0.0.1]:443", &args),
+            std::nullopt);
+  // A different address in the same /8 is not an exact match.
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///127.0.0.2:443", &args),
+            "proxy.google.com");
+}
+
+// A v4-mapped CIDR entry matches IPv4 targets in the mapped range.
+TEST(NoProxyTest, MappedCIDREntries) {
+  ScopedEnvVar no_proxy(kNoProxyVarName, "::ffff:127.0.0.0/120");
+  auto args = ChannelArgs().Set(GRPC_ARG_HTTP_PROXY, "http://proxy.google.com");
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///127.0.0.1:443", &args),
+            std::nullopt);
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///127.0.1.1:443", &args),
+            "proxy.google.com");
+  // A mapped entry whose prefix covers all mapped addresses matches any
+  // IPv4 target, while the original IPv6 rule still applies to genuine
+  // IPv6 targets.
+  ScopedEnvVar no_proxy_wide(kNoProxyVarName, "::ffff:10.0.0.0/95");
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///8.8.8.8:443", &args),
+            std::nullopt);
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///[::fffe:0:1]:443", &args),
+            std::nullopt);
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///[::1]:443", &args),
+            "proxy.google.com");
+}
+
+// The ::/0 gate holds: a v6 /0 entry never matches an IPv4 target.
+TEST(NoProxyTest, IPv6ZeroCIDRDoesNotMatchIPv4) {
+  ScopedEnvVar no_proxy(kNoProxyVarName, "::/0");
+  auto args = ChannelArgs().Set(GRPC_ARG_HTTP_PROXY, "http://proxy.google.com");
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///8.8.8.8:443", &args),
+            "proxy.google.com");
+  EXPECT_EQ(HttpProxyMapper().MapName("dns:///[2001:db8::1]:443", &args),
+            std::nullopt);
+}
+
 TEST(ProxyForAddressTest, ChannelArgPreferred) {
   ScopedEnvVar address_proxy(HttpProxyMapper::kAddressProxyEnvVar,
                              "192.168.0.100:2020");
@@ -214,6 +316,28 @@ TEST(ProxyForAddressTest, AddressesNotIncluded) {
   args = ChannelArgs();
   EXPECT_EQ(HttpProxyMapper().MapAddress(*address, &args), std::nullopt);
   EXPECT_EQ(args.GetString(GRPC_ARG_HTTP_CONNECT_SERVER), std::nullopt);
+}
+
+// A v4-mapped address matches a v4 CIDR entry, and a v4 address matches
+// a mapped CIDR entry: MapAddress normalises both sides.
+TEST(ProxyForAddressTest, MappedAddressMatchesV4CIDR) {
+  ScopedEnvVar address_proxy(HttpProxyMapper::kAddressProxyEnvVar,
+                             "192.168.0.100:2020");
+  ScopedEnvVar address_proxy_enabled(
+      HttpProxyMapper::kAddressProxyEnabledAddressesEnvVar, "127.0.0.0/8");
+  auto address = StringToSockaddr("[::ffff:127.0.0.1]:3333");
+  ASSERT_TRUE(address.ok()) << address.status();
+  ChannelArgs args;
+  EXPECT_THAT(HttpProxyMapper().MapAddress(*address, &args),
+              AddressEq("192.168.0.100:2020"));
+  ScopedEnvVar address_proxy_enabled_mapped(
+      HttpProxyMapper::kAddressProxyEnabledAddressesEnvVar,
+      "::ffff:127.0.0.0/120");
+  address = StringToSockaddr("127.0.0.1:3333");
+  ASSERT_TRUE(address.ok()) << address.status();
+  args = ChannelArgs();
+  EXPECT_THAT(HttpProxyMapper().MapAddress(*address, &args),
+              AddressEq("192.168.0.100:2020"));
 }
 
 TEST(ProxyForAddressTest, BadProxy) {

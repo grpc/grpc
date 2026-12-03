@@ -63,6 +63,7 @@ grpc_cc_test(
         "//:gpr",
         "//:grpc",
         "//:parse_address",
+        "//:sockaddr_utils",
         "//src/core:grpc_sockaddr",
         "//src/core:iomgr_port",
         "//test/core/test_util:grpc_test_util",

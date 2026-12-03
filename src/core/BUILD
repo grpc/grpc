@@ -3103,6 +3103,7 @@ grpc_cc_library(
         "status_helper",
         "//:event_engine_base_hdrs",
         "//:gpr",
+        "//:parse_address",
     ],
 )
 
@@ -9036,6 +9037,7 @@ grpc_cc_library(
         "//:debug_location",
         "//:endpoint_addresses",
         "//:exec_ctx",
+        "//:gpr",
         "//:gpr_platform",
         "//:grpc_base",
         "//:grpc_grpclb_balancer_addresses",
@@ -9044,6 +9046,7 @@ grpc_cc_library(
         "//:grpc_trace",
         "//:iomgr",
         "//:orphanable",
+        "//:parse_address",
         "//:ref_counted_ptr",
         "//:uri",
     ],
