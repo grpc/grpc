@@ -115,6 +115,8 @@ grpc_slice GrpcLbLoadReportRequestCreate(
 
 namespace {
 
+constexpr size_t kMaxGrpclbServers = 1024;
+
 bool ParseServerList(const grpc_lb_v1_LoadBalanceResponse& response,
                      std::vector<GrpcLbServer>* server_list) {
   // Determine the number of servers.
@@ -124,6 +126,9 @@ bool ParseServerList(const grpc_lb_v1_LoadBalanceResponse& response,
   size_t server_count = 0;
   const grpc_lb_v1_Server* const* servers =
       grpc_lb_v1_ServerList_servers(server_list_msg, &server_count);
+  // Reject serverlists with too many servers to bound endpoint/subchannel
+  // fan-out from a malicious or compromised balancer.
+  if (server_count > kMaxGrpclbServers) return false;
   // Populate servers.
   if (server_count > 0) {
     server_list->reserve(server_count);
