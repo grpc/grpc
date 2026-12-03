@@ -177,9 +177,14 @@ static void tsi_ssl_handshaker_factory_unref(
 // callbacks that can run after the handshake (such as the TLS 1.3 client
 // NewSessionTicket callback or OpenSSL's TLS 1.3 KeyUpdate keylog callback),
 // and the SSL_CTX cannot hold a reference back to the factory without creating
-// a reference cycle. Consolidating all SSL_CTX-scoped callback state here uses
+// a reference cycle. Consolidating all SSL_CTX ex_data callback state here uses
 // a single ex_data index whose free callback (ssl_ctx_ex_data_free) destroys
 // this struct when the last reference to the SSL_CTX is released.
+//
+// Note: the SNI, ALPN, and NPN callbacks still receive a raw factory pointer as
+// their `void* arg`; those callbacks only run during the initial handshake
+// (renegotiation is disabled via SSL_OP_NO_RENEGOTIATION), while
+// tsi_ssl_handshaker keeps the factory alive.
 //
 // Populated exclusively during SSL_CTX creation and read-only thereafter.
 struct SslCtxExData {
@@ -686,14 +691,16 @@ static const SslCtxExData* GetSslCtxExData(const SSL_CTX* ssl_ctx) {
 
 static tsi_result AttachSslCtxExData(SSL_CTX* ssl_ctx,
                                      SslCtxExData ctx_ex_data) {
+  GRPC_CHECK_NE(ssl_ctx, nullptr);
+  GRPC_CHECK_NE(g_ssl_ctx_ex_data_index, -1);
+  GRPC_CHECK_EQ(SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_ex_data_index), nullptr);
   if (ctx_ex_data.IsEmpty()) return TSI_OK;
-  auto ex_data_ptr = std::make_unique<SslCtxExData>(std::move(ctx_ex_data));
-  if (!SSL_CTX_set_ex_data(ssl_ctx, g_ssl_ctx_ex_data_index,
-                           ex_data_ptr.get())) {
+  auto* ex_data_ptr = new SslCtxExData(std::move(ctx_ex_data));
+  if (!SSL_CTX_set_ex_data(ssl_ctx, g_ssl_ctx_ex_data_index, ex_data_ptr)) {
+    delete ex_data_ptr;
     LOG(ERROR) << "Could not attach ex_data to ssl context.";
     return TSI_INTERNAL_ERROR;
   }
-  ex_data_ptr.release();
   return TSI_OK;
 }
 
