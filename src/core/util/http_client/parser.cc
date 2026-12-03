@@ -190,7 +190,8 @@ static grpc_error_handle add_header(grpc_http_parser* parser) {
     goto done;
   }
   GRPC_CHECK(cur >= beg);
-  hdr.key = buf2str(beg, static_cast<size_t>(cur - beg));
+  const size_t key_length = static_cast<size_t>(cur - beg);
+  hdr.key = buf2str(beg, key_length);
   cur++;  // skip :
 
   while (cur != end && (*cur == ' ' || *cur == '\t')) {
@@ -217,6 +218,16 @@ static grpc_error_handle add_header(grpc_http_parser* parser) {
       hdrs = &parser->http.request->hdrs;
       break;
   }
+
+  if (GPR_UNLIKELY(
+          *hdr_count >= GRPC_HTTP_PARSER_MAX_HEADER_COUNT ||
+          parser->total_header_length + key_length + size >
+              GRPC_HTTP_PARSER_MAX_TOTAL_HEADER_LENGTH)) {
+    error = GRPC_ERROR_CREATE(
+        "grpc_http_parser: header count or total header length exceeded");
+    goto done;
+  }
+  parser->total_header_length += key_length + size;
 
   if (*hdr_count == parser->hdr_capacity) {
     parser->hdr_capacity =
@@ -333,6 +344,9 @@ static grpc_error_handle addbyte_body(grpc_http_parser* parser, uint8_t byte) {
     GPR_UNREACHABLE_CODE(return GRPC_ERROR_CREATE("Should never reach here"));
   }
 
+  if (GPR_UNLIKELY(*body_length >= GRPC_HTTP_PARSER_MAX_BODY_LENGTH)) {
+    return GRPC_ERROR_CREATE("grpc_http_parser: body length exceeded");
+  }
   if (*body_length == parser->body_capacity) {
     parser->body_capacity = std::max(size_t{8}, parser->body_capacity * 3 / 2);
     *body = static_cast<char*>(gpr_realloc(*body, parser->body_capacity));
