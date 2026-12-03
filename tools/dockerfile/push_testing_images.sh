@@ -232,9 +232,10 @@ process_dockerfile() {
   # - one for image identification based on Dockerfile hash
   # - one to exclude it from the GCP Vulnerability Scanner
   # Failed builds are retried (up to DOCKER_BUILD_ATTEMPTS) with exponential
-  # backoff to ride out transient network errors (e.g. apt mirror timeouts).
+  # backoff (30s, 60s, ..., capped at 300s) to ride out transient network
+  # errors (e.g. apt mirror timeouts).
   local docker_exit_code
-  local backoff_seconds
+  local backoff_seconds=30
   local attempt=1
   local cache_flags=()
   if [ -n "${ALWAYS_BUILD}" ]; then
@@ -255,7 +256,6 @@ process_dockerfile() {
         || [ -e "${FAILED_DIR}/STOP" ]; then
       break
     fi
-    backoff_seconds=$((30 * 2 ** (attempt - 1)))
     echo "'docker build' for ${DOCKER_IMAGE_NAME} failed (attempt ${attempt}/${DOCKER_BUILD_ATTEMPTS}, exit code ${docker_exit_code}), retrying in ${backoff_seconds}s..."
     sleep "${backoff_seconds}"
     if [ -e "${FAILED_DIR}/STOP" ]; then
@@ -266,6 +266,10 @@ process_dockerfile() {
     # pull failed), stale cached layers are invalidated.
     if [ -n "${ALWAYS_BUILD}" ]; then
       cache_flags=(--pull)
+    fi
+    backoff_seconds=$((backoff_seconds * 2))
+    if [ "${backoff_seconds}" -gt 300 ]; then
+      backoff_seconds=300
     fi
     attempt=$((attempt + 1))
   done
