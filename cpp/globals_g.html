@@ -22,7 +22,7 @@
  <tr style="height: 56px;">
   <td id="projectalign" style="padding-left: 0.5em;">
    <div id="projectname">GRPC C++
-   &#160;<span id="projectnumber">1.85.0</span>
+   &#160;<span id="projectnumber">1.86.0</span>
    </div>
   </td>
  </tr>
@@ -499,6 +499,9 @@ $(function() {
 </li>
 <li>GRPC_ARG_AUTHORIZATION_POLICY_PROVIDER
 : <a class="el" href="group__grpc__arg__keys.html#ga5008aa6d9780a65318382205bcbfb4aa">channel_arg_names.h</a>
+</li>
+<li>GRPC_ARG_CHANNEL_FACTORY
+: <a class="el" href="channel__factory_8h.html#a14b580af3577e6beff3627526d9041f5">channel_factory.h</a>
 </li>
 <li>GRPC_ARG_CHANNEL_ID
 : <a class="el" href="group__grpc__arg__keys.html#ga59dd5c3bc20b4041cf05d513a88ba2ec">channel_arg_names.h</a>
@@ -981,6 +984,9 @@ $(function() {
 </li>
 <li>grpc_call_failed_before_recv_message()
 : <a class="el" href="grpc_8h.html#a63cb44f915ca6eeecfb99a995b721ce5">grpc.h</a>
+</li>
+<li>grpc_call_get_local_address()
+: <a class="el" href="grpc_8h.html#a6f7731969f811aeaad1c22373a74fb1e">grpc.h</a>
 </li>
 <li>grpc_call_get_peer()
 : <a class="el" href="grpc_8h.html#a96bc6ab4dac03f512a04ea6c19733289">grpc.h</a>
@@ -1803,11 +1809,11 @@ $(function() {
 <li>GRPC_SLICE_LENGTH
 : <a class="el" href="slice__type_8h.html#ae965fb2ee1a646253cdbd49d82b0b6c5">slice_type.h</a>
 </li>
-<li>grpc_slice_malloc()
-: <a class="el" href="grpc_2slice_8h.html#a0b714cdd6fa993b1d47eb08f2d5f8fc1">slice.h</a>
-</li>
 <li>GRPC_SLICE_MALLOC
 : <a class="el" href="grpc_2slice_8h.html#ae0799ad659c9438e0b2cc25e1aa99a52">slice.h</a>
+</li>
+<li>grpc_slice_malloc()
+: <a class="el" href="grpc_2slice_8h.html#a0b714cdd6fa993b1d47eb08f2d5f8fc1">slice.h</a>
 </li>
 <li>grpc_slice_malloc_large()
 : <a class="el" href="grpc_2slice_8h.html#ab286ea0212352a75cfaf34c32eccff17">slice.h</a>
@@ -1907,6 +1913,9 @@ $(function() {
 </li>
 <li>GRPC_SSL_DONT_REQUEST_CLIENT_CERTIFICATE
 : <a class="el" href="grpc__security__constants_8h.html#a29ffe63a8bb3b4945ecab42d82758f09a8bced4a94b58d31fd0718d3203da376f">grpc_security_constants.h</a>
+</li>
+<li>GRPC_SSL_EXPORTED_KEYING_MATERIAL_PROPERTY_NAME
+: <a class="el" href="grpc__security__constants_8h.html#a84a350303f537fe28885238b16bbfb8c">grpc_security_constants.h</a>
 </li>
 <li>GRPC_SSL_NEGOTIATED_KEY_EXCHANGE_GROUP_PROPERTY_NAME
 : <a class="el" href="grpc__security__constants_8h.html#acffde0609301e43dd9a044d0d02a69cc">grpc_security_constants.h</a>
@@ -2077,8 +2086,8 @@ $(function() {
 : <a class="el" href="grpc_2credentials_8h.html#aa224b04c356727ee0ea74e255e942b07">credentials.h</a>
 </li>
 <li>grpc_tls_certificate_verifier
-: <a class="el" href="grpc_2credentials_8h.html#afc10060e41d23b0e31f5c5a312d49138">credentials.h</a>
-, <a class="el" href="tls__certificate__verifier_8h.html#afc10060e41d23b0e31f5c5a312d49138">tls_certificate_verifier.h</a>
+: <a class="el" href="tls__certificate__verifier_8h.html#afc10060e41d23b0e31f5c5a312d49138">tls_certificate_verifier.h</a>
+, <a class="el" href="grpc_2credentials_8h.html#afc10060e41d23b0e31f5c5a312d49138">credentials.h</a>
 </li>
 <li>grpc_tls_certificate_verifier_cancel()
 : <a class="el" href="grpc_2credentials_8h.html#a8650518e6108ff6ed8624e0c00f8a55c">credentials.h</a>
@@ -2132,6 +2141,9 @@ $(function() {
 </li>
 <li>grpc_tls_credentials_options_set_crl_provider()
 : <a class="el" href="grpc__crl__provider_8h.html#ac766616d26c45e37b3156fb35e8649d6">grpc_crl_provider.h</a>
+</li>
+<li>grpc_tls_credentials_options_set_exported_keying_material_options()
+: <a class="el" href="grpc_2credentials_8h.html#af6f4547edc7555a294b50c3eb1a661ec">credentials.h</a>
 </li>
 <li>grpc_tls_credentials_options_set_identity_cert_name()
 : <a class="el" href="grpc_2credentials_8h.html#a740c02c53ed078ad1ceb499124c79342">credentials.h</a>
@@ -2280,7 +2292,7 @@ $(function() {
 </div><!-- contents -->
 <!-- start footer part -->
 <hr class="footer"/><address class="footer"><small>
-Generated on Mon Oct 26 2026 05:53:58 for GRPC C++ by &#160;<a href="http://www.doxygen.org/index.html">
+Generated on Thu Dec 3 2026 16:07:29 for GRPC C++ by &#160;<a href="http://www.doxygen.org/index.html">
 <img class="footer" src="doxygen.png" alt="doxygen"/>
 </a> 1.8.17
 </small></address>

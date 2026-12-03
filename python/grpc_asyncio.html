@@ -8,7 +8,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>gRPC AsyncIO API &#8212; gRPC Python Docs v1.85.0</title>
+    <title>gRPC AsyncIO API &#8212; gRPC Python Docs v1.86.0</title>
   
   
   
@@ -39,7 +39,7 @@
   <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf" />
 <link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf" />
 
-    <script src="_static/documentation_options.js?v=f422086f"></script>
+    <script src="_static/documentation_options.js?v=665dd684"></script>
     <script src="_static/doctools.js?v=9bcbadda"></script>
     <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script async="async" src="https://www.googletagmanager.com/gtag/js?id=UA-60127042-1"></script>
@@ -62,7 +62,7 @@
     <link rel="prev" title="gRPC" href="grpc.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.85.0" />
+  <meta name="docsearch:version" content="1.86.0" />
   </head>
   
   
@@ -124,7 +124,7 @@
   
   
   
-    <p class="title logo__title">gRPC Python Docs v1.85.0</p>
+    <p class="title logo__title">gRPC Python Docs v1.86.0</p>
   
 </a></div>
     
@@ -1781,8 +1781,8 @@ the interceptor task is finished.</p>
 <li><p><strong>wait_for_ready</strong> (<em>Optional</em><em>[</em><em>bool</em><em>]</em>)</p></li>
 <li><p><strong>channel</strong> (<em>cygrpc.AioChannel</em>)</p></li>
 <li><p><strong>method</strong> (<em>bytes</em>)</p></li>
-<li><p><strong>request_serializer</strong> (<em>Optional</em><em>[</em><em>SerializingFunction</em><em>]</em>)</p></li>
-<li><p><strong>response_deserializer</strong> (<em>Optional</em><em>[</em><em>DeserializingFunction</em><em>]</em>)</p></li>
+<li><p><strong>request_serializer</strong> (<em>Optional</em><em>[</em><em>SerializingFunction</em><em>[</em><em>RequestType</em><em>]</em><em>]</em>)</p></li>
+<li><p><strong>response_deserializer</strong> (<em>Optional</em><em>[</em><em>DeserializingFunction</em><em>[</em><em>ResponseType</em><em>]</em><em>]</em>)</p></li>
 <li><p><strong>loop</strong> (<em>asyncio.AbstractEventLoop</em>)</p></li>
 <li><p><strong>registered_call_handle</strong> (<em>int</em>)</p></li>
 </ul>
@@ -1823,7 +1823,7 @@ timed out, or None if no deadline was specified for the RPC.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>continuation</strong> (<em>Callable</em><em>[</em><em>[</em><a class="reference internal" href="#grpc.aio.ClientCallDetails" title="grpc.aio._interceptor.ClientCallDetails"><em>ClientCallDetails</em></a><em>, </em><em>RequestType</em><em>]</em><em>, </em><em>UnaryUnaryCall</em><em>]</em>) – A coroutine that proceeds with the invocation by
+<li><p><strong>continuation</strong> (<em>Callable</em><em>[</em><em>[</em><a class="reference internal" href="#grpc.aio.ClientCallDetails" title="grpc.aio._interceptor.ClientCallDetails"><em>ClientCallDetails</em></a><em>, </em><em>RequestType</em><em>]</em><em>, </em><em>Awaitable</em><em>[</em><a class="reference internal" href="#grpc.aio.UnaryUnaryCall" title="grpc.aio._base_call.UnaryUnaryCall"><em>UnaryUnaryCall</em></a><em>[</em><em>RequestType</em><em>, </em><em>ResponseType</em><em>]</em><em>]</em><em>]</em>) – A coroutine that proceeds with the invocation by
 executing the next interceptor in the chain or invoking the
 actual RPC on the underlying Channel. It is the interceptor’s
 responsibility to call it if it decides to move the RPC forward.
@@ -1846,7 +1846,7 @@ outgoing RPC.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p><em>UnaryUnaryCall</em> | <em>ResponseType</em></p>
+<dd class="field-even"><p><a class="reference internal" href="#grpc.aio.UnaryUnaryCall" title="grpc.aio._base_call.UnaryUnaryCall"><em>UnaryUnaryCall</em></a>[<em>RequestType</em>, <em>ResponseType</em>] | <em>ResponseType</em></p>
 </dd>
 </dl>
 </dd></dl>
@@ -1867,7 +1867,7 @@ become the source of the reads done by the caller.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>continuation</strong> (<em>Callable</em><em>[</em><em>[</em><a class="reference internal" href="#grpc.aio.ClientCallDetails" title="grpc.aio._interceptor.ClientCallDetails"><em>ClientCallDetails</em></a><em>, </em><em>RequestType</em><em>]</em><em>, </em><em>UnaryStreamCall</em><em>]</em>) – A coroutine that proceeds with the invocation by
+<li><p><strong>continuation</strong> (<em>Callable</em><em>[</em><em>[</em><a class="reference internal" href="#grpc.aio.ClientCallDetails" title="grpc.aio._interceptor.ClientCallDetails"><em>ClientCallDetails</em></a><em>, </em><em>RequestType</em><em>]</em><em>, </em><em>Awaitable</em><em>[</em><a class="reference internal" href="#grpc.aio.UnaryStreamCall" title="grpc.aio._base_call.UnaryStreamCall"><em>UnaryStreamCall</em></a><em>[</em><em>RequestType</em><em>, </em><em>ResponseType</em><em>]</em><em>]</em><em>]</em>) – A coroutine that proceeds with the invocation by
 executing the next interceptor in the chain or invoking the
 actual RPC on the underlying Channel. It is the interceptor’s
 responsibility to call it if it decides to move the RPC forward.
@@ -1890,7 +1890,7 @@ outgoing RPC.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p><em>AsyncIterable</em>[<em>ResponseType</em>] | <em>UnaryStreamCall</em></p>
+<dd class="field-even"><p><em>AsyncIterable</em>[<em>ResponseType</em>] | <a class="reference internal" href="#grpc.aio.UnaryStreamCall" title="grpc.aio._base_call.UnaryStreamCall"><em>UnaryStreamCall</em></a>[<em>RequestType</em>, <em>ResponseType</em>]</p>
 </dd>
 </dl>
 </dd></dl>
@@ -1912,7 +1912,7 @@ messages to it.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>continuation</strong> (<em>Callable</em><em>[</em><em>[</em><a class="reference internal" href="#grpc.aio.ClientCallDetails" title="grpc.aio._interceptor.ClientCallDetails"><em>ClientCallDetails</em></a><em>, </em><em>RequestType</em><em>]</em><em>, </em><em>StreamUnaryCall</em><em>]</em>) – A coroutine that proceeds with the invocation by
+<li><p><strong>continuation</strong> (<em>Callable</em><em>[</em><em>[</em><a class="reference internal" href="#grpc.aio.ClientCallDetails" title="grpc.aio._interceptor.ClientCallDetails"><em>ClientCallDetails</em></a><em>, </em><em>Iterable</em><em>[</em><em>RequestType</em><em>] </em><em>| </em><em>AsyncIterable</em><em>[</em><em>RequestType</em><em>]</em><em>]</em><em>, </em><em>Awaitable</em><em>[</em><a class="reference internal" href="#grpc.aio.StreamUnaryCall" title="grpc.aio._base_call.StreamUnaryCall"><em>StreamUnaryCall</em></a><em>[</em><em>RequestType</em><em>, </em><em>ResponseType</em><em>]</em><em>]</em><em>]</em>) – A coroutine that proceeds with the invocation by
 executing the next interceptor in the chain or invoking the
 actual RPC on the underlying Channel. It is the interceptor’s
 responsibility to call it if it decides to move the RPC forward.
@@ -1936,7 +1936,7 @@ for the RPC.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p><em>StreamUnaryCall</em></p>
+<dd class="field-even"><p><a class="reference internal" href="#grpc.aio.StreamUnaryCall" title="grpc.aio._base_call.StreamUnaryCall"><em>StreamUnaryCall</em></a>[<em>RequestType</em>, <em>ResponseType</em>]</p>
 </dd>
 </dl>
 </dd></dl>
@@ -1961,7 +1961,7 @@ become the source of the reads done by the caller.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>continuation</strong> (<em>Callable</em><em>[</em><em>[</em><a class="reference internal" href="#grpc.aio.ClientCallDetails" title="grpc.aio._interceptor.ClientCallDetails"><em>ClientCallDetails</em></a><em>, </em><em>RequestType</em><em>]</em><em>, </em><em>StreamStreamCall</em><em>]</em>) – A coroutine that proceeds with the invocation by
+<li><p><strong>continuation</strong> (<em>Callable</em><em>[</em><em>[</em><a class="reference internal" href="#grpc.aio.ClientCallDetails" title="grpc.aio._interceptor.ClientCallDetails"><em>ClientCallDetails</em></a><em>, </em><em>Iterable</em><em>[</em><em>RequestType</em><em>] </em><em>| </em><em>AsyncIterable</em><em>[</em><em>RequestType</em><em>]</em><em>]</em><em>, </em><em>Awaitable</em><em>[</em><a class="reference internal" href="#grpc.aio.StreamStreamCall" title="grpc.aio._base_call.StreamStreamCall"><em>StreamStreamCall</em></a><em>[</em><em>RequestType</em><em>, </em><em>ResponseType</em><em>]</em><em>]</em><em>]</em>) – A coroutine that proceeds with the invocation by
 executing the next interceptor in the chain or invoking the
 actual RPC on the underlying Channel. It is the interceptor’s
 responsibility to call it if it decides to move the RPC forward.
@@ -1985,7 +1985,7 @@ for the RPC.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p><em>AsyncIterable</em>[<em>ResponseType</em>] | <em>StreamStreamCall</em></p>
+<dd class="field-even"><p><em>AsyncIterable</em>[<em>ResponseType</em>] | <a class="reference internal" href="#grpc.aio.StreamStreamCall" title="grpc.aio._base_call.StreamStreamCall"><em>StreamStreamCall</em></a>[<em>RequestType</em>, <em>ResponseType</em>]</p>
 </dd>
 </dl>
 </dd></dl>
