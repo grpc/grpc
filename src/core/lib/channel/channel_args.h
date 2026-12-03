@@ -393,7 +393,11 @@ class ChannelArgs {
       return &rep_;
     }
 
-    absl::string_view ToString(std::list<std::string>& backing) const;
+    // Renders the value for display in logs and channelz output. String
+    // values are redacted unless `key` is on the list of keys known to be
+    // safe to publish (see IsSafeToPublishString in channel_args.cc).
+    absl::string_view ToString(absl::string_view key,
+                               std::list<std::string>& backing) const;
 
     grpc_arg MakeCArg(const char* name) const;
 

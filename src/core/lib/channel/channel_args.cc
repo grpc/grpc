@@ -278,9 +278,54 @@ std::optional<bool> ChannelArgs::GetBool(absl::string_view name) const {
   }
 }
 
+namespace {
+// String values for these keys are known to be safe to publish in logs and
+// channelz output (hostnames, user-agent strings, enum-like names, and
+// sockaddr strings). Every other string value is rendered as "REDACTED" by
+// Value::ToString and ToPropertyList, so that credentials and other sensitive
+// configuration can never leak into logs or channelz.
+bool IsSafeToPublishString(absl::string_view key) {
+  static const char* kSafeKeys[] = {
+      "grpc.http2_scheme",
+      "grpc.default_authority",
+      "grpc.primary_user_agent",
+      "grpc.secondary_user_agent",
+      "grpc.lb_policy_name",
+      "grpc.optimization_target",
+      "grpc.address_http_proxy",
+      "grpc.address_http_proxy_enabled_addresses",
+      "grpc.channel_pooling_domain",
+      "grpc.http_connect_server",
+      "grpc.internal.xds_http_proxy",
+      "grpc.internal.xds_cluster_name",
+      "grpc.address_name",
+      "grpc.internal.backend_service",
+      "grpc.internal.lb_locality",
+      "grpc.internal.transport_protocols",
+      "grpc.preferred_transport_protocols",
+      "grpc.internal.no_subchannel.lb_weighted_target_child",
+      "grpc.internal.no_subchannel.hash_key",
+      "grpc.test-only.rls.instance_id",
+      "grpc.internal.tcp_handshaker_resolved_address",
+      "grpc.internal.health_check_service_name",
+      "grpc.fake_security.expected_targets",
+      "grpc.internal.endpoint_local_address",
+      "grpc.internal.endpoint_peer_address",
+      "grpc.chaotic_good.scheduler_config",
+      "grpc.testing.google_c2p_resolver_metadata_server_override",
+      "grpc.ssl_target_name_override",
+  };
+  for (const char* k : kSafeKeys) {
+    if (key == k) return true;
+  }
+  return false;
+}
+}  // namespace
+
 absl::string_view ChannelArgs::Value::ToString(
-    std::list<std::string>& backing_strings) const {
+    absl::string_view key, std::list<std::string>& backing_strings) const {
   if (rep_.c_vtable() == &string_vtable_) {
+    if (!IsSafeToPublishString(key)) return "REDACTED";
     return static_cast<RefCountedString*>(rep_.c_pointer())->as_string_view();
   }
   if (rep_.c_vtable() == &int_vtable_) {
@@ -299,7 +344,10 @@ channelz::PropertyList ChannelArgs::ToPropertyList() const {
         if (auto i = value.GetIfInt(); i.has_value()) {
           result.Set(key.as_string_view(), *i);
         } else if (auto s = value.GetIfString(); s != nullptr) {
-          result.Set(key.as_string_view(), s->as_string_view());
+          result.Set(key.as_string_view(),
+                     IsSafeToPublishString(key.as_string_view())
+                         ? s->as_string_view()
+                         : absl::string_view("REDACTED"));
         } else if (auto p = value.GetIfPointer(); p != nullptr) {
           result.Set(key.as_string_view(), "POINTER");
         }
@@ -318,7 +366,8 @@ std::string ChannelArgs::ToString() const {
     first = false;
     strings.push_back(key.as_string_view());
     strings.push_back("=");
-    strings.push_back(value.ToString(backing_strings));
+    strings.push_back(
+        value.ToString(key.as_string_view(), backing_strings));
   });
   strings.push_back("}");
   return absl::StrJoin(strings, "");

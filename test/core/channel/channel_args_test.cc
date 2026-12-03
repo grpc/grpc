@@ -25,6 +25,8 @@
 #include <grpc/support/alloc.h>
 #include <string.h>
 
+#include <variant>
+
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/notification.h"
@@ -238,6 +240,88 @@ TEST(ChannelArgsTest, SetObjectRespectsMutabilityConstraints) {
   RefCountedPtr<const ConstValue> c1 = args.GetObjectRef<ConstValue>();
   EXPECT_EQ(m1.get(), m.get());
   EXPECT_EQ(c1.get(), c.get());
+}
+
+TEST(ChannelArgsTest, ToStringRedactsSensitiveStrings) {
+  ChannelArgs args =
+      ChannelArgs()
+          .Set("grpc.http_connect_headers",
+               "Proxy-Authorization:Basic cHJveHl1c2VyOnMzY3JldC1wYXNz")
+          .Set("grpc.http_proxy", "http://proxyuser:s3cret-pass@127.0.0.1:1")
+          .Set("grpc.service_config", "{\"loadBalancingConfig\":[]}")
+          .Set("grpc.server_uri", "dns:///example.com:443")
+          .Set("grpc.default_authority", "example.com:443")
+          .Set("grpc.primary_user_agent", "grpc-c++/1.86.0")
+          .Set("grpc.http_connect_server", "example.com:443")
+          .Set("answer", 42)
+          .Set("my.app.secret", "s3cret-value");
+  const std::string str = args.ToString();
+  // Sensitive values never appear in the rendered output.
+  EXPECT_EQ(str.find("cHJveHl1c2VyOnMzY3JldC1wYXNz"), std::string::npos);
+  EXPECT_EQ(str.find("s3cret-pass"), std::string::npos);
+  EXPECT_EQ(str.find("loadBalancingConfig"), std::string::npos);
+  EXPECT_EQ(str.find("s3cret-value"), std::string::npos);
+  // The keys are still present, with REDACTED values (fail closed, including
+  // for unknown application-chosen keys).
+  EXPECT_NE(str.find("grpc.http_connect_headers=REDACTED"),
+            std::string::npos);
+  EXPECT_NE(str.find("grpc.http_proxy=REDACTED"), std::string::npos);
+  EXPECT_NE(str.find("grpc.service_config=REDACTED"), std::string::npos);
+  EXPECT_NE(str.find("grpc.server_uri=REDACTED"), std::string::npos);
+  EXPECT_NE(str.find("my.app.secret=REDACTED"), std::string::npos);
+  // Safe keys still render verbatim, as do integers.
+  EXPECT_NE(str.find("grpc.default_authority=example.com:443"),
+            std::string::npos);
+  EXPECT_NE(str.find("grpc.primary_user_agent=grpc-c++/1.86.0"),
+            std::string::npos);
+  EXPECT_NE(str.find("grpc.http_connect_server=example.com:443"),
+            std::string::npos);
+  EXPECT_NE(str.find("answer=42"), std::string::npos);
+  // Redaction is display-only: the stored values are unchanged.
+  EXPECT_EQ(args.GetString("grpc.http_connect_headers"),
+            "Proxy-Authorization:Basic cHJveHl1c2VyOnMzY3JldC1wYXNz");
+  EXPECT_EQ(args.GetString("grpc.http_proxy"),
+            "http://proxyuser:s3cret-pass@127.0.0.1:1");
+}
+
+TEST(ChannelArgsTest, ToPropertyListRedactsSensitiveStrings) {
+  ChannelArgs args =
+      ChannelArgs()
+          .Set("grpc.http_connect_headers",
+               "Proxy-Authorization:Basic cHJveHl1c2VyOnMzY3JldC1wYXNz")
+          .Set("grpc.http_proxy", "http://proxyuser:s3cret-pass@127.0.0.1:1")
+          .Set("grpc.default_authority", "example.com:443")
+          .Set("answer", 42)
+          .Set("my.app.secret", "s3cret-value");
+  const channelz::PropertyList properties = args.ToPropertyList();
+  auto find = [&properties](absl::string_view key) {
+    for (const auto& [name, value] : properties.property_list()) {
+      if (name == key) return std::optional<channelz::PropertyValue>(value);
+    }
+    return std::optional<channelz::PropertyValue>();
+  };
+  std::optional<channelz::PropertyValue> headers =
+      find("grpc.http_connect_headers");
+  ASSERT_TRUE(headers.has_value());
+  ASSERT_TRUE(std::holds_alternative<absl::string_view>(*headers));
+  EXPECT_EQ(std::get<absl::string_view>(*headers), "REDACTED");
+  std::optional<channelz::PropertyValue> proxy = find("grpc.http_proxy");
+  ASSERT_TRUE(proxy.has_value());
+  ASSERT_TRUE(std::holds_alternative<absl::string_view>(*proxy));
+  EXPECT_EQ(std::get<absl::string_view>(*proxy), "REDACTED");
+  std::optional<channelz::PropertyValue> secret = find("my.app.secret");
+  ASSERT_TRUE(secret.has_value());
+  ASSERT_TRUE(std::holds_alternative<absl::string_view>(*secret));
+  EXPECT_EQ(std::get<absl::string_view>(*secret), "REDACTED");
+  std::optional<channelz::PropertyValue> authority =
+      find("grpc.default_authority");
+  ASSERT_TRUE(authority.has_value());
+  ASSERT_TRUE(std::holds_alternative<absl::string_view>(*authority));
+  EXPECT_EQ(std::get<absl::string_view>(*authority), "example.com:443");
+  std::optional<channelz::PropertyValue> answer = find("answer");
+  ASSERT_TRUE(answer.has_value());
+  ASSERT_TRUE(std::holds_alternative<int64_t>(*answer));
+  EXPECT_EQ(std::get<int64_t>(*answer), 42);
 }
 
 }  // namespace grpc_core
