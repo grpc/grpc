@@ -2225,10 +2225,11 @@ TEST_F(XdsExtProcFilterTest, Accessors) {
   EXPECT_FALSE(factory_->IsTerminalFilter());
 }
 
-TEST_F(XdsExtProcFilterTest, SupportedOnClientsAndServersWithBothEnvVars) {
+TEST_F(XdsExtProcFilterTest, SupportedOnServersOnlyWithServerEnvVar) {
+  ScopedEnvVar client_env("GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_CLIENT", "false");
   ScopedExperimentalEnvVar server_env(
       "GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_SERVER");
-  EXPECT_TRUE(factory_->IsSupportedOnClients());
+  EXPECT_FALSE(factory_->IsSupportedOnClients());
   EXPECT_TRUE(factory_->IsSupportedOnServers());
 }
 
