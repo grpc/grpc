@@ -22,7 +22,7 @@
 #include <grpc/support/json.h>
 #include <grpcpp/impl/codegen/config_protobuf.h>
 
-#include <string>\
+#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
