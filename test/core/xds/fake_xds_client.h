@@ -44,7 +44,7 @@
 namespace grpc_core {
 
 // Minimal XdsBootstrap implementation for tests using FakeXdsClient.
-class FakeXdsBootstrap : public XdsBootstrap {
+class FakeXdsBootstrap final : public XdsBootstrap {
  public:
   class FakeNode final : public Node {
    public:
@@ -152,8 +152,7 @@ class FakeXdsClient final : public XdsClientInterface {
     }
   };
 
-  explicit FakeXdsClient(std::shared_ptr<XdsBootstrap> bootstrap =
-                             std::make_shared<FakeXdsBootstrap>());
+  explicit FakeXdsClient(std::shared_ptr<XdsBootstrap> bootstrap = nullptr);
 
   // XdsClientInterface overrides.
   void WatchResource(const XdsResourceType* type, absl::string_view name,

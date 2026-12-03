@@ -744,8 +744,10 @@ bool XdsDependencyManager::PopulateClusterConfigMap(
       [&](const XdsClusterResource::LogicalDns& logical_dns) {
         dns_names_seen->insert(logical_dns.hostname);
         // Start DNS resolver if needed.
-        auto& dns_state = dns_resolvers_[logical_dns.hostname];
-        if (dns_state.resolver == nullptr) {
+        auto [dns_it, dns_inserted] =
+            dns_resolvers_.try_emplace(logical_dns.hostname);
+        auto& dns_state = dns_it->second;
+        if (dns_inserted) {
           GRPC_TRACE_LOG(xds_resolver, INFO)
               << "[XdsDependencyManager " << this
               << "] starting DNS resolver for " << logical_dns.hostname;

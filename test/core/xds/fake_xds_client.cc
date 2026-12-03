@@ -16,8 +16,6 @@
 
 #include "test/core/xds/fake_xds_client.h"
 
-#include <grpc/support/port_platform.h>
-
 #include <utility>
 
 #include "src/core/util/grpc_check.h"
