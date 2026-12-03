@@ -22,7 +22,7 @@
 #include <grpc/support/json.h>
 #include <grpcpp/impl/codegen/config_protobuf.h>
 
-#include <string>
+#include <string>\
 #include <utility>
 #include <variant>
 #include <vector>
@@ -2223,6 +2223,17 @@ TEST_F(XdsExtProcFilterTest, Accessors) {
   EXPECT_TRUE(factory_->IsSupportedOnClients());
   EXPECT_FALSE(factory_->IsSupportedOnServers());
   EXPECT_FALSE(factory_->IsTerminalFilter());
+}
+
+TEST_F(XdsHttpFilterTest, ExtProcSupportedOnServersOnlyWithClientEnvVar) {
+  ScopedExperimentalEnvVar env("GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_CLIENT");
+  // Recreate the XdsClient so that the filter registry sees the env var.
+  Reset();
+  const XdsHttpFilterFactory* factory =
+      GetFactory(MakeXdsExtension(ExternalProcessor()).type);
+  ASSERT_NE(factory, nullptr);
+  EXPECT_TRUE(factory->IsSupportedOnClients());
+  EXPECT_FALSE(factory->IsSupportedOnServers());
 }
 
 TEST_F(XdsHttpFilterTest, ExtProcSupportedOnServersOnlyWithServerEnvVar) {
