@@ -815,7 +815,6 @@ grpc_cc_test(
     external_deps = [
         "gtest",
         "absl/strings",
-        "absl/time",
     ],
     linkstatic = True,  # Fixes dyld error on MacOS
     tags = [

@@ -8513,6 +8513,7 @@ grpc_cc_library(
         "//:debug_location",
         "//:endpoint_addresses",
         "//:event_engine_base_hdrs",
+        "//:exec_ctx",
         "//:gpr",
         "//:grpc_base",
         "//:grpc_public_hdrs",
