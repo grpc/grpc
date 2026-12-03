@@ -2225,12 +2225,15 @@ TEST_F(XdsExtProcFilterTest, Accessors) {
   EXPECT_FALSE(factory_->IsTerminalFilter());
 }
 
-TEST_F(XdsExtProcFilterTest, SupportedOnServersOnlyWithServerEnvVar) {
-  ScopedEnvVar client_env("GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_CLIENT", "false");
-  ScopedExperimentalEnvVar server_env(
-      "GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_SERVER");
-  EXPECT_FALSE(factory_->IsSupportedOnClients());
-  EXPECT_TRUE(factory_->IsSupportedOnServers());
+TEST_F(XdsHttpFilterTest, ExtProcSupportedOnServersOnlyWithServerEnvVar) {
+  ScopedExperimentalEnvVar env("GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_SERVER");
+  // Recreate the XdsClient so that the filter registry sees the env var.
+  Reset();
+  const XdsHttpFilterFactory* factory =
+      GetFactory(MakeXdsExtension(ExternalProcessor()).type);
+  ASSERT_NE(factory, nullptr);
+  EXPECT_FALSE(factory->IsSupportedOnClients());
+  EXPECT_TRUE(factory->IsSupportedOnServers());
 }
 
 TEST_F(XdsExtProcFilterTest, ParseMinimumConfig) {
