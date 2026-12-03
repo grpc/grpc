@@ -1001,7 +1001,7 @@ TEST_F(XdsDependencyManagerTest, LdsNotAnApiListener) {
 }
 
 TEST_F(XdsDependencyManagerTest,
-       LdsErrorAfterValidConfigBlocksUpdatesUntilRecovery) {
+       LdsErrorAfterValidConfigRecoversWithSameRdsName) {
   SetupBasicEdsConfig();
   // LDS fails -> watcher gets error.
   TriggerListenerUpdate(kDefaultListenerName, absl::NotFoundError("deleted"));
@@ -1022,11 +1022,14 @@ TEST_F(XdsDependencyManagerTest,
   EXPECT_EQ(GetEndpointConfig(*config, kDefaultClusterName)->endpoints,
             endpoints2);
   EXPECT_THAT(xds_client_->TakeCancelHistory(), ::testing::IsEmpty());
-  // Error again, then recover with a DIFFERENT RDS name.
-  TriggerListenerUpdate(kDefaultListenerName,
-                        absl::NotFoundError("deleted again"));
+}
+
+TEST_F(XdsDependencyManagerTest,
+       LdsErrorAfterValidConfigRecoversWithDifferentRdsName) {
+  SetupBasicEdsConfig();
+  TriggerListenerUpdate(kDefaultListenerName, absl::NotFoundError("deleted"));
   ExpectError(absl::StatusCode::kUnavailable,
-              "LDS resource server.example.com: deleted again");
+              "LDS resource server.example.com: deleted");
   TriggerListenerUpdate(kDefaultListenerName, MakeApiListenerWithRds("rds2"));
   ExpectNoUpdate();
   EXPECT_THAT(
@@ -1034,7 +1037,7 @@ TEST_F(XdsDependencyManagerTest,
       ::testing::ElementsAre("rds2"));
   auto rds2 = MakeDefaultRouteConfig();
   TriggerRouteConfigUpdate("rds2", rds2);
-  config = ExpectConfig();
+  auto config = ExpectConfig();
   ASSERT_NE(config, nullptr);
   EXPECT_EQ(config->route_config, rds2);
 }
@@ -1195,7 +1198,7 @@ TEST_F(XdsDependencyManagerTest,
               "server.example.com in RouteConfiguration");
 }
 
-TEST_F(XdsDependencyManagerTest, VirtualHostDomainMatchingPrecedence) {
+TEST_F(XdsDependencyManagerTest, VirtualHostDomainMatchingExactOverWildcard) {
   Init();
   auto rc =
       RouteConfigBuilder()
@@ -1214,22 +1217,25 @@ TEST_F(XdsDependencyManagerTest, VirtualHostDomainMatchingPrecedence) {
   auto config = ExpectConfig();
   ASSERT_NE(config, nullptr);
   EXPECT_EQ(config->virtual_host, &rc->virtual_hosts[2]);
-  // Update without exact match -> selects wildcard suffix match.
-  auto rc2 =
-      RouteConfigBuilder()
-          .AddVirtualHost({"*"}, {MakeClusterRoute("c_star")})
-          .AddVirtualHost({"*.example.com"}, {MakeClusterRoute("c_wild")})
-          .Build();
+}
+
+TEST_F(XdsDependencyManagerTest,
+       VirtualHostDomainMatchingWildcardOverCatchAll) {
+  Init();
+  auto rc = RouteConfigBuilder()
+                .AddVirtualHost({"*"}, {MakeClusterRoute("c_star")})
+                .AddVirtualHost({"*.example.com"}, {MakeClusterRoute("c_wild")})
+                .Build();
   TriggerListenerUpdate(kDefaultListenerName,
-                        MakeApiListenerWithInlineRouteConfig(rc2));
+                        MakeApiListenerWithInlineRouteConfig(rc));
   ExpectNoUpdate();
   EXPECT_THAT(xds_client_->GetWatchedResources(XdsClusterResourceType::Get()),
               ::testing::ElementsAre("c_wild"));
   TriggerClusterUpdate("c_wild", MakeEdsCluster("e_wild"));
   TriggerEndpointUpdate("e_wild", MakeDefaultEndpointResource());
-  config = ExpectConfig();
+  auto config = ExpectConfig();
   ASSERT_NE(config, nullptr);
-  EXPECT_EQ(config->virtual_host, &rc2->virtual_hosts[1]);
+  EXPECT_EQ(config->virtual_host, &rc->virtual_hosts[1]);
 }
 
 TEST_F(XdsDependencyManagerTest, RouteActionTypesClusterExtraction) {
@@ -1261,7 +1267,7 @@ TEST_F(XdsDependencyManagerTest, RouteActionTypesClusterExtraction) {
   EXPECT_TRUE(config->clusters.contains("c3"));
 }
 
-TEST_F(XdsDependencyManagerTest, RdsDynamicClusterAdditionRemovalAndGating) {
+TEST_F(XdsDependencyManagerTest, RdsDynamicClusterAdditionAndGating) {
   SetupBasicEdsConfig();
   // Add c2 while keeping default cluster.
   TriggerRouteConfigUpdate(kDefaultRouteConfigName,
@@ -1285,6 +1291,21 @@ TEST_F(XdsDependencyManagerTest, RdsDynamicClusterAdditionRemovalAndGating) {
   EXPECT_EQ(GetEndpointConfig(*config, kDefaultClusterName)->endpoints,
             updated_ep);
   EXPECT_EQ(GetEndpointConfig(*config, "c2")->endpoints, e2);
+}
+
+TEST_F(XdsDependencyManagerTest,
+       RdsDynamicClusterReplacementCancelsOldWatchesImmediately) {
+  Init();
+  TriggerListenerUpdate(kDefaultListenerName,
+                        MakeApiListenerWithRds(kDefaultRouteConfigName));
+  TriggerRouteConfigUpdate(kDefaultRouteConfigName,
+                           MakeDefaultRouteConfig({kDefaultClusterName, "c2"}));
+  TriggerClusterUpdate(kDefaultClusterName,
+                       MakeEdsCluster(kDefaultEdsServiceName));
+  TriggerClusterUpdate("c2", MakeEdsCluster("e2"));
+  TriggerEndpointUpdate(kDefaultEdsServiceName, MakeDefaultEndpointResource());
+  TriggerEndpointUpdate("e2", MakeDefaultEndpointResource());
+  ASSERT_NE(ExpectConfig(), nullptr);
   // Switch to [c3] -> both old clusters & their EDS watches are cancelled
   // immediately, even before c3 resolves.
   xds_client_->TakeCancelHistory();
@@ -1310,22 +1331,21 @@ TEST_F(XdsDependencyManagerTest, RdsDynamicClusterAdditionRemovalAndGating) {
   TriggerClusterUpdate("c3", MakeEdsCluster("e3"));
   auto e3 = MakeDefaultEndpointResource("ipv4:127.0.0.1:446");
   TriggerEndpointUpdate("e3", e3);
-  config = ExpectConfig();
+  auto config = ExpectConfig();
   ASSERT_NE(config, nullptr);
   EXPECT_EQ(config->clusters.size(), 1UL);
   EXPECT_EQ(GetEndpointConfig(*config, "c3")->endpoints, e3);
 }
 
-TEST_F(XdsDependencyManagerTest, RdsStaleWatcherUpdateAndErrorIgnored) {
+TEST_F(XdsDependencyManagerTest, RdsStaleWatcherIgnoredAfterSwitchingRdsName) {
   SetupBasicEdsConfig();
   auto stale_rds_watcher = xds_client_->GetWatcher(
       XdsRouteConfigResourceType::Get(), kDefaultRouteConfigName);
   ASSERT_NE(stale_rds_watcher, nullptr);
-  // Switch LDS to rds2.
   TriggerListenerUpdate(kDefaultListenerName, MakeApiListenerWithRds("rds2"));
   TriggerRouteConfigUpdate("rds2", MakeDefaultRouteConfig());
   ASSERT_NE(ExpectConfig(), nullptr);
-  // Stale update, error, and ambient error from rds1 must all be ignored.
+  // Stale update, error, and ambient error from old RDS watch must be ignored.
   FakeXdsClient::DeliverToWatcher(stale_rds_watcher.get(),
                                   MakeDefaultRouteConfig({"c_stale"}));
   ExpectNoUpdate();
@@ -1337,19 +1357,27 @@ TEST_F(XdsDependencyManagerTest, RdsStaleWatcherUpdateAndErrorIgnored) {
   FakeXdsClient::DeliverAmbientErrorToWatcher(
       stale_rds_watcher.get(), absl::UnavailableError("stale ambient"));
   ExpectNoUpdate();
-  // Also test switching to inline RouteConfig and delivering stale rds2 error.
-  auto stale_rds2_watcher =
-      xds_client_->GetWatcher(XdsRouteConfigResourceType::Get(), "rds2");
-  ASSERT_NE(stale_rds2_watcher, nullptr);
+}
+
+TEST_F(XdsDependencyManagerTest,
+       RdsStaleWatcherIgnoredAfterSwitchingToInlineRouteConfig) {
+  SetupBasicEdsConfig();
+  auto stale_rds_watcher = xds_client_->GetWatcher(
+      XdsRouteConfigResourceType::Get(), kDefaultRouteConfigName);
+  ASSERT_NE(stale_rds_watcher, nullptr);
   TriggerListenerUpdate(
       kDefaultListenerName,
       MakeApiListenerWithInlineRouteConfig(MakeDefaultRouteConfig()));
   ASSERT_NE(ExpectConfig(), nullptr);
-  FakeXdsClient::DeliverToWatcher(stale_rds2_watcher.get(),
-                                  absl::NotFoundError("stale rds2 error"));
+  FakeXdsClient::DeliverToWatcher(stale_rds_watcher.get(),
+                                  MakeDefaultRouteConfig({"c_stale"}));
+  FakeXdsClient::DeliverToWatcher(stale_rds_watcher.get(),
+                                  absl::NotFoundError("stale rds error"));
   FakeXdsClient::DeliverAmbientErrorToWatcher(
-      stale_rds2_watcher.get(), absl::UnavailableError("stale rds2 ambient"));
+      stale_rds_watcher.get(), absl::UnavailableError("stale rds ambient"));
   ExpectNoUpdate();
+  EXPECT_THAT(xds_client_->GetWatchedResources(XdsClusterResourceType::Get()),
+              ::testing::ElementsAre(kDefaultClusterName));
 }
 
 //
@@ -1474,9 +1502,8 @@ TEST_F(XdsDependencyManagerTest, SharedEdsResourceAcrossMultipleClusters) {
               ::testing::IsEmpty());
 }
 
-TEST_F(XdsDependencyManagerTest, ClusterTypeTransitions) {
+TEST_F(XdsDependencyManagerTest, ClusterTypeTransitionEdsToLogicalDns) {
   SetupBasicEdsConfig();
-  // EDS -> LOGICAL_DNS
   TriggerClusterUpdate(kDefaultClusterName,
                        MakeLogicalDnsCluster("dns.example.com:443"));
   ExpectNoUpdate();
@@ -1490,7 +1517,19 @@ TEST_F(XdsDependencyManagerTest, ClusterTypeTransitions) {
   auto config = ExpectConfig();
   ASSERT_NE(config, nullptr);
   ASSERT_NE(GetEndpointConfig(*config, kDefaultClusterName), nullptr);
-  // LOGICAL_DNS -> Aggregate
+}
+
+TEST_F(XdsDependencyManagerTest, ClusterTypeTransitionLogicalDnsToAggregate) {
+  Init();
+  TriggerListenerUpdate(
+      kDefaultListenerName,
+      MakeApiListenerWithInlineRouteConfig(MakeDefaultRouteConfig()));
+  TriggerClusterUpdate(kDefaultClusterName,
+                       MakeLogicalDnsCluster("dns.example.com:443"));
+  Resolver::Result dns_res;
+  dns_res.addresses = MakeEndpointAddressesList({"ipv4:127.0.0.1:500"});
+  SendDnsResult("dns.example.com:443", std::move(dns_res));
+  ASSERT_NE(ExpectConfig(), nullptr);
   TriggerClusterUpdate(kDefaultClusterName, MakeAggregateCluster({"child1"}));
   ExpectNoUpdate();
   EXPECT_THAT(GetActiveDnsResolvers(), ::testing::IsEmpty());
@@ -1498,12 +1537,22 @@ TEST_F(XdsDependencyManagerTest, ClusterTypeTransitions) {
               ::testing::UnorderedElementsAre(kDefaultClusterName, "child1"));
   TriggerClusterUpdate("child1", MakeEdsCluster("child_eds"));
   TriggerEndpointUpdate("child_eds", MakeDefaultEndpointResource());
-  config = ExpectConfig();
+  auto config = ExpectConfig();
   ASSERT_NE(config, nullptr);
   const auto* agg = GetAggregateConfig(*config, kDefaultClusterName);
   ASSERT_NE(agg, nullptr);
   EXPECT_THAT(agg->leaf_clusters, ::testing::ElementsAre("child1"));
-  // Aggregate -> EDS
+}
+
+TEST_F(XdsDependencyManagerTest, ClusterTypeTransitionAggregateToEds) {
+  Init();
+  TriggerListenerUpdate(
+      kDefaultListenerName,
+      MakeApiListenerWithInlineRouteConfig(MakeDefaultRouteConfig()));
+  TriggerClusterUpdate(kDefaultClusterName, MakeAggregateCluster({"child1"}));
+  TriggerClusterUpdate("child1", MakeEdsCluster("child_eds"));
+  TriggerEndpointUpdate("child_eds", MakeDefaultEndpointResource());
+  ASSERT_NE(ExpectConfig(), nullptr);
   TriggerClusterUpdate(kDefaultClusterName, MakeEdsCluster("e_back"));
   ExpectNoUpdate();
   EXPECT_THAT(xds_client_->GetWatchedResources(XdsClusterResourceType::Get()),
@@ -1512,7 +1561,7 @@ TEST_F(XdsDependencyManagerTest, ClusterTypeTransitions) {
               ::testing::ElementsAre("e_back"));
   auto e_back = MakeDefaultEndpointResource("ipv4:127.0.0.1:600");
   TriggerEndpointUpdate("e_back", e_back);
-  config = ExpectConfig();
+  auto config = ExpectConfig();
   ASSERT_NE(config, nullptr);
   EXPECT_EQ(GetEndpointConfig(*config, kDefaultClusterName)->endpoints, e_back);
 }
@@ -1615,20 +1664,18 @@ TEST_F(XdsDependencyManagerTest, EdsEmptyLocalitiesSorted) {
   EXPECT_EQ(ep->resolution_note, absl::StrCat("xDS node ID:", kDefaultNodeId));
 }
 
-TEST_F(XdsDependencyManagerTest, EdsDynamicUpdateAndRecoveryFromError) {
+TEST_F(XdsDependencyManagerTest, EdsRecoveryFromError) {
   Init();
   TriggerListenerUpdate(
       kDefaultListenerName,
       MakeApiListenerWithInlineRouteConfig(MakeDefaultRouteConfig()));
   TriggerClusterUpdate(kDefaultClusterName,
                        MakeEdsCluster(kDefaultEdsServiceName));
-  // Initial error.
   TriggerEndpointUpdate(kDefaultEdsServiceName, absl::NotFoundError("missing"));
   auto config = ExpectConfig();
   ASSERT_NE(config, nullptr);
   EXPECT_EQ(GetEndpointConfig(*config, kDefaultClusterName)->endpoints,
             nullptr);
-  // Recovery.
   auto ep1 = MakeDefaultEndpointResource("ipv4:127.0.0.1:443");
   TriggerEndpointUpdate(kDefaultEdsServiceName, ep1);
   config = ExpectConfig();
@@ -1636,10 +1683,13 @@ TEST_F(XdsDependencyManagerTest, EdsDynamicUpdateAndRecoveryFromError) {
   const auto* ep = GetEndpointConfig(*config, kDefaultClusterName);
   EXPECT_EQ(ep->endpoints, ep1);
   EXPECT_EQ(ep->resolution_note, absl::StrCat("xDS node ID:", kDefaultNodeId));
-  // Dynamic update.
+}
+
+TEST_F(XdsDependencyManagerTest, EdsDynamicUpdate) {
+  SetupBasicEdsConfig();
   auto ep2 = MakeDefaultEndpointResource("ipv4:127.0.0.1:444");
   TriggerEndpointUpdate(kDefaultEdsServiceName, ep2);
-  config = ExpectConfig();
+  auto config = ExpectConfig();
   ASSERT_NE(config, nullptr);
   EXPECT_EQ(GetEndpointConfig(*config, kDefaultClusterName)->endpoints, ep2);
 }
@@ -1706,14 +1756,13 @@ TEST_F(XdsDependencyManagerTest, LogicalDnsBasicMultiAddressAndChannelArgs) {
             "backend.example.com:443");
 }
 
-TEST_F(XdsDependencyManagerTest, LogicalDnsResolutionError) {
+TEST_F(XdsDependencyManagerTest, LogicalDnsResolutionErrorDefaultNote) {
   Init();
   TriggerListenerUpdate(
       kDefaultListenerName,
       MakeApiListenerWithInlineRouteConfig(MakeDefaultRouteConfig()));
   TriggerClusterUpdate(kDefaultClusterName,
                        MakeLogicalDnsCluster("backend.example.com:443"));
-  // Error with empty resolution_note -> synthesizes default DNS failure note.
   Resolver::Result err_result;
   err_result.addresses = absl::UnavailableError("dns failed");
   SendDnsResult("backend.example.com:443", std::move(err_result));
@@ -1730,25 +1779,33 @@ TEST_F(XdsDependencyManagerTest, LogicalDnsResolutionError) {
       ep->resolution_note,
       "DNS resolution failed for backend.example.com:443: UNAVAILABLE: dns "
       "failed");
-  // Error with explicit resolution_note -> preserves provided resolution_note.
+}
+
+TEST_F(XdsDependencyManagerTest,
+       LogicalDnsResolutionErrorPreservesExplicitNote) {
+  Init();
+  TriggerListenerUpdate(
+      kDefaultListenerName,
+      MakeApiListenerWithInlineRouteConfig(MakeDefaultRouteConfig()));
+  TriggerClusterUpdate(kDefaultClusterName,
+                       MakeLogicalDnsCluster("backend.example.com:443"));
   Resolver::Result err_with_note;
-  err_with_note.addresses = absl::UnavailableError("dns failed 2");
+  err_with_note.addresses = absl::UnavailableError("dns failed");
   err_with_note.resolution_note = "explicit resolver note";
   SendDnsResult("backend.example.com:443", std::move(err_with_note));
-  config = ExpectConfig();
+  auto config = ExpectConfig();
   ASSERT_NE(config, nullptr);
-  ep = GetEndpointConfig(*config, kDefaultClusterName);
+  const auto* ep = GetEndpointConfig(*config, kDefaultClusterName);
   ASSERT_NE(ep, nullptr);
   EXPECT_EQ(ep->resolution_note, "explicit resolver note");
 }
 
-TEST_F(XdsDependencyManagerTest, LogicalDnsDynamicUpdateAndRecovery) {
+TEST_F(XdsDependencyManagerTest, LogicalDnsRecoveryFromError) {
   Init();
   TriggerListenerUpdate(
       kDefaultListenerName,
       MakeApiListenerWithInlineRouteConfig(MakeDefaultRouteConfig()));
   TriggerClusterUpdate(kDefaultClusterName, MakeLogicalDnsCluster("h1:443"));
-  // Initial DNS error.
   Resolver::Result err;
   err.addresses = absl::UnavailableError("boom");
   SendDnsResult("h1:443", std::move(err));
@@ -1767,13 +1824,24 @@ TEST_F(XdsDependencyManagerTest, LogicalDnsDynamicUpdateAndRecovery) {
   ASSERT_EQ(
       ep->endpoints->priorities[0].localities.begin()->second.endpoints.size(),
       1UL);
-  // Update addresses.
+}
+
+TEST_F(XdsDependencyManagerTest, LogicalDnsDynamicUpdate) {
+  Init();
+  TriggerListenerUpdate(
+      kDefaultListenerName,
+      MakeApiListenerWithInlineRouteConfig(MakeDefaultRouteConfig()));
+  TriggerClusterUpdate(kDefaultClusterName, MakeLogicalDnsCluster("h1:443"));
+  Resolver::Result ok1;
+  ok1.addresses = MakeEndpointAddressesList({"ipv4:127.0.0.1:443"});
+  SendDnsResult("h1:443", std::move(ok1));
+  ASSERT_NE(ExpectConfig(), nullptr);
   Resolver::Result ok2;
   ok2.addresses = MakeEndpointAddressesList({"ipv4:127.0.0.1:445"});
   SendDnsResult("h1:443", std::move(ok2));
-  config = ExpectConfig();
+  auto config = ExpectConfig();
   ASSERT_NE(config, nullptr);
-  ep = GetEndpointConfig(*config, kDefaultClusterName);
+  const auto* ep = GetEndpointConfig(*config, kDefaultClusterName);
   EXPECT_EQ(grpc_sockaddr_to_uri(&ep->endpoints->priorities[0]
                                       .localities.begin()
                                       ->second.endpoints[0]
@@ -1792,18 +1860,10 @@ TEST_F(XdsDependencyManagerTest, LogicalDnsHostnameChange) {
   r1.addresses = MakeEndpointAddressesList({"ipv4:127.0.0.1:443"});
   SendDnsResult("h1:443", std::move(r1));
   ASSERT_NE(ExpectConfig(), nullptr);
-  auto stale_h1_resolver = GetActiveDnsResolver("h1:443");
-  ASSERT_NE(stale_h1_resolver, nullptr);
   // Change hostname to h2:443 -> h1 shut down, h2 started.
   TriggerClusterUpdate(kDefaultClusterName, MakeLogicalDnsCluster("h2:443"));
   ExpectNoUpdate();
   EXPECT_THAT(GetActiveDnsResolvers(), ::testing::ElementsAre("h2:443"));
-  // Late DNS callback from the old h1:443 resolver is ignored.
-  Resolver::Result late_r1;
-  late_r1.addresses = MakeEndpointAddressesList({"ipv4:127.0.0.1:999"});
-  stale_h1_resolver->SendResult(std::move(late_r1),
-                                /*allow_after_shutdown=*/true);
-  ExpectNoUpdate();
   Resolver::Result r2;
   r2.addresses = MakeEndpointAddressesList({"ipv4:127.0.0.1:444"});
   SendDnsResult("h2:443", std::move(r2));
@@ -1816,6 +1876,27 @@ TEST_F(XdsDependencyManagerTest, LogicalDnsHostnameChange) {
                 .args()
                 .GetString(GRPC_ARG_ADDRESS_NAME),
             "h2:443");
+}
+
+TEST_F(XdsDependencyManagerTest, LogicalDnsStaleResolverCallbackIgnored) {
+  Init();
+  TriggerListenerUpdate(
+      kDefaultListenerName,
+      MakeApiListenerWithInlineRouteConfig(MakeDefaultRouteConfig()));
+  TriggerClusterUpdate(kDefaultClusterName, MakeLogicalDnsCluster("h1:443"));
+  Resolver::Result r1;
+  r1.addresses = MakeEndpointAddressesList({"ipv4:127.0.0.1:443"});
+  SendDnsResult("h1:443", std::move(r1));
+  ASSERT_NE(ExpectConfig(), nullptr);
+  auto stale_h1_resolver = GetActiveDnsResolver("h1:443");
+  ASSERT_NE(stale_h1_resolver, nullptr);
+  TriggerClusterUpdate(kDefaultClusterName, MakeLogicalDnsCluster("h2:443"));
+  ExpectNoUpdate();
+  Resolver::Result late_r1;
+  late_r1.addresses = MakeEndpointAddressesList({"ipv4:127.0.0.1:999"});
+  stale_h1_resolver->SendResult(std::move(late_r1),
+                                /*allow_after_shutdown=*/true);
+  ExpectNoUpdate();
 }
 
 TEST_F(XdsDependencyManagerTest, MultipleLogicalDnsClustersAndSharedHostname) {
@@ -1859,15 +1940,20 @@ TEST_F(XdsDependencyManagerTest, MultipleLogicalDnsClustersAndSharedHostname) {
   EXPECT_THAT(GetActiveDnsResolvers(), ::testing::IsEmpty());
 }
 
-TEST_F(XdsDependencyManagerTest, LogicalDnsRequestReresolutionAndResetBackoff) {
+TEST_F(XdsDependencyManagerTest,
+       LogicalDnsRequestReresolutionAndResetBackoffNoResolvers) {
   Init();
   TriggerListenerUpdate(kDefaultListenerName,
                         MakeApiListenerWithRds(kDefaultRouteConfigName));
-  // No DNS resolvers -> safe no-ops.
   RequestReresolution();
   ResetBackoff();
   ExpectNoUpdate();
-  // Start two DNS resolvers.
+}
+
+TEST_F(XdsDependencyManagerTest, LogicalDnsRequestReresolution) {
+  Init();
+  TriggerListenerUpdate(kDefaultListenerName,
+                        MakeApiListenerWithRds(kDefaultRouteConfigName));
   TriggerRouteConfigUpdate(kDefaultRouteConfigName,
                            MakeDefaultRouteConfig({"c1", "c2"}));
   TriggerClusterUpdate("c1", MakeLogicalDnsCluster("h1:443"));
@@ -1882,18 +1968,39 @@ TEST_F(XdsDependencyManagerTest, LogicalDnsRequestReresolutionAndResetBackoff) {
   RequestReresolution();
   EXPECT_TRUE(WaitForDnsReresolution("h1:443", 1));
   EXPECT_TRUE(WaitForDnsReresolution("h2:443", 1));
-  ResetBackoff();
-  EXPECT_TRUE(WaitForDnsResetBackoff("h1:443", 1));
-  EXPECT_TRUE(WaitForDnsResetBackoff("h2:443", 1));
-  // Remove c1 -> subsequent calls only hit h2.
+  // Remove c1 -> subsequent call only hits h2.
   TriggerRouteConfigUpdate(kDefaultRouteConfigName,
                            MakeDefaultRouteConfig({"c2"}));
   ASSERT_NE(ExpectConfig(), nullptr);
   RequestReresolution();
-  ResetBackoff();
   EXPECT_TRUE(WaitForDnsReresolution("h2:443", 2));
-  EXPECT_TRUE(WaitForDnsResetBackoff("h2:443", 2));
   EXPECT_EQ(GetDnsReresolutionCount("h1:443"), 1);
+}
+
+TEST_F(XdsDependencyManagerTest, LogicalDnsResetBackoff) {
+  Init();
+  TriggerListenerUpdate(kDefaultListenerName,
+                        MakeApiListenerWithRds(kDefaultRouteConfigName));
+  TriggerRouteConfigUpdate(kDefaultRouteConfigName,
+                           MakeDefaultRouteConfig({"c1", "c2"}));
+  TriggerClusterUpdate("c1", MakeLogicalDnsCluster("h1:443"));
+  TriggerClusterUpdate("c2", MakeLogicalDnsCluster("h2:443"));
+  Resolver::Result r1;
+  r1.addresses = MakeEndpointAddressesList({"ipv4:127.0.0.1:443"});
+  SendDnsResult("h1:443", std::move(r1));
+  Resolver::Result r2;
+  r2.addresses = MakeEndpointAddressesList({"ipv4:127.0.0.1:444"});
+  SendDnsResult("h2:443", std::move(r2));
+  ASSERT_NE(ExpectConfig(), nullptr);
+  ResetBackoff();
+  EXPECT_TRUE(WaitForDnsResetBackoff("h1:443", 1));
+  EXPECT_TRUE(WaitForDnsResetBackoff("h2:443", 1));
+  // Remove c1 -> subsequent call only hits h2.
+  TriggerRouteConfigUpdate(kDefaultRouteConfigName,
+                           MakeDefaultRouteConfig({"c2"}));
+  ASSERT_NE(ExpectConfig(), nullptr);
+  ResetBackoff();
+  EXPECT_TRUE(WaitForDnsResetBackoff("h2:443", 2));
   EXPECT_EQ(GetDnsResetBackoffCount("h1:443"), 1);
 }
 
@@ -2053,7 +2160,7 @@ TEST_F(XdsDependencyManagerTest, AggregateClusterDiamondDependency) {
   EXPECT_THAT(agg1->leaf_clusters, ::testing::ElementsAre("leaf1", "leaf2"));
 }
 
-TEST_F(XdsDependencyManagerTest, AggregateClusterDependencyLoopNoLeafClusters) {
+TEST_F(XdsDependencyManagerTest, AggregateClusterTwoNodeCycleNoLeafClusters) {
   Init();
   TriggerListenerUpdate(
       kDefaultListenerName,
@@ -2066,14 +2173,20 @@ TEST_F(XdsDependencyManagerTest, AggregateClusterDependencyLoopNoLeafClusters) {
   ExpectClusterError(
       *config, "agg1", absl::StatusCode::kUnavailable,
       "aggregate cluster dependency graph for agg1 has no leaf clusters");
+}
+
+TEST_F(XdsDependencyManagerTest, AggregateClusterSelfLoopNoLeafClusters) {
+  Init();
+  TriggerListenerUpdate(
+      kDefaultListenerName,
+      MakeApiListenerWithInlineRouteConfig(MakeDefaultRouteConfig({"agg1"})));
   // Self-loop: agg1 -> agg1.
   TriggerClusterUpdate("agg1", MakeAggregateCluster({"agg1"}));
-  config = ExpectConfig();
+  auto config = ExpectConfig();
   ASSERT_NE(config, nullptr);
   ExpectClusterError(
       *config, "agg1", absl::StatusCode::kUnavailable,
       "aggregate cluster dependency graph for agg1 has no leaf clusters");
-  // agg2 watch should have been cleaned up.
   EXPECT_THAT(xds_client_->GetWatchedResources(XdsClusterResourceType::Get()),
               ::testing::ElementsAre("agg1"));
 }
@@ -2234,7 +2347,7 @@ TEST_F(XdsDependencyManagerTest, ClusterSubscriptionBasicLifecycle) {
               ::testing::ElementsAre(kDefaultEdsServiceName));
 }
 
-TEST_F(XdsDependencyManagerTest, ClusterSubscriptionOverlapWithRouteConfig) {
+TEST_F(XdsDependencyManagerTest, ClusterSubscriptionWhileInRouteConfigIsNoOp) {
   SetupBasicEdsConfig();
   // Subscribing to a cluster already in route config should not trigger a
   // redundant update.
@@ -2246,10 +2359,15 @@ TEST_F(XdsDependencyManagerTest, ClusterSubscriptionOverlapWithRouteConfig) {
   ExpectNoUpdate();
   EXPECT_TRUE(xds_client_->HasWatch(XdsClusterResourceType::Get(),
                                     kDefaultClusterName));
-  // Subscribe again, then remove default cluster from route config (switch to
-  // c2) -> default cluster stays watched because of external subscription.
-  sub = GetClusterSubscription(kDefaultClusterName);
+}
+
+TEST_F(XdsDependencyManagerTest,
+       ClusterSubscriptionRetainsClusterRemovedFromRouteConfig) {
+  SetupBasicEdsConfig();
+  auto sub = GetClusterSubscription(kDefaultClusterName);
   ExpectNoUpdate();
+  // Removing default cluster from route config keeps it watched via the
+  // external subscription.
   TriggerRouteConfigUpdate(kDefaultRouteConfigName,
                            MakeDefaultRouteConfig({"c2"}));
   ExpectNoUpdate();
@@ -2262,7 +2380,7 @@ TEST_F(XdsDependencyManagerTest, ClusterSubscriptionOverlapWithRouteConfig) {
   EXPECT_EQ(config->clusters.size(), 2UL);
   EXPECT_TRUE(config->clusters.contains(kDefaultClusterName));
   EXPECT_TRUE(config->clusters.contains("c2"));
-  // Now releasing subscription cancels default cluster and removes it.
+  // Releasing subscription cancels default cluster and removes it.
   sub.reset();
   config = ExpectConfig();
   ASSERT_NE(config, nullptr);
@@ -2419,7 +2537,7 @@ TEST_F(XdsDependencyManagerTest, ClusterSubscriptionOutlivesDependencyManager) {
 // Ambient Errors & Resolution Note Composition
 //
 
-TEST_F(XdsDependencyManagerTest, AmbientErrorLdsSetAndClear) {
+TEST_F(XdsDependencyManagerTest, AmbientErrorLdsClearedByOkStatus) {
   Init();
   TriggerListenerUpdate(kDefaultListenerName,
                         MakeApiListenerWithRds(kDefaultRouteConfigName));
@@ -2439,7 +2557,6 @@ TEST_F(XdsDependencyManagerTest, AmbientErrorLdsSetAndClear) {
             "LDS resource server.example.com: lds transient");
   EXPECT_EQ(GetEndpointConfig(*config, "c2")->resolution_note,
             "LDS resource server.example.com: lds transient");
-  // Clear via OnAmbientError(OkStatus()).
   TriggerListenerAmbientError(kDefaultListenerName, absl::OkStatus());
   config = ExpectConfig();
   ASSERT_NE(config, nullptr);
@@ -2447,20 +2564,26 @@ TEST_F(XdsDependencyManagerTest, AmbientErrorLdsSetAndClear) {
             absl::StrCat("xDS node ID:", kDefaultNodeId));
   EXPECT_EQ(GetEndpointConfig(*config, "c2")->resolution_note,
             absl::StrCat("xDS node ID:", kDefaultNodeId));
-  // Set again and clear via a valid Listener update.
+}
+
+TEST_F(XdsDependencyManagerTest, AmbientErrorLdsClearedByValidUpdate) {
+  SetupBasicEdsConfig();
   TriggerListenerAmbientError(kDefaultListenerName,
-                              absl::UnavailableError("lds transient 2"));
-  ASSERT_NE(ExpectConfig(), nullptr);
+                              absl::UnavailableError("lds transient"));
+  auto config = ExpectConfig();
+  ASSERT_NE(config, nullptr);
+  EXPECT_EQ(GetEndpointConfig(*config, kDefaultClusterName)->resolution_note,
+            "LDS resource server.example.com: lds transient");
   TriggerListenerUpdate(
       kDefaultListenerName,
       MakeApiListenerWithRds(kDefaultRouteConfigName, Duration::Seconds(10)));
   config = ExpectConfig();
   ASSERT_NE(config, nullptr);
-  EXPECT_EQ(GetEndpointConfig(*config, "c1")->resolution_note,
+  EXPECT_EQ(GetEndpointConfig(*config, kDefaultClusterName)->resolution_note,
             absl::StrCat("xDS node ID:", kDefaultNodeId));
 }
 
-TEST_F(XdsDependencyManagerTest, AmbientErrorRdsSetAndClear) {
+TEST_F(XdsDependencyManagerTest, AmbientErrorRdsClearedByOkStatus) {
   SetupBasicEdsConfig();
   TriggerRouteConfigAmbientError(kDefaultRouteConfigName,
                                  absl::UnavailableError("rds transient"));
@@ -2468,24 +2591,26 @@ TEST_F(XdsDependencyManagerTest, AmbientErrorRdsSetAndClear) {
   ASSERT_NE(config, nullptr);
   EXPECT_EQ(GetEndpointConfig(*config, kDefaultClusterName)->resolution_note,
             "RDS resource route_config_name: rds transient");
-  // Clear via OnAmbientError(OkStatus()).
   TriggerRouteConfigAmbientError(kDefaultRouteConfigName, absl::OkStatus());
-  config = ExpectConfig();
-  ASSERT_NE(config, nullptr);
-  EXPECT_EQ(GetEndpointConfig(*config, kDefaultClusterName)->resolution_note,
-            absl::StrCat("xDS node ID:", kDefaultNodeId));
-  // Set again and clear via new RouteConfig update.
-  TriggerRouteConfigAmbientError(kDefaultRouteConfigName,
-                                 absl::UnavailableError("rds transient 2"));
-  ASSERT_NE(ExpectConfig(), nullptr);
-  TriggerRouteConfigUpdate(kDefaultRouteConfigName, MakeDefaultRouteConfig());
   config = ExpectConfig();
   ASSERT_NE(config, nullptr);
   EXPECT_EQ(GetEndpointConfig(*config, kDefaultClusterName)->resolution_note,
             absl::StrCat("xDS node ID:", kDefaultNodeId));
 }
 
-TEST_F(XdsDependencyManagerTest, AmbientErrorCdsAffectsOnlyTargetCluster) {
+TEST_F(XdsDependencyManagerTest, AmbientErrorRdsClearedByValidUpdate) {
+  SetupBasicEdsConfig();
+  TriggerRouteConfigAmbientError(kDefaultRouteConfigName,
+                                 absl::UnavailableError("rds transient"));
+  ASSERT_NE(ExpectConfig(), nullptr);
+  TriggerRouteConfigUpdate(kDefaultRouteConfigName, MakeDefaultRouteConfig());
+  auto config = ExpectConfig();
+  ASSERT_NE(config, nullptr);
+  EXPECT_EQ(GetEndpointConfig(*config, kDefaultClusterName)->resolution_note,
+            absl::StrCat("xDS node ID:", kDefaultNodeId));
+}
+
+TEST_F(XdsDependencyManagerTest, AmbientErrorCdsClearedByOkStatus) {
   Init();
   TriggerListenerUpdate(kDefaultListenerName,
                         MakeApiListenerWithInlineRouteConfig(
@@ -2495,6 +2620,7 @@ TEST_F(XdsDependencyManagerTest, AmbientErrorCdsAffectsOnlyTargetCluster) {
   TriggerEndpointUpdate("e1", MakeDefaultEndpointResource());
   TriggerEndpointUpdate("e2", MakeDefaultEndpointResource());
   ASSERT_NE(ExpectConfig(), nullptr);
+  // CDS ambient error affects only the target cluster.
   TriggerClusterAmbientError("c1", absl::UnavailableError("cds err"));
   auto config = ExpectConfig();
   ASSERT_NE(config, nullptr);
@@ -2502,23 +2628,27 @@ TEST_F(XdsDependencyManagerTest, AmbientErrorCdsAffectsOnlyTargetCluster) {
             "CDS resource c1: cds err");
   EXPECT_EQ(GetEndpointConfig(*config, "c2")->resolution_note,
             absl::StrCat("xDS node ID:", kDefaultNodeId));
-  // Clear via OnAmbientError(OkStatus()).
   TriggerClusterAmbientError("c1", absl::OkStatus());
-  config = ExpectConfig();
-  ASSERT_NE(config, nullptr);
-  EXPECT_EQ(GetEndpointConfig(*config, "c1")->resolution_note,
-            absl::StrCat("xDS node ID:", kDefaultNodeId));
-  // Set again and clear via new Cluster update.
-  TriggerClusterAmbientError("c1", absl::UnavailableError("cds err 2"));
-  ASSERT_NE(ExpectConfig(), nullptr);
-  TriggerClusterUpdate("c1", MakeEdsCluster("e1"));
   config = ExpectConfig();
   ASSERT_NE(config, nullptr);
   EXPECT_EQ(GetEndpointConfig(*config, "c1")->resolution_note,
             absl::StrCat("xDS node ID:", kDefaultNodeId));
 }
 
-TEST_F(XdsDependencyManagerTest, AmbientErrorEdsRetainsEndpoints) {
+TEST_F(XdsDependencyManagerTest, AmbientErrorCdsClearedByValidUpdate) {
+  SetupBasicEdsConfig();
+  TriggerClusterAmbientError(kDefaultClusterName,
+                             absl::UnavailableError("cds err"));
+  ASSERT_NE(ExpectConfig(), nullptr);
+  TriggerClusterUpdate(kDefaultClusterName,
+                       MakeEdsCluster(kDefaultEdsServiceName));
+  auto config = ExpectConfig();
+  ASSERT_NE(config, nullptr);
+  EXPECT_EQ(GetEndpointConfig(*config, kDefaultClusterName)->resolution_note,
+            absl::StrCat("xDS node ID:", kDefaultNodeId));
+}
+
+TEST_F(XdsDependencyManagerTest, AmbientErrorEdsClearedByOkStatus) {
   auto res = SetupBasicEdsConfig();
   TriggerEndpointAmbientError(kDefaultEdsServiceName,
                               absl::UnavailableError("eds err"));
@@ -2528,22 +2658,24 @@ TEST_F(XdsDependencyManagerTest, AmbientErrorEdsRetainsEndpoints) {
   ASSERT_NE(ep, nullptr);
   EXPECT_EQ(ep->endpoints, res.endpoints);
   EXPECT_EQ(ep->resolution_note, "EDS resource eds_service_name: eds err");
-  // Clear via OnAmbientError(OkStatus()).
   TriggerEndpointAmbientError(kDefaultEdsServiceName, absl::OkStatus());
   config = ExpectConfig();
   ASSERT_NE(config, nullptr);
   ep = GetEndpointConfig(*config, kDefaultClusterName);
   EXPECT_EQ(ep->endpoints, res.endpoints);
   EXPECT_EQ(ep->resolution_note, absl::StrCat("xDS node ID:", kDefaultNodeId));
-  // Set again and clear via new Endpoint update.
+}
+
+TEST_F(XdsDependencyManagerTest, AmbientErrorEdsClearedByValidUpdate) {
+  SetupBasicEdsConfig();
   TriggerEndpointAmbientError(kDefaultEdsServiceName,
-                              absl::UnavailableError("eds err 2"));
+                              absl::UnavailableError("eds err"));
   ASSERT_NE(ExpectConfig(), nullptr);
   auto ep2 = MakeDefaultEndpointResource("ipv4:127.0.0.1:444");
   TriggerEndpointUpdate(kDefaultEdsServiceName, ep2);
-  config = ExpectConfig();
+  auto config = ExpectConfig();
   ASSERT_NE(config, nullptr);
-  ep = GetEndpointConfig(*config, kDefaultClusterName);
+  const auto* ep = GetEndpointConfig(*config, kDefaultClusterName);
   EXPECT_EQ(ep->endpoints, ep2);
   EXPECT_EQ(ep->resolution_note, absl::StrCat("xDS node ID:", kDefaultNodeId));
 }
@@ -2600,85 +2732,94 @@ TEST_F(XdsDependencyManagerTest, AmbientErrorCompositionOrder) {
 // ReadDelayHandle, Shutdown, & Concurrency/Ordering Safety
 //
 
-TEST_F(XdsDependencyManagerTest,
-       ReadDelayHandleHeldUntilWorkSerializerCompletes) {
+TEST_F(XdsDependencyManagerTest, ReadDelayHandleHeldForListenerUpdate) {
   SetupBasicEdsConfig();
-  // Verify ReadDelayHandle is retained while queued on WorkSerializer and
-  // destroyed once processed, for all 4 watcher types (both OnResourceChanged
-  // and OnAmbientError).
-  {
-    bool destroyed = false;
-    TriggerListenerUpdate(
-        kDefaultListenerName,
-        MakeApiListenerWithRds(kDefaultRouteConfigName, Duration::Seconds(1)),
-        MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
-    EXPECT_FALSE(destroyed);
-    ASSERT_NE(ExpectConfig(), nullptr);
-    EXPECT_TRUE(destroyed);
-  }
-  {
-    bool destroyed = false;
-    TriggerListenerAmbientError(
-        kDefaultListenerName, absl::OkStatus(),
-        MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
-    EXPECT_FALSE(destroyed);
-    ASSERT_NE(ExpectConfig(), nullptr);
-    EXPECT_TRUE(destroyed);
-  }
-  {
-    bool destroyed = false;
-    TriggerRouteConfigUpdate(
-        kDefaultRouteConfigName, MakeDefaultRouteConfig(),
-        MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
-    EXPECT_FALSE(destroyed);
-    ASSERT_NE(ExpectConfig(), nullptr);
-    EXPECT_TRUE(destroyed);
-  }
-  {
-    bool destroyed = false;
-    TriggerRouteConfigAmbientError(
-        kDefaultRouteConfigName, absl::OkStatus(),
-        MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
-    EXPECT_FALSE(destroyed);
-    ASSERT_NE(ExpectConfig(), nullptr);
-    EXPECT_TRUE(destroyed);
-  }
-  {
-    bool destroyed = false;
-    TriggerClusterUpdate(
-        kDefaultClusterName, MakeEdsCluster(kDefaultEdsServiceName),
-        MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
-    EXPECT_FALSE(destroyed);
-    ASSERT_NE(ExpectConfig(), nullptr);
-    EXPECT_TRUE(destroyed);
-  }
-  {
-    bool destroyed = false;
-    TriggerClusterAmbientError(
-        kDefaultClusterName, absl::OkStatus(),
-        MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
-    EXPECT_FALSE(destroyed);
-    ASSERT_NE(ExpectConfig(), nullptr);
-    EXPECT_TRUE(destroyed);
-  }
-  {
-    bool destroyed = false;
-    TriggerEndpointUpdate(
-        kDefaultEdsServiceName, MakeDefaultEndpointResource(),
-        MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
-    EXPECT_FALSE(destroyed);
-    ASSERT_NE(ExpectConfig(), nullptr);
-    EXPECT_TRUE(destroyed);
-  }
-  {
-    bool destroyed = false;
-    TriggerEndpointAmbientError(
-        kDefaultEdsServiceName, absl::OkStatus(),
-        MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
-    EXPECT_FALSE(destroyed);
-    ASSERT_NE(ExpectConfig(), nullptr);
-    EXPECT_TRUE(destroyed);
-  }
+  bool destroyed = false;
+  TriggerListenerUpdate(
+      kDefaultListenerName,
+      MakeApiListenerWithRds(kDefaultRouteConfigName, Duration::Seconds(1)),
+      MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
+  EXPECT_FALSE(destroyed);
+  ASSERT_NE(ExpectConfig(), nullptr);
+  EXPECT_TRUE(destroyed);
+}
+
+TEST_F(XdsDependencyManagerTest, ReadDelayHandleHeldForListenerAmbientError) {
+  SetupBasicEdsConfig();
+  bool destroyed = false;
+  TriggerListenerAmbientError(
+      kDefaultListenerName, absl::OkStatus(),
+      MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
+  EXPECT_FALSE(destroyed);
+  ASSERT_NE(ExpectConfig(), nullptr);
+  EXPECT_TRUE(destroyed);
+}
+
+TEST_F(XdsDependencyManagerTest, ReadDelayHandleHeldForRouteConfigUpdate) {
+  SetupBasicEdsConfig();
+  bool destroyed = false;
+  TriggerRouteConfigUpdate(
+      kDefaultRouteConfigName, MakeDefaultRouteConfig(),
+      MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
+  EXPECT_FALSE(destroyed);
+  ASSERT_NE(ExpectConfig(), nullptr);
+  EXPECT_TRUE(destroyed);
+}
+
+TEST_F(XdsDependencyManagerTest,
+       ReadDelayHandleHeldForRouteConfigAmbientError) {
+  SetupBasicEdsConfig();
+  bool destroyed = false;
+  TriggerRouteConfigAmbientError(
+      kDefaultRouteConfigName, absl::OkStatus(),
+      MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
+  EXPECT_FALSE(destroyed);
+  ASSERT_NE(ExpectConfig(), nullptr);
+  EXPECT_TRUE(destroyed);
+}
+
+TEST_F(XdsDependencyManagerTest, ReadDelayHandleHeldForClusterUpdate) {
+  SetupBasicEdsConfig();
+  bool destroyed = false;
+  TriggerClusterUpdate(
+      kDefaultClusterName, MakeEdsCluster(kDefaultEdsServiceName),
+      MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
+  EXPECT_FALSE(destroyed);
+  ASSERT_NE(ExpectConfig(), nullptr);
+  EXPECT_TRUE(destroyed);
+}
+
+TEST_F(XdsDependencyManagerTest, ReadDelayHandleHeldForClusterAmbientError) {
+  SetupBasicEdsConfig();
+  bool destroyed = false;
+  TriggerClusterAmbientError(
+      kDefaultClusterName, absl::OkStatus(),
+      MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
+  EXPECT_FALSE(destroyed);
+  ASSERT_NE(ExpectConfig(), nullptr);
+  EXPECT_TRUE(destroyed);
+}
+
+TEST_F(XdsDependencyManagerTest, ReadDelayHandleHeldForEndpointUpdate) {
+  SetupBasicEdsConfig();
+  bool destroyed = false;
+  TriggerEndpointUpdate(
+      kDefaultEdsServiceName, MakeDefaultEndpointResource(),
+      MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
+  EXPECT_FALSE(destroyed);
+  ASSERT_NE(ExpectConfig(), nullptr);
+  EXPECT_TRUE(destroyed);
+}
+
+TEST_F(XdsDependencyManagerTest, ReadDelayHandleHeldForEndpointAmbientError) {
+  SetupBasicEdsConfig();
+  bool destroyed = false;
+  TriggerEndpointAmbientError(
+      kDefaultEdsServiceName, absl::OkStatus(),
+      MakeRefCounted<FakeXdsClient::TestReadDelayHandle>(&destroyed));
+  EXPECT_FALSE(destroyed);
+  ASSERT_NE(ExpectConfig(), nullptr);
+  EXPECT_TRUE(destroyed);
 }
 
 TEST_F(XdsDependencyManagerTest, OrphanCancelsAllWatchesAndDnsResolvers) {
