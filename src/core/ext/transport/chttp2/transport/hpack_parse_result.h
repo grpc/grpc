@@ -72,6 +72,9 @@ enum class HpackParseStatus : uint8_t {
   kDuplicateHeader,
   // Parse failed due to a base64 decode error
   kUnbase64Failed,
+  // host and :authority headers are both present but differ
+  // (RFC 9113 §8.3.1 requires them to be identical)
+  kHostAuthorityMismatch,
   // Error triggered by the mitigation engine (stream error)
   kMitigationEngineStreamError,
 
@@ -184,6 +187,10 @@ class HpackParseResult {
     HpackParseResult r{HpackParseStatus::kDuplicateHeader};
     r.state_->key = std::string(key);
     return r;
+  }
+
+  static HpackParseResult HostAuthorityMismatchError() {
+    return HpackParseResult{HpackParseStatus::kHostAuthorityMismatch};
   }
 
   static HpackParseResult AddBeforeTableSizeUpdated(uint32_t current_size,

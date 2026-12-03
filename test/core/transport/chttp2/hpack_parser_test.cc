@@ -1057,7 +1057,7 @@ TEST_F(HostAuthorityParseTest, HostOnlyCopiedToAuthority) {
   EXPECT_EQ(b.get_pointer(HostMetadata())->as_string_view(), "bar");
 }
 
-TEST_F(HostAuthorityParseTest, AuthorityThenHostPreservesBoth) {
+TEST_F(HostAuthorityParseTest, AuthorityThenHostMismatchRejected) {
   if (!IsMapHostHeaderToAuthorityEnabled()) {
     GTEST_SKIP() << "Requires map_host_header_to_authority experiment";
   }
@@ -1072,14 +1072,22 @@ TEST_F(HostAuthorityParseTest, AuthorityThenHostPreservesBoth) {
   absl::BitGen bitgen;
   auto err =
       parser_->Parse(input.c_slice(), true, absl::BitGenRef(bitgen), nullptr);
-  EXPECT_TRUE(err.ok());
-  ASSERT_NE(b.get_pointer(HttpAuthorityMetadata()), nullptr);
-  EXPECT_EQ(b.get_pointer(HttpAuthorityMetadata())->as_string_view(), "foo");
-  ASSERT_NE(b.get_pointer(HostMetadata()), nullptr);
-  EXPECT_EQ(b.get_pointer(HostMetadata())->as_string_view(), "bar");
+  EXPECT_FALSE(err.ok());
+  intptr_t stream_id;
+  EXPECT_TRUE(
+      grpc_error_get_int(err, StatusIntProperty::kStreamId, &stream_id));
+  grpc_status_code code;
+  std::string message;
+  grpc_error_get_status(err, Timestamp::InfFuture(), &code, &message, nullptr,
+                        nullptr);
+  EXPECT_EQ(code, GRPC_STATUS_INTERNAL);
+  EXPECT_THAT(
+      message,
+      ::testing::HasSubstr(
+          "Mismatched 'host' and ':authority' headers received"));
 }
 
-TEST_F(HostAuthorityParseTest, HostThenAuthorityPreservesBoth) {
+TEST_F(HostAuthorityParseTest, HostThenAuthorityMismatchRejected) {
   if (!IsMapHostHeaderToAuthorityEnabled()) {
     GTEST_SKIP() << "Requires map_host_header_to_authority experiment";
   }
@@ -1094,11 +1102,137 @@ TEST_F(HostAuthorityParseTest, HostThenAuthorityPreservesBoth) {
   absl::BitGen bitgen;
   auto err =
       parser_->Parse(input.c_slice(), true, absl::BitGenRef(bitgen), nullptr);
+  EXPECT_FALSE(err.ok());
+  intptr_t stream_id;
+  EXPECT_TRUE(
+      grpc_error_get_int(err, StatusIntProperty::kStreamId, &stream_id));
+  grpc_status_code code;
+  std::string message;
+  grpc_error_get_status(err, Timestamp::InfFuture(), &code, &message, nullptr,
+                        nullptr);
+  EXPECT_EQ(code, GRPC_STATUS_INTERNAL);
+  EXPECT_THAT(
+      message,
+      ::testing::HasSubstr(
+          "Mismatched 'host' and ':authority' headers received"));
+}
+
+// host encoded as a literal with a new name must be compared the same way
+// as the indexed form.
+TEST_F(HostAuthorityParseTest, HostAuthorityMismatchLiteralNewNameRejected) {
+  if (!IsMapHostHeaderToAuthorityEnabled()) {
+    GTEST_SKIP() << "Requires map_host_header_to_authority experiment";
+  }
+  ExecCtx exec_ctx;
+  grpc_metadata_batch b;
+  parser_->BeginFrame(
+      &b, 4096, 4096, HPackParser::Boundary::EndOfHeaders,
+      HPackParser::Priority::None,
+      HPackParser::LogInfo{1, HPackParser::LogInfo::kHeaders, false});
+  // :authority: foo, host: bar (literal with new name)
+  auto input = ParseHexstring("4103666f6f4004686f737403626172");
+  absl::BitGen bitgen;
+  auto err =
+      parser_->Parse(input.c_slice(), true, absl::BitGenRef(bitgen), nullptr);
+  EXPECT_FALSE(err.ok());
+  grpc_status_code code;
+  std::string message;
+  grpc_error_get_status(err, Timestamp::InfFuture(), &code, &message, nullptr,
+                        nullptr);
+  EXPECT_EQ(code, GRPC_STATUS_INTERNAL);
+  EXPECT_THAT(
+      message,
+      ::testing::HasSubstr(
+          "Mismatched 'host' and ':authority' headers received"));
+}
+
+TEST_F(HostAuthorityParseTest, HostAuthorityEqualAccepted) {
+  if (!IsMapHostHeaderToAuthorityEnabled()) {
+    GTEST_SKIP() << "Requires map_host_header_to_authority experiment";
+  }
+  ExecCtx exec_ctx;
+  grpc_metadata_batch b;
+  parser_->BeginFrame(
+      &b, 4096, 4096, HPackParser::Boundary::EndOfHeaders,
+      HPackParser::Priority::None,
+      HPackParser::LogInfo{1, HPackParser::LogInfo::kHeaders, false});
+  // :authority: foo, host: foo
+  auto input = ParseHexstring("4103666f6f6603666f6f");
+  absl::BitGen bitgen;
+  auto err =
+      parser_->Parse(input.c_slice(), true, absl::BitGenRef(bitgen), nullptr);
   EXPECT_TRUE(err.ok());
   ASSERT_NE(b.get_pointer(HttpAuthorityMetadata()), nullptr);
   EXPECT_EQ(b.get_pointer(HttpAuthorityMetadata())->as_string_view(), "foo");
   ASSERT_NE(b.get_pointer(HostMetadata()), nullptr);
-  EXPECT_EQ(b.get_pointer(HostMetadata())->as_string_view(), "bar");
+  EXPECT_EQ(b.get_pointer(HostMetadata())->as_string_view(), "foo");
+}
+
+TEST_F(HostAuthorityParseTest, HostAuthorityCaseInsensitiveAccepted) {
+  if (!IsMapHostHeaderToAuthorityEnabled()) {
+    GTEST_SKIP() << "Requires map_host_header_to_authority experiment";
+  }
+  ExecCtx exec_ctx;
+  grpc_metadata_batch b;
+  parser_->BeginFrame(
+      &b, 4096, 4096, HPackParser::Boundary::EndOfHeaders,
+      HPackParser::Priority::None,
+      HPackParser::LogInfo{1, HPackParser::LogInfo::kHeaders, false});
+  // :authority: Foo, host: foo
+  auto input = ParseHexstring("4103466f6f6603666f6f");
+  absl::BitGen bitgen;
+  auto err =
+      parser_->Parse(input.c_slice(), true, absl::BitGenRef(bitgen), nullptr);
+  EXPECT_TRUE(err.ok());
+  ASSERT_NE(b.get_pointer(HttpAuthorityMetadata()), nullptr);
+  EXPECT_EQ(b.get_pointer(HttpAuthorityMetadata())->as_string_view(), "Foo");
+  ASSERT_NE(b.get_pointer(HostMetadata()), nullptr);
+  EXPECT_EQ(b.get_pointer(HostMetadata())->as_string_view(), "foo");
+}
+
+TEST_F(HostAuthorityParseTest, HostAuthorityTrailingDotAccepted) {
+  if (!IsMapHostHeaderToAuthorityEnabled()) {
+    GTEST_SKIP() << "Requires map_host_header_to_authority experiment";
+  }
+  ExecCtx exec_ctx;
+  grpc_metadata_batch b;
+  parser_->BeginFrame(
+      &b, 4096, 4096, HPackParser::Boundary::EndOfHeaders,
+      HPackParser::Priority::None,
+      HPackParser::LogInfo{1, HPackParser::LogInfo::kHeaders, false});
+  // :authority: foo., host: foo
+  auto input = ParseHexstring("4104666f6f2e6603666f6f");
+  absl::BitGen bitgen;
+  auto err =
+      parser_->Parse(input.c_slice(), true, absl::BitGenRef(bitgen), nullptr);
+  EXPECT_TRUE(err.ok());
+  ASSERT_NE(b.get_pointer(HttpAuthorityMetadata()), nullptr);
+  EXPECT_EQ(b.get_pointer(HttpAuthorityMetadata())->as_string_view(), "foo.");
+  ASSERT_NE(b.get_pointer(HostMetadata()), nullptr);
+  EXPECT_EQ(b.get_pointer(HostMetadata())->as_string_view(), "foo");
+}
+
+TEST_F(HostAuthorityParseTest, HostAuthorityPortAccepted) {
+  if (!IsMapHostHeaderToAuthorityEnabled()) {
+    GTEST_SKIP() << "Requires map_host_header_to_authority experiment";
+  }
+  ExecCtx exec_ctx;
+  grpc_metadata_batch b;
+  parser_->BeginFrame(
+      &b, 4096, 4096, HPackParser::Boundary::EndOfHeaders,
+      HPackParser::Priority::None,
+      HPackParser::LogInfo{1, HPackParser::LogInfo::kHeaders, false});
+  // :authority: foo:443, host: foo
+  auto input = ParseHexstring("4107666f6f3a3434336603666f6f");
+  absl::BitGen bitgen;
+  auto err =
+      parser_->Parse(input.c_slice(), true, absl::BitGenRef(bitgen), nullptr);
+  EXPECT_TRUE(err.ok());
+  ASSERT_NE(b.get_pointer(HttpAuthorityMetadata()), nullptr);
+  EXPECT_EQ(b.get_pointer(HttpAuthorityMetadata())->as_string_view(),
+            "foo:443");
+  ASSERT_NE(b.get_pointer(HostMetadata()), nullptr);
+  EXPECT_EQ(b.get_pointer(HostMetadata())->as_string_view(), "foo");
 }
 
 TEST_F(HostAuthorityParseTest, DuplicateAuthorityRejected) {
@@ -1195,9 +1329,9 @@ TEST_F(HostAuthorityParseTest, DynamicTableHostPreservedAcrossStreams) {
 }
 
 // "host" arrives in the HEADERS frame and ":authority" in the CONTINUATION
-// frame. Canonicalization runs only once the whole header block is parsed, so
-// ":authority" is not overwritten by "host", and both are preserved.
-TEST_F(HostAuthorityParseTest, HostAndAuthorityAcrossContinuation) {
+// frame with different values. The mismatch is rejected once the whole
+// header block is parsed.
+TEST_F(HostAuthorityParseTest, HostAndAuthorityMismatchAcrossContinuationRejected) {
   if (!IsMapHostHeaderToAuthorityEnabled()) {
     GTEST_SKIP() << "Requires map_host_header_to_authority experiment";
   }
@@ -1218,13 +1352,18 @@ TEST_F(HostAuthorityParseTest, HostAndAuthorityAcrossContinuation) {
       HPackParser::Priority::None,
       HPackParser::LogInfo{1, HPackParser::LogInfo::kHeaders, false});
   auto input2 = ParseHexstring("4103666f6f");
-  EXPECT_TRUE(
-      parser_->Parse(input2.c_slice(), true, absl::BitGenRef(bitgen), nullptr)
-          .ok());
-  ASSERT_NE(b.get_pointer(HttpAuthorityMetadata()), nullptr);
-  EXPECT_EQ(b.get_pointer(HttpAuthorityMetadata())->as_string_view(), "foo");
-  ASSERT_NE(b.get_pointer(HostMetadata()), nullptr);
-  EXPECT_EQ(b.get_pointer(HostMetadata())->as_string_view(), "bar");
+  auto err =
+      parser_->Parse(input2.c_slice(), true, absl::BitGenRef(bitgen), nullptr);
+  EXPECT_FALSE(err.ok());
+  grpc_status_code code;
+  std::string message;
+  grpc_error_get_status(err, Timestamp::InfFuture(), &code, &message, nullptr,
+                        nullptr);
+  EXPECT_EQ(code, GRPC_STATUS_INTERNAL);
+  EXPECT_THAT(
+      message,
+      ::testing::HasSubstr(
+          "Mismatched 'host' and ':authority' headers received"));
 }
 
 // "host" arrives in both the HEADERS and CONTINUATION frames of one header
