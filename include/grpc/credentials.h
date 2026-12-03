@@ -726,7 +726,9 @@ GRPCAPI bool grpc_tls_certificate_provider_in_memory_set_root_certificate(
  *   signature_algorithms is selected.
  * - When built with OpenSSL, configuration order is not preserved across
  *   public-key types; instead, OpenSSL stores one certificate per public-key
- *   type and selects according to signature_algorithms preference order.
+ *   type and selects according to signature_algorithms preference order. Only
+ *   the first configured certificate of each public-key type is used; later
+ *   certificates of the same type are ignored.
  *
  * Returns true if the identity certificate was successfully updated.
  */

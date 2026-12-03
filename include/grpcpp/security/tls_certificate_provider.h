@@ -187,6 +187,8 @@ class GRPCXX_DLL InMemoryCertificateProvider
   // - When built with OpenSSL, configuration order is not preserved across
   //   public-key types; instead, OpenSSL stores one certificate per public-key
   //   type and selects according to signature_algorithms preference order.
+  //   Only the first configured certificate of each public-key type is used;
+  //   later certificates of the same type are ignored.
   absl::Status UpdateIdentityKeyCertPair(
       std::vector<IdentityKeyOrSignerCertPair>
           identity_key_or_signer_cert_pairs);

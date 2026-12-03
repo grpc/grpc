@@ -1033,7 +1033,8 @@ TEST_F(TlsCredentialsTest, KeyExchangeGroupMismatchFailsWithTestVerifier) {
 #endif  // defined(OPENSSL_IS_BORINGSSL) || OPENSSL_VERSION_NUMBER >=
         // 0x30000000L
 
-#if defined(OPENSSL_IS_BORINGSSL)
+// The multi-certificate tests below behave the same with BoringSSL and
+// OpenSSL.
 TEST_F(TlsCredentialsTest, ServerMultipleCertsSelectFirstPasses) {
   server_addr_ = absl::StrCat("localhost:",
                               std::to_string(grpc_pick_unused_port_or_die()));
@@ -1211,8 +1212,9 @@ TEST_F(TlsCredentialsTest, ClientSingleBadCertFails) {
   EXPECT_FALSE(status.ok()) << "Expected RPC to fail with bad client cert";
 }
 
-// On BoringSSL, credentials are evaluated in configured order, so placing the
-// valid ECDSA credential before the untrusted RSA credential succeeds.
+// The valid ECDSA credential is presented: BoringSSL because it is
+// configured first, OpenSSL because the server's default
+// signature_algorithms list prefers ECDSA.
 TEST_F(TlsCredentialsTest,
        ClientMultipleCertsValidEcdsaFirstBadRsaSecondPasses) {
   server_addr_ = absl::StrCat("localhost:",
@@ -1388,106 +1390,6 @@ TEST_F(TlsCredentialsTest,
   }
 }
 
-// Note: The multi-credential ordering tests below verify BoringSSL's documented
-// behavior: BoringSSL evaluates configured credentials in configuration order
-// and selects the first mutually-compatible credential, treating the peer's
-// signature_algorithms list as an unordered allowlist. When built with OpenSSL,
-// credential configuration order is not preserved across key types and OpenSSL
-// selects according to signature_algorithms preference order instead.
-TEST_F(TlsCredentialsTest,
-       ServerMultipleCertsConfigOrderRsaFirstWinsOverClientSigalgs) {
-  server_addr_ = absl::StrCat("localhost:",
-                              std::to_string(grpc_pick_unused_port_or_die()));
-  absl::Notification notification;
-  std::string server_rsa_key =
-      grpc_core::testing::GetFileContents(kServerKeyPath);
-  std::string server_rsa_cert =
-      grpc_core::testing::GetFileContents(kServerCertPath);
-  std::string server_ecdsa_key =
-      grpc_core::testing::GetFileContents(kServerEcdsaKeyPath);
-  std::string server_ecdsa_cert =
-      grpc_core::testing::GetFileContents(kServerEcdsaCertPath);
-
-  // Both peers list ECDSA before RSA in signature_algorithms, but server
-  // configures [RSA, ECDSA]. BoringSSL selects RSA (configuration order).
-  const std::vector<grpc_tls_signature_algorithm> ecdsa_first_sigalgs = {
-      GRPC_TLS_SIGNATURE_ALGORITHM_ECDSA_SECP256R1_SHA256,
-      GRPC_TLS_SIGNATURE_ALGORITHM_RSA_PSS_RSAE_SHA256};
-  server_thread_ = new std::thread([&]() {
-    RunServerWithMultipleCerts(&notification,
-                               {grpc::experimental::IdentityKeyOrSignerCertPair{
-                                    server_rsa_key, server_rsa_cert},
-                                grpc::experimental::IdentityKeyOrSignerCertPair{
-                                    server_ecdsa_key, server_ecdsa_cert}},
-                               GRPC_SSL_DONT_REQUEST_CLIENT_CERTIFICATE,
-                               &ecdsa_first_sigalgs);
-  });
-  notification.WaitForNotification();
-
-  std::string root_cert = grpc_core::testing::GetFileContents(kCaCertPath);
-  auto client_certificate_provider =
-      std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
-  ASSERT_TRUE(client_certificate_provider->UpdateRoot(root_cert).ok());
-
-  TlsChannelCredentialsOptions tls_options;
-  tls_options.set_certificate_verifier(
-      ExternalCertificateVerifier::Create<PeerCertCheckingVerifier>(
-          server_rsa_cert));
-  tls_options.set_check_call_host(false);
-  tls_options.set_root_certificate_provider(client_certificate_provider);
-  tls_options.set_sni_override("foo.test.google.fr");
-  tls_options.set_signature_algorithms(ecdsa_first_sigalgs);
-
-  DoRpc(server_addr_, tls_options);
-}
-
-TEST_F(TlsCredentialsTest,
-       ServerMultipleCertsConfigOrderEcdsaFirstWinsOverClientSigalgs) {
-  server_addr_ = absl::StrCat("localhost:",
-                              std::to_string(grpc_pick_unused_port_or_die()));
-  absl::Notification notification;
-  std::string server_rsa_key =
-      grpc_core::testing::GetFileContents(kServerKeyPath);
-  std::string server_rsa_cert =
-      grpc_core::testing::GetFileContents(kServerCertPath);
-  std::string server_ecdsa_key =
-      grpc_core::testing::GetFileContents(kServerEcdsaKeyPath);
-  std::string server_ecdsa_cert =
-      grpc_core::testing::GetFileContents(kServerEcdsaCertPath);
-
-  // Both peers list RSA before ECDSA in signature_algorithms, but server
-  // configures [ECDSA, RSA]. BoringSSL selects ECDSA (configuration order).
-  const std::vector<grpc_tls_signature_algorithm> rsa_first_sigalgs = {
-      GRPC_TLS_SIGNATURE_ALGORITHM_RSA_PSS_RSAE_SHA256,
-      GRPC_TLS_SIGNATURE_ALGORITHM_ECDSA_SECP256R1_SHA256};
-  server_thread_ = new std::thread([&]() {
-    RunServerWithMultipleCerts(&notification,
-                               {grpc::experimental::IdentityKeyOrSignerCertPair{
-                                    server_ecdsa_key, server_ecdsa_cert},
-                                grpc::experimental::IdentityKeyOrSignerCertPair{
-                                    server_rsa_key, server_rsa_cert}},
-                               GRPC_SSL_DONT_REQUEST_CLIENT_CERTIFICATE,
-                               &rsa_first_sigalgs);
-  });
-  notification.WaitForNotification();
-
-  std::string root_cert = grpc_core::testing::GetFileContents(kCaCertPath);
-  auto client_certificate_provider =
-      std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
-  ASSERT_TRUE(client_certificate_provider->UpdateRoot(root_cert).ok());
-
-  TlsChannelCredentialsOptions tls_options;
-  tls_options.set_certificate_verifier(
-      ExternalCertificateVerifier::Create<PeerCertCheckingVerifier>(
-          server_ecdsa_cert));
-  tls_options.set_check_call_host(false);
-  tls_options.set_root_certificate_provider(client_certificate_provider);
-  tls_options.set_sni_override("foo.test.google.fr");
-  tls_options.set_signature_algorithms(rsa_first_sigalgs);
-
-  DoRpc(server_addr_, tls_options);
-}
-
 TEST_F(TlsCredentialsTest,
        ServerMultipleCertsClientSigalgsFiltersToSecondCert) {
   server_addr_ = absl::StrCat("localhost:",
@@ -1601,6 +1503,306 @@ TEST_F(TlsCredentialsTest, ServerMultipleCertsLocalSigalgsFiltersToSecondCert) {
   tls_options.set_check_call_host(false);
   tls_options.set_root_certificate_provider(client_certificate_provider);
   tls_options.set_sni_override("foo.test.google.fr");
+
+  DoRpc(server_addr_, tls_options);
+}
+
+TEST_F(TlsCredentialsTest,
+       ClientMultipleCertsServerSigalgsFiltersToSecondCert) {
+  server_addr_ = absl::StrCat("localhost:",
+                              std::to_string(grpc_pick_unused_port_or_die()));
+  absl::Notification notification;
+  std::string server_rsa_key =
+      grpc_core::testing::GetFileContents(kServerKeyPath);
+  std::string server_rsa_cert =
+      grpc_core::testing::GetFileContents(kServerCertPath);
+  std::string server_ecdsa_key =
+      grpc_core::testing::GetFileContents(kServerEcdsaKeyPath);
+  std::string server_ecdsa_cert =
+      grpc_core::testing::GetFileContents(kServerEcdsaCertPath);
+
+  auto captured_client_cert = std::make_shared<CapturedPeerCert>();
+  const std::vector<grpc_tls_signature_algorithm> ecdsa_only_sigalgs = {
+      GRPC_TLS_SIGNATURE_ALGORITHM_ECDSA_SECP256R1_SHA256};
+  server_thread_ = new std::thread([&]() {
+    RunServerWithMultipleCerts(
+        &notification,
+        {grpc::experimental::IdentityKeyOrSignerCertPair{server_rsa_key,
+                                                         server_rsa_cert},
+         grpc::experimental::IdentityKeyOrSignerCertPair{server_ecdsa_key,
+                                                         server_ecdsa_cert}},
+        GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY,
+        &ecdsa_only_sigalgs,
+        ExternalCertificateVerifier::Create<PeerCertCapturingVerifier>(
+            captured_client_cert));
+  });
+  notification.WaitForNotification();
+
+  std::string root_cert = grpc_core::testing::GetFileContents(kCaCertPath);
+  std::string client_rsa_key =
+      grpc_core::testing::GetFileContents(kClientKeyPath);
+  std::string client_rsa_cert =
+      grpc_core::testing::GetFileContents(kClientCertPath);
+  std::string client_ecdsa_key =
+      grpc_core::testing::GetFileContents(kClientEcdsaKeyPath);
+  std::string client_ecdsa_cert =
+      grpc_core::testing::GetFileContents(kClientEcdsaCertPath);
+
+  // Client configures [RSA, ECDSA], server only accepts ECDSA -> client skips
+  // RSA (1st) and presents ECDSA (2nd).
+  auto client_cert_provider =
+      std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
+  ASSERT_TRUE(client_cert_provider->UpdateRoot(root_cert).ok());
+  ASSERT_TRUE(client_cert_provider
+                  ->UpdateIdentityKeyCertPair(
+                      {grpc::experimental::IdentityKeyOrSignerCertPair{
+                           client_rsa_key, client_rsa_cert},
+                       grpc::experimental::IdentityKeyOrSignerCertPair{
+                           client_ecdsa_key, client_ecdsa_cert}})
+                  .ok());
+
+  TlsChannelCredentialsOptions tls_options;
+  tls_options.set_certificate_verifier(
+      ExternalCertificateVerifier::Create<NoOpCertificateVerifier>());
+  tls_options.set_check_call_host(false);
+  tls_options.set_root_certificate_provider(client_cert_provider);
+  tls_options.set_identity_certificate_provider(client_cert_provider);
+  tls_options.set_sni_override("foo.test.google.fr");
+
+  DoRpc(server_addr_, tls_options);
+  EXPECT_EQ(StripTrailingNewlines(captured_client_cert->Get()),
+            StripTrailingNewlines(client_ecdsa_cert));
+}
+
+TEST_F(TlsCredentialsTest, ClientMultipleCertsLocalSigalgsFiltersToSecondCert) {
+  server_addr_ = absl::StrCat("localhost:",
+                              std::to_string(grpc_pick_unused_port_or_die()));
+  absl::Notification notification;
+  std::string server_rsa_key =
+      grpc_core::testing::GetFileContents(kServerKeyPath);
+  std::string server_rsa_cert =
+      grpc_core::testing::GetFileContents(kServerCertPath);
+  std::string server_ecdsa_key =
+      grpc_core::testing::GetFileContents(kServerEcdsaKeyPath);
+  std::string server_ecdsa_cert =
+      grpc_core::testing::GetFileContents(kServerEcdsaCertPath);
+
+  auto captured_client_cert = std::make_shared<CapturedPeerCert>();
+  server_thread_ = new std::thread([&]() {
+    RunServerWithMultipleCerts(
+        &notification,
+        {grpc::experimental::IdentityKeyOrSignerCertPair{server_rsa_key,
+                                                         server_rsa_cert},
+         grpc::experimental::IdentityKeyOrSignerCertPair{server_ecdsa_key,
+                                                         server_ecdsa_cert}},
+        GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY,
+        /*signature_algorithms=*/nullptr,
+        ExternalCertificateVerifier::Create<PeerCertCapturingVerifier>(
+            captured_client_cert));
+  });
+  notification.WaitForNotification();
+
+  std::string root_cert = grpc_core::testing::GetFileContents(kCaCertPath);
+  std::string client_rsa_key =
+      grpc_core::testing::GetFileContents(kClientKeyPath);
+  std::string client_rsa_cert =
+      grpc_core::testing::GetFileContents(kClientCertPath);
+  std::string client_ecdsa_key =
+      grpc_core::testing::GetFileContents(kClientEcdsaKeyPath);
+  std::string client_ecdsa_cert =
+      grpc_core::testing::GetFileContents(kClientEcdsaCertPath);
+
+  // Client configures [RSA, ECDSA] but restricts its own signature_algorithms
+  // to ECDSA only -> client skips RSA (1st) and presents ECDSA (2nd).
+  auto client_cert_provider =
+      std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
+  ASSERT_TRUE(client_cert_provider->UpdateRoot(root_cert).ok());
+  ASSERT_TRUE(client_cert_provider
+                  ->UpdateIdentityKeyCertPair(
+                      {grpc::experimental::IdentityKeyOrSignerCertPair{
+                           client_rsa_key, client_rsa_cert},
+                       grpc::experimental::IdentityKeyOrSignerCertPair{
+                           client_ecdsa_key, client_ecdsa_cert}})
+                  .ok());
+
+  TlsChannelCredentialsOptions tls_options;
+  tls_options.set_certificate_verifier(
+      ExternalCertificateVerifier::Create<NoOpCertificateVerifier>());
+  tls_options.set_check_call_host(false);
+  tls_options.set_root_certificate_provider(client_cert_provider);
+  tls_options.set_identity_certificate_provider(client_cert_provider);
+  tls_options.set_sni_override("foo.test.google.fr");
+  tls_options.set_signature_algorithms(
+      {GRPC_TLS_SIGNATURE_ALGORITHM_ECDSA_SECP256R1_SHA256});
+
+  DoRpc(server_addr_, tls_options);
+  EXPECT_EQ(StripTrailingNewlines(captured_client_cert->Get()),
+            StripTrailingNewlines(client_ecdsa_cert));
+}
+
+// OpenSSL keeps only the first configured certificate of each public key type,
+// and BoringSSL selects the first compatible credential in configuration order,
+// so with two certificates of the same key type the first one always wins.
+TEST_F(TlsCredentialsTest, ClientMultipleCertsSameKeyTypeFirstWins) {
+  server_addr_ = absl::StrCat("localhost:",
+                              std::to_string(grpc_pick_unused_port_or_die()));
+  absl::Notification notification;
+  server_thread_ = new std::thread([&]() {
+    RunServer(&notification,
+              GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY);
+  });
+  notification.WaitForNotification();
+
+  std::string root_cert = grpc_core::testing::GetFileContents(kCaCertPath);
+  std::string valid_rsa_key =
+      grpc_core::testing::GetFileContents(kClientKeyPath);
+  std::string valid_rsa_cert =
+      grpc_core::testing::GetFileContents(kClientCertPath);
+  std::string bad_rsa_key =
+      grpc_core::testing::GetFileContents(kBadClientKeyPath);
+  std::string bad_rsa_cert =
+      grpc_core::testing::GetFileContents(kBadClientCertPath);
+
+  // [valid RSA, untrusted RSA] -> the valid certificate is presented.
+  {
+    auto client_cert_provider =
+        std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
+    ASSERT_TRUE(client_cert_provider->UpdateRoot(root_cert).ok());
+    ASSERT_TRUE(client_cert_provider
+                    ->UpdateIdentityKeyCertPair(
+                        {grpc::experimental::IdentityKeyOrSignerCertPair{
+                             valid_rsa_key, valid_rsa_cert},
+                         grpc::experimental::IdentityKeyOrSignerCertPair{
+                             bad_rsa_key, bad_rsa_cert}})
+                    .ok());
+    TlsChannelCredentialsOptions tls_options;
+    tls_options.set_certificate_verifier(
+        ExternalCertificateVerifier::Create<NoOpCertificateVerifier>());
+    tls_options.set_check_call_host(false);
+    tls_options.set_root_certificate_provider(client_cert_provider);
+    tls_options.set_identity_certificate_provider(client_cert_provider);
+    tls_options.set_sni_override("foo.test.google.fr");
+    DoRpc(server_addr_, tls_options);
+  }
+
+  // [untrusted RSA, valid RSA] -> the untrusted certificate is presented.
+  {
+    auto client_cert_provider =
+        std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
+    ASSERT_TRUE(client_cert_provider->UpdateRoot(root_cert).ok());
+    ASSERT_TRUE(client_cert_provider
+                    ->UpdateIdentityKeyCertPair(
+                        {grpc::experimental::IdentityKeyOrSignerCertPair{
+                             bad_rsa_key, bad_rsa_cert},
+                         grpc::experimental::IdentityKeyOrSignerCertPair{
+                             valid_rsa_key, valid_rsa_cert}})
+                    .ok());
+    TlsChannelCredentialsOptions tls_options;
+    tls_options.set_certificate_verifier(
+        ExternalCertificateVerifier::Create<NoOpCertificateVerifier>());
+    tls_options.set_check_call_host(false);
+    tls_options.set_root_certificate_provider(client_cert_provider);
+    tls_options.set_identity_certificate_provider(client_cert_provider);
+    tls_options.set_sni_override("foo.test.google.fr");
+    grpc::Status status = SendRpc(server_addr_, tls_options);
+    EXPECT_FALSE(status.ok())
+        << "Expected RPC to fail when the untrusted cert is configured first";
+  }
+}
+#if defined(OPENSSL_IS_BORINGSSL)
+// BoringSSL evaluates configured credentials in configuration order and
+// selects the first mutually-compatible credential, treating the peer's
+// signature_algorithms list as an unordered allowlist.
+TEST_F(TlsCredentialsTest,
+       ServerMultipleCertsConfigOrderRsaFirstWinsOverClientSigalgs) {
+  server_addr_ = absl::StrCat("localhost:",
+                              std::to_string(grpc_pick_unused_port_or_die()));
+  absl::Notification notification;
+  std::string server_rsa_key =
+      grpc_core::testing::GetFileContents(kServerKeyPath);
+  std::string server_rsa_cert =
+      grpc_core::testing::GetFileContents(kServerCertPath);
+  std::string server_ecdsa_key =
+      grpc_core::testing::GetFileContents(kServerEcdsaKeyPath);
+  std::string server_ecdsa_cert =
+      grpc_core::testing::GetFileContents(kServerEcdsaCertPath);
+
+  // Both peers list ECDSA before RSA in signature_algorithms, but server
+  // configures [RSA, ECDSA]. BoringSSL selects RSA (configuration order).
+  const std::vector<grpc_tls_signature_algorithm> ecdsa_first_sigalgs = {
+      GRPC_TLS_SIGNATURE_ALGORITHM_ECDSA_SECP256R1_SHA256,
+      GRPC_TLS_SIGNATURE_ALGORITHM_RSA_PSS_RSAE_SHA256};
+  server_thread_ = new std::thread([&]() {
+    RunServerWithMultipleCerts(&notification,
+                               {grpc::experimental::IdentityKeyOrSignerCertPair{
+                                    server_rsa_key, server_rsa_cert},
+                                grpc::experimental::IdentityKeyOrSignerCertPair{
+                                    server_ecdsa_key, server_ecdsa_cert}},
+                               GRPC_SSL_DONT_REQUEST_CLIENT_CERTIFICATE,
+                               &ecdsa_first_sigalgs);
+  });
+  notification.WaitForNotification();
+
+  std::string root_cert = grpc_core::testing::GetFileContents(kCaCertPath);
+  auto client_certificate_provider =
+      std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
+  ASSERT_TRUE(client_certificate_provider->UpdateRoot(root_cert).ok());
+
+  TlsChannelCredentialsOptions tls_options;
+  tls_options.set_certificate_verifier(
+      ExternalCertificateVerifier::Create<PeerCertCheckingVerifier>(
+          server_rsa_cert));
+  tls_options.set_check_call_host(false);
+  tls_options.set_root_certificate_provider(client_certificate_provider);
+  tls_options.set_sni_override("foo.test.google.fr");
+  tls_options.set_signature_algorithms(ecdsa_first_sigalgs);
+
+  DoRpc(server_addr_, tls_options);
+}
+
+TEST_F(TlsCredentialsTest,
+       ServerMultipleCertsConfigOrderEcdsaFirstWinsOverClientSigalgs) {
+  server_addr_ = absl::StrCat("localhost:",
+                              std::to_string(grpc_pick_unused_port_or_die()));
+  absl::Notification notification;
+  std::string server_rsa_key =
+      grpc_core::testing::GetFileContents(kServerKeyPath);
+  std::string server_rsa_cert =
+      grpc_core::testing::GetFileContents(kServerCertPath);
+  std::string server_ecdsa_key =
+      grpc_core::testing::GetFileContents(kServerEcdsaKeyPath);
+  std::string server_ecdsa_cert =
+      grpc_core::testing::GetFileContents(kServerEcdsaCertPath);
+
+  // Both peers list RSA before ECDSA in signature_algorithms, but server
+  // configures [ECDSA, RSA]. BoringSSL selects ECDSA (configuration order).
+  const std::vector<grpc_tls_signature_algorithm> rsa_first_sigalgs = {
+      GRPC_TLS_SIGNATURE_ALGORITHM_RSA_PSS_RSAE_SHA256,
+      GRPC_TLS_SIGNATURE_ALGORITHM_ECDSA_SECP256R1_SHA256};
+  server_thread_ = new std::thread([&]() {
+    RunServerWithMultipleCerts(&notification,
+                               {grpc::experimental::IdentityKeyOrSignerCertPair{
+                                    server_ecdsa_key, server_ecdsa_cert},
+                                grpc::experimental::IdentityKeyOrSignerCertPair{
+                                    server_rsa_key, server_rsa_cert}},
+                               GRPC_SSL_DONT_REQUEST_CLIENT_CERTIFICATE,
+                               &rsa_first_sigalgs);
+  });
+  notification.WaitForNotification();
+
+  std::string root_cert = grpc_core::testing::GetFileContents(kCaCertPath);
+  auto client_certificate_provider =
+      std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
+  ASSERT_TRUE(client_certificate_provider->UpdateRoot(root_cert).ok());
+
+  TlsChannelCredentialsOptions tls_options;
+  tls_options.set_certificate_verifier(
+      ExternalCertificateVerifier::Create<PeerCertCheckingVerifier>(
+          server_ecdsa_cert));
+  tls_options.set_check_call_host(false);
+  tls_options.set_root_certificate_provider(client_certificate_provider);
+  tls_options.set_sni_override("foo.test.google.fr");
+  tls_options.set_signature_algorithms(rsa_first_sigalgs);
 
   DoRpc(server_addr_, tls_options);
 }
@@ -1877,9 +2079,132 @@ TEST_F(TlsCredentialsTest,
   EXPECT_EQ(StripTrailingNewlines(captured_client_cert->Get()),
             StripTrailingNewlines(client_ecdsa_cert));
 }
+#endif  // OPENSSL_IS_BORINGSSL
+
+#if !defined(OPENSSL_IS_BORINGSSL)
+// When built with OpenSSL, configured certificate order is not preserved
+// across public key types. OpenSSL instead selects the certificate matching the
+// earliest mutually-supported entry in the peer's signature_algorithms list.
+TEST_F(TlsCredentialsTest,
+       ServerMultipleCertsOpenSslSelectsByClientSigalgsOrder) {
+  server_addr_ = absl::StrCat("localhost:",
+                              std::to_string(grpc_pick_unused_port_or_die()));
+  absl::Notification notification;
+  std::string server_rsa_key =
+      grpc_core::testing::GetFileContents(kServerKeyPath);
+  std::string server_rsa_cert =
+      grpc_core::testing::GetFileContents(kServerCertPath);
+  std::string server_ecdsa_key =
+      grpc_core::testing::GetFileContents(kServerEcdsaKeyPath);
+  std::string server_ecdsa_cert =
+      grpc_core::testing::GetFileContents(kServerEcdsaCertPath);
+
+  server_thread_ = new std::thread([&]() {
+    RunServerWithMultipleCerts(&notification,
+                               {grpc::experimental::IdentityKeyOrSignerCertPair{
+                                    server_rsa_key, server_rsa_cert},
+                                grpc::experimental::IdentityKeyOrSignerCertPair{
+                                    server_ecdsa_key, server_ecdsa_cert}});
+  });
+  notification.WaitForNotification();
+
+  std::string root_cert = grpc_core::testing::GetFileContents(kCaCertPath);
+  auto client_certificate_provider =
+      std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
+  ASSERT_TRUE(client_certificate_provider->UpdateRoot(root_cert).ok());
+
+  // Client lists ECDSA first -> ECDSA, even though RSA is configured first.
+  {
+    TlsChannelCredentialsOptions tls_options;
+    tls_options.set_certificate_verifier(
+        ExternalCertificateVerifier::Create<PeerCertCheckingVerifier>(
+            server_ecdsa_cert));
+    tls_options.set_check_call_host(false);
+    tls_options.set_root_certificate_provider(client_certificate_provider);
+    tls_options.set_sni_override("foo.test.google.fr");
+    tls_options.set_signature_algorithms(
+        {GRPC_TLS_SIGNATURE_ALGORITHM_ECDSA_SECP256R1_SHA256,
+         GRPC_TLS_SIGNATURE_ALGORITHM_RSA_PSS_RSAE_SHA256});
+    DoRpc(server_addr_, tls_options);
+  }
+
+  // Client lists RSA first -> RSA.
+  {
+    TlsChannelCredentialsOptions tls_options;
+    tls_options.set_certificate_verifier(
+        ExternalCertificateVerifier::Create<PeerCertCheckingVerifier>(
+            server_rsa_cert));
+    tls_options.set_check_call_host(false);
+    tls_options.set_root_certificate_provider(client_certificate_provider);
+    tls_options.set_sni_override("foo.test.google.fr");
+    tls_options.set_signature_algorithms(
+        {GRPC_TLS_SIGNATURE_ALGORITHM_RSA_PSS_RSAE_SHA256,
+         GRPC_TLS_SIGNATURE_ALGORITHM_ECDSA_SECP256R1_SHA256});
+    DoRpc(server_addr_, tls_options);
+  }
+}
+
+TEST_F(TlsCredentialsTest, ServerMultipleCertsOpenSslIgnoresConfigOrder) {
+  server_addr_ = absl::StrCat("localhost:",
+                              std::to_string(grpc_pick_unused_port_or_die()));
+  absl::Notification notification;
+  std::string server_rsa_key =
+      grpc_core::testing::GetFileContents(kServerKeyPath);
+  std::string server_rsa_cert =
+      grpc_core::testing::GetFileContents(kServerCertPath);
+  std::string server_ecdsa_key =
+      grpc_core::testing::GetFileContents(kServerEcdsaKeyPath);
+  std::string server_ecdsa_cert =
+      grpc_core::testing::GetFileContents(kServerEcdsaCertPath);
+
+  // Same as above, but with the server configuration order reversed.
+  server_thread_ = new std::thread([&]() {
+    RunServerWithMultipleCerts(&notification,
+                               {grpc::experimental::IdentityKeyOrSignerCertPair{
+                                    server_ecdsa_key, server_ecdsa_cert},
+                                grpc::experimental::IdentityKeyOrSignerCertPair{
+                                    server_rsa_key, server_rsa_cert}});
+  });
+  notification.WaitForNotification();
+
+  std::string root_cert = grpc_core::testing::GetFileContents(kCaCertPath);
+  auto client_certificate_provider =
+      std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
+  ASSERT_TRUE(client_certificate_provider->UpdateRoot(root_cert).ok());
+
+  // Client lists RSA first -> RSA, even though ECDSA is configured first.
+  {
+    TlsChannelCredentialsOptions tls_options;
+    tls_options.set_certificate_verifier(
+        ExternalCertificateVerifier::Create<PeerCertCheckingVerifier>(
+            server_rsa_cert));
+    tls_options.set_check_call_host(false);
+    tls_options.set_root_certificate_provider(client_certificate_provider);
+    tls_options.set_sni_override("foo.test.google.fr");
+    tls_options.set_signature_algorithms(
+        {GRPC_TLS_SIGNATURE_ALGORITHM_RSA_PSS_RSAE_SHA256,
+         GRPC_TLS_SIGNATURE_ALGORITHM_ECDSA_SECP256R1_SHA256});
+    DoRpc(server_addr_, tls_options);
+  }
+
+  // Client lists ECDSA first -> ECDSA.
+  {
+    TlsChannelCredentialsOptions tls_options;
+    tls_options.set_certificate_verifier(
+        ExternalCertificateVerifier::Create<PeerCertCheckingVerifier>(
+            server_ecdsa_cert));
+    tls_options.set_check_call_host(false);
+    tls_options.set_root_certificate_provider(client_certificate_provider);
+    tls_options.set_sni_override("foo.test.google.fr");
+    tls_options.set_signature_algorithms(
+        {GRPC_TLS_SIGNATURE_ALGORITHM_ECDSA_SECP256R1_SHA256,
+         GRPC_TLS_SIGNATURE_ALGORITHM_RSA_PSS_RSAE_SHA256});
+    DoRpc(server_addr_, tls_options);
+  }
+}
 
 TEST_F(TlsCredentialsTest,
-       ClientMultipleCertsServerSigalgsFiltersToSecondCert) {
+       ClientMultipleCertsOpenSslSelectsRsaByServerSigalgsOrder) {
   server_addr_ = absl::StrCat("localhost:",
                               std::to_string(grpc_pick_unused_port_or_die()));
   absl::Notification notification;
@@ -1893,7 +2218,9 @@ TEST_F(TlsCredentialsTest,
       grpc_core::testing::GetFileContents(kServerEcdsaCertPath);
 
   auto captured_client_cert = std::make_shared<CapturedPeerCert>();
-  const std::vector<grpc_tls_signature_algorithm> ecdsa_only_sigalgs = {
+  // The server's CertificateRequest lists RSA before ECDSA.
+  const std::vector<grpc_tls_signature_algorithm> rsa_first_sigalgs = {
+      GRPC_TLS_SIGNATURE_ALGORITHM_RSA_PSS_RSAE_SHA256,
       GRPC_TLS_SIGNATURE_ALGORITHM_ECDSA_SECP256R1_SHA256};
   server_thread_ = new std::thread([&]() {
     RunServerWithMultipleCerts(
@@ -1903,7 +2230,7 @@ TEST_F(TlsCredentialsTest,
          grpc::experimental::IdentityKeyOrSignerCertPair{server_ecdsa_key,
                                                          server_ecdsa_cert}},
         GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY,
-        &ecdsa_only_sigalgs,
+        &rsa_first_sigalgs,
         ExternalCertificateVerifier::Create<PeerCertCapturingVerifier>(
             captured_client_cert));
   });
@@ -1919,17 +2246,16 @@ TEST_F(TlsCredentialsTest,
   std::string client_ecdsa_cert =
       grpc_core::testing::GetFileContents(kClientEcdsaCertPath);
 
-  // Client configures [RSA, ECDSA], server only accepts ECDSA -> client skips
-  // RSA (1st) and presents ECDSA (2nd).
+  // Client configures [ECDSA, RSA] -> OpenSSL presents RSA.
   auto client_cert_provider =
       std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
   ASSERT_TRUE(client_cert_provider->UpdateRoot(root_cert).ok());
   ASSERT_TRUE(client_cert_provider
                   ->UpdateIdentityKeyCertPair(
                       {grpc::experimental::IdentityKeyOrSignerCertPair{
-                           client_rsa_key, client_rsa_cert},
+                           client_ecdsa_key, client_ecdsa_cert},
                        grpc::experimental::IdentityKeyOrSignerCertPair{
-                           client_ecdsa_key, client_ecdsa_cert}})
+                           client_rsa_key, client_rsa_cert}})
                   .ok());
 
   TlsChannelCredentialsOptions tls_options;
@@ -1942,10 +2268,11 @@ TEST_F(TlsCredentialsTest,
 
   DoRpc(server_addr_, tls_options);
   EXPECT_EQ(StripTrailingNewlines(captured_client_cert->Get()),
-            StripTrailingNewlines(client_ecdsa_cert));
+            StripTrailingNewlines(client_rsa_cert));
 }
 
-TEST_F(TlsCredentialsTest, ClientMultipleCertsLocalSigalgsFiltersToSecondCert) {
+TEST_F(TlsCredentialsTest,
+       ClientMultipleCertsOpenSslSelectsEcdsaByServerSigalgsOrder) {
   server_addr_ = absl::StrCat("localhost:",
                               std::to_string(grpc_pick_unused_port_or_die()));
   absl::Notification notification;
@@ -1959,6 +2286,10 @@ TEST_F(TlsCredentialsTest, ClientMultipleCertsLocalSigalgsFiltersToSecondCert) {
       grpc_core::testing::GetFileContents(kServerEcdsaCertPath);
 
   auto captured_client_cert = std::make_shared<CapturedPeerCert>();
+  // The server's CertificateRequest lists ECDSA before RSA.
+  const std::vector<grpc_tls_signature_algorithm> ecdsa_first_sigalgs = {
+      GRPC_TLS_SIGNATURE_ALGORITHM_ECDSA_SECP256R1_SHA256,
+      GRPC_TLS_SIGNATURE_ALGORITHM_RSA_PSS_RSAE_SHA256};
   server_thread_ = new std::thread([&]() {
     RunServerWithMultipleCerts(
         &notification,
@@ -1967,7 +2298,7 @@ TEST_F(TlsCredentialsTest, ClientMultipleCertsLocalSigalgsFiltersToSecondCert) {
          grpc::experimental::IdentityKeyOrSignerCertPair{server_ecdsa_key,
                                                          server_ecdsa_cert}},
         GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY,
-        /*signature_algorithms=*/nullptr,
+        &ecdsa_first_sigalgs,
         ExternalCertificateVerifier::Create<PeerCertCapturingVerifier>(
             captured_client_cert));
   });
@@ -1983,8 +2314,7 @@ TEST_F(TlsCredentialsTest, ClientMultipleCertsLocalSigalgsFiltersToSecondCert) {
   std::string client_ecdsa_cert =
       grpc_core::testing::GetFileContents(kClientEcdsaCertPath);
 
-  // Client configures [RSA, ECDSA] but restricts its own signature_algorithms
-  // to ECDSA only -> client skips RSA (1st) and presents ECDSA (2nd).
+  // Client configures [RSA, ECDSA] -> OpenSSL presents ECDSA.
   auto client_cert_provider =
       std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
   ASSERT_TRUE(client_cert_provider->UpdateRoot(root_cert).ok());
@@ -2003,14 +2333,12 @@ TEST_F(TlsCredentialsTest, ClientMultipleCertsLocalSigalgsFiltersToSecondCert) {
   tls_options.set_root_certificate_provider(client_cert_provider);
   tls_options.set_identity_certificate_provider(client_cert_provider);
   tls_options.set_sni_override("foo.test.google.fr");
-  tls_options.set_signature_algorithms(
-      {GRPC_TLS_SIGNATURE_ALGORITHM_ECDSA_SECP256R1_SHA256});
 
   DoRpc(server_addr_, tls_options);
   EXPECT_EQ(StripTrailingNewlines(captured_client_cert->Get()),
             StripTrailingNewlines(client_ecdsa_cert));
 }
-#endif  // OPENSSL_IS_BORINGSSL
+#endif  // !defined(OPENSSL_IS_BORINGSSL)
 
 }  // namespace
 }  // namespace testing

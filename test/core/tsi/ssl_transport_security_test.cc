@@ -1529,6 +1529,34 @@ TEST(SslTransportSecurityTest, TestClientHandshakerFactoryBadParams) {
 TEST(SslTransportSecurityTest, TestClientHandshakerFactoryMultipleCerts) {
   std::string root_cert =
       GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "ca.pem"));
+  PemKeyCertPair cert_pair_rsa(
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "client.key")),
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "client.pem")));
+  PemKeyCertPair cert_pair_ecdsa(
+      GetFileContents(
+          absl::StrCat(kSslTsiEcdsaTestCredentialsDir, "client_ecdsa.key")),
+      GetFileContents(
+          absl::StrCat(kSslTsiEcdsaTestCredentialsDir, "client_ecdsa.pem")));
+
+  tsi_ssl_client_handshaker_factory* client_handshaker_factory;
+  tsi_ssl_client_handshaker_options options;
+  options.root_cert_info = std::make_shared<tsi::RootCertInfo>(root_cert);
+  options.pem_key_cert_pairs =
+      PemKeyCertPairList{cert_pair_rsa, cert_pair_ecdsa};
+  ASSERT_EQ(tsi_create_ssl_client_handshaker_factory_with_options(
+                &options, &client_handshaker_factory),
+            TSI_OK);
+  EXPECT_NE(client_handshaker_factory, nullptr);
+  tsi_ssl_client_handshaker_factory_unref(client_handshaker_factory);
+}
+
+// OpenSSL can hold only one certificate per public key type. Configuring two
+// certificates with the same key type must still succeed (the later one is
+// ignored on OpenSSL), rather than failing the whole configuration.
+TEST(SslTransportSecurityTest,
+     TestClientHandshakerFactoryMultipleCertsSameKeyType) {
+  std::string root_cert =
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "ca.pem"));
   PemKeyCertPair cert_pair_0(
       GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "client.key")),
       GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "client.pem")));
@@ -1565,6 +1593,28 @@ TEST(SslTransportSecurityTest,
   options.root_cert_info = std::make_shared<tsi::RootCertInfo>(root_cert);
   options.key_cert_pairs_or_selector =
       PemKeyCertPairList{cert_pair_rsa, cert_pair_ecdsa};
+  ASSERT_EQ(tsi_create_ssl_server_handshaker_factory_with_options(
+                &options, &server_handshaker_factory),
+            TSI_OK);
+  EXPECT_NE(server_handshaker_factory, nullptr);
+  tsi_ssl_server_handshaker_factory_unref(server_handshaker_factory);
+}
+
+TEST(SslTransportSecurityTest,
+     TestServerHandshakerFactoryMultipleCertsSameSanSameKeyType) {
+  std::string root_cert =
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "ca.pem"));
+  PemKeyCertPair cert_pair_rsa(
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "server1.key")),
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "server1.pem")));
+
+  // Both pairs share a subject (so they land in the same SSL_CTX) and a key
+  // type. This must not fail on OpenSSL, which keeps only the first one.
+  tsi_ssl_server_handshaker_factory* server_handshaker_factory = nullptr;
+  tsi_ssl_server_handshaker_options options;
+  options.root_cert_info = std::make_shared<tsi::RootCertInfo>(root_cert);
+  options.key_cert_pairs_or_selector =
+      PemKeyCertPairList{cert_pair_rsa, cert_pair_rsa};
   ASSERT_EQ(tsi_create_ssl_server_handshaker_factory_with_options(
                 &options, &server_handshaker_factory),
             TSI_OK);

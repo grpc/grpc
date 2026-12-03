@@ -1714,7 +1714,6 @@ static tsi_result ssl_ctx_add_openssl_key_cert_pair(
     return result != TSI_OK ? result : TSI_INVALID_ARGUMENT;
   }
 
-#if OPENSSL_VERSION_NUMBER >= 0x10101000 && !defined(LIBRESSL_VERSION_NUMBER)
   // If the override argument is 0, the function fails if a certificate of the
   // same public key type has already been set. If override is non-0, any
   // previously set certificate, private key, and chain of the same type are
@@ -1727,32 +1726,22 @@ static tsi_result ssl_ctx_add_openssl_key_cert_pair(
   sk_X509_pop_free(intermediate_chain, X509_free);
   EVP_PKEY_free(pkey);
   if (!ok) {
+    unsigned long err = ERR_peek_last_error();
+    if (ERR_GET_LIB(err) == ERR_LIB_SSL &&
+        ERR_GET_REASON(err) == SSL_R_NOT_REPLACING_CERTIFICATE) {
+      // OpenSSL holds at most one certificate per public key type. Keep the
+      // first configured certificate of this type (which BoringSSL would also
+      // select, since it evaluates credentials in configuration order) and
+      // ignore the rest rather than failing the whole configuration.
+      ERR_clear_error();
+      LOG(ERROR) << "Ignoring identity certificate: a certificate with the "
+                    "same public key type is already configured. OpenSSL "
+                    "supports only one certificate per public key type.";
+      return TSI_OK;
+    }
     LOG(ERROR) << "SSL_CTX_use_cert_and_key failed.";
     return TSI_INVALID_ARGUMENT;
   }
-#else
-  if (!SSL_CTX_use_certificate(context, certificate)) {
-    X509_free(certificate);
-    sk_X509_pop_free(intermediate_chain, X509_free);
-    EVP_PKEY_free(pkey);
-    return TSI_INVALID_ARGUMENT;
-  }
-  X509_free(certificate);
-  if (!SSL_CTX_use_PrivateKey(context, pkey)) {
-    sk_X509_pop_free(intermediate_chain, X509_free);
-    EVP_PKEY_free(pkey);
-    return TSI_INVALID_ARGUMENT;
-  }
-  EVP_PKEY_free(pkey);
-  for (size_t i = 0; i < sk_X509_num(intermediate_chain); ++i) {
-    if (!SSL_CTX_add_extra_chain_cert(context,
-                                      sk_X509_value(intermediate_chain, i))) {
-      sk_X509_pop_free(intermediate_chain, X509_free);
-      return TSI_INVALID_ARGUMENT;
-    }
-  }
-  sk_X509_free(intermediate_chain);
-#endif
   return TSI_OK;
 }
 #endif  // !defined(OPENSSL_IS_BORINGSSL)

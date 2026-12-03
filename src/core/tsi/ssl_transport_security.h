@@ -208,7 +208,8 @@ struct tsi_ssl_client_handshaker_options {
   // this configured order and the first mutually-compatible credential is
   // selected. When built with OpenSSL, configuration order is not preserved
   // across public-key types; OpenSSL stores one certificate per public-key type
-  // and selects based on signature_algorithms preference order.
+  // (later certificates of an already-configured type are ignored) and selects
+  // based on signature_algorithms preference order.
   grpc_core::PemKeyCertPairList pem_key_cert_pairs;
   // root_store is a pointer to the ssl_root_certs_store object. If root_store
   // is not nullptr and SSL implementation permits, root_store will be used as
@@ -388,7 +389,8 @@ struct tsi_ssl_server_handshaker_options {
   // BoringSSL, credentials within a group are evaluated in this configured
   // order (first mutually-compatible credential wins). When built with OpenSSL,
   // configuration order is not preserved across public-key types; OpenSSL
-  // stores one certificate per public-key type and selects based on
+  // stores one certificate per public-key type (later certificates of an
+  // already-configured type are ignored) and selects based on
   // signature_algorithms preference order. The certificate selector handles SNI
   // and credential selection itself, so pairs and selector are mutually
   // exclusive.
