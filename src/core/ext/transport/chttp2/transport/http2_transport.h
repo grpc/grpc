@@ -152,6 +152,10 @@ struct TransportChannelArgs {
   // This is only applicable to servers.
   bool max_concurrent_streams_overload_protection;
   uint32_t max_header_list_size_soft_limit;
+  // Maximum inbound message length (GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH).
+  // nullopt means no limit: a negative channel-arg value disables it,
+  // mirroring GetMaxRecvSizeFromChannelArgs().
+  std::optional<uint32_t> max_recv_message_length;
   int max_usable_hpack_table_size;
   int initial_sequence_number;
 

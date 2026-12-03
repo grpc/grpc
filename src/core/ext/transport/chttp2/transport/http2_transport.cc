@@ -21,6 +21,7 @@
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/grpc.h>
 #include <grpc/impl/channel_arg_names.h>
+#include <grpc/impl/grpc_types.h>
 #include <grpc/support/port_platform.h>
 
 #include <algorithm>
@@ -123,6 +124,10 @@ std::string TransportChannelArgs::DebugString() const {
       " ping_timeout: ", ping_timeout, " settings_timeout: ", settings_timeout,
       " keepalive_permit_without_calls: ", keepalive_permit_without_calls,
       " max_header_list_size_soft_limit: ", max_header_list_size_soft_limit,
+      " max_recv_message_length: ",
+      max_recv_message_length.has_value()
+          ? absl::StrCat(*max_recv_message_length)
+          : "none",
       " max_usable_hpack_table_size: ", max_usable_hpack_table_size,
       " initial_sequence_number: ", initial_sequence_number,
       " test_only_ack_pings: ", test_only_ack_pings,
@@ -139,6 +144,18 @@ void ReadChannelArgs(const ChannelArgs& channel_args,
 
   args.max_header_list_size_soft_limit =
       GetSoftLimitFromChannelArgs(channel_args);
+  // Mirrors GetMaxRecvSizeFromChannelArgs() in
+  // src/core/transport/message_size_service_config.cc: a negative channel
+  // arg value disables the limit; otherwise the channel default
+  // (GRPC_DEFAULT_MAX_RECV_MESSAGE_LENGTH, 4 MiB) applies.
+  const int max_recv_message_length = channel_args
+      .GetInt(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH)
+      .value_or(GRPC_DEFAULT_MAX_RECV_MESSAGE_LENGTH);
+  args.max_recv_message_length =
+      max_recv_message_length < 0
+          ? std::nullopt
+          : std::optional<uint32_t>(
+                static_cast<uint32_t>(max_recv_message_length));
   const Http2KeepaliveDefaults keepalive_defaults =
       GetHttp2KeepaliveDefaults(is_client);
   args.keepalive_time =

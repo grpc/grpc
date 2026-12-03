@@ -716,6 +716,10 @@ class Http2ClientTransport final : public ClientTransport,
   // Duration between two consecutive keepalive pings.
   Duration keepalive_time_;
   bool test_only_ack_pings_;
+  // Maximum inbound message length enforced on streams created by this
+  // transport (GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH); nullopt disables
+  // enforcement.
+  std::optional<uint32_t> max_recv_message_length_;
   std::optional<PingManager> ping_manager_;
   std::optional<KeepaliveManager> keepalive_manager_;
 

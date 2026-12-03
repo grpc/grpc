@@ -22,6 +22,7 @@
 #include <grpc/support/port_platform.h>
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 #include "src/core/call/message.h"
@@ -75,6 +76,14 @@ class GrpcMessageAssembler {
     return Http2Status::Ok();
   }
 
+  // Sets the maximum inbound message length enforced by ExtractMessage().
+  // A nullopt value disables enforcement. The transport sets this from the
+  // channel's max_recv_message_length argument when a stream is created.
+  void SetMaxRecvMessageLength(
+      const std::optional<uint32_t> max_recv_message_length) {
+    max_recv_message_length_ = max_recv_message_length;
+  }
+
   // Returns a valid MessageHandle if it has a complete message.
   // Returns a nullptr if it does not have a complete message.
   // Returns an error if an incomplete message is received and the stream ends.
@@ -96,6 +105,17 @@ class GrpcMessageAssembler {
             Http2ErrorCode::kInternalError,
             "Stream Error: SliceBuffer overflow for 32 bit platforms.");
       }
+    }
+    // Enforce the channel's max_recv_message_length on the 5-byte header,
+    // before any payload is buffered: without this, a peer can stream an
+    // arbitrarily large incomplete message and have every byte buffered
+    // (up to 4 GiB per stream). At most one 16 KiB frame of payload can
+    // arrive before the length is known.
+    if (max_recv_message_length_.has_value() &&
+        GPR_UNLIKELY(header_length > *max_recv_message_length_)) {
+      return Http2Status::Http2StreamError(
+          Http2ErrorCode::kInternalError,
+          "Stream Error: message length exceeds max_recv_message_length.");
     }
     if (GPR_LIKELY(current_len - kGrpcHeaderSizeInBytes >= header_length)) {
       SliceBuffer discard;
@@ -127,6 +147,9 @@ class GrpcMessageAssembler {
   }
 
   bool is_end_stream_ = false;
+  // Maximum inbound message length enforced by ExtractMessage(). nullopt
+  // (the default) disables enforcement.
+  std::optional<uint32_t> max_recv_message_length_;
   SliceBuffer message_buffer_;
 };
 

@@ -1442,8 +1442,12 @@ auto Http2ServerTransport::CallOutboundLoop(RefCountedPtr<Stream> stream) {
 
 std::optional<RefCountedPtr<Stream>> Http2ServerTransport::MakeStream(
     CallInitiator&& call_initiator, const uint32_t stream_id) {
-  return MakeRefCounted<Stream>(call_initiator, flow_control_, stream_id,
-                                settings_->peer().allow_true_binary_metadata());
+  RefCountedPtr<Stream> stream = MakeRefCounted<Stream>(
+      call_initiator, flow_control_, stream_id,
+      settings_->peer().allow_true_binary_metadata());
+  stream->GetGrpcMessageAssembler().SetMaxRecvMessageLength(
+      max_recv_message_length_);
+  return stream;
 }
 
 // Based on CHTTP2's use of GetConnectionMaxConcurrentRequests in parsing.cc
@@ -2096,6 +2100,7 @@ void Http2ServerTransport::ReadChannelArgs(const ChannelArgs& channel_args,
       settings_->local().max_concurrent_streams());
   keepalive_permit_without_calls_ = args.keepalive_permit_without_calls;
   test_only_ack_pings_ = args.test_only_ack_pings;
+  max_recv_message_length_ = args.max_recv_message_length;
   max_concurrent_streams_overload_protection_ =
       args.max_concurrent_streams_overload_protection;
 

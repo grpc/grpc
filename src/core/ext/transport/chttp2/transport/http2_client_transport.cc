@@ -1298,6 +1298,7 @@ void Http2ClientTransport::ReadChannelArgs(const ChannelArgs& channel_args,
   read_context_.set_soft_limit(args.max_header_list_size_soft_limit);
   keepalive_permit_without_calls_ = args.keepalive_permit_without_calls;
   test_only_ack_pings_ = args.test_only_ack_pings;
+  max_recv_message_length_ = args.max_recv_message_length;
 
   if (args.initial_sequence_number > 0) {
     next_stream_id_ = args.initial_sequence_number;
@@ -1724,6 +1725,8 @@ std::optional<RefCountedPtr<Stream>> Http2ClientTransport::MakeStream(
     CallHandler call_handler) {
   RefCountedPtr<Stream> stream =
       MakeRefCounted<Stream>(call_handler, flow_control_);
+  stream->GetGrpcMessageAssembler().SetMaxRecvMessageLength(
+      max_recv_message_length_);
   const bool on_done_added = SetOnDone(std::move(call_handler), stream);
   if (!on_done_added) return std::nullopt;
   return std::move(stream);
