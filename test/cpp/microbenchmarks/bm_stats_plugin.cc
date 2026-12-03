@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <benchmark/benchmark.h>
 #include <grpcpp/ext/otel_plugin.h>
 
 #include <memory>
@@ -29,7 +30,6 @@
 #include "test/cpp/util/test_config.h"
 #include "absl/log/absl_check.h"
 #include "absl/strings/string_view.h"
-#include <benchmark/benchmark.h>
 
 namespace {
 

@@ -32,8 +32,6 @@
 #include "gtest/gtest.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "absl/time/clock.h"
-#include "absl/time/time.h"
 
 namespace grpc {
 namespace testing {
@@ -154,19 +152,8 @@ TEST_P(XdsAutoshardingTest, UnderWrrLocality) {
       ->PackFrom(MakeAutoshardingConfigProto("shard-%s"));
   balancer_->ads_service()->SetCdsResource(
       MakeClusterWithLbPolicy(wrr_locality));
-  // Trigger channel connection so xDS creates the wrr_locality and
-  // autosharding policies and opens the stream to the autosharding server.
-  // TODO(pawbhard): Replace this wait with CheckRpcSendOk() and verify that
-  // backends_[0] receives the RPC once initial connection / ExitIdleLocked()
-  // support is added.
-  channel_->GetState(/*try_to_connect=*/true);
-  const absl::Time deadline =
-      absl::Now() + absl::Seconds(10 * grpc_test_slowdown_factor());
-  while (autosharding_server_->service().targets().empty()) {
-    ASSERT_LT(absl::Now(), deadline)
-        << "timed out waiting for autosharding stream";
-    absl::SleepFor(absl::Milliseconds(10));
-  }
+  CheckRpcSendOk(DEBUG_LOCATION, 1, KeyRpcOptions("a"));
+  EXPECT_EQ(backends_[0]->backend_service()->request_count(), 1u);
   EXPECT_THAT(autosharding_server_->service().targets(),
               ::testing::ElementsAre(expected_target));
 }

@@ -34,6 +34,7 @@
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/validation_errors.h"
+#include "src/core/xds/grpc/xds_bootstrap_grpc.h"
 #include "src/core/xds/grpc/xds_common_types.h"
 #include "src/core/xds/grpc/xds_common_types_parser.h"
 #include "src/core/xds/grpc/xds_grpc_service_parser.h"
@@ -56,6 +57,14 @@ void XdsHttpExtProcFilterFactory::PopulateSymtab(upb_DefPool* symtab) const {
   envoy_extensions_filters_http_ext_proc_v3_ExternalProcessor_getmsgdef(symtab);
   envoy_extensions_filters_http_ext_proc_v3_ExtProcPerRoute_getmsgdef(symtab);
   envoy_extensions_filters_http_ext_proc_v3_ProcessingMode_getmsgdef(symtab);
+}
+
+bool XdsHttpExtProcFilterFactory::IsSupportedOnClients() const {
+  return XdsExtProcOnClientEnabled();
+}
+
+bool XdsHttpExtProcFilterFactory::IsSupportedOnServers() const {
+  return XdsExtProcOnServerEnabled();
 }
 
 void XdsHttpExtProcFilterFactory::AddFilter(
