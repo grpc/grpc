@@ -52,6 +52,8 @@
 #include "src/core/util/useful.h"
 #include "src/cpp/server/external_connection_acceptor_impl.h"
 #include "absl/log/log.h"
+#include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 
 namespace grpc {
 namespace {
@@ -263,17 +265,16 @@ ServerBuilder& ServerBuilder::experimental_type::AddPassiveListener(
 }
 
 ServerBuilder& ServerBuilder::AddListeningPort(
-    const std::string& addr_uri, std::shared_ptr<ServerCredentials> creds,
+    absl::string_view addr_uri, std::shared_ptr<ServerCredentials> creds,
     int* selected_port) {
-  const std::string uri_scheme = "dns:";
-  std::string addr = addr_uri;
-  if (addr_uri.compare(0, uri_scheme.size(), uri_scheme) == 0) {
-    size_t pos = uri_scheme.size();
-    while (addr_uri[pos] == '/') ++pos;  // Skip slashes.
-    addr = addr_uri.substr(pos);
+  absl::string_view addr = addr_uri;
+  if (absl::ConsumePrefix(&addr, "dns:")) {
+    while (!addr.empty() && addr.front() == '/') {
+      addr.remove_prefix(1);  // Skip slashes.
+    }
   }
-  Port port = {addr, std::move(creds), selected_port};
-  ports_.push_back(port);
+  Port port = {std::string(addr), std::move(creds), selected_port};
+  ports_.push_back(std::move(port));
   return *this;
 }
 
