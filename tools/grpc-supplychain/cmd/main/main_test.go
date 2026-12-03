@@ -381,6 +381,7 @@ var (
 			Purl:         "pkg:github/abseil/abseil-cpp@20260526.0",
 			BomRef:       "pkg:github/abseil/abseil-cpp@20260526.0",
 			Type:         "library",
+			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
 		},
 		{
 			Key:          "aspect_bazel_lib@2.22.5",
@@ -391,6 +392,7 @@ var (
 			Purl:         "pkg:github/bazel-contrib/bazel-lib@v2.22.5",
 			BomRef:       "pkg:github/bazel-contrib/bazel-lib@v2.22.5",
 			Type:         "library",
+			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
 		},
 		{
 			Key:          "bazel_skylib@1.9.0",
@@ -401,6 +403,7 @@ var (
 			Purl:         "pkg:github/bazelbuild/bazel-skylib@1.9.0",
 			BomRef:       "pkg:github/bazelbuild/bazel-skylib@1.9.0",
 			Type:         "library",
+			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
 		},
 		{
 			Key:             "envoy_api@0.0.0-20260901-005c18a.bcr.1",
@@ -412,6 +415,7 @@ var (
 			Purl:            "pkg:github/envoyproxy/data-plane-api@005c18a923f166a793a1c227171398dab883cc5d",
 			BomRef:          "pkg:github/envoyproxy/data-plane-api@005c18a923f166a793a1c227171398dab883cc5d",
 			Type:            "library",
+			Properties:      []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
 		},
 		{
 			Key:             "gawk@5.3.2.bcr.1",
@@ -423,6 +427,7 @@ var (
 			Purl:            "pkg:generic/gawk@5.3.2?download_url=https:%2F%2Fftp.gnu.org%2Fgnu%2Fgawk%2Fgawk-5.3.2.tar.xz",
 			BomRef:          "pkg:generic/gawk@5.3.2?download_url=https:%2F%2Fftp.gnu.org%2Fgnu%2Fgawk%2Fgawk-5.3.2.tar.xz",
 			Type:            "library",
+			Properties:      []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
 		},
 		{
 			Key:          "jq.bzl@0.1.0",
@@ -433,6 +438,7 @@ var (
 			Purl:         "pkg:github/bazel-contrib/jq.bzl@v0.1.0",
 			BomRef:       "pkg:github/bazel-contrib/jq.bzl@v0.1.0",
 			Type:         "library",
+			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
 		},
 		{
 			Key:          "platforms@1.1.0",
@@ -443,6 +449,7 @@ var (
 			Purl:         "pkg:github/bazelbuild/platforms@1.1.0",
 			BomRef:       "pkg:github/bazelbuild/platforms@1.1.0",
 			Type:         "library",
+			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
 		},
 		{
 			Key:             "re2@_",
@@ -453,6 +460,7 @@ var (
 			Purl:            "pkg:github/google/re2@2022-04-01",
 			BomRef:          "pkg:github/google/re2@2022-04-01",
 			Type:            "library",
+			Properties:      []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
 		},
 		{
 			Key:          "rules_cc@0.2.22",
@@ -463,6 +471,7 @@ var (
 			Purl:         "pkg:github/bazelbuild/rules_cc@0.2.22",
 			BomRef:       "pkg:github/bazelbuild/rules_cc@0.2.22",
 			Type:         "library",
+			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
 		},
 		{
 			Key:          "rules_license@1.0.0",
@@ -473,6 +482,7 @@ var (
 			Purl:         "pkg:github/bazelbuild/rules_license@1.0.0",
 			BomRef:       "pkg:github/bazelbuild/rules_license@1.0.0",
 			Type:         "library",
+			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
 		},
 		{
 			Key:          "tar.bzl@0.5.1",
@@ -483,6 +493,7 @@ var (
 			Purl:         "pkg:github/bazel-contrib/tar.bzl@v0.5.1",
 			BomRef:       "pkg:github/bazel-contrib/tar.bzl@v0.5.1",
 			Type:         "library",
+			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
 		},
 		{
 			Key:             "zlib@_",
@@ -494,6 +505,7 @@ var (
 			Purl:            "pkg:github/madler/zlib@f1f503da85d52e56aae11557b4d79a42bcaa2b86",
 			BomRef:          "pkg:github/madler/zlib@f1f503da85d52e56aae11557b4d79a42bcaa2b86",
 			Type:            "library",
+			Properties:      []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
 		},
 
 		// Key             string
