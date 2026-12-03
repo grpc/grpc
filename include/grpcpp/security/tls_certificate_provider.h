@@ -178,6 +178,15 @@ class GRPCXX_DLL InMemoryCertificateProvider
   [[deprecated("Use IdentityKeyOrSignerCertPair overload instead")]]
   absl::Status UpdateIdentityKeyCertPair(
       std::vector<IdentityKeyCertPair> identity_key_cert_pairs);
+  // Updates the identity certificate pairs. When multiple pairs are provided
+  // for the same subject identity (or on a client), selection behavior depends
+  // on the underlying SSL library:
+  // - When built with BoringSSL (default), credentials are evaluated in the
+  //   configured order and the first credential compatible with both peers'
+  //   signature_algorithms is selected.
+  // - When built with OpenSSL, configuration order is not preserved across
+  //   public-key types; instead, OpenSSL stores one certificate per public-key
+  //   type and selects according to signature_algorithms preference order.
   absl::Status UpdateIdentityKeyCertPair(
       std::vector<IdentityKeyOrSignerCertPair>
           identity_key_or_signer_cert_pairs);

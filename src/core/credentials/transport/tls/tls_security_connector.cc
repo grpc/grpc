@@ -231,7 +231,6 @@ void PendingVerifierRequestDestroy(
         const_cast<char*>(request->peer_info.negotiated_key_exchange_group));
   }
 }
-
 }  // namespace
 
 // -------------------channel security connector-------------------

@@ -475,7 +475,6 @@ grpc_security_status grpc_ssl_tsi_client_handshaker_factory_init(
   } else {
     options.root_cert_info = std::move(root_cert_info);
   }
-
   options.root_store = root_store;
   options.alpn_protocols =
       grpc_fill_alpn_protocol_strings(&options.num_alpn_protocols);

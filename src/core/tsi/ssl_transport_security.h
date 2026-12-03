@@ -204,7 +204,11 @@ tsi_result tsi_create_ssl_client_handshaker_factory(
 
 struct tsi_ssl_client_handshaker_options {
   // pem_key_cert_pairs is an array of private key / certificate chains of the
-  // client.
+  // client. When built with BoringSSL, multiple credentials are evaluated in
+  // this configured order and the first mutually-compatible credential is
+  // selected. When built with OpenSSL, configuration order is not preserved
+  // across public-key types; OpenSSL stores one certificate per public-key type
+  // and selects based on signature_algorithms preference order.
   grpc_core::PemKeyCertPairList pem_key_cert_pairs;
   // root_store is a pointer to the ssl_root_certs_store object. If root_store
   // is not nullptr and SSL implementation permits, root_store will be used as
@@ -259,8 +263,10 @@ struct tsi_ssl_client_handshaker_options {
   // the handshaker, in order of preference.
   std::vector<grpc_tls_key_exchange_group> key_exchange_groups;
 
-  // The list of signature algorithms that will be negotiated by the handshaker,
-  // in order of preference.
+  // The list of signature algorithms that will be negotiated by the handshaker.
+  // When multiple identity credentials are configured, BoringSSL selects by
+  // credential configuration order (using the peer's list as an allowlist),
+  // whereas OpenSSL selects by signature_algorithms preference order.
   std::vector<grpc_tls_signature_algorithm> signature_algorithms;
   // The label for TLS Exported Keying Material.
   std::string exported_keying_material_label;
@@ -376,9 +382,16 @@ tsi_result tsi_create_ssl_server_handshaker_factory_ex(
 
 struct tsi_ssl_server_handshaker_options {
   // key_cert_pairs_or_selector is an array of pem private key / certificate
-  // chains of the server, or a certificate selector. The array of key /
-  // certificate chains is to support SNI. The certificate selector will be in
-  // charge of this. So they are mutually exclusive.
+  // chains of the server, or a certificate selector. Pairs with identical
+  // subject names (SANs/CN) are grouped into the same SSL_CTX for algorithm
+  // negotiation, while distinct subject names support SNI. When built with
+  // BoringSSL, credentials within a group are evaluated in this configured
+  // order (first mutually-compatible credential wins). When built with OpenSSL,
+  // configuration order is not preserved across public-key types; OpenSSL
+  // stores one certificate per public-key type and selects based on
+  // signature_algorithms preference order. The certificate selector handles SNI
+  // and credential selection itself, so pairs and selector are mutually
+  // exclusive.
   grpc_core::KeyCertPairsOrSelector key_cert_pairs_or_selector;
   // client_certificate_request, if set to non-zero will force the client to
   // authenticate with an SSL cert. Note that this option is ignored if
@@ -442,8 +455,10 @@ struct tsi_ssl_server_handshaker_options {
   // the handshaker, in order of preference.
   std::vector<grpc_tls_key_exchange_group> key_exchange_groups;
 
-  // The list of signature algorithms that will be negotiated by the handshaker,
-  // in order of preference.
+  // The list of signature algorithms that will be negotiated by the handshaker.
+  // When multiple identity credentials are configured, BoringSSL selects by
+  // credential configuration order (using the peer's list as an allowlist),
+  // whereas OpenSSL selects by signature_algorithms preference order.
   std::vector<grpc_tls_signature_algorithm> signature_algorithms;
   // The label for TLS Exported Keying Material.
   std::string exported_keying_material_label;
