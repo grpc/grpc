@@ -74,6 +74,22 @@ constexpr double kMaxRatio = 10;
 // usage is a concern, use NaN as the indicator of unknown weight.
 constexpr double kMinRatio = 0.01;
 
+// Returns the median of the non-zero weights (lower median for even
+// counts). The caller must ensure that at least one weight is non-zero.
+// The lower median is used so that a single extreme reporter cannot raise
+// the reference point: with one forged weight, the median stays at the
+// honest weights.
+double MedianOfNonZeroWeights(absl::Span<const float> weights) {
+  std::vector<float> non_zero_weights;
+  for (const float weight : weights) {
+    if (weight != 0) non_zero_weights.push_back(weight);
+  }
+  const size_t mid = (non_zero_weights.size() - 1) / 2;
+  std::nth_element(non_zero_weights.begin(),
+                    non_zero_weights.begin() + mid, non_zero_weights.end());
+  return non_zero_weights[mid];
+}
+
 }  // namespace
 
 std::optional<StaticStrideScheduler> StaticStrideScheduler::Make(
@@ -109,6 +125,20 @@ std::optional<StaticStrideScheduler> StaticStrideScheduler::Make(
     unscaled_max = kMaxRatio * unscaled_mean;
   }
 
+  // Cap the maximum weight against the median of the non-zero weights as
+  // well as the mean. A single reporter can drag the mean up with itself,
+  // so the mean-based cap above never engages when there are few backends:
+  // with one reporter of weight Wa and N-1 honest backends of weight wh,
+  // max/mean -> N as Wa -> infinity, so the cap never engages for N <= 10,
+  // whatever the reporter claims. The median is robust to a single extreme
+  // reporter. This preserves the documented intent of the cap ("we on
+  // average do at most kMaxRatio rounds for picks") while making its
+  // reference point robust.
+  const double median = MedianOfNonZeroWeights(float_weights);
+  if (unscaled_max > kMaxRatio * median) {
+    unscaled_max = kMaxRatio * median;
+  }
+
   // Scale weights such that the largest is equal to `kMaxWeight`. This should
   // be accurate enough once we convert to an integer. Quantisation errors won't
   // be measurable on borg.
@@ -117,9 +147,24 @@ std::optional<StaticStrideScheduler> StaticStrideScheduler::Make(
   // represent the new weights.
   const double scaling_factor = kMaxWeight / unscaled_max;
 
-  // Note that since we cap the weights to stay within kMaxRatio, `mean` might
-  // not match the actual mean of the values that end up in the scheduler.
-  const uint16_t mean = std::lround(scaling_factor * unscaled_mean);
+  // Mean of the non-zero weights after capping, scaled to `kMaxWeight`.
+  // This must be computed from the capped weights, not `unscaled_mean`:
+  // when the cap binds hard (e.g. a single reporter of weight 1e18 against
+  // honest weights of 200), scaling the uncapped mean overflows
+  // std::lround's return type. The mean is used for channels with unknown
+  // weight, so it should reflect the weights that end up in the scheduler.
+  // (When no cap binds, the capped mean is exactly the uncapped mean.)
+  double capped_sum = 0;
+  for (const float weight : float_weights) {
+    if (weight != 0) {
+      capped_sum +=
+          std::min(static_cast<double>(weight),
+                   static_cast<double>(unscaled_max));
+    }
+  }
+  const double capped_mean =
+      capped_sum / static_cast<double>(n - num_zero_weight_channels);
+  const uint16_t mean = std::lround(scaling_factor * capped_mean);
 
   // We compute weight_lower_bound and cap it to 1 from below so that in the
   // worst case we represent tiny weights as 1 but not as 0 (which would cause

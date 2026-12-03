@@ -428,6 +428,24 @@ grpc_cc_test(
     ],
 )
 
+grpc_cc_test(
+    name = "backend_metric_parser_test",
+    srcs = ["backend_metric_parser_test.cc"],
+    external_deps = [
+        "absl/strings",
+        "gtest",
+    ],
+    uses_event_engine = False,
+    uses_polling = False,
+    deps = [
+        "//:xds_orca_upb",
+        "//src/core:backend_metric_parser",
+        "@com_google_protobuf//upb/base",
+        "@com_google_protobuf//upb/mem",
+        "@com_google_protobuf//upb/message",
+    ],
+)
+
 grpc_cc_benchmark(
     name = "static_stride_scheduler_benchmark",
     srcs = ["static_stride_scheduler_benchmark.cc"],

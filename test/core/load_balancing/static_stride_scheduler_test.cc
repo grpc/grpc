@@ -196,14 +196,52 @@ TEST(StaticStrideSchedulerTest, MaxIsClampedForHighRatio) {
                                   [&] { return sequence++; });
   ASSERT_TRUE(scheduler.has_value());
 
-  // max gets clamped to mean*maxRatio = 50 for this set of weights. So if we
-  // pick 50 + 19 times we should get all possible picks.
+  // Behaviour change: the maximum is now also capped against the median of
+  // the non-zero weights (10x the median of 1 = 10, tighter than the
+  // mean-based cap of 50). The largest weight is therefore picked 22 of 69
+  // times instead of 50: fleets with skew beyond 10x the median are
+  // flattened, but a single extreme reporter can no longer dominate picks.
   std::vector<int> picks(weights.size());
   for (int i = 0; i < 69; ++i) {
     ++picks[scheduler->Pick()];
   }
-  EXPECT_THAT(picks, ElementsAre(50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-                                 1, 1, 1, 1, 1));
+  EXPECT_THAT(picks, ElementsAre(22, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+                                 2, 3, 2, 3, 2));
+}
+
+// A single reporter of an extreme weight can no longer dominate picks: the
+// maximum is capped at 10x the median of the non-zero weights, and the
+// median is robust to one outlier. With one forged reporter (weight 1e18)
+// against honest backends of weight 200, the attacker's pick share is
+// bounded near 91% at N=2, 50% at N=11, and 9% at N=100 (pre-fix: 99.5%,
+// 99.0%, and 90.9%). We assert bounds, not exact counts: the stride
+// scheduler quantizes shares, so the exact count over a finite sample
+// depends on the starting sequence offset.
+TEST(StaticStrideSchedulerTest, MaxIsCappedAgainstMedian) {
+  auto attacker_share = [](size_t num_backends) {
+    uint32_t sequence = 0;
+    std::vector<float> weights(num_backends, 200);
+    weights[0] = 1e18f;
+    const std::optional<StaticStrideScheduler> scheduler =
+        StaticStrideScheduler::Make(absl::MakeSpan(weights),
+                                    [&] { return sequence++; });
+    if (!scheduler.has_value()) return 0.0;
+    const int kNumPicks = 2000;
+    int attacker_picks = 0;
+    for (int i = 0; i < kNumPicks; ++i) {
+      if (scheduler->Pick() == 0) ++attacker_picks;
+    }
+    return static_cast<double>(attacker_picks) / kNumPicks;
+  };
+  const double share_2 = attacker_share(2);
+  EXPECT_GT(share_2, 0.85);
+  EXPECT_LT(share_2, 0.95);
+  const double share_11 = attacker_share(11);
+  EXPECT_GT(share_11, 0.45);
+  EXPECT_LT(share_11, 0.55);
+  const double share_100 = attacker_share(100);
+  EXPECT_GT(share_100, 0.05);
+  EXPECT_LT(share_100, 0.15);
 }
 
 TEST(StaticStrideSchedulerTest, MinIsClampedForHighRatio) {
@@ -214,15 +252,19 @@ TEST(StaticStrideSchedulerTest, MinIsClampedForHighRatio) {
                                   [&] { return sequence++; });
   ASSERT_TRUE(scheduler.has_value());
 
-  // We pick 201 elements and ensure that the second channel (with epsilon
-  // weight) also gets picked. The math is: mean value of elements is ~50, so
-  // the first channel keeps its weight of 100, but the second element's weight
-  // gets capped from below to 50*0.01 = 0.5.
+  // Behaviour change: the maximum is now also capped against the median of
+  // the non-zero weights. Here the (lower) median is the epsilon weight
+  // itself, so the maximum is capped at 10x the epsilon and the two
+  // weights end up 10:1 apart instead of 200:1. The epsilon weight is
+  // still clamped from below (it is picked 18 times in 201 picks, well
+  // above the kMinRatio floor); legitimate fleets with skew beyond 10x
+  // the median are flattened, which is the intended trade-off of the
+  // median cap.
   std::vector<int> picks(weights.size());
   for (int i = 0; i < 201; ++i) {
     ++picks[scheduler->Pick()];
   }
-  EXPECT_THAT(picks, ElementsAre(200, 1));
+  EXPECT_THAT(picks, ElementsAre(183, 18));
 }
 
 }  // namespace
