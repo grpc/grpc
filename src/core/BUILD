@@ -5843,7 +5843,6 @@ grpc_cc_library(
         "activity",
         "all_ok",
         "arena",
-        "blackboard",
         "call_destination",
         "call_spine",
         "channel_args",
@@ -5884,6 +5883,7 @@ grpc_cc_library(
         "unique_type_name",
         "xds_common_types",
         "xds_server_grpc",
+        "xds_side_channel",
         "//:channel_arg_names",
         "//:config",
         "//:envoy_service_ext_proc_upb",
@@ -6761,6 +6761,7 @@ grpc_cc_library(
         "xds_http_filter",
         "xds_http_filter_registry",
         "xds_server_grpc",
+        "xds_side_channel",
         "//:ref_counted_ptr",
         "//:xds_client",
     ],
@@ -7018,6 +7019,27 @@ grpc_cc_library(
         "//:config",
         "//:ref_counted_ptr",
         "//:xds_client",
+    ],
+)
+
+grpc_cc_library(
+    name = "xds_side_channel",
+    srcs = [
+        "xds/grpc/xds_side_channel.cc",
+    ],
+    hdrs = [
+        "xds/grpc/xds_side_channel.h",
+    ],
+    external_deps = [
+        "absl/log",
+    ],
+    deps = [
+        "blackboard",
+        "unique_type_name",
+        "xds_server_grpc",
+        "//:grpc_trace",
+        "//:ref_counted_ptr",
+        "//:xds_transport",
     ],
 )
 

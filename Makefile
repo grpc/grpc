@@ -1619,6 +1619,7 @@ LIBGRPC_SRC = \
     src/core/xds/grpc/xds_route_config_parser.cc \
     src/core/xds/grpc/xds_routing.cc \
     src/core/xds/grpc/xds_server_grpc.cc \
+    src/core/xds/grpc/xds_side_channel.cc \
     src/core/xds/grpc/xds_tls_context.cc \
     src/core/xds/grpc/xds_tls_context_parser.cc \
     src/core/xds/grpc/xds_transport_factory_grpc.cc \
