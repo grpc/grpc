@@ -220,6 +220,10 @@ void ExternalAccountCredentials::ExternalFetchRequest::ExchangeToken(
         absl::StrFormat("Invalid token url: %s. Error: %s", options().token_url,
                         uri.status().ToString())));
   }
+  if (uri->scheme() != "https") {
+    return FinishTokenFetch(
+        absl::UnauthenticatedError("token_url must use https."));
+  }
   // Start HTTP request.
   fetch_body_ = MakeOrphanable<HttpFetchBody>(
       [&](grpc_http_response* response, grpc_closure* on_http_response) {
@@ -277,13 +281,10 @@ void ExternalAccountCredentials::ExternalFetchRequest::ExchangeToken(
         std::string body = absl::StrJoin(body_parts, "&");
         request.body = const_cast<char*>(body.c_str());
         request.body_length = body.size();
-        RefCountedPtr<grpc_channel_credentials> http_request_creds;
-        if (uri->scheme() == "http") {
-          http_request_creds = RefCountedPtr<grpc_channel_credentials>(
-              grpc_insecure_credentials_create());
-        } else {
-          http_request_creds = CreateHttpRequestSSLCredentials();
-        }
+        // The token URL is validated to be https-only, so the exchange
+        // always uses TLS credentials.
+        RefCountedPtr<grpc_channel_credentials> http_request_creds =
+            CreateHttpRequestSSLCredentials();
         auto http_request = HttpRequest::Post(
             std::move(*uri), /*args=*/nullptr, pollent(), &request, deadline(),
             on_http_response, response, std::move(http_request_creds));
@@ -333,6 +334,11 @@ void ExternalAccountCredentials::ExternalFetchRequest::
         options().service_account_impersonation_url, uri.status().ToString())));
     return;
   }
+  if (uri->scheme() != "https") {
+    FinishTokenFetch(absl::UnauthenticatedError(
+        "service_account_impersonation_url must use https."));
+    return;
+  }
   // Start HTTP request.
   fetch_body_ = MakeOrphanable<HttpFetchBody>(
       [&](grpc_http_response* response, grpc_closure* on_http_response) {
@@ -358,13 +364,10 @@ void ExternalAccountCredentials::ExternalFetchRequest::
         request.body = const_cast<char*>(body.c_str());
         request.body_length = body.size();
         // TODO(ctiller): Use the callers resource quota.
-        RefCountedPtr<grpc_channel_credentials> http_request_creds;
-        if (uri->scheme() == "http") {
-          http_request_creds = RefCountedPtr<grpc_channel_credentials>(
-              grpc_insecure_credentials_create());
-        } else {
-          http_request_creds = CreateHttpRequestSSLCredentials();
-        }
+        // The impersonation URL is validated to be https-only, so the
+        // request always uses TLS credentials.
+        RefCountedPtr<grpc_channel_credentials> http_request_creds =
+            CreateHttpRequestSSLCredentials();
         auto http_request = HttpRequest::Post(
             std::move(*uri), nullptr, pollent(), &request, deadline(),
             on_http_response, response, std::move(http_request_creds));
@@ -571,6 +574,13 @@ ExternalAccountCredentials::Create(
   it = json.object().find("service_account_impersonation_url");
   if (it != json.object().end()) {
     options.service_account_impersonation_url = it->second.string();
+    absl::StatusOr<URI> impersonation_uri =
+        URI::Parse(options.service_account_impersonation_url);
+    if (impersonation_uri.ok() &&
+        impersonation_uri->scheme() != "https") {
+      return GRPC_ERROR_CREATE(
+          "service_account_impersonation_url must use https.");
+    }
   }
   it = json.object().find("token_url");
   if (it == json.object().end()) {
@@ -580,6 +590,14 @@ ExternalAccountCredentials::Create(
     return GRPC_ERROR_CREATE("token_url field must be a string.");
   }
   options.token_url = it->second.string();
+  {
+    // A URL that fails to parse is left for the fetch-time error path, so
+    // only a parseable non-https URL is rejected here.
+    absl::StatusOr<URI> token_uri = URI::Parse(options.token_url);
+    if (token_uri.ok() && token_uri->scheme() != "https") {
+      return GRPC_ERROR_CREATE("token_url must use https.");
+    }
+  }
   it = json.object().find("token_info_url");
   if (it != json.object().end()) {
     options.token_info_url = it->second.string();

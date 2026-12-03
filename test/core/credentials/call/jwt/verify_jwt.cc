@@ -78,12 +78,15 @@ int main(int argc, char** argv) {
   gpr_cmdline* cl;
   const char* jwt = nullptr;
   const char* aud = nullptr;
+  const char* iss = nullptr;
   grpc_core::ExecCtx exec_ctx;
 
   grpc_init();
   cl = gpr_cmdline_create("JWT verifier tool");
   gpr_cmdline_add_string(cl, "jwt", "JSON web token to verify", &jwt);
   gpr_cmdline_add_string(cl, "aud", "Audience for the JWT", &aud);
+  gpr_cmdline_add_string(cl, "iss",
+                         "Expected issuer for the JWT (optional)", &iss);
   gpr_cmdline_parse(cl, argc, argv);
   if (jwt == nullptr || aud == nullptr) {
     print_usage_and_exit(cl, argv[0]);
@@ -97,7 +100,7 @@ int main(int argc, char** argv) {
   grpc_pollset_init(sync.pollset, &sync.mu);
   sync.is_done = 0;
 
-  grpc_jwt_verifier_verify(verifier, sync.pollset, jwt, aud,
+  grpc_jwt_verifier_verify(verifier, sync.pollset, jwt, aud, iss,
                            on_jwt_verification_done, &sync);
 
   gpr_mu_lock(sync.mu);

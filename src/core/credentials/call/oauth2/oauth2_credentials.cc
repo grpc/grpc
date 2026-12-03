@@ -500,13 +500,10 @@ class StsTokenFetcherCredentials : public Oauth2TokenFetcherCredentials {
     // TODO(ctiller): Carry the memory quota in ctx and share it with the host
     // channel. This would allow us to cancel an authentication query when under
     // extreme memory pressure.
-    RefCountedPtr<grpc_channel_credentials> http_request_creds;
-    if (sts_url_.scheme() == "http") {
-      http_request_creds = RefCountedPtr<grpc_channel_credentials>(
-          grpc_insecure_credentials_create());
-    } else {
-      http_request_creds = CreateHttpRequestSSLCredentials();
-    }
+    // The token exchange URL is validated to be https-only at creation, so
+    // the exchange always uses TLS credentials.
+    RefCountedPtr<grpc_channel_credentials> http_request_creds =
+        CreateHttpRequestSSLCredentials();
     auto http_request = HttpRequest::Post(
         sts_url_, /*args=*/nullptr, pollent, &request, deadline, on_complete,
         response, std::move(http_request_creds));
@@ -572,9 +569,9 @@ absl::StatusOr<URI> ValidateStsCredentialsOptions(
     error_list.push_back(GRPC_ERROR_CREATE(
         absl::StrFormat("Invalid or missing STS endpoint URL. Error: %s",
                         sts_url.status().ToString())));
-  } else if (sts_url->scheme() != "https" && sts_url->scheme() != "http") {
+  } else if (sts_url->scheme() != "https") {
     error_list.push_back(
-        GRPC_ERROR_CREATE("Invalid URI scheme, must be https to http."));
+        GRPC_ERROR_CREATE("Invalid URI scheme, must be https."));
   }
   if (options->subject_token_path == nullptr ||
       strlen(options->subject_token_path) == 0) {

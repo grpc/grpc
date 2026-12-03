@@ -345,6 +345,9 @@ GDCHServiceAccountCredentials::Create(absl::string_view key_file_contents,
   if (!info.ok()) return info.status();
   absl::StatusOr<URI> token_url = URI::Parse(info->token_uri);
   if (!token_url.ok()) return token_url.status();
+  if (token_url->scheme() != "https") {
+    return absl::InvalidArgumentError("GDCH token_uri must use https.");
+  }
   std::string service_account_identity =
       absl::StrCat("system:serviceaccount:", info->project_id, ":",
                    info->service_identity_name);
@@ -478,13 +481,10 @@ OrphanablePtr<HttpRequest> GDCHServiceAccountCredentials::StartHttpRequest(
     ExecCtx::Run(DEBUG_LOCATION, on_complete, request.status());
     return nullptr;
   }
-  RefCountedPtr<grpc_channel_credentials> http_request_creds;
-  if (token_url_.scheme() == "http") {
-    http_request_creds = RefCountedPtr<grpc_channel_credentials>(
-        grpc_insecure_credentials_create());
-  } else {
-    http_request_creds = CreateHttpRequestSSLCredentials();
-  }
+  // The token URI is validated to be https-only at creation, so the token
+  // request always uses TLS credentials.
+  RefCountedPtr<grpc_channel_credentials> http_request_creds =
+      CreateHttpRequestSSLCredentials();
   OrphanablePtr<HttpRequest> http_request = HttpRequest::Post(
       token_url_, /*args=*/nullptr, pollent, request->get(), deadline,
       on_complete, response, std::move(http_request_creds));

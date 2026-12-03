@@ -86,6 +86,8 @@ const char* grpc_jwt_verifier_status_to_string(
       return "BAD_FORMAT";
     case GRPC_JWT_VERIFIER_BAD_AUDIENCE:
       return "BAD_AUDIENCE";
+    case GRPC_JWT_VERIFIER_BAD_ISSUER:
+      return "BAD_ISSUER";
     case GRPC_JWT_VERIFIER_KEY_RETRIEVAL_ERROR:
       return "KEY_RETRIEVAL_ERROR";
     case GRPC_JWT_VERIFIER_TIME_CONSTRAINT_FAILURE:
@@ -313,7 +315,8 @@ error:
 }
 
 grpc_jwt_verifier_status grpc_jwt_claims_check(const grpc_jwt_claims* claims,
-                                               const char* audience) {
+                                               const char* audience,
+                                               const char* expected_issuer) {
   gpr_timespec skewed_now;
   int audience_ok;
 
@@ -341,6 +344,16 @@ grpc_jwt_verifier_status grpc_jwt_claims_check(const grpc_jwt_claims* claims,
                << ") cannot assert another subject (" << claims->sub
                << ") than itself.";
     return GRPC_JWT_VERIFIER_BAD_SUBJECT;
+  }
+
+  // The issuer is compared exactly as presented, with no scheme
+  // normalization: bare-host issuers are legitimate in-tree behavior, so a
+  // caller using them passes the bare form as the expected issuer.
+  if (expected_issuer != nullptr && claims->iss != nullptr &&
+      strcmp(expected_issuer, claims->iss) != 0) {
+    LOG(ERROR) << "Issuer mismatch: expected " << expected_issuer
+               << " and found " << claims->iss;
+    return GRPC_JWT_VERIFIER_BAD_ISSUER;
   }
 
   if (audience == nullptr) {
@@ -371,6 +384,7 @@ struct verifier_cb_ctx {
   jose_header* header;
   grpc_jwt_claims* claims;
   char* audience;
+  char* expected_issuer;
   grpc_slice signature;
   grpc_slice signed_data;
   void* user_data;
@@ -381,7 +395,8 @@ struct verifier_cb_ctx {
 // Takes ownership of the header, claims and signature.
 static verifier_cb_ctx* verifier_cb_ctx_create(
     grpc_jwt_verifier* verifier, grpc_pollset* pollset, jose_header* header,
-    grpc_jwt_claims* claims, const char* audience, const grpc_slice& signature,
+    grpc_jwt_claims* claims, const char* audience,
+    const char* expected_issuer, const grpc_slice& signature,
     const char* signed_jwt, size_t signed_jwt_len, void* user_data,
     grpc_jwt_verification_done_cb cb) {
   grpc_core::ExecCtx exec_ctx;
@@ -390,6 +405,8 @@ static verifier_cb_ctx* verifier_cb_ctx_create(
   ctx->pollent = grpc_polling_entity_create_from_pollset(pollset);
   ctx->header = header;
   ctx->audience = gpr_strdup(audience);
+  ctx->expected_issuer =
+      expected_issuer == nullptr ? nullptr : gpr_strdup(expected_issuer);
   ctx->claims = claims;
   ctx->signature = signature;
   ctx->signed_data = grpc_slice_from_copied_buffer(signed_jwt, signed_jwt_len);
@@ -400,6 +417,7 @@ static verifier_cb_ctx* verifier_cb_ctx_create(
 
 void verifier_cb_ctx_destroy(verifier_cb_ctx* ctx) {
   if (ctx->audience != nullptr) gpr_free(ctx->audience);
+  if (ctx->expected_issuer != nullptr) gpr_free(ctx->expected_issuer);
   if (ctx->claims != nullptr) grpc_jwt_claims_destroy(ctx->claims);
   grpc_core::CSliceUnref(ctx->signature);
   grpc_core::CSliceUnref(ctx->signed_data);
@@ -731,7 +749,8 @@ static void on_keys_retrieved(void* user_data, grpc_error_handle /*error*/) {
     goto end;
   }
 
-  status = grpc_jwt_claims_check(ctx->claims, ctx->audience);
+  status = grpc_jwt_claims_check(ctx->claims, ctx->audience,
+                                 ctx->expected_issuer);
   if (status == GRPC_JWT_VERIFIER_OK) {
     // Pass ownership.
     claims = ctx->claims;
@@ -870,6 +889,16 @@ static void retrieve_key_and_verify(verifier_cb_ctx* ctx) {
     LOG(ERROR) << "Missing iss in claims.";
     goto error;
   }
+  // Short-circuit a mismatched issuer before any key discovery, so a token
+  // from an unexpected issuer never touches its JWKS endpoint at all.
+  if (ctx->expected_issuer != nullptr &&
+      strcmp(ctx->expected_issuer, iss) != 0) {
+    LOG(ERROR) << "Issuer mismatch: expected " << ctx->expected_issuer
+               << " and found " << iss;
+    ctx->user_cb(ctx->user_data, GRPC_JWT_VERIFIER_BAD_ISSUER, nullptr);
+    verifier_cb_ctx_destroy(ctx);
+    return;
+  }
 
   // This code relies on:
   // https://openid.net/specs/openid-connect-discovery-1_0.html
@@ -935,6 +964,7 @@ error:
 void grpc_jwt_verifier_verify(grpc_jwt_verifier* verifier,
                               grpc_pollset* pollset, const char* jwt,
                               const char* audience,
+                              const char* expected_issuer,
                               grpc_jwt_verification_done_cb cb,
                               void* user_data) {
   const char* dot = nullptr;
@@ -968,9 +998,9 @@ void grpc_jwt_verifier_verify(grpc_jwt_verifier* verifier,
 
   if (!absl::WebSafeBase64Unescape(cur, &signature_str)) goto error;
   signature = grpc_slice_from_cpp_string(std::move(signature_str));
-  retrieve_key_and_verify(
-      verifier_cb_ctx_create(verifier, pollset, header, claims, audience,
-                             signature, jwt, signed_jwt_len, user_data, cb));
+  retrieve_key_and_verify(verifier_cb_ctx_create(
+      verifier, pollset, header, claims, audience, expected_issuer, signature,
+      jwt, signed_jwt_len, user_data, cb));
   return;
 
 error:

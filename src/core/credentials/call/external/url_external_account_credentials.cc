@@ -38,11 +38,52 @@
 #include "src/core/util/json/json_reader.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 
 namespace grpc_core {
+
+namespace {
+
+// Returns the bare host from a URI host_port, stripping brackets around an
+// IPv6 literal and any trailing port.
+absl::string_view BareHostFromHostPort(absl::string_view host_port) {
+  if (host_port.empty()) return host_port;
+  if (host_port[0] == '[') {
+    size_t end = host_port.find(']');
+    if (end == absl::string_view::npos) return host_port;
+    return host_port.substr(1, end - 1);
+  }
+  size_t colon = host_port.find(':');
+  if (colon != absl::string_view::npos) return host_port.substr(0, colon);
+  return host_port;
+}
+
+// Whether a host is a loopback, link-local, or well-known metadata host, for
+// which a plaintext http credential-source URL remains allowed. Everything
+// else must use https.
+bool HostIsLoopbackOrMetadata(absl::string_view host) {
+  std::string lower = absl::AsciiStrToLower(host);
+  if (lower == "localhost" || lower == "metadata.google.internal" ||
+      lower == "169.254.169.254" || lower == "::1" ||
+      lower == "fd20:ce::254" || lower == "fd00:ec2::254") {
+    return true;
+  }
+  // 127.0.0.0/8.
+  if (lower.compare(0, 4, "127.") == 0) {
+    for (size_t i = 4; i < lower.size(); i++) {
+      if (lower[i] != '.' && (lower[i] < '0' || lower[i] > '9')) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
 
 absl::StatusOr<RefCountedPtr<UrlExternalAccountCredentials>>
 UrlExternalAccountCredentials::Create(
@@ -76,6 +117,18 @@ UrlExternalAccountCredentials::UrlExternalAccountCredentials(
     *error = GRPC_ERROR_CREATE(
         absl::StrFormat("Invalid credential source url. Error: %s",
                         tmp_url.status().ToString()));
+    return;
+  }
+  // A plaintext http credential-source URL is only allowed for loopback,
+  // link-local, or well-known metadata hosts (the GCE metadata server and
+  // loopback test servers); every other host must use https.
+  if (tmp_url->scheme() != "https" &&
+      !(tmp_url->scheme() == "http" &&
+        HostIsLoopbackOrMetadata(
+            BareHostFromHostPort(tmp_url->host_port())))) {
+    *error = GRPC_ERROR_CREATE(
+        "Credential source url must use https except for loopback or "
+        "metadata hosts.");
     return;
   }
   url_ = *tmp_url;
