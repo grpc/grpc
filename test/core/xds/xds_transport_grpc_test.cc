@@ -202,6 +202,33 @@ TEST_F(GrpcXdsTransportTest, DifferingMetadataSharesChannel) {
   EXPECT_EQ(grpc_transport1->channel(), grpc_transport2->channel());
 }
 
+TEST_F(GrpcXdsTransportTest, MetadataValuesHashedInKey) {
+  GrpcXdsServerTarget target1(server_uri_, channel_creds_config_,
+                              /*call_creds_configs=*/{},
+                              /*initial_metadata=*/
+                              {{"authorization", "Bearer secret-token-1"}},
+                              Duration::Seconds(10));
+  GrpcXdsServerTarget target2(server_uri_, channel_creds_config_,
+                              /*call_creds_configs=*/{},
+                              /*initial_metadata=*/
+                              {{"authorization", "Bearer secret-token-2"}},
+                              Duration::Seconds(10));
+  GrpcXdsServerTarget target3(server_uri_, channel_creds_config_,
+                              /*call_creds_configs=*/{},
+                              /*initial_metadata=*/
+                              {{"authorization", "Bearer secret-token-1"}},
+                              Duration::Seconds(10));
+  // Targets differing only in a metadata value get distinct keys, and
+  // neither key exposes the value.
+  EXPECT_NE(target1.Key(), target2.Key());
+  EXPECT_EQ(target1.Key(), target3.Key());
+  EXPECT_EQ(target1.Key().find("secret-token-1"), std::string::npos);
+  EXPECT_EQ(target2.Key().find("secret-token-2"), std::string::npos);
+  // The metadata key name stays visible, with the value replaced by a hash.
+  EXPECT_NE(target1.Key().find("authorization=hash:"),
+            std::string::npos);
+}
+
 TEST_F(GrpcXdsTransportTest, DifferingTimeoutSharesChannel) {
   ExecCtx exec_ctx;
   GrpcXdsServerTarget target1(server_uri_, channel_creds_config_,

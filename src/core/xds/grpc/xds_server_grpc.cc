@@ -19,6 +19,7 @@
 #include <stdlib.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,6 +47,25 @@ constexpr absl::string_view kServerFeatureResourceTimerIsTransientFailure =
 
 constexpr absl::string_view kServerFeatureTrustedXdsServer =
     "trusted_xds_server";
+
+// Returns the FNV-1a 64-bit hash of `value` as a lowercase hex string.
+// Used to include initial metadata values in GrpcXdsServerTarget::Key()
+// without exposing their contents in logs, errors, or config dumps that
+// print the key.
+std::string HashMetadataValue(absl::string_view value) {
+  uint64_t hash = 14695981039346656037ULL;
+  for (char c : value) {
+    hash ^= static_cast<uint8_t>(c);
+    hash *= 1099511628211ULL;
+  }
+  static constexpr char kHexDigits[] = "0123456789abcdef";
+  std::string result;
+  result.reserve(16);
+  for (int i = 15; i >= 0; --i) {
+    result.push_back(kHexDigits[(hash >> (i * 4)) & 0xf]);
+  }
+  return result;
+}
 
 }  // namespace
 
@@ -235,8 +255,8 @@ std::string GrpcXdsServerTarget::Key() const {
     for (const auto& metadata : initial_metadata_) {
       if (!is_first) StrAppend(result, ", ");
       StrAppend(result, metadata.first);
-      StrAppend(result, "=");
-      StrAppend(result, metadata.second);
+      StrAppend(result, "=hash:");
+      StrAppend(result, HashMetadataValue(metadata.second));
       is_first = false;
     }
     StrAppend(result, "]");
