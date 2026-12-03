@@ -22,7 +22,7 @@ set -e
 # DOCKER_EXTRA_ARGS - Extra arguments to pass to the "docker run" command.
 
 readonly grpc_rootdir="$(dirname "$(readlink -f "$0")")/../.."
-cd ${grpc_rootdir}
+cd "${grpc_rootdir}"
 
 if [ "${DOCKERFILE_DIR}" == "" ]
 then
