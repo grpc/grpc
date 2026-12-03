@@ -1079,10 +1079,10 @@ auto ExtProcFilter::ExtProcCall::HandleClientMessageFromSidestream(
       If(
           has_message,
           [this, new_msg = std::move(new_msg), message_size]() mutable {
-            // Per gRFC A93, the window for this message is returned to the
-            // ext_proc server only once the message has passed flow control
-            // upstream. The returned promise resolves on handler_'s party,
-            // which is where the window state lives.
+            // The window for this message is returned to the ext_proc server
+            // only once the message has passed flow control upstream. The
+            // returned promise resolves on handler_'s party, which is where the
+            // window state lives.
             return TrySeq(
                 initiator_.SpawnPushMessageWithWaiting(std::move(new_msg)),
                 [self = WeakRef(), message_size]() {
@@ -1223,10 +1223,10 @@ auto ExtProcFilter::ExtProcCall::HandleServerMessageFromSidestream(
   return If(
       has_message,
       [this, new_msg = std::move(new_msg), message_size]() mutable {
-        // Per gRFC A93, the window for this message is returned to the
-        // ext_proc server only once the message has passed flow control
-        // downstream. The returned promise resolves on handler_'s party,
-        // which is where the window state lives.
+        // The window for this message is returned to the ext_proc server only
+        // once the message has passed flow control downstream. The returned
+        // promise resolves on handler_'s party, which is where the window state
+        // lives.
         return TrySeq(handler_.SpawnPushMessageWithWaiting(std::move(new_msg)),
                       [self = WeakRef(), message_size]() {
                         self->pending_increment_sidestream_to_downstream_ +=
@@ -1322,10 +1322,10 @@ auto ExtProcFilter::ExtProcCall::ProcessSideStreamResponse(
       HandleSideStreamStatus(parsed_response.status());
       return Failure{};
     }
-    // Apply server_window_update if present. Per gRFC A93, increments may be
-    // positive or negative and must be applied immediately, so the available
-    // window may go negative. Use saturating arithmetic since the values come
-    // from the ext_proc server.
+    // Apply server_window_update if present. Increments may be positive or
+    // negative and must be applied immediately, so the available window may go
+    // negative. Use saturating arithmetic since the values come from the
+    // ext_proc server.
     if (parsed_response->server_window_update.has_value()) {
       const auto& update = *parsed_response->server_window_update;
       GRPC_TRACE_LOG(ext_proc_filter, INFO)
@@ -1626,9 +1626,7 @@ auto ExtProcFilter::ExtProcCall::ProcessMessageFromClient(
     if (!config().observability_mode) {
       ++outstanding_c2s_messages_;
       // HandleMessageFromClient() has already waited for the window to be
-      // positive. Per gRFC A93, in GRPC body send mode a single message may be
-      // sent whenever the window is positive, even if the message is larger
-      // than the window, so the window may go negative.
+      // positive.
       downstream_to_sidestream_window_ -= message_size;
     }
     std::optional<ExtProcProcessingMode> processing_mode;
@@ -1658,10 +1656,10 @@ auto ExtProcFilter::ExtProcCall::ProcessMessageFromClient(
               Immediate(StatusFlag(Success{}))),
           // Send client message payload to the side-stream, then forward it to
           // the backend if not waiting for side-stream or running in
-          // observability mode. In observability mode, per gRFC A93, the
-          // message must not proceed on the data plane until the side-stream
-          // write completes, so that HTTP/2 flow control push-back on the
-          // side-stream propagates to the originator of the message.
+          // observability mode. In observability mode, the message must not
+          // proceed on the data plane until the side-stream write completes, so
+          // that HTTP/2 flow control push-back on the side-stream propagates to
+          // the originator of the message.
           // Note: This must be a factory rather than an If() so that the push
           // happens only after the previous steps complete; If() with a bool
           // condition invokes its factory eagerly upon construction.
@@ -2000,9 +1998,7 @@ auto ExtProcFilter::ExtProcCall::ProcessMessageFromServer(
     if (!config().observability_mode) {
       ++outstanding_s2c_messages_;
       // HandleMessageFromServer() has already waited for the window to be
-      // positive. Per gRFC A93, in GRPC body send mode a single message may be
-      // sent whenever the window is positive, even if the message is larger
-      // than the window, so the window may go negative.
+      // positive.
       upstream_to_sidestream_window_ -= message_size;
     }
     std::optional<ExtProcProcessingMode> processing_mode;
@@ -2029,10 +2025,10 @@ auto ExtProcFilter::ExtProcCall::ProcessMessageFromServer(
               Immediate(StatusFlag(Success{}))),
           // Send server message payload to the side-stream, then forward it
           // downstream to client if not waiting for side-stream or running in
-          // observability mode. In observability mode, per gRFC A93, the
-          // message must not proceed on the data plane until the side-stream
-          // write completes, so that HTTP/2 flow control push-back on the
-          // side-stream propagates to the originator of the message.
+          // observability mode. In observability mode, the message must not
+          // proceed on the data plane until the side-stream write completes, so
+          // that HTTP/2 flow control push-back on the side-stream propagates to
+          // the originator of the message.
           // Note: This must be a factory rather than an If() so that the push
           // starts only after the previous steps complete; If() with a bool
           // condition invokes its factory eagerly upon construction, and

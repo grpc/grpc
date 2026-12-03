@@ -2125,11 +2125,10 @@ TEST_P(XdsExtProcEnd2endTest, ExtProcFlowControlObservabilityMode) {
   EXPECT_THAT(stream.WaitForStatus(), ::testing::Optional(IsStatusOk()));
 }
 
-// Per gRFC A93, in observability mode there is no ext_proc-level flow
-// control, but C-core must wait for the write to the ext_proc stream to
-// complete (i.e., pass HTTP/2 flow control) before letting a message continue
-// on the data plane, so that push-back from the ext_proc stream reaches the
-// originator of the message.
+// In observability mode there is no ext_proc-level flow control, but C-core
+// must wait for the write to the ext_proc stream to complete (i.e., pass HTTP/2
+// flow control) before letting a message continue on the data plane, so that
+// push-back from the ext_proc stream reaches the originator of the message.
 TEST_P(XdsExtProcEnd2endTest,
        ExtProcFlowControlObservabilityModeWaitsForSideStreamWrite) {
   // This test relies on the fake ext_proc server's HTTP/2 stream window not
@@ -2194,8 +2193,8 @@ TEST_P(XdsExtProcEnd2endTest,
   EXPECT_THAT(stream.WaitForStatus(), ::testing::Optional(IsStatusOk()));
 }
 
-// Per gRFC A93, window updates may be negative and must be applied
-// immediately, which may drive the available window negative.
+// Window updates may be negative and must be applied immediately, which may
+// drive the available window negative.
 TEST_P(XdsExtProcEnd2endTest, ExtProcFlowControlNegativeServerWindowUpdate) {
   auto ext_proc_config = MakeFilterConfigBuilder()
                              .SetRequestHeaderMode(false)
@@ -2423,10 +2422,10 @@ TEST_P(XdsExtProcEnd2endTest,
   EXPECT_THAT(stream.WaitForStatus(), ::testing::Optional(IsStatusOk()));
 }
 
-// Per gRFC A93, in GRPC body send mode a message may be sent whenever the
-// flow control window is positive, even if the message is larger than the
-// window. The window then goes negative and the next message must wait for a
-// window update from the ext_proc server.
+// In GRPC body send mode a message may be sent whenever the flow control window
+// is positive, even if the message is larger than the window. The window then
+// goes negative and the next message must wait for a window update from the
+// ext_proc server.
 TEST_P(XdsExtProcEnd2endTest,
        ExtProcFlowControlClientMessageLargerThanInitialWindow) {
   auto ext_proc_config = MakeFilterConfigBuilder()
@@ -2572,11 +2571,10 @@ TEST_P(XdsExtProcEnd2endTest,
   EXPECT_THAT(stream.WaitForStatus(), ::testing::Optional(IsStatusOk()));
 }
 
-// Per gRFC A93, the ext_proc server echoes back only the messages it receives
-// before drain_complete. A client message that is blocked on flow control when
-// a request drain starts must therefore not be sent to the ext_proc server
-// after drain_complete; instead, it is forwarded upstream once the drain
-// completes.
+// The ext_proc server echoes back only the messages it receives before
+// drain_complete. A client message that is blocked on flow control when a
+// request drain starts must therefore not be sent to the ext_proc server after
+// drain_complete; instead, it is forwarded upstream once the drain completes.
 TEST_P(XdsExtProcEnd2endTest,
        DrainRequestsWhileClientMessageBlockedOnFlowControl) {
   auto ext_proc_config = MakeFilterConfigBuilder()
@@ -2698,9 +2696,9 @@ TEST_P(XdsExtProcEnd2endTest,
   EXPECT_EQ(ext_proc_stream->GetNextRequest(), std::nullopt);
 }
 
-// Per gRFC A93, the filter must not return flow control window to the
-// ext_proc server for a client message received on the side-stream until that
-// message has passed flow control upstream.
+// The filter must not return flow control window to the ext_proc server for a
+// client message received on the side-stream until that message has passed flow
+// control upstream.
 // TODO(rishesh): Re-enable once this can be tested deterministically. Under the
 // v3->v1 bridge, the upstream push completes when the bridge picks up the
 // message rather than when it passes HTTP/2 flow control, and the client's
