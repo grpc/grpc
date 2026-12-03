@@ -189,6 +189,12 @@ const double kDefaultThrottleRatioForSuccesses = 2.0;
 const int kDefaultThrottlePadding = 8;
 const Duration kCacheCleanupTimerInterval = Duration::Minutes(1);
 const int64_t kMaxCacheSizeBytes = 5 * 1024 * 1024;
+// Maximum number of targets accepted in a single RLS RouteLookupResponse.
+// Legitimate responses carry one target or a short prioritized failover
+// list (targets are tried in order until a healthy one is found), so 64
+// leaves ample headroom while bounding the child-policy fan-out in
+// OnRlsResponseLocked to 64 wrapper creations, JSON parses, and updates.
+constexpr size_t kMaxRlsTargets = 64;
 
 // RLS LB policy.
 class RlsLb final : public LoadBalancingPolicy {
@@ -1874,6 +1880,11 @@ RlsLb::ResponseInfo RlsLb::RlsRequest::ParseResponseProto() {
   if (num_targets == 0) {
     response_info.status =
         absl::InvalidArgumentError("RLS response has no target entry");
+    return response_info;
+  }
+  if (num_targets > kMaxRlsTargets) {
+    response_info.status = absl::InvalidArgumentError(
+        "RLS response has too many target entries");
     return response_info;
   }
   response_info.targets.reserve(num_targets);

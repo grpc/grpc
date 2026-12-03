@@ -1426,6 +1426,77 @@ TEST_F(RlsEnd2endTest, MultipleTargetsFirstInTransientFailure) {
   EXPECT_EQ(backends_[0]->service_.request_count(), 1);
 }
 
+TEST_F(RlsEnd2endTest, TooManyTargetsUsesDefaultTarget) {
+  StartBackends(1);
+  SetNextResolution(
+      MakeServiceConfigBuilder()
+          .AddKeyBuilder(absl::StrFormat("\"names\":[{"
+                                         "  \"service\":\"%s\","
+                                         "  \"method\":\"%s\""
+                                         "}],"
+                                         "\"headers\":["
+                                         "  {"
+                                         "    \"key\":\"%s\","
+                                         "    \"names\":["
+                                         "      \"key1\""
+                                         "    ]"
+                                         "  }"
+                                         "]",
+                                         kServiceValue, kMethodValue, kTestKey))
+          .set_default_target(grpc_core::LocalIpUri(backends_[0]->port_))
+          .Build());
+  // The RLS server returns 65 targets, one more than the maximum of 64,
+  // so the response is rejected and the RPC is sent to the default target.
+  std::vector<std::string> targets;
+  for (int i = 0; i < 65; ++i) {
+    targets.push_back(absl::StrCat("invalid_target_", i));
+  }
+  rls_server_->service_.SetResponse(
+      BuildRlsRequest({{kTestKey, kTestValue}}),
+      BuildRlsResponse(targets));
+  CheckRpcSendOk(DEBUG_LOCATION,
+                 RpcOptions().set_metadata({{"key1", kTestValue}}));
+  EXPECT_EQ(rls_server_->service_.request_count(), 1);
+  EXPECT_EQ(rls_server_->service_.response_count(), 1);
+  EXPECT_EQ(backends_[0]->service_.request_count(), 1);
+}
+
+TEST_F(RlsEnd2endTest, MaxTargetsAccepted) {
+  StartBackends(1);
+  SetNextResolution(
+      MakeServiceConfigBuilder()
+          .AddKeyBuilder(absl::StrFormat("\"names\":[{"
+                                         "  \"service\":\"%s\","
+                                         "  \"method\":\"%s\""
+                                         "}],"
+                                         "\"headers\":["
+                                         "  {"
+                                         "    \"key\":\"%s\","
+                                         "    \"names\":["
+                                         "      \"key1\""
+                                         "    ]"
+                                         "  }"
+                                         "]",
+                                         kServiceValue, kMethodValue, kTestKey))
+          .Build());
+  // The RLS server returns exactly 64 targets, the maximum accepted.
+  // The first target is healthy, so the lookup succeeds and the RPC is
+  // routed to it.
+  std::vector<std::string> targets;
+  targets.push_back(grpc_core::LocalIpUri(backends_[0]->port_));
+  for (int i = 1; i < 64; ++i) {
+    targets.push_back(absl::StrCat("invalid_target_", i));
+  }
+  rls_server_->service_.SetResponse(
+      BuildRlsRequest({{kTestKey, kTestValue}}),
+      BuildRlsResponse(targets));
+  CheckRpcSendOk(DEBUG_LOCATION,
+                 RpcOptions().set_metadata({{"key1", kTestValue}}));
+  EXPECT_EQ(rls_server_->service_.request_count(), 1);
+  EXPECT_EQ(rls_server_->service_.response_count(), 1);
+  EXPECT_EQ(backends_[0]->service_.request_count(), 1);
+}
+
 TEST_F(RlsEnd2endTest, ConnectivityStateReady) {
   StartBackends(1);
   SetNextResolution(
