@@ -2221,8 +2221,15 @@ TEST_F(XdsExtProcFilterTest, Accessors) {
   EXPECT_EQ(factory_->OverrideConfigProtoName(),
             "envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute");
   EXPECT_TRUE(factory_->IsSupportedOnClients());
-  EXPECT_TRUE(factory_->IsSupportedOnServers());
+  EXPECT_FALSE(factory_->IsSupportedOnServers());
   EXPECT_FALSE(factory_->IsTerminalFilter());
+}
+
+TEST_F(XdsExtProcFilterTest, SupportedOnClientsAndServersWithBothEnvVars) {
+  ScopedExperimentalEnvVar server_env(
+      "GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_SERVER");
+  EXPECT_TRUE(factory_->IsSupportedOnClients());
+  EXPECT_TRUE(factory_->IsSupportedOnServers());
 }
 
 TEST_F(XdsExtProcFilterTest, ParseMinimumConfig) {
