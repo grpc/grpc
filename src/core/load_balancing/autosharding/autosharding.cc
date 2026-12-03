@@ -81,7 +81,7 @@ namespace {
 constexpr absl::string_view kAutoSharding = "autosharding_experimental";
 
 // How long the policy waits, after the first usable result from the
-// AutoshardingClient, for a pick to trigger a connection attempt (gRFC A119).
+// AutoshardingClient, for a pick to trigger a connection attempt.
 constexpr Duration kInitialConnectTimeout = Duration::Milliseconds(500);
 
 std::string GenerateUuid() {
@@ -335,12 +335,11 @@ class AutoshardingLbPolicy final : public LoadBalancingPolicy {
   // updates it, before endpoint_map_ and slice_map_ are consistent.
   bool update_in_progress_ = false;
   // Set when ExitIdleLocked() is called before the first result from client_.
-  // The first usable result then triggers a connection attempt at once
-  // (gRFC A119).
+  // The first usable result then triggers a connection attempt at once.
   bool seen_exit_idle_ = false;
   // Set from the first usable result from client_ until an endpoint leaves
   // IDLE, the timer fires, or ExitIdleLocked() is called.  While set, the
-  // policy reports CONNECTING instead of IDLE (gRFC A119).
+  // policy reports CONNECTING instead of IDLE.
   std::optional<grpc_event_engine::experimental::EventEngine::TaskHandle>
       initial_connect_timer_handle_;
   // The state most recently reported to the channel.  The parent assumes
@@ -685,7 +684,7 @@ void AutoshardingLbPolicy::ExitIdleLocked() {
   if (shutdown_) return;
   // Until the client reports its first result, there is no endpoint to
   // connect to.  Record the request, so that the first usable result triggers
-  // a connection attempt at once (gRFC A119).
+  // a connection attempt at once.
   if (assignment_.ok() && *assignment_ == nullptr) {
     GRPC_TRACE_LOG(autosharding_lb, INFO)
         << "[AS " << this
@@ -869,7 +868,7 @@ void AutoshardingLbPolicy::OnAssignmentReceivedLocked(
   // connects lazily.  Reporting IDLE here, and CONNECTING when a pick
   // triggers a connection attempt, would restart the failover timer of a
   // priority policy above this one.  So, for a usable first result, keep
-  // reporting CONNECTING until an endpoint leaves IDLE (gRFC A119).
+  // reporting CONNECTING until an endpoint leaves IDLE.
   const bool usable = assignment_.ok() || config_->enable_fallback();
   if (first_result && usable) {
     if (seen_exit_idle_) {
