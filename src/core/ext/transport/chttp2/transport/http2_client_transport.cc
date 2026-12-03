@@ -349,8 +349,8 @@ Http2Status Http2ClientTransport::ProcessIncomingMetadata(T&& frame) {
     return validation_status;
   }
 
-  Http2Status append_result =
-      read_context_.header_assembler().AppendFrame(frame);
+  Http2Status append_result = read_context_.header_assembler().AppendFrame(
+      frame, settings_->local().max_header_list_size());
   if (!append_result.IsOk()) {
     // Frame payload is not consumed if AppendFrame returns a non-OK
     // status. We need to process it to keep our in consistent state.

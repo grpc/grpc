@@ -162,19 +162,20 @@ TEST_P(HeaderAssemblerDisassemblerTest, TestTheTestData) {
 
 void ValidateOneHeader(const uint32_t stream_id, HPackParser& parser,
                        HeaderAssembler& assembler, const bool end_headers) {
+  Http2Settings default_settings;
   EXPECT_EQ(assembler.GetBufferedHeadersLength(), 0u);
   EXPECT_EQ(assembler.IsReady(), false);
 
   Http2HeaderFrame header = GenerateHeaderFrame(
       kSimpleRequestEncoded, stream_id, /*end_headers=*/end_headers,
       /*end_stream=*/false);
-  Http2Status status = assembler.AppendFrame(header);
+  Http2Status status = assembler.AppendFrame(
+      header, default_settings.max_header_list_size());
   EXPECT_TRUE(status.IsOk());
   EXPECT_EQ(assembler.GetBufferedHeadersLength(), kSimpleRequestEncodedLen);
 
   if (end_headers) {
     EXPECT_EQ(assembler.IsReady(), true);
-    Http2Settings default_settings;
     ValueOrHttp2Status<Arena::PoolPtr<grpc_metadata_batch>> result =
         assembler.ReadMetadata(parser, /*is_initial_metadata=*/true,
                                /*max_header_list_size_soft_limit=*/
@@ -215,7 +216,9 @@ TEST_P(HeaderAssemblerDisassemblerTest, InvalidAssemblerNotReady1) {
   EXPECT_EQ(assembler.GetBufferedHeadersLength(), 0u);
   EXPECT_EQ(assembler.IsReady(), false);
 
-  Http2Status status = assembler.AppendFrame(header);
+  Http2Settings default_settings;
+  Http2Status status = assembler.AppendFrame(
+      header, default_settings.max_header_list_size());
   EXPECT_TRUE(status.IsOk());
 
   EXPECT_EQ(assembler.GetBufferedHeadersLength(), kSimpleRequestEncodedLen);
@@ -225,7 +228,6 @@ TEST_P(HeaderAssemblerDisassemblerTest, InvalidAssemblerNotReady1) {
 #ifndef NDEBUG
   ASSERT_DEATH(
       {
-        Http2Settings default_settings;
         GRPC_UNUSED ValueOrHttp2Status<Arena::PoolPtr<grpc_metadata_batch>>
             result =
                 assembler.ReadMetadata(parser, /*is_initial_metadata=*/true,
@@ -245,6 +247,7 @@ void ValidateOneHeaderTwoContinuation(const uint32_t stream_id,
                                       HPackParser& parser,
                                       HeaderAssembler& assembler,
                                       const bool end_stream) {
+  Http2Settings default_settings;
   Http2HeaderFrame header = GenerateHeaderFrame(
       kSimpleRequestEncodedPart1, stream_id, /*end_headers=*/false, end_stream);
   Http2ContinuationFrame continuation1 = GenerateContinuationFrame(
@@ -256,24 +259,26 @@ void ValidateOneHeaderTwoContinuation(const uint32_t stream_id,
   EXPECT_EQ(assembler.IsReady(), false);
 
   size_t expected_size = kSimpleRequestEncodedPart1Len;
-  Http2Status status = assembler.AppendFrame(header);
+  Http2Status status = assembler.AppendFrame(
+      header, default_settings.max_header_list_size());
   EXPECT_TRUE(status.IsOk());
   EXPECT_EQ(assembler.GetBufferedHeadersLength(), expected_size);
   EXPECT_EQ(assembler.IsReady(), false);
 
   expected_size += kSimpleRequestEncodedPart2Len;
-  Http2Status status1 = assembler.AppendFrame(continuation1);
+  Http2Status status1 = assembler.AppendFrame(
+      continuation1, default_settings.max_header_list_size());
   EXPECT_TRUE(status1.IsOk());
   EXPECT_EQ(assembler.GetBufferedHeadersLength(), expected_size);
   EXPECT_EQ(assembler.IsReady(), false);
 
   expected_size += kSimpleRequestEncodedPart3Len;
-  Http2Status status2 = assembler.AppendFrame(continuation2);
+  Http2Status status2 = assembler.AppendFrame(
+      continuation2, default_settings.max_header_list_size());
   EXPECT_TRUE(status2.IsOk());
   EXPECT_EQ(assembler.GetBufferedHeadersLength(), expected_size);
   EXPECT_EQ(assembler.IsReady(), true);
 
-  Http2Settings default_settings;
   ValueOrHttp2Status<Arena::PoolPtr<grpc_metadata_batch>> result =
       assembler.ReadMetadata(parser, /*is_initial_metadata=*/true,
                              /*max_header_list_size_soft_limit=*/
@@ -318,13 +323,16 @@ TEST_P(HeaderAssemblerDisassemblerTest, InvalidAssemblerNotReady2) {
   EXPECT_EQ(assembler.GetBufferedHeadersLength(), 0u);
   EXPECT_EQ(assembler.IsReady(), false);
 
-  Http2Status status = assembler.AppendFrame(header);
+  Http2Settings default_settings;
+  Http2Status status = assembler.AppendFrame(
+      header, default_settings.max_header_list_size());
   EXPECT_TRUE(status.IsOk());
   EXPECT_EQ(assembler.GetBufferedHeadersLength(),
             kSimpleRequestEncodedPart1Len);
   EXPECT_EQ(assembler.IsReady(), false);
 
-  Http2Status status1 = assembler.AppendFrame(continuation1);
+  Http2Status status1 = assembler.AppendFrame(
+      continuation1, default_settings.max_header_list_size());
   EXPECT_TRUE(status1.IsOk());
   EXPECT_EQ(assembler.GetBufferedHeadersLength(),
             kSimpleRequestEncodedPart1Len + kSimpleRequestEncodedPart2Len);
@@ -332,7 +340,6 @@ TEST_P(HeaderAssemblerDisassemblerTest, InvalidAssemblerNotReady2) {
 #ifndef NDEBUG
   ASSERT_DEATH(
       {
-        Http2Settings default_settings;
         GRPC_UNUSED ValueOrHttp2Status<Arena::PoolPtr<grpc_metadata_batch>>
             result =
                 assembler.ReadMetadata(parser, /*is_initial_metadata=*/true,
@@ -343,6 +350,97 @@ TEST_P(HeaderAssemblerDisassemblerTest, InvalidAssemblerNotReady2) {
       },
       "");
 #endif
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// HeaderAssembler - Max header list size enforcement on AppendFrame
+
+TEST_P(HeaderAssemblerDisassemblerTest, HeaderBlockExceedsMaxHeaderListSize) {
+  // A peer must not be able to grow the buffered header block without bound
+  // by sending CONTINUATION frames without END_HEADERS: AppendFrame rejects
+  // as soon as the buffered block would exceed the local
+  // max_header_list_size, and the rejected frame's payload is left
+  // unconsumed.
+  const uint32_t stream_id = 0x1234;
+  constexpr uint32_t kMaxHeaderListSize = 100;
+  HeaderAssembler assembler(test_param_is_client());
+  assembler.MaybeSetAllowTrueBinaryMetadataAcked(
+      test_param_allow_true_binary_metadata());
+  assembler.SetStreamId(stream_id);
+
+  // A HEADERS frame alone over the limit is rejected and buffers nothing.
+  Http2HeaderFrame big_header = GenerateHeaderFrame(
+      std::string(kMaxHeaderListSize + 1, 'x'), stream_id,
+      /*end_headers=*/false, /*end_stream=*/false);
+  Http2Status status =
+      assembler.AppendFrame(big_header, kMaxHeaderListSize);
+  EXPECT_FALSE(status.IsOk());
+  EXPECT_EQ(status.GetType(), Http2Status::Http2ErrorType::kStreamError);
+  EXPECT_EQ(status.GetStreamErrorCode(), Http2ErrorCode::kInternalError);
+  EXPECT_EQ(assembler.GetBufferedHeadersLength(), 0u);
+  EXPECT_EQ(assembler.IsReady(), false);
+  // The rejected payload is left unconsumed in the frame.
+  EXPECT_EQ(big_header.payload.Length(), kMaxHeaderListSize + 1);
+
+  // A HEADERS frame exactly at the limit is accepted.
+  Http2HeaderFrame header_at_limit = GenerateHeaderFrame(
+      std::string(kMaxHeaderListSize, 'x'), stream_id,
+      /*end_headers=*/false, /*end_stream=*/false);
+  status = assembler.AppendFrame(header_at_limit, kMaxHeaderListSize);
+  EXPECT_TRUE(status.IsOk());
+  EXPECT_EQ(assembler.GetBufferedHeadersLength(), kMaxHeaderListSize);
+  EXPECT_EQ(assembler.IsReady(), false);
+
+  // A CONTINUATION frame that would push the block over the limit is
+  // rejected and the previously buffered bytes are kept.
+  Http2ContinuationFrame continuation_over = GenerateContinuationFrame(
+      std::string(1, 'x'), stream_id, /*end_headers=*/false);
+  status = assembler.AppendFrame(continuation_over, kMaxHeaderListSize);
+  EXPECT_FALSE(status.IsOk());
+  EXPECT_EQ(status.GetType(), Http2Status::Http2ErrorType::kStreamError);
+  EXPECT_EQ(assembler.GetBufferedHeadersLength(), kMaxHeaderListSize);
+  EXPECT_EQ(assembler.IsReady(), false);
+
+  // A zero-length CONTINUATION frame that completes the block exactly at
+  // the limit is accepted.
+  Http2ContinuationFrame continuation_end =
+      GenerateContinuationFrame("", stream_id, /*end_headers=*/true);
+  status = assembler.AppendFrame(continuation_end, kMaxHeaderListSize);
+  EXPECT_TRUE(status.IsOk());
+  EXPECT_EQ(assembler.GetBufferedHeadersLength(), kMaxHeaderListSize);
+  EXPECT_EQ(assembler.IsReady(), true);
+}
+
+TEST_P(HeaderAssemblerDisassemblerTest,
+       ContinuationFramesCannotExceedMaxHeaderListSize) {
+  // The limit is enforced on the accumulated block, not per frame: many
+  // small CONTINUATION frames must still be rejected once their total
+  // exceeds the limit.
+  const uint32_t stream_id = 0x5678;
+  constexpr uint32_t kMaxHeaderListSize = 100;
+  HeaderAssembler assembler(test_param_is_client());
+  assembler.MaybeSetAllowTrueBinaryMetadataAcked(
+      test_param_allow_true_binary_metadata());
+  assembler.SetStreamId(stream_id);
+
+  Http2HeaderFrame header = GenerateHeaderFrame(
+      std::string(60, 'x'), stream_id, /*end_headers=*/false,
+      /*end_stream=*/false);
+  Http2Status status = assembler.AppendFrame(header, kMaxHeaderListSize);
+  EXPECT_TRUE(status.IsOk());
+  EXPECT_EQ(assembler.GetBufferedHeadersLength(), 60u);
+
+  Http2ContinuationFrame continuation = GenerateContinuationFrame(
+      std::string(40, 'x'), stream_id, /*end_headers=*/false);
+  status = assembler.AppendFrame(continuation, kMaxHeaderListSize);
+  EXPECT_TRUE(status.IsOk());
+  EXPECT_EQ(assembler.GetBufferedHeadersLength(), kMaxHeaderListSize);
+
+  Http2ContinuationFrame continuation_over = GenerateContinuationFrame(
+      std::string(1, 'x'), stream_id, /*end_headers=*/false);
+  status = assembler.AppendFrame(continuation_over, kMaxHeaderListSize);
+  EXPECT_FALSE(status.IsOk());
+  EXPECT_EQ(assembler.GetBufferedHeadersLength(), kMaxHeaderListSize);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -425,8 +523,10 @@ Arena::PoolPtr<grpc_metadata_batch> GenerateMetadata(
       /*end_stream=*/is_trailing_metadata);
   EXPECT_EQ(header.payload.Length(), kSimpleRequestEncodedLen);
 
-  Http2Status status = assembler.AppendFrame(header);
   Http2Settings default_settings;
+  Http2Status status = assembler.AppendFrame(
+      header, default_settings.max_header_list_size());
+  EXPECT_TRUE(status.IsOk());
   ValueOrHttp2Status<Arena::PoolPtr<grpc_metadata_batch>> result =
       assembler.ReadMetadata(parser, /*is_initial_metadata=*/true,
                              /*max_header_list_size_soft_limit=*/
@@ -664,8 +764,10 @@ TEST_P(HeaderAssemblerDisassemblerTest, Reversibility) {
         test_param_allow_true_binary_metadata());
     assembler.SetStreamId(stream_id);
     Http2HeaderFrame& header = std::get<Http2HeaderFrame>(frame);
-    Http2Status status = assembler.AppendFrame(header);
     Http2Settings default_settings;
+    Http2Status status = assembler.AppendFrame(
+        header, default_settings.max_header_list_size());
+    EXPECT_TRUE(status.IsOk());
     ValueOrHttp2Status<Arena::PoolPtr<grpc_metadata_batch>> result =
         assembler.ReadMetadata(parser, /*is_initial_metadata=*/true,
                                /*max_header_list_size_soft_limit=*/

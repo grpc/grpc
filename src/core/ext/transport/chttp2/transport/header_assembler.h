@@ -75,7 +75,14 @@ class HeaderAssembler {
   // Call this for each incoming HTTP2 Header frame.
   // If AppendFrame returns an OK status, the payload will be consumed.
   // Else, the payload will be left in the frame.
-  Http2Status AppendFrame(Http2HeaderFrame& frame) {
+  // max_header_list_size is the local limit advertised to the peer
+  // (settings_->local().max_header_list_size()). The buffered header block
+  // is rejected as soon as it would exceed the limit, so a peer cannot grow
+  // buffer_ without bound by sending CONTINUATION frames without
+  // END_HEADERS. Header frames carry no flow-control tokens, so no window
+  // interaction is needed for that.
+  Http2Status AppendFrame(Http2HeaderFrame& frame,
+                          const uint32_t max_header_list_size) {
     // Validate input frame
     GRPC_DCHECK_GT(frame.stream_id, 0u)
         << "RFC9113 : HEADERS frames MUST be associated with a stream.";
@@ -93,6 +100,18 @@ class HeaderAssembler {
             Http2ErrorCode::kInternalError,
             "Stream Error: SliceBuffer overflow for 32 bit platforms.");
       }
+    }
+    // Enforce the local max_header_list_size while assembling the header
+    // block. The check runs before the payload is moved into buffer_, and
+    // after the 32-bit overflow guard above, so buffer_.Length() +
+    // current_len cannot wrap on 32-bit platforms.
+    if (GPR_UNLIKELY(buffer_.Length() + current_len >
+                     max_header_list_size)) {
+      LOG(ERROR)
+          << "Stream Error: Header block exceeds max header list size.";
+      return Http2Status::Http2StreamError(
+          Http2ErrorCode::kInternalError,
+          "Stream Error: Header block exceeds max header list size.");
     }
 
     // Start header workflow
@@ -117,7 +136,13 @@ class HeaderAssembler {
   // Call this for each incoming HTTP2 Continuation frame.
   // If AppendFrame returns an OK status, the payload will be
   // consumed. Else, the payload will be left in the frame.
-  Http2Status AppendFrame(Http2ContinuationFrame& frame) {
+  // max_header_list_size is the local limit advertised to the peer (see the
+  // HEADERS overload). The check runs before the payload is moved into
+  // buffer_: every accepted append leaves buffer_.Length() at most
+  // max_header_list_size, so buffer_.Length() + current_len cannot wrap on
+  // 32-bit platforms.
+  Http2Status AppendFrame(Http2ContinuationFrame& frame,
+                          const uint32_t max_header_list_size) {
     // Validate Assembler state
     GRPC_DCHECK(header_in_progress_);
     GRPC_DCHECK_GT(stream_id_, 0u);
@@ -125,6 +150,17 @@ class HeaderAssembler {
 
     // Manage payload
     const size_t current_len = frame.payload.Length();
+    // Enforce the local max_header_list_size while assembling the header
+    // block: without this, a peer can grow buffer_ without bound by sending
+    // CONTINUATION frames and never setting END_HEADERS.
+    if (GPR_UNLIKELY(buffer_.Length() + current_len >
+                     max_header_list_size)) {
+      LOG(ERROR)
+          << "Stream Error: Header block exceeds max header list size.";
+      return Http2Status::Http2StreamError(
+          Http2ErrorCode::kInternalError,
+          "Stream Error: Header block exceeds max header list size.");
+    }
     frame.payload.MoveFirstNBytesIntoSliceBuffer(current_len, buffer_);
     ASSEMBLER_LOG << "HeaderAssembler::AppendFrame CONTINUATION " << current_len
                   << " Bytes.";
