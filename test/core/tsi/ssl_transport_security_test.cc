@@ -24,6 +24,7 @@
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
+#include <openssl/ssl.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -1201,6 +1202,31 @@ static void ssl_tsi_test_handshaker_factory_destructor(
 
 static tsi_ssl_handshaker_factory_vtable test_handshaker_factory_vtable = {
     ssl_tsi_test_handshaker_factory_destructor};
+
+#if OPENSSL_VERSION_NUMBER >= 0x10100000 && !defined(TLS1_3_VERSION)
+// LeakSanitizer checks the allocations made before the version check fails.
+TEST(SslTransportSecurityTest, UnsupportedTls13Minimum) {
+  tsi_ssl_client_handshaker_options client_options;
+  client_options.skip_server_certificate_verification = true;
+  client_options.min_tls_version = TSI_TLS1_3;
+  tsi_ssl_client_handshaker_factory* client_factory = nullptr;
+  EXPECT_EQ(tsi_create_ssl_client_handshaker_factory_with_options(
+                &client_options, &client_factory),
+            TSI_FAILED_PRECONDITION);
+  EXPECT_EQ(client_factory, nullptr);
+
+  tsi_ssl_pem_key_cert_pair cert_pair{};
+  tsi_ssl_server_handshaker_options server_options;
+  server_options.pem_key_cert_pairs = &cert_pair;
+  server_options.num_key_cert_pairs = 1;
+  server_options.min_tls_version = TSI_TLS1_3;
+  tsi_ssl_server_handshaker_factory* server_factory = nullptr;
+  EXPECT_EQ(tsi_create_ssl_server_handshaker_factory_with_options(
+                &server_options, &server_factory),
+            TSI_FAILED_PRECONDITION);
+  EXPECT_EQ(server_factory, nullptr);
+}
+#endif
 
 TEST(SslTransportSecurityTest, TestClientHandshakerFactoryRefcounting) {
   int i;
