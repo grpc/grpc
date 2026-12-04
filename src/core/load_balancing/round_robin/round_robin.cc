@@ -291,15 +291,22 @@ void RoundRobin::RoundRobinEndpointList::RoundRobinEndpoint::OnStateUpdate(
       << (old_state.has_value() ? ConnectivityStateName(*old_state) : "N/A")
       << " new_state=" << ConnectivityStateName(new_state) << " (" << status
       << ")";
+  // If state changed, update state counters FIRST, before requesting a
+  // reconnect below. ExitIdleLocked() can synchronously deliver a nested
+  // state update (e.g. IDLE -> TRANSIENT_FAILURE when the child has an
+  // empty address list while shutting down), and that nested update
+  // decrements the counter for the old state. If the outer transition
+  // has not been counted yet, the nested decrement trips
+  // GRPC_CHECK_GT(num_connecting_, 0u) in UpdateStateCountersLocked()
+  // and aborts the process.
+  if (!old_state.has_value() || *old_state != new_state) {
+    rr_endpoint_list->UpdateStateCountersLocked(old_state, new_state);
+  }
   if (new_state == GRPC_CHANNEL_IDLE) {
     GRPC_TRACE_LOG(round_robin, INFO)
         << "[RR " << round_robin << "] child " << this
         << " reported IDLE; requesting connection";
     ExitIdleLocked();
-  }
-  // If state changed, update state counters.
-  if (!old_state.has_value() || *old_state != new_state) {
-    rr_endpoint_list->UpdateStateCountersLocked(old_state, new_state);
   }
   // Update the policy state.
   rr_endpoint_list->MaybeUpdateRoundRobinConnectivityStateLocked(status);
