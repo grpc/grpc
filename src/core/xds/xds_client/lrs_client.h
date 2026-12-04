@@ -53,6 +53,10 @@
 
 namespace grpc_core {
 
+namespace testing {
+class LrsClientTestPeer;
+}
+
 bool XdsOrcaLrsPropagationChangesEnabled();
 
 class LrsClient : public DualRefCounted<LrsClient> {
@@ -261,6 +265,8 @@ class LrsClient : public DualRefCounted<LrsClient> {
   }
 
  private:
+  friend testing::LrsClientTestPeer;
+
   // Contains a channel to the LRS server and all the data related to the
   // channel.
   class LrsChannel final : public DualRefCounted<LrsChannel> {

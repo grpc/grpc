@@ -1269,6 +1269,10 @@ absl::Status LrsClient::ParseLrsResponse(absl::string_view encoded_response,
   const google_protobuf_Duration* load_reporting_interval_duration =
       envoy_service_load_stats_v3_LoadStatsResponse_load_reporting_interval(
           decoded_response);
+  if (load_reporting_interval_duration == nullptr) {
+    return absl::UnavailableError(
+        "LoadStatsResponse missing load_reporting_interval.");
+  }
   *load_reporting_interval = Duration::FromSecondsAndNanoseconds(
       google_protobuf_Duration_seconds(load_reporting_interval_duration),
       google_protobuf_Duration_nanos(load_reporting_interval_duration));
