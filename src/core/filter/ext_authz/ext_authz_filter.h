@@ -36,10 +36,9 @@
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/unique_type_name.h"
-#include "src/core/xds/grpc/blackboard.h"
 #include "src/core/xds/grpc/xds_common_types.h"
 #include "src/core/xds/grpc/xds_server_grpc.h"
-#include "src/core/xds/xds_client/xds_transport.h"
+#include "src/core/xds/grpc/xds_side_channel.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -49,23 +48,6 @@ namespace grpc_core {
 // xDS External Authentication filter.
 class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
  public:
-  class ExtAuthzChannel final : public Blackboard::Entry {
-   public:
-    static UniqueTypeName Type() {
-      return GRPC_UNIQUE_TYPE_NAME_HERE("ext_authz_channel");
-    }
-    ExtAuthzChannel(GrpcXdsServerTarget server,
-                    RefCountedPtr<XdsTransport> transport);
-    ~ExtAuthzChannel() override;
-    const GrpcXdsServerTarget& server() const { return server_; }
-
-    RefCountedPtr<XdsTransport> transport() const { return transport_; }
-
-   private:
-    GrpcXdsServerTarget server_;
-    RefCountedPtr<XdsTransport> transport_;
-  };
-
   struct Config : public FilterConfig {
     static UniqueTypeName Type() {
       return GRPC_UNIQUE_TYPE_NAME_HERE("ext_authz_config");
@@ -79,10 +61,10 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
     // used to establish the side-channel connection to the external authz
     // server as described in gRFC A102, as parsed from the filter config.
     // MergeConfigs() replaces it with a ref-counted handle to the persistent
-    // gRPC side-channel (ExtAuthzChannel) used to communicate with the
+    // gRPC side-channel (XdsSideChannel) used to communicate with the
     // external authz server across multiple data plane RPCs, so the filter
     // always sees the channel.
-    std::variant<RefCountedPtr<ExtAuthzChannel>, GrpcXdsServerTarget>
+    std::variant<RefCountedPtr<XdsSideChannel>, GrpcXdsServerTarget>
         channel_info;
     // 100% in parts per million.
     static constexpr uint32_t kFilterEnabledMax = 1000000;
@@ -125,9 +107,8 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
     // the CheckRequest.
     bool include_peer_certificate = false;
 
-    RefCountedPtr<ExtAuthzChannel> channel() const {
-      auto* channel =
-          std::get_if<RefCountedPtr<ExtAuthzChannel>>(&channel_info);
+    RefCountedPtr<XdsSideChannel> channel() const {
+      auto* channel = std::get_if<RefCountedPtr<XdsSideChannel>>(&channel_info);
       if (channel == nullptr) return nullptr;
       return *channel;
     }

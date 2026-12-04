@@ -159,7 +159,7 @@ std::string ExtAuthzFilter::Config::ToString() const {
         StrAppend(result, target.Key());
         is_first = false;
       },
-      [&](const RefCountedPtr<ExtAuthzChannel>& channel) {
+      [&](const RefCountedPtr<XdsSideChannel>& channel) {
         if (channel != nullptr) {
           StrAppend(result, "ext_authz_channel=");
           StrAppend(result, channel->server().Key());
@@ -550,24 +550,6 @@ void ExtAuthzFilter::Call::OnServerTrailingMetadata(ServerMetadata& md) {
   AddHeaders(response_headers_to_add_, md);
   // Apply the response trailers returned by the authorization service.
   AddHeaders(response_trailers_to_add_, md);
-}
-
-//
-// ExtAuthzFilter::ExtAuthzChannel
-//
-
-ExtAuthzFilter::ExtAuthzChannel::ExtAuthzChannel(
-    GrpcXdsServerTarget server, RefCountedPtr<XdsTransport> transport)
-    : server_(std::move(server)), transport_(std::move(transport)) {
-  GRPC_TRACE_LOG(ext_authz_filter, INFO)
-      << "creating ext_authz channel " << this << " for server "
-      << server_.server_uri();
-}
-
-ExtAuthzFilter::ExtAuthzChannel::~ExtAuthzChannel() {
-  GRPC_TRACE_LOG(ext_authz_filter, INFO)
-      << "destroying ext_authz channel " << this << " for server "
-      << server_.server_uri();
 }
 
 //

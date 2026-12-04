@@ -578,6 +578,7 @@ grpc_fuzz_test(
         "//src/core:status_flag",
         "//src/core:xds_common_types",
         "//src/core:xds_server_grpc",
+        "//src/core:xds_side_channel",
         "//test/core/test_util:fake_stats_plugin",
         "//test/core/xds:xds_transport_fake",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",

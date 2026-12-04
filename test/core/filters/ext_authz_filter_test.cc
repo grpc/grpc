@@ -66,6 +66,7 @@
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/xds/grpc/xds_common_types.h"
 #include "src/core/xds/grpc/xds_server_grpc.h"
+#include "src/core/xds/grpc/xds_side_channel.h"
 #include "test/core/filters/filter_matchers.h"
 #include "test/core/filters/filter_test.h"
 #include "test/core/test_util/fake_stats_plugin.h"
@@ -263,7 +264,7 @@ class ExtAuthzFilterTest : public FilterTest {
       return *this;
     }
     RefCountedPtr<ExtAuthzFilter::Config> Build(
-        RefCountedPtr<ExtAuthzFilter::ExtAuthzChannel> channel) {
+        RefCountedPtr<XdsSideChannel> channel) {
       config_->channel_info = std::move(channel);
       return std::move(config_);
     }
@@ -289,8 +290,8 @@ class ExtAuthzFilterTest : public FilterTest {
     absl::Status status;
     auto transport = transport_factory_->GetTransport(target_, &status);
     ASSERT_TRUE(status.ok()) << status;
-    auto channel = MakeRefCounted<ExtAuthzFilter::ExtAuthzChannel>(
-        target_, std::move(transport));
+    auto channel =
+        MakeRefCounted<XdsSideChannel>(target_, std::move(transport));
     absl::Status chain_status = CreateFilterChain<ExtAuthzFilter>(
         args.Set(GRPC_ARG_SERVER_URI, kServerUri),
         builder.Build(std::move(channel)));

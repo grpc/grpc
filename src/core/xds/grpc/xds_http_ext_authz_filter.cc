@@ -38,6 +38,7 @@
 #include "src/core/xds/grpc/xds_common_types_parser.h"
 #include "src/core/xds/grpc/xds_grpc_service_parser.h"
 #include "src/core/xds/grpc/xds_server_grpc.h"
+#include "src/core/xds/grpc/xds_side_channel.h"
 #include "src/core/xds/xds_client/xds_resource_type.h"
 #include "upb/reflection/def.h"
 #include "absl/status/status.h"
@@ -260,17 +261,15 @@ RefCountedPtr<const FilterConfig> XdsHttpExtAuthzFilterFactory::MergeConfigs(
           std::get_if<GrpcXdsServerTarget>(&config->channel_info);
       target != nullptr) {
     std::string key = target->Key();
-    config->channel_info =
-        blackboard.GetOrSet<ExtAuthzFilter::ExtAuthzChannel>(key, [&]() {
-          // GetTransport() requires a status, but it is ignored: if creating
-          // the channel fails, the returned transport is still usable, and
-          // each Check call on it fails, which the filter handles like any
-          // other failed Check call.
-          absl::Status status;
-          auto transport = transport_factory.GetTransport(*target, &status);
-          return MakeRefCounted<ExtAuthzFilter::ExtAuthzChannel>(
-              *target, std::move(transport));
-        });
+    config->channel_info = blackboard.GetOrSet<XdsSideChannel>(key, [&]() {
+      // GetTransport() requires a status, but it is ignored: if creating
+      // the channel fails, the returned transport is still usable, and
+      // each Check call on it fails, which the filter handles like any
+      // other failed Check call.
+      absl::Status status;
+      auto transport = transport_factory.GetTransport(*target, &status);
+      return MakeRefCounted<XdsSideChannel>(*target, std::move(transport));
+    });
   }
   return config;
 }
