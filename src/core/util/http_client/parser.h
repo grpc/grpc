@@ -30,6 +30,16 @@
 // Maximum length of a header string of the form 'Key: Value\r\n'
 #define GRPC_HTTP_PARSER_MAX_HEADER_LENGTH 4096
 
+// Maximum number of headers in a single HTTP/1.x message.
+#define GRPC_HTTP_PARSER_MAX_HEADER_COUNT 100
+
+// Maximum total size in bytes of all header keys and values in a single
+// HTTP/1.x message.
+#define GRPC_HTTP_PARSER_MAX_TOTAL_HEADER_LENGTH 65536
+
+// Maximum body size in bytes of a single HTTP/1.x message.
+#define GRPC_HTTP_PARSER_MAX_BODY_LENGTH 1048576
+
 // A single header to be passed in a request
 typedef struct grpc_http_header {
   char* key;
@@ -105,6 +115,9 @@ struct grpc_http_parser {
   } http;
   size_t body_capacity;
   size_t hdr_capacity;
+  // Running total of the lengths of all header keys and values parsed so
+  // far in this message. Reset to zero by grpc_http_parser_init.
+  size_t total_header_length;
 
   uint8_t cur_line[GRPC_HTTP_PARSER_MAX_HEADER_LENGTH];
   size_t cur_line_length;
