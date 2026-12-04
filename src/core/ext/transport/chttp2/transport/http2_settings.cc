@@ -39,7 +39,8 @@ void Http2Settings::Diff(
   if (enable_push_ != old_setting.enable_push_) {
     cb(kEnablePushWireId, enable_push_);
   }
-  if (max_concurrent_streams_ != old_setting.max_concurrent_streams_) {
+  if (is_first_send ||
+      max_concurrent_streams_ != old_setting.max_concurrent_streams_) {
     cb(kMaxConcurrentStreamsWireId, max_concurrent_streams_);
   }
   if (is_first_send ||

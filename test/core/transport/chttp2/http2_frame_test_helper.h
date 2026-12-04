@@ -100,6 +100,9 @@ class Http2FrameTestHelper {
 
   EventEngineSlice SerializedDefaultServerSettingsFrame() const {
     std::vector<Http2SettingsFrame::Setting> settings;
+    // The default MAX_CONCURRENT_STREAMS (100) is advertised on the first
+    // SETTINGS frame, before INITIAL_WINDOW_SIZE, matching Diff order.
+    settings.push_back({Http2Settings::kMaxConcurrentStreamsWireId, 100u});
     settings.push_back({Http2Settings::kInitialWindowSizeWireId, 65535u});
     settings.push_back({Http2Settings::kMaxHeaderListSizeWireId,
                         DEFAULT_MAX_HEADER_LIST_SIZE});

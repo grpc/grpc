@@ -55,7 +55,7 @@ class Http2Settings {
   // https://datatracker.ietf.org/doc/html/rfc9113#name-defined-settings
   // RFC defined defaults for RFC defined settings :
   constexpr static uint32_t kDefaultHeaderTableSize = 4096u;
-  constexpr static uint32_t kDefaultMaxConcurrentStreams = 4294967295u;
+  constexpr static uint32_t kDefaultMaxConcurrentStreams = 100u;
   constexpr static uint32_t kDefaultInitialWindowSize = 65535u;
   constexpr static uint32_t kDefaultMaxFrameSize = 16384u;
   constexpr static bool kDefaultEnablePush = true;

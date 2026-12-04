@@ -1964,6 +1964,7 @@ TEST_F(Http2ServerTransportTest, TestServerStreamFlowControlWindowUpdate) {
   });
   settings_step->ThenExpectWrite({
       helper_.SerializedSettingsFrame({
+          {Http2Settings::kMaxConcurrentStreamsWireId, 100u},
           {Http2Settings::kInitialWindowSizeWireId, 8192u},
           {Http2Settings::kMaxHeaderListSizeWireId,
            DEFAULT_MAX_HEADER_LIST_SIZE},
@@ -2199,6 +2200,98 @@ TEST_F(Http2ServerTransportTest,
           /*error_code=*/
           static_cast<uint32_t>(Http2ErrorCode::kInternalError)),
   });
+  teardown_step->Wait();
+}
+
+TEST_F(Http2ServerTransportTest,
+       TestHttp2ServerTransportDefaultMaxConcurrentStreamsRefuses101stStream) {
+  // Verifies that with default settings (no GRPC_ARG_MAX_CONCURRENT_STREAMS),
+  // the server advertises MAX_CONCURRENT_STREAMS = 100 and refuses the 101st
+  // concurrent stream with RST_STREAM (REFUSED_STREAM), while the first 100
+  // streams are accepted.
+  ExecCtx ctx;
+
+  // Step 1: Initialize transport with default settings and complete the
+  // initial settings handshake. The first server SETTINGS frame advertises
+  // MAX_CONCURRENT_STREAMS = 100.
+  InitTransport(GetChannelArgs());
+
+  const std::vector<Http2SettingsFrame::Setting> server_settings = {
+      {Http2Settings::kMaxConcurrentStreamsWireId, 100u},
+      {Http2Settings::kInitialWindowSizeWireId, 65535u},
+      {Http2Settings::kMaxHeaderListSizeWireId, DEFAULT_MAX_HEADER_LIST_SIZE},
+      {Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, true},
+  };
+  SpawnTransportLoopsAndExchangeSettings(server_settings);
+
+  AddStream([](CallHandler call_handler) {
+    return [call_handler]() mutable {
+      return TrySeq(call_handler.PullClientInitialMetadata(),
+                    [call_handler](ClientMetadataHandle /*metadata*/) mutable {
+                      return Map(call_handler.WasCancelled(),
+                                 [](const bool /*cancelled*/) -> absl::Status {
+                                   return absl::OkStatus();
+                                 });
+                    });
+    };
+  });
+
+  // Step 2: Client initiates 100 streams (odd stream ids 1..199). Each is
+  // accepted, so the active stream count reaches MAX_CONCURRENT_STREAMS (100).
+  for (uint32_t i = 0; i < 100; ++i) {
+    const uint32_t stream_id = 2 * i + 1;
+    const std::shared_ptr<EventSequenceEndpoint::Step> step =
+        endpoint()->NewStep();
+    step->ThenPerformRead({
+        helper_.SerializedHeaderFrame(
+            std::string(kPathDemoServiceStep.begin(),
+                        kPathDemoServiceStep.end()),
+            /*stream_id=*/stream_id, /*end_headers=*/true,
+            /*end_stream=*/false),
+    });
+    step->Wait();
+    event_engine()->Tick();
+  }
+
+  // Step 3: Client attempts to initiate the 101st stream (stream id 201)
+  // while 100 streams are still active. Since active stream count (100) >=
+  // max_concurrent_streams (100), the server must reject it with a
+  // RST_STREAM frame with error code REFUSED_STREAM.
+  const std::shared_ptr<EventSequenceEndpoint::Step> step =
+      endpoint()->NewStep();
+  step->ThenPerformRead({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/201u, /*end_headers=*/true, /*end_stream=*/false),
+  });
+  step->ThenExpectWrite({
+      helper_.SerializedResetStreamFrame(
+          /*stream_id=*/201u,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kRefusedStream)),
+  });
+  step->Wait();
+  event_engine()->Tick();
+
+  // Step 4: Client resets all 100 active streams so teardown is clean.
+  for (uint32_t i = 0; i < 100; ++i) {
+    const std::shared_ptr<EventSequenceEndpoint::Step> reset_step =
+        endpoint()->NewStep();
+    reset_step->ThenPerformRead({
+        helper_.SerializedResetStreamFrame(
+            /*stream_id=*/2 * i + 1,
+            /*error_code=*/
+            Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kCancel)),
+    });
+    reset_step->Wait();
+    event_engine()->Tick();
+  }
+
+  // Step 5: Teardown the transport. No active streams remain, so only
+  // GOAWAY is expected, with last_stream_id 201 (the refused stream).
+  const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/201u);
   teardown_step->Wait();
 }
 

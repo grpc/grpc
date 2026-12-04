@@ -202,7 +202,7 @@ TEST(Http2CommonTransportTest, TestReadChannelArgs) {
   EXPECT_EQ(settings.allow_true_binary_metadata(), true);
   EXPECT_EQ(settings.allow_security_frame(), true);
   // Default settings
-  EXPECT_EQ(settings.max_concurrent_streams(), 4294967295u);
+  EXPECT_EQ(settings.max_concurrent_streams(), 100u);
   EXPECT_EQ(settings.max_header_list_size(), 16384u);
   EXPECT_EQ(settings.enable_push(), true);
 
@@ -210,7 +210,7 @@ TEST(Http2CommonTransportTest, TestReadChannelArgs) {
   // loaded into the Settings object
   Http2Settings settings2;
   EXPECT_EQ(settings2.header_table_size(), 4096u);
-  EXPECT_EQ(settings2.max_concurrent_streams(), 4294967295u);
+  EXPECT_EQ(settings2.max_concurrent_streams(), 100u);
   EXPECT_EQ(settings2.initial_window_size(), 65535u);
   EXPECT_EQ(settings2.max_frame_size(), 16384u);
   // TODO(tjagtap) : [PH2][P4] : Investigate why we change it in
@@ -225,7 +225,7 @@ TEST(Http2CommonTransportTest, TestReadChannelArgs) {
   ReadSettingsFromChannelArgs(ChannelArgs(), settings2, transport_flow_control,
                               /*is_client=*/true);
   EXPECT_EQ(settings2.header_table_size(), 4096u);
-  EXPECT_EQ(settings2.max_concurrent_streams(), 4294967295u);
+  EXPECT_EQ(settings2.max_concurrent_streams(), 100u);
   EXPECT_EQ(settings2.initial_window_size(), 65535u);
   EXPECT_EQ(settings2.max_frame_size(), 16384u);
   // TODO(tjagtap) : [PH2][P4] : Investigate why we change it in
