@@ -96,6 +96,7 @@ grpc_cc_library(
     hdrs = [
         "lib/channel/channel_fwd.h",
     ],
+    visibility = ["//bazel:client_subchannel_filter"],
 )
 
 grpc_cc_library(
@@ -1752,6 +1753,7 @@ grpc_cc_library(
         "absl/functional:any_invocable",
         "absl/status",
     ],
+    visibility = ["//bazel:client_subchannel_filter"],
     deps = [
         "channel_args",
         "closure",
@@ -2092,7 +2094,10 @@ grpc_cc_library(
         "absl/log:check",
         "absl/strings",
     ],
-    visibility = ["//bazel:alt_grpc_base_legacy"],
+    visibility = [
+        "//bazel:alt_grpc_base_legacy",
+        "//bazel:client_subchannel_filter",
+    ],
     deps = [
         "slice_cast",
         "slice_refcount",
@@ -3702,6 +3707,7 @@ grpc_cc_library(
     hdrs = [
         "lib/surface/channel_stack_type.h",
     ],
+    visibility = ["//bazel:client_subchannel_filter"],
     deps = ["//:gpr_platform"],
 )
 
@@ -3718,6 +3724,7 @@ grpc_cc_library(
         "absl/log",
         "absl/strings",
     ],
+    visibility = ["//bazel:client_subchannel_filter"],
     deps = [
         "call_filters",
         "channel_args",
@@ -3833,6 +3840,7 @@ grpc_cc_library(
     ],
     visibility = [
         "//bazel:alt_grpc_base_legacy",
+        "//bazel:client_subchannel_filter",
     ],
     deps = [
         "avl",
@@ -4076,6 +4084,7 @@ grpc_cc_library(
     hdrs = [
         "client_channel/client_channel_args.h",
     ],
+    visibility = ["//bazel:client_subchannel_filter"],
 )
 
 grpc_cc_library(
@@ -11729,6 +11738,7 @@ grpc_cc_library(
     external_deps = [
         "absl/log",
     ],
+    visibility = ["//bazel:client_subchannel_filter"],
     deps = [
         "call_final_info",
         "call_state",
@@ -11959,6 +11969,7 @@ grpc_cc_library(
         "absl/strings",
         "absl/strings:str_format",
     ],
+    visibility = ["//bazel:client_subchannel_filter"],
     deps = [
         "chunked_vector",
         "compression",
@@ -12405,6 +12416,7 @@ grpc_cc_library(
         "absl/container:flat_hash_map",
         "absl/time",
     ],
+    visibility = ["//bazel:client_subchannel_filter"],
     deps = [
         "json",
         "match",

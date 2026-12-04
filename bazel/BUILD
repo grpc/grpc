@@ -285,6 +285,11 @@ package_group(
 )
 
 package_group(
+    name = "client_subchannel_filter",
+    packages = [],
+)
+
+package_group(
     name = "friends",
     packages = [],
 )

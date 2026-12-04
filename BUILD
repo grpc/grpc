@@ -2104,7 +2104,10 @@ grpc_cc_library(
         "//conditions:default": [],
     }),
     public_hdrs = GRPC_PUBLIC_HDRS + GRPC_PUBLIC_EVENT_ENGINE_HDRS,
-    visibility = ["//bazel:alt_grpc_base_legacy"],
+    visibility = [
+        "//bazel:alt_grpc_base_legacy",
+        "//bazel:client_subchannel_filter",
+    ],
     deps = [
         "byte_buffer",
         "call_combiner",
@@ -3463,7 +3466,10 @@ grpc_cc_library(
     public_hdrs = [
         "//src/core:config/core_configuration.h",
     ],
-    visibility = ["//bazel:client_channel"],
+    visibility = [
+        "//bazel:client_channel",
+        "//bazel:client_subchannel_filter",
+    ],
     deps = [
         "debug_location",
         "gpr",
