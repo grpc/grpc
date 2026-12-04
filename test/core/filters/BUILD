@@ -454,6 +454,7 @@ grpc_fuzz_test(
         "//src/core:metrics",
         "//src/core:time",
         "//src/core:xds_server_grpc",
+        "//src/core:xds_side_channel",
         "//test/core/test_util:fake_stats_plugin",
         "//test/core/xds:xds_transport_fake",
         "@com_google_protobuf//:struct_cc_proto",

@@ -3168,6 +3168,8 @@ src/core/xds/grpc/xds_routing.h \
 src/core/xds/grpc/xds_server_grpc.cc \
 src/core/xds/grpc/xds_server_grpc.h \
 src/core/xds/grpc/xds_server_grpc_interface.h \
+src/core/xds/grpc/xds_side_channel.cc \
+src/core/xds/grpc/xds_side_channel.h \
 src/core/xds/grpc/xds_tls_context.cc \
 src/core/xds/grpc/xds_tls_context.h \
 src/core/xds/grpc/xds_tls_context_parser.cc \

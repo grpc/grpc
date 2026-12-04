@@ -371,6 +371,48 @@ class SslTransportSecurityTest
       collection_scope_ = std::move(collection_scope);
     }
 
+    void SetClientCrlProvider(
+        std::shared_ptr<experimental::CrlProvider> crl_provider) {
+      client_crl_provider_ = std::move(crl_provider);
+    }
+
+    void SetServerCrlProvider(
+        std::shared_ptr<experimental::CrlProvider> crl_provider) {
+      server_crl_provider_ = std::move(crl_provider);
+    }
+
+    void SetClientRootCertInfo(
+        std::shared_ptr<tsi::RootCertInfo> root_cert_info) {
+      client_root_cert_info_ = std::move(root_cert_info);
+    }
+
+    void SetServerRootCertInfo(
+        std::shared_ptr<tsi::RootCertInfo> root_cert_info) {
+      server_root_cert_info_ = std::move(root_cert_info);
+    }
+
+    tsi_ssl_client_handshaker_factory* client_handshaker_factory() {
+      return client_handshaker_factory_;
+    }
+
+    tsi_ssl_server_handshaker_factory* server_handshaker_factory() {
+      return server_handshaker_factory_;
+    }
+
+    // Drops the fixture's ref to the client handshaker factory before the
+    // fixture itself is destroyed.
+    void DropClientHandshakerFactoryRef() {
+      tsi_ssl_client_handshaker_factory_unref(client_handshaker_factory_);
+      client_handshaker_factory_ = nullptr;
+    }
+
+    // Drops the fixture's ref to the server handshaker factory before the
+    // fixture itself is destroyed.
+    void DropServerHandshakerFactoryRef() {
+      tsi_ssl_server_handshaker_factory_unref(server_handshaker_factory_);
+      server_handshaker_factory_ = nullptr;
+    }
+
     const std::string& server_name_indication() const {
       return server_name_indication_;
     }
@@ -405,10 +447,17 @@ class SslTransportSecurityTest
       // Create client handshaker factory.
       tsi_ssl_client_handshaker_options client_options;
       client_options.cipher_suites = grpc_get_ssl_cipher_suites();
-      if (key_cert_lib->use_pem_root_certs &&
-          !key_cert_lib->root_cert.empty()) {
+      if (ssl_fixture->client_root_cert_info_ != nullptr) {
+        client_options.root_cert_info =
+            std::move(ssl_fixture->client_root_cert_info_);
+      } else if (key_cert_lib->use_pem_root_certs &&
+                 !key_cert_lib->root_cert.empty()) {
         client_options.root_cert_info =
             std::make_shared<tsi::RootCertInfo>(key_cert_lib->root_cert);
+      }
+      if (ssl_fixture->client_crl_provider_ != nullptr) {
+        client_options.crl_provider =
+            std::move(ssl_fixture->client_crl_provider_);
       }
       if (ssl_fixture->force_client_auth_) {
         client_options.pem_key_cert_pair =
@@ -478,9 +527,16 @@ class SslTransportSecurityTest
                 ? key_cert_lib->bad_server_pem_key_cert_pairs
                 : key_cert_lib->server_pem_key_cert_pairs;
       }
-      if (!key_cert_lib->root_cert.empty()) {
+      if (ssl_fixture->server_root_cert_info_ != nullptr) {
+        server_options.root_cert_info =
+            std::move(ssl_fixture->server_root_cert_info_);
+      } else if (!key_cert_lib->root_cert.empty()) {
         server_options.root_cert_info =
             std::make_shared<tsi::RootCertInfo>(key_cert_lib->root_cert);
+      }
+      if (ssl_fixture->server_crl_provider_ != nullptr) {
+        server_options.crl_provider =
+            std::move(ssl_fixture->server_crl_provider_);
       }
       if (ssl_fixture->force_client_auth_) {
         server_options.client_certificate_request =
@@ -955,6 +1011,10 @@ class SslTransportSecurityTest
     std::optional<std::string> server_ekm_label_;
     size_t server_ekm_length_;
     RefCountedPtr<CollectionScope> collection_scope_;
+    std::shared_ptr<experimental::CrlProvider> client_crl_provider_;
+    std::shared_ptr<experimental::CrlProvider> server_crl_provider_;
+    std::shared_ptr<tsi::RootCertInfo> client_root_cert_info_;
+    std::shared_ptr<tsi::RootCertInfo> server_root_cert_info_;
   };
 
   SslTransportSecurityTest() { grpc_init(); }
@@ -1509,6 +1569,177 @@ TEST(SslTransportSecurityTest, TestServerHandshakerFactoryRefcounting) {
 
   tsi_handshaker_destroy(handshaker[2]);
   ASSERT_TRUE(handshaker_factory_destructor_called);
+}
+
+#if defined(OPENSSL_IS_BORINGSSL)
+// A TLS 1.3 client receives its session tickets after the handshake, through
+// its frame protector (BoringSSL sends a server's tickets with its first write
+// after the handshake), when the client handshaker and its factory may already
+// be gone: a channel replaces its handshaker factory when its certificates
+// change. The new session callback must still reach the session cache.
+TEST_P(SslTransportSecurityTest,
+       ProtectAndUnprotectWithSessionCacheAfterClientFactoryUnref) {
+  if (std::get<0>(GetParam()) != tsi_tls_version::TSI_TLS1_3) {
+    GTEST_SKIP() << "Post-handshake NewSessionTicket is TLS 1.3-specific.";
+  }
+  tsi_ssl_session_cache* session_cache = tsi_ssl_session_cache_create_lru(16);
+  char session_ticket_key[kSessionTicketEncryptionKeySize];
+  memset(session_ticket_key, 'a', sizeof(session_ticket_key));
+  auto set_up_fixture = [this, &session_ticket_key,
+                         &session_cache](bool session_reused) {
+    SetUpSslFixture(/*tls_version=*/std::get<0>(GetParam()),
+                    /*send_client_ca_list=*/std::get<1>(GetParam()));
+    ssl_fixture_->SetServerNameIndication("waterzooi.test.google.be");
+    ssl_fixture_->SetSessionTicketKey(session_ticket_key,
+                                      sizeof(session_ticket_key));
+    tsi_ssl_session_cache_ref(session_cache);
+    ssl_fixture_->SetSessionCache(session_cache);
+    ssl_fixture_->SetSessionReused(session_reused);
+  };
+  set_up_fixture(/*session_reused=*/false);
+  DoHandshake();
+  tsi_frame_protector* client_protector;
+  EXPECT_EQ(tsi_handshaker_result_create_frame_protector(
+                ssl_tsi_test_fixture_->client_result,
+                /*max_output_protected_frame_size=*/nullptr, &client_protector),
+            TSI_OK);
+  ASSERT_NE(client_protector, nullptr);
+  tsi_frame_protector* server_protector;
+  EXPECT_EQ(tsi_handshaker_result_create_frame_protector(
+                ssl_tsi_test_fixture_->server_result,
+                /*max_output_protected_frame_size=*/nullptr, &server_protector),
+            TSI_OK);
+  ASSERT_NE(server_protector, nullptr);
+  // Destroy the client handshaker and drop the last ref to its factory.
+  handshaker_factory_destructor_called = false;
+  original_vtable = tsi_ssl_handshaker_factory_swap_vtable(
+      reinterpret_cast<tsi_ssl_handshaker_factory*>(
+          ssl_fixture_->client_handshaker_factory()),
+      &test_handshaker_factory_vtable);
+  tsi_handshaker_destroy(ssl_tsi_test_fixture_->client_handshaker);
+  ssl_tsi_test_fixture_->client_handshaker = nullptr;
+  ssl_fixture_->DropClientHandshakerFactoryRef();
+  EXPECT_TRUE(handshaker_factory_destructor_called);
+  // The client reads the server's session tickets along with this data.
+  std::string buffer(16, 'a');
+  std::string protected_bytes = Protect(server_protector, buffer);
+  std::string unprotected_bytes = Unprotect(client_protector, protected_bytes);
+  EXPECT_EQ(unprotected_bytes, buffer);
+  tsi_frame_protector_destroy(client_protector);
+  tsi_frame_protector_destroy(server_protector);
+  DestroyFixture();
+  // The session is in the cache: the next handshake resumes it.
+  set_up_fixture(/*session_reused=*/true);
+  DoHandshake();
+  tsi_ssl_session_cache_unref(session_cache);
+}
+#endif  // defined(OPENSSL_IS_BORINGSSL)
+
+// Verifies that SSL_CTX ex_data (crl_provider and a SpiffeBundleMap-backed
+// root_cert_info) stays alive after the handshaker factory and handshaker are
+// destroyed while a handshaker result or frame protector still holds the SSL,
+// and is released once the protector is destroyed. Runs on both BoringSSL and
+// OpenSSL.
+TEST_P(SslTransportSecurityTest,
+       SslCtxExDataOutlivesFactoryAndFreesWithProtector) {
+  SetUpSslFixture(/*tls_version=*/std::get<0>(GetParam()),
+                  /*send_client_ca_list=*/std::get<1>(GetParam()));
+  // Skip peer verification because the empty SpiffeBundleMap is only used to
+  // verify SSL_CTX ex_data ownership lifetime.
+  ssl_fixture_->MutableKeyCertLib()->skip_server_certificate_verification =
+      true;
+  ssl_fixture_->SetVerifyRootCertSubject(false);
+
+  auto client_roots = std::make_shared<tsi::RootCertInfo>(SpiffeBundleMap{});
+  auto server_roots = std::make_shared<tsi::RootCertInfo>(SpiffeBundleMap{});
+  std::weak_ptr<tsi::RootCertInfo> weak_client_roots = client_roots;
+  std::weak_ptr<tsi::RootCertInfo> weak_server_roots = server_roots;
+  ssl_fixture_->SetClientRootCertInfo(std::move(client_roots));
+  ssl_fixture_->SetServerRootCertInfo(std::move(server_roots));
+
+  class NoOpCrlProvider : public experimental::CrlProvider {
+   public:
+    std::shared_ptr<experimental::Crl> GetCrl(
+        const experimental::CertificateInfo& /*certificate_info*/) override {
+      return nullptr;
+    }
+  };
+  auto client_crl = std::make_shared<NoOpCrlProvider>();
+  auto server_crl = std::make_shared<NoOpCrlProvider>();
+  std::weak_ptr<experimental::CrlProvider> weak_client_crl = client_crl;
+  std::weak_ptr<experimental::CrlProvider> weak_server_crl = server_crl;
+  ssl_fixture_->SetClientCrlProvider(std::move(client_crl));
+  ssl_fixture_->SetServerCrlProvider(std::move(server_crl));
+
+  DoHandshake();
+  ASSERT_NE(ssl_tsi_test_fixture_->client_result, nullptr);
+  ASSERT_NE(ssl_tsi_test_fixture_->server_result, nullptr);
+
+  // Destroy both handshakers and drop the last factory references while the
+  // handshaker results still own the SSL objects.
+  handshaker_factory_destructor_called = false;
+  original_vtable = tsi_ssl_handshaker_factory_swap_vtable(
+      reinterpret_cast<tsi_ssl_handshaker_factory*>(
+          ssl_fixture_->client_handshaker_factory()),
+      &test_handshaker_factory_vtable);
+  tsi_handshaker_destroy(ssl_tsi_test_fixture_->client_handshaker);
+  ssl_tsi_test_fixture_->client_handshaker = nullptr;
+  ssl_fixture_->DropClientHandshakerFactoryRef();
+  EXPECT_TRUE(handshaker_factory_destructor_called);
+
+  handshaker_factory_destructor_called = false;
+  original_vtable = tsi_ssl_handshaker_factory_swap_vtable(
+      reinterpret_cast<tsi_ssl_handshaker_factory*>(
+          ssl_fixture_->server_handshaker_factory()),
+      &test_handshaker_factory_vtable);
+  tsi_handshaker_destroy(ssl_tsi_test_fixture_->server_handshaker);
+  ssl_tsi_test_fixture_->server_handshaker = nullptr;
+  ssl_fixture_->DropServerHandshakerFactoryRef();
+  EXPECT_TRUE(handshaker_factory_destructor_called);
+
+  // Factories are gone, but handshaker results still hold the SSL (and thus
+  // its SSL_CTX and SslCtxExData).
+  EXPECT_FALSE(weak_client_roots.expired());
+  EXPECT_FALSE(weak_server_roots.expired());
+  EXPECT_FALSE(weak_client_crl.expired());
+  EXPECT_FALSE(weak_server_crl.expired());
+
+  // Move ownership of the SSL objects into frame protectors and destroy the
+  // handshaker results.
+  tsi_frame_protector* client_protector = nullptr;
+  EXPECT_EQ(tsi_handshaker_result_create_frame_protector(
+                ssl_tsi_test_fixture_->client_result,
+                /*max_output_protected_frame_size=*/nullptr, &client_protector),
+            TSI_OK);
+  ASSERT_NE(client_protector, nullptr);
+  tsi_frame_protector* server_protector = nullptr;
+  EXPECT_EQ(tsi_handshaker_result_create_frame_protector(
+                ssl_tsi_test_fixture_->server_result,
+                /*max_output_protected_frame_size=*/nullptr, &server_protector),
+            TSI_OK);
+  ASSERT_NE(server_protector, nullptr);
+  tsi_handshaker_result_destroy(ssl_tsi_test_fixture_->client_result);
+  ssl_tsi_test_fixture_->client_result = nullptr;
+  tsi_handshaker_result_destroy(ssl_tsi_test_fixture_->server_result);
+  ssl_tsi_test_fixture_->server_result = nullptr;
+
+  // Frame protectors still hold the SSL objects.
+  EXPECT_FALSE(weak_client_roots.expired());
+  EXPECT_FALSE(weak_server_roots.expired());
+  EXPECT_FALSE(weak_client_crl.expired());
+  EXPECT_FALSE(weak_server_crl.expired());
+
+  // Destroying each protector frees its SSL and last SSL_CTX reference,
+  // invoking ssl_ctx_ex_data_free and releasing SslCtxExData.
+  tsi_frame_protector_destroy(client_protector);
+  EXPECT_TRUE(weak_client_roots.expired());
+  EXPECT_FALSE(weak_server_roots.expired());
+  EXPECT_TRUE(weak_client_crl.expired());
+  EXPECT_FALSE(weak_server_crl.expired());
+
+  tsi_frame_protector_destroy(server_protector);
+  EXPECT_TRUE(weak_server_roots.expired());
+  EXPECT_TRUE(weak_server_crl.expired());
 }
 
 // Attempting to create a handshaker factory with invalid parameters should fail

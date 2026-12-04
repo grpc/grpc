@@ -207,7 +207,7 @@ std::string ExtProcFilter::Config::ToString() const {
         StrAppend(result, target.Key());
         is_first = false;
       },
-      [&](const RefCountedPtr<ExtProcChannel>& channel) {
+      [&](const RefCountedPtr<XdsSideChannel>& channel) {
         if (channel != nullptr) {
           StrAppend(result, "ext_proc_channel=");
           StrAppend(result, channel->server().Key());
@@ -301,23 +301,6 @@ bool ExtProcFilter::Config::Equals(const FilterConfig& other) const {
          disable_immediate_response == o.disable_immediate_response &&
          observability_mode == o.observability_mode &&
          deferred_close_timeout == o.deferred_close_timeout;
-}
-
-//
-// ExtProcFilter::ExtProcChannel
-//
-
-ExtProcFilter::ExtProcChannel::ExtProcChannel(
-    GrpcXdsServerTarget server, RefCountedPtr<XdsTransport> transport)
-    : server_(std::move(server)), transport_(std::move(transport)) {
-  GRPC_TRACE_LOG(ext_proc_filter, INFO)
-      << "creating channel " << this << " for server " << server_.server_uri();
-}
-
-ExtProcFilter::ExtProcChannel::~ExtProcChannel() {
-  GRPC_TRACE_LOG(ext_proc_filter, INFO)
-      << "destroying ext_proc channel " << this << " for server "
-      << server_.server_uri();
 }
 
 //
