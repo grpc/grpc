@@ -338,6 +338,280 @@ TEST(XdsMatcherListTest, KeepMatchingTrueContinueMatching) {
                                              IsTestAction("Action3")));
 }
 
+TEST(XdsMatcherTest, NullOnMatchHandledSafely) {
+  XdsMatcher::OnMatch null_action(std::unique_ptr<XdsMatcher::Action>(nullptr),
+                                  false);
+  XdsMatcher::OnMatch null_matcher(std::unique_ptr<XdsMatcher>(nullptr), false);
+  XdsMatcher::OnMatch valid_action(std::make_unique<TestAction>("a"), false);
+  std::vector<XdsMatcherList::FieldMatcher> nested_matchers;
+  nested_matchers.emplace_back(
+      XdsMatcherList::CreateSinglePredicate(
+          std::make_unique<TestPathInput>(),
+          std::make_unique<XdsMatcherList::StringInputMatcher>(
+              StringMatcher::Create(StringMatcher::Type::kExact, "/foo")
+                  .value())),
+      XdsMatcher::OnMatch(std::make_unique<TestAction>("nested"), false));
+  XdsMatcher::OnMatch valid_matcher(
+      std::make_unique<XdsMatcherList>(std::move(nested_matchers),
+                                       std::nullopt),
+      false);
+
+  // ToString handles null and non-null Action / XdsMatcher variants.
+  EXPECT_EQ(null_action.ToString(), "{action=null, keep_matching=false}");
+  EXPECT_EQ(null_matcher.ToString(), "{matcher=null, keep_matching=false}");
+  EXPECT_EQ(valid_action.ToString(),
+            "{action=TestAction{name=a}, keep_matching=false}");
+  EXPECT_THAT(valid_matcher.ToString(),
+              ::testing::StartsWith("{matcher=XdsMatcherList{"));
+
+  // FindMatches ignores null Action / XdsMatcher without pushing nullptr.
+  TestMatchContext context("/foo");
+  {
+    XdsMatcher::Result result;
+    EXPECT_FALSE(null_action.FindMatches(context, result));
+    EXPECT_TRUE(result.empty());
+  }
+  {
+    XdsMatcher::Result result;
+    EXPECT_FALSE(null_matcher.FindMatches(context, result));
+    EXPECT_TRUE(result.empty());
+  }
+  {
+    XdsMatcher::Result result;
+    EXPECT_TRUE(valid_matcher.FindMatches(context, result));
+    EXPECT_THAT(result, ::testing::ElementsAre(IsTestAction("nested")));
+  }
+
+  // ForEachAction skips null Action / XdsMatcher and visits valid ones.
+  size_t count = 0;
+  null_action.ForEachAction([&](const XdsMatcher::Action&) { ++count; });
+  null_matcher.ForEachAction([&](const XdsMatcher::Action&) { ++count; });
+  EXPECT_EQ(count, 0u);
+  valid_action.ForEachAction([&](const XdsMatcher::Action&) { ++count; });
+  valid_matcher.ForEachAction([&](const XdsMatcher::Action&) { ++count; });
+  EXPECT_EQ(count, 2u);
+}
+
+TEST(XdsMatcherListTest, NullPredicateHandledSafely) {
+  auto make_valid_predicate = []() {
+    return XdsMatcherList::CreateSinglePredicate(
+        std::make_unique<TestPathInput>(),
+        std::make_unique<XdsMatcherList::StringInputMatcher>(
+            StringMatcher::Create(StringMatcher::Type::kExact, "/foo/bar")
+                .value()));
+  };
+
+  // CreateSinglePredicate rejects null input or null matcher.
+  EXPECT_EQ(
+      XdsMatcherList::CreateSinglePredicate(
+          std::unique_ptr<TestPathInput>(nullptr),
+          std::make_unique<XdsMatcherList::StringInputMatcher>(
+              StringMatcher::Create(StringMatcher::Type::kExact, "/foo/bar")
+                  .value())),
+      nullptr);
+  EXPECT_EQ(
+      XdsMatcherList::CreateSinglePredicate(
+          std::make_unique<TestPathInput>(),
+          std::unique_ptr<XdsMatcherList::StringInputMatcher>(nullptr)),
+      nullptr);
+
+  XdsMatcherList::FieldMatcher null_a(
+      nullptr, XdsMatcher::OnMatch(std::make_unique<TestAction>("a"), false));
+  XdsMatcherList::FieldMatcher null_a2(
+      nullptr, XdsMatcher::OnMatch(std::make_unique<TestAction>("a"), false));
+  XdsMatcherList::FieldMatcher null_b(
+      nullptr, XdsMatcher::OnMatch(std::make_unique<TestAction>("b"), false));
+  XdsMatcherList::FieldMatcher valid_a(
+      make_valid_predicate(),
+      XdsMatcher::OnMatch(std::make_unique<TestAction>("a"), false));
+  XdsMatcherList::FieldMatcher valid_a2(
+      make_valid_predicate(),
+      XdsMatcher::OnMatch(std::make_unique<TestAction>("a"), false));
+
+  // ToString handles null and non-null predicates.
+  EXPECT_EQ(null_a.ToString(),
+            "{predicate=null, on_match={action=TestAction{name=a}, "
+            "keep_matching=false}}");
+  EXPECT_EQ(valid_a.ToString(),
+            "{predicate=SinglePredicate{input=TestPathInput, "
+            "matcher=StringMatcher{exact=/foo/bar}}, "
+            "on_match={action=TestAction{name=a}, keep_matching=false}}");
+
+  // operator== / operator!= cover all four nullability combinations.
+  EXPECT_EQ(null_a, null_a2);
+  EXPECT_NE(null_a, null_b);
+  EXPECT_NE(null_a, valid_a);
+  EXPECT_NE(valid_a, null_a);
+  EXPECT_EQ(valid_a, valid_a2);
+  XdsMatcherList::FieldMatcher valid_other(
+      XdsMatcherList::CreateSinglePredicate(
+          std::make_unique<TestPathInput>(),
+          std::make_unique<XdsMatcherList::StringInputMatcher>(
+              StringMatcher::Create(StringMatcher::Type::kExact, "/other")
+                  .value())),
+      XdsMatcher::OnMatch(std::make_unique<TestAction>("a"), false));
+  EXPECT_NE(valid_a, valid_other);
+
+  // FindMatches ignores null predicates without crashing.
+  {
+    std::vector<XdsMatcherList::FieldMatcher> matchers;
+    matchers.emplace_back(
+        nullptr,
+        XdsMatcher::OnMatch(std::make_unique<TestAction>("skipped"), false));
+    XdsMatcherList matcher_list(std::move(matchers), std::nullopt);
+    TestMatchContext context("/foo/bar");
+    XdsMatcher::Result result;
+    EXPECT_FALSE(matcher_list.FindMatches(context, result));
+    EXPECT_TRUE(result.empty());
+  }
+  {
+    std::vector<XdsMatcherList::FieldMatcher> matchers;
+    matchers.emplace_back(
+        nullptr,
+        XdsMatcher::OnMatch(std::make_unique<TestAction>("skipped"), false));
+    matchers.emplace_back(
+        make_valid_predicate(),
+        XdsMatcher::OnMatch(std::make_unique<TestAction>("matched"), false));
+    XdsMatcherList matcher_list(std::move(matchers), std::nullopt);
+    TestMatchContext context("/foo/bar");
+    XdsMatcher::Result result;
+    EXPECT_TRUE(matcher_list.FindMatches(context, result));
+    EXPECT_THAT(result, ::testing::ElementsAre(IsTestAction("matched")));
+  }
+}
+
+TEST(XdsMatcherExactMapTest, NullInputHandledSafely) {
+  class NamedInput : public XdsMatcher::InputValue<absl::string_view> {
+   public:
+    explicit NamedInput(std::string name) : name_(std::move(name)) {}
+    std::optional<absl::string_view> GetValue(
+        const XdsMatcher::MatchContext& context) const override {
+      return DownCast<const TestMatchContext&>(context).path();
+    }
+    static UniqueTypeName Type() {
+      return GRPC_UNIQUE_TYPE_NAME_HERE("NamedInputExact");
+    }
+    UniqueTypeName type() const override { return Type(); }
+    bool Equals(
+        const XdsMatcher::InputValue<absl::string_view>& other) const override {
+      if (other.type() != type()) return false;
+      return name_ == DownCast<const NamedInput&>(other).name_;
+    }
+    std::string ToString() const override { return name_; }
+
+   private:
+    std::string name_;
+  };
+  auto make_map = []() {
+    absl::flat_hash_map<std::string, XdsMatcher::OnMatch> map;
+    map.emplace("/foo", XdsMatcher::OnMatch(
+                            std::make_unique<TestAction>("foo_action"), false));
+    return map;
+  };
+  XdsMatcherExactMap null_a(nullptr, make_map(), std::nullopt);
+  XdsMatcherExactMap null_b(nullptr, make_map(), std::nullopt);
+  XdsMatcherExactMap valid_a(std::make_unique<NamedInput>("a"), make_map(),
+                             std::nullopt);
+  XdsMatcherExactMap valid_a2(std::make_unique<NamedInput>("a"), make_map(),
+                              std::nullopt);
+  XdsMatcherExactMap valid_b(std::make_unique<NamedInput>("b"), make_map(),
+                             std::nullopt);
+
+  EXPECT_EQ(null_a.ToString(),
+            "XdsMatcherExactMap{input=null, map={{\"/foo\": "
+            "{action=TestAction{name=foo_action}, keep_matching=false}}}}");
+  EXPECT_EQ(valid_a.ToString(),
+            "XdsMatcherExactMap{input=a, map={{\"/foo\": "
+            "{action=TestAction{name=foo_action}, keep_matching=false}}}}");
+
+  EXPECT_TRUE(null_a.Equals(null_b));
+  EXPECT_FALSE(null_a.Equals(valid_a));
+  EXPECT_FALSE(valid_a.Equals(null_a));
+  EXPECT_TRUE(valid_a.Equals(valid_a2));
+  EXPECT_FALSE(valid_a.Equals(valid_b));
+
+  TestMatchContext context("/foo");
+  {
+    XdsMatcher::Result result;
+    EXPECT_FALSE(null_a.FindMatches(context, result));
+    EXPECT_TRUE(result.empty());
+  }
+  {
+    XdsMatcherExactMap null_with_fallback(
+        nullptr, make_map(),
+        XdsMatcher::OnMatch(std::make_unique<TestAction>("fallback"), false));
+    XdsMatcher::Result result;
+    EXPECT_TRUE(null_with_fallback.FindMatches(context, result));
+    EXPECT_THAT(result, ::testing::ElementsAre(IsTestAction("fallback")));
+  }
+}
+
+TEST(XdsMatcherPrefixMapTest, NullInputHandledSafely) {
+  class NamedInput : public XdsMatcher::InputValue<absl::string_view> {
+   public:
+    explicit NamedInput(std::string name) : name_(std::move(name)) {}
+    std::optional<absl::string_view> GetValue(
+        const XdsMatcher::MatchContext& context) const override {
+      return DownCast<const TestMatchContext&>(context).path();
+    }
+    static UniqueTypeName Type() {
+      return GRPC_UNIQUE_TYPE_NAME_HERE("NamedInputPrefix");
+    }
+    UniqueTypeName type() const override { return Type(); }
+    bool Equals(
+        const XdsMatcher::InputValue<absl::string_view>& other) const override {
+      if (other.type() != type()) return false;
+      return name_ == DownCast<const NamedInput&>(other).name_;
+    }
+    std::string ToString() const override { return name_; }
+
+   private:
+    std::string name_;
+  };
+  auto make_map = []() {
+    absl::flat_hash_map<std::string, XdsMatcher::OnMatch> map;
+    map.emplace("/foo", XdsMatcher::OnMatch(
+                            std::make_unique<TestAction>("foo_action"), false));
+    return map;
+  };
+  XdsMatcherPrefixMap null_a(nullptr, make_map(), std::nullopt);
+  XdsMatcherPrefixMap null_b(nullptr, make_map(), std::nullopt);
+  XdsMatcherPrefixMap valid_a(std::make_unique<NamedInput>("a"), make_map(),
+                              std::nullopt);
+  XdsMatcherPrefixMap valid_a2(std::make_unique<NamedInput>("a"), make_map(),
+                               std::nullopt);
+  XdsMatcherPrefixMap valid_b(std::make_unique<NamedInput>("b"), make_map(),
+                              std::nullopt);
+
+  EXPECT_EQ(null_a.ToString(),
+            "XdsMatcherPrefixMap{input=null, map={{\"/foo\": "
+            "{action=TestAction{name=foo_action}, keep_matching=false}}}}");
+  EXPECT_EQ(valid_a.ToString(),
+            "XdsMatcherPrefixMap{input=a, map={{\"/foo\": "
+            "{action=TestAction{name=foo_action}, keep_matching=false}}}}");
+
+  EXPECT_TRUE(null_a.Equals(null_b));
+  EXPECT_FALSE(null_a.Equals(valid_a));
+  EXPECT_FALSE(valid_a.Equals(null_a));
+  EXPECT_TRUE(valid_a.Equals(valid_a2));
+  EXPECT_FALSE(valid_a.Equals(valid_b));
+
+  TestMatchContext context("/foo/bar");
+  {
+    XdsMatcher::Result result;
+    EXPECT_FALSE(null_a.FindMatches(context, result));
+    EXPECT_TRUE(result.empty());
+  }
+  {
+    XdsMatcherPrefixMap null_with_fallback(
+        nullptr, make_map(),
+        XdsMatcher::OnMatch(std::make_unique<TestAction>("fallback"), false));
+    XdsMatcher::Result result;
+    EXPECT_TRUE(null_with_fallback.FindMatches(context, result));
+    EXPECT_THAT(result, ::testing::ElementsAre(IsTestAction("fallback")));
+  }
+}
+
 TEST(PredicateTest, AndPredicate) {
   TestMatchContext context("/foo");
   auto predicate1 = std::make_unique<MockPredicate>();
