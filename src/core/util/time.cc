@@ -34,7 +34,7 @@ namespace grpc_core {
 
 namespace {
 
-std::atomic<int64_t> g_process_epoch_seconds;
+std::atomic<int64_t> g_process_epoch_millis;
 std::atomic<gpr_cycle_counter> g_process_epoch_cycles;
 
 class GprNowTimeSource final : public Timestamp::Source {
@@ -47,7 +47,7 @@ class GprNowTimeSource final : public Timestamp::Source {
 GPR_ATTRIBUTE_NOINLINE std::pair<int64_t, gpr_cycle_counter> InitTime() {
   gpr_cycle_counter cycles_start = 0;
   gpr_cycle_counter cycles_end = 0;
-  int64_t process_epoch_seconds = 0;
+  int64_t process_epoch_millis = 0;
 
   // Check the current time... if we end up with zero, try again after 100ms.
   // If it doesn't advance after sleeping for 2100ms, crash the process.
@@ -55,8 +55,8 @@ GPR_ATTRIBUTE_NOINLINE std::pair<int64_t, gpr_cycle_counter> InitTime() {
     cycles_start = gpr_get_cycle_counter();
     gpr_timespec now = gpr_now(GPR_CLOCK_MONOTONIC);
     cycles_end = gpr_get_cycle_counter();
-    process_epoch_seconds = now.tv_sec;
-    if (process_epoch_seconds > 1) {
+    process_epoch_millis = now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    if (process_epoch_millis > 1000) {
       break;
     }
     LOG(INFO) << "gpr_now(GPR_CLOCK_MONOTONIC) returns a very small number: "
@@ -65,17 +65,23 @@ GPR_ATTRIBUTE_NOINLINE std::pair<int64_t, gpr_cycle_counter> InitTime() {
   }
 
   // Check time has increased past 1 second.
-  CHECK_GT(process_epoch_seconds, 1);
-  // Fake the epoch to always return >=1 second from our monotonic clock (to
-  // avoid bugs elsewhere)
-  process_epoch_seconds -= 1;
+  CHECK_GT(process_epoch_millis, 1000);
+  // NOTE: the process epoch is stored at full millisecond precision and is
+  // shared by the timespec clock (Timestamp::Now()) and the cycle-counter
+  // clock (Timestamp::FromCycleCounter*). Do NOT reintroduce whole-second
+  // truncation or a one-sided offset here: any difference between the two
+  // epoch representations shifts every cycle-counter-derived Timestamp
+  // relative to Timestamp::Now() by that amount. Before this fix the
+  // epoch was whole seconds minus a deliberate 1s, so cycle-derived
+  // Timestamps read 1-2s EARLY and service-config method timeouts fired
+  // that much early (grpc/grpc#34547, #40633).
   int64_t expected = 0;
   gpr_cycle_counter process_epoch_cycles = (cycles_start + cycles_end) / 2;
   CHECK_NE(process_epoch_cycles, 0);
-  if (!g_process_epoch_seconds.compare_exchange_strong(
-          expected, process_epoch_seconds, std::memory_order_relaxed,
+  if (!g_process_epoch_millis.compare_exchange_strong(
+          expected, process_epoch_millis, std::memory_order_relaxed,
           std::memory_order_relaxed)) {
-    process_epoch_seconds = expected;
+    process_epoch_millis = expected;
     do {
       process_epoch_cycles =
           g_process_epoch_cycles.load(std::memory_order_relaxed);
@@ -84,13 +90,13 @@ GPR_ATTRIBUTE_NOINLINE std::pair<int64_t, gpr_cycle_counter> InitTime() {
     g_process_epoch_cycles.store(process_epoch_cycles,
                                  std::memory_order_relaxed);
   }
-  return std::pair(process_epoch_seconds, process_epoch_cycles);
+  return std::pair(process_epoch_millis, process_epoch_cycles);
 }
 
 gpr_timespec StartTime() {
-  int64_t sec = g_process_epoch_seconds.load(std::memory_order_relaxed);
-  if (GPR_UNLIKELY(sec == 0)) sec = InitTime().first;
-  return {sec, 0, GPR_CLOCK_MONOTONIC};
+  int64_t millis = g_process_epoch_millis.load(std::memory_order_relaxed);
+  if (GPR_UNLIKELY(millis == 0)) millis = InitTime().first;
+  return {millis / 1000, (millis % 1000) * 1000000, GPR_CLOCK_MONOTONIC};
 }
 
 gpr_cycle_counter StartCycleCounter() {
@@ -224,8 +230,8 @@ Duration::operator grpc_event_engine::experimental::EventEngine::Duration()
 }
 
 void TestOnlySetProcessEpoch(gpr_timespec epoch) {
-  g_process_epoch_seconds.store(
-      gpr_convert_clock_type(epoch, GPR_CLOCK_MONOTONIC).tv_sec);
+  gpr_timespec mono = gpr_convert_clock_type(epoch, GPR_CLOCK_MONOTONIC);
+  g_process_epoch_millis.store(mono.tv_sec * 1000 + mono.tv_nsec / 1000000);
   g_process_epoch_cycles.store(gpr_get_cycle_counter());
 }
 

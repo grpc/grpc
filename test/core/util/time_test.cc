@@ -43,6 +43,23 @@ TEST(TimestampTest, Infinities) {
             Duration::NegativeInfinity());
 }
 
+TEST(TimestampTest, CycleCounterAgreesWithNow) {
+  // Regression test for grpc/grpc#34547 and #40633: Timestamp values
+  // derived from the cycle counter must agree with Timestamp::Now().
+  // Before the fix, InitTime() stored the process epoch as whole seconds
+  // (minus a deliberate 1s), so cycle-counter Timestamps read 1-2s EARLY
+  // and service-config method timeouts fired that much early.
+  const Timestamp from_cycles_down =
+      Timestamp::FromCycleCounterRoundDown(gpr_get_cycle_counter());
+  const Timestamp from_cycles_up =
+      Timestamp::FromCycleCounterRoundUp(gpr_get_cycle_counter());
+  const Timestamp now = Timestamp::Now();
+  EXPECT_LE(now - from_cycles_down, Duration::Milliseconds(100));
+  EXPECT_LE(from_cycles_down - now, Duration::Milliseconds(100));
+  EXPECT_LE(now - from_cycles_up, Duration::Milliseconds(100));
+  EXPECT_LE(from_cycles_up - now, Duration::Milliseconds(100));
+}
+
 TEST(TimestampTest, ToString) {
   EXPECT_EQ(Timestamp::FromMillisecondsAfterProcessEpoch(42).ToString(),
             "@42ms");
