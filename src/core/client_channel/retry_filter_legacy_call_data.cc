@@ -448,8 +448,21 @@ void RetryFilter::LegacyCallData::CallAttempt::AddBatchesForPendingBatches(
     //   we've already started an internal recv_trailing_metadata batch,
     //   then we need the logic below to send all ops in the batch
     //   *except* the recv_trailing_metadata op.)
+    // - The batch does not contain a send_message op while a replayed
+    //   send_message op is still owed or in flight on this attempt.
+    //   The replayed send is started by a later StartRetriableBatches()
+    //   run, once the pending send is cleared, so it may not have been
+    //   started yet at this point and the guard above cannot see it.
+    //   Forwarding this batch as-is would start a second send on the
+    //   attempt, and the downstream SendMessage state machine allows
+    //   only one in-flight send per attempt (see
+    //   promise_based_filter.cc, "ILLEGAL STATE: FORWARDED_BATCH").
+    //   Falling through to the replayable path below caches the send
+    //   ops and sequences them behind the replay via the guard above.
     if (calld_->retry_committed_ && !pending->send_ops_cached &&
-        (!batch->recv_trailing_metadata || !started_recv_trailing_metadata_)) {
+        (!batch->recv_trailing_metadata || !started_recv_trailing_metadata_) &&
+        (!batch->send_message ||
+         completed_send_message_count_ == calld_->send_messages_.size())) {
       AddClosureForBatch(
           batch,
           "start non-replayable pending batch on call attempt after commit",
