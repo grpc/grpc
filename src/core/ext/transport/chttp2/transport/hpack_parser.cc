@@ -83,6 +83,34 @@ struct Base64InverseTable {
 
 constexpr Base64InverseTable kBase64InverseTable;
 
+// Strip one trailing dot and an optional :port (a trailing colon followed
+// only by digits) from a host or :authority value, for comparison.
+absl::string_view NormalizedHostForComparison(absl::string_view value) {
+  if (!value.empty() && value.back() == '.') value.remove_suffix(1);
+  size_t colon = value.rfind(':');
+  if (colon != absl::string_view::npos && colon != 0) {
+    absl::string_view port = value.substr(colon + 1);
+    bool all_digits = !port.empty();
+    for (char c : port) {
+      if (c < '0' || c > '9') {
+        all_digits = false;
+        break;
+      }
+    }
+    if (all_digits) value.remove_suffix(value.size() - colon);
+  }
+  return value;
+}
+
+// host and :authority are equal under RFC 9113 §8.3.1 when they match
+// case-insensitively after stripping an optional :port and a single
+// trailing dot.
+bool HostAndAuthorityEqual(absl::string_view host,
+                           absl::string_view authority) {
+  return absl::EqualsIgnoreCase(NormalizedHostForComparison(host),
+                                NormalizedHostForComparison(authority));
+}
+
 }  // namespace
 
 // Input tracks the current byte through the input data and provides it
@@ -1195,6 +1223,19 @@ grpc_error_handle HPackParser::ParseInput(Input input, bool is_last,
       if (host != nullptr &&
           metadata_buffer_->get_pointer(HttpAuthorityMetadata()) == nullptr) {
         metadata_buffer_->Set(HttpAuthorityMetadata(), host->Ref());
+      }
+      // RFC 9113 §8.3.1: if both host and :authority are present they MUST
+      // be identical. Reject the stream when they differ (compared
+      // case-insensitively after stripping an optional :port and a single
+      // trailing dot). Without this, the mismatch is silently preserved and
+      // the application sees host while the transport routes on :authority.
+      const Slice* authority =
+          metadata_buffer_->get_pointer(HttpAuthorityMetadata());
+      if (host != nullptr && authority != nullptr &&
+          !HostAndAuthorityEqual(host->as_string_view(),
+                                 authority->as_string_view())) {
+        input.SetErrorAndContinueParsing(
+            HpackParseResult::HostAuthorityMismatchError());
       }
     }
     if (state_.mitigation_engine != nullptr && metadata_buffer_ != nullptr) {
