@@ -237,22 +237,6 @@ std::string ExtAuthzFilter::Config::ToString() const {
 
 namespace {
 
-// Returns whether the mutation rules allow \a header_name to be mutated.
-// Fails if they don't and they say that's an error. Even the default rules
-// never allow certain headers to be mutated (see gRFC A102). (Additions of
-// these headers are already rejected when parsing the CheckResponse, so in
-// practice this affects only removals.)
-absl::StatusOr<bool> IsMutationAllowed(const HeaderMutationRules& rules,
-                                       absl::string_view header_name,
-                                       absl::string_view mutation_type) {
-  if (rules.IsMutationAllowed(header_name)) return true;
-  if (rules.disallow_is_error) {
-    return absl::InternalError(
-        absl::StrCat("Forbidden header ", mutation_type, ": ", header_name));
-  }
-  return false;
-}
-
 // Removes the header additions (XdsHeaderValueOption) or removals (header
 // names) that the mutation rules don't allow from \a mutations, in place, so
 // that the allowed ones don't need to be copied. Fails if one isn't allowed
@@ -269,25 +253,21 @@ absl::Status RemoveDisallowedMutations(const HeaderMutationRules& rules,
     } else {
       header_name = mutations[i].header.first;
     }
-    auto allowed = IsMutationAllowed(rules, header_name, mutation_type);
-    if (!allowed.ok()) return allowed.status();
-    if (!*allowed) continue;
+    // Even the default rules never allow certain headers to be mutated (see
+    // gRFC A102). (Additions of these headers are already rejected when
+    // parsing the CheckResponse, so in practice this affects only removals.)
+    if (!rules.IsMutationAllowed(header_name)) {
+      if (rules.disallow_is_error) {
+        return absl::InternalError(absl::StrCat(
+            "Forbidden header ", mutation_type, ": ", header_name));
+      }
+      continue;
+    }
     if (num_allowed != i) mutations[num_allowed] = std::move(mutations[i]);
     ++num_allowed;
   }
   mutations.erase(mutations.begin() + num_allowed, mutations.end());
   return absl::OkStatus();
-}
-
-// Returns true if the filter is enabled for an RPC, based on the
-// filter_enabled sampling.
-bool IsEnabledForRpc(const ExtAuthzFilter::Config& config) {
-  if (config.filter_enabled >= ExtAuthzFilter::Config::kFilterEnabledMax) {
-    return true;
-  }
-  return absl::Uniform<uint32_t>(SharedBitGen(), 0,
-                                 ExtAuthzFilter::Config::kFilterEnabledMax) <
-         config.filter_enabled;
 }
 
 // Adds headers that were already checked by RemoveDisallowedMutations().
@@ -323,22 +303,6 @@ std::string ExtAuthzFilter::Call::DebugTag(const ExtAuthzFilter* filter) const {
                                      : "<unknown>",
       " ext_authz_filter=0x", absl::Hex(reinterpret_cast<uintptr_t>(filter)),
       " ext_authz_call=0x", absl::Hex(reinterpret_cast<uintptr_t>(this)), "] ");
-}
-
-absl::Status ExtAuthzFilter::Call::OnFilterDisabled(
-    const ExtAuthzFilter* filter) const {
-  const auto& config = *filter->config_;
-  GRPC_TRACE_LOG(ext_authz_filter, INFO)
-      << DebugTag(filter)
-      << "filter disabled, deny_at_disable=" << config.deny_at_disable;
-  filter->RecordFilterDisabledRpc();
-  // If the filter is disabled, deny the request if configured to do so.
-  // Otherwise, allow the request to pass through without authorization.
-  if (config.deny_at_disable) {
-    return absl::Status(config.status_on_error,
-                        "ExtAuthz filter is not enabled");
-  }
-  return absl::OkStatus();
 }
 
 absl::Status ExtAuthzFilter::Call::OnDeniedResponse(
@@ -517,11 +481,31 @@ auto ExtAuthzFilter::Call::Authorize(ClientMetadata& md,
 
 ArenaPromise<absl::Status> ExtAuthzFilter::Call::OnClientInitialMetadata(
     ClientMetadata& md, ExtAuthzFilter* filter) {
+  const Config& config = *filter->config_;
+  // The filter is enabled for a sampled fraction of RPCs, based on
+  // filter_enabled.
+  const bool enabled =
+      config.filter_enabled >= Config::kFilterEnabledMax ||
+      absl::Uniform<uint32_t>(SharedBitGen(), 0, Config::kFilterEnabledMax) <
+          config.filter_enabled;
   return Map(
       If(
-          IsEnabledForRpc(*filter->config_),
-          [this, &md, filter]() { return Authorize(md, filter); },
-          [this, filter]() { return Immediate(OnFilterDisabled(filter)); }),
+          enabled, [this, &md, filter]() { return Authorize(md, filter); },
+          [this, filter, &config]() {
+            GRPC_TRACE_LOG(ext_authz_filter, INFO)
+                << DebugTag(filter) << "filter disabled, deny_at_disable="
+                << config.deny_at_disable;
+            filter->RecordFilterDisabledRpc();
+            // If the filter is disabled, deny the request if configured to
+            // do so. Otherwise, allow the request to pass through without
+            // authorization.
+            absl::Status status;
+            if (config.deny_at_disable) {
+              status = absl::Status(config.status_on_error,
+                                    "ExtAuthz filter is not enabled");
+            }
+            return Immediate(std::move(status));
+          }),
       // Every path ends here, so that allowed and denied RPCs are recorded in
       // one place.
       [filter](absl::Status status) {

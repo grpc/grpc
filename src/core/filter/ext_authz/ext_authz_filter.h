@@ -142,10 +142,6 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
    private:
     std::string DebugTag(const ExtAuthzFilter* filter) const;
 
-    // Returns the status for an RPC on which the filter is disabled by the
-    // filter_enabled sampling.
-    absl::Status OnFilterDisabled(const ExtAuthzFilter* filter) const;
-
     // Sends a CheckRequest for the RPC to the authorization service, and
     // returns a promise for the status resulting from applying its response.
     auto Authorize(ClientMetadata& md, ExtAuthzFilter* filter);
