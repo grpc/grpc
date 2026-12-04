@@ -206,11 +206,15 @@ auto TcpFrameTransport::ReadFrameBytes() {
 
 template <typename Promise>
 auto TcpFrameTransport::UntilClosed(Promise promise) {
+  // Stop when the transport is orphaned, a data endpoint fails, or a write to
+  // the control endpoint fails. The last case matters because reads may keep
+  // working after the write side dies.
   return Race(Map(closed_.Wait(),
                   [self = RefAsSubclass<TcpFrameTransport>()](Empty) {
                     return absl::UnavailableError("Frame transport closed");
                   }),
-              data_endpoints_.AwaitClosed(), std::move(promise));
+              data_endpoints_.AwaitClosed(), control_endpoint_.AwaitClosed(),
+              std::move(promise));
 }
 
 void TcpFrameTransport::Start(Party* party, MpscReceiver<OutgoingFrame> frames,

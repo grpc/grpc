@@ -10579,7 +10579,11 @@ grpc_cc_library(
     hdrs = [
         "ext/transport/chaotic_good/control_endpoint.h",
     ],
-    external_deps = ["absl/cleanup"],
+    external_deps = [
+        "absl/cleanup",
+        "absl/log",
+        "absl/status",
+    ],
     deps = [
         "1999",
         "chaotic_good_tcp_ztrace_collector",
@@ -10592,6 +10596,8 @@ grpc_cc_library(
         "loop",
         "sync",
         "try_seq",
+        "wait_set",
+        "//:gpr_platform",
         "//:ref_counted_ptr",
     ],
 )
