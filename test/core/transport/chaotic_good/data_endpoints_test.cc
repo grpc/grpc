@@ -54,6 +54,7 @@
 #include "src/core/ext/transport/chaotic_good/transport_context.h"
 #include "src/core/lib/promise/map.h"
 #include "src/core/lib/promise/mpsc.h"
+#include "src/core/lib/promise/poll.h"
 #include "src/core/lib/promise/race.h"
 #include "src/core/lib/promise/sleep.h"
 #include "src/core/lib/resource_quota/arena.h"
@@ -563,6 +564,80 @@ DATA_ENDPOINTS_TEST(FailsOnOverflowingMessage) {
                     ::testing::HasSubstr(
                         "Integer overflow in payload length plus padding"));
       });
+  WaitForAllPendingWork();
+}
+
+// Verifies that pick_best with filter=max_unwritten_bytes never schedules
+// frames onto an unconnected PendingConnection and handles sparse reader IDs.
+DATA_ENDPOINTS_TEST(PickBestMaxUnwrittenBytesSkipsPendingEndpoint) {
+  // Setup: endpoint 0 never connects; endpoint 1 connects immediately.
+  util::testing::MockPromiseEndpoint ep1(1235, 5321);
+  auto close_ep1 = ep1.ExpectDelayedReadClose(
+      absl::UnavailableError("test done"), event_engine().get());
+  std::vector<chaotic_good::PendingConnection> connections;
+  connections.emplace_back(
+      "pending",
+      []() -> Poll<absl::StatusOr<PromiseEndpoint>> { return Pending{}; });
+  connections.emplace_back(chaotic_good::ImmediateConnection(
+      "ready", std::move(ep1.promise_endpoint)));
+  chaotic_good::DataEndpoints data_endpoints(
+      std::move(connections),
+      MakeRefCounted<chaotic_good::TransportContext>(
+          event_engine(), MakeTestChannelzSocketNode()),
+      64, 64, std::numeric_limits<uint32_t>::max(),
+      std::make_shared<chaotic_good::TcpZTraceCollector>(), false,
+      "pick_best:cmp=outstanding_bytes_and_dequeued_time"
+      ":filter=max_unwritten_bytes:max_unwritten_bytes=8388608",
+      Time1Clock());
+
+  // Execution: write two frames and verify both route to endpoint 1.
+  SliceBuffer writes;
+  ep1.CaptureWrites(writes, event_engine().get());
+  data_endpoints.Write(123, TestFrame("hello"));
+  data_endpoints.Write(124, TestFrame("world"));
+  TickUntilTrue([&]() { return writes.Length() == 2 * (64 + 64); });
+
+  // Verification: endpoint 1 received both frames without stranding.
+  EXPECT_FALSE(data_endpoints.empty());
+  WaitForAllPendingWork();
+  close_ep1();
+  WaitForAllPendingWork();
+}
+
+// Verifies DataEndpoints reports empty until a PendingConnection resolves and
+// drains queued writes once the endpoint connects.
+DATA_ENDPOINTS_TEST(DeferredConnectionReceivesQueuedWrites) {
+  // Setup: single endpoint that connects after a delay.
+  util::testing::MockPromiseEndpoint ep(1234, 4321);
+  auto close_ep = ep.ExpectDelayedReadClose(absl::UnavailableError("test done"),
+                                            event_engine().get());
+  std::vector<chaotic_good::PendingConnection> connections;
+  connections.emplace_back(
+      "delayed",
+      Map(Sleep(Duration::Seconds(1)),
+          [ep = std::move(ep.promise_endpoint)](absl::Status) mutable
+              -> absl::StatusOr<PromiseEndpoint> { return std::move(ep); }));
+  chaotic_good::DataEndpoints data_endpoints(
+      std::move(connections),
+      MakeRefCounted<chaotic_good::TransportContext>(
+          event_engine(), MakeTestChannelzSocketNode()),
+      64, 64, std::numeric_limits<uint32_t>::max(),
+      std::make_shared<chaotic_good::TcpZTraceCollector>(), false,
+      "pick_best:cmp=outstanding_bytes_and_dequeued_time"
+      ":filter=max_unwritten_bytes:max_unwritten_bytes=8388608",
+      Time1Clock());
+
+  // Verification: no ready endpoints before handshake completes.
+  EXPECT_TRUE(data_endpoints.empty());
+
+  // Execution: queue a frame before connection resolves, then let it connect.
+  SliceBuffer writes;
+  ep.CaptureWrites(writes, event_engine().get());
+  data_endpoints.Write(123, TestFrame("hello"));
+  TickUntilTrue([&]() { return writes.Length() == 64 + 64; });
+  EXPECT_FALSE(data_endpoints.empty());
+  WaitForAllPendingWork();
+  close_ep();
   WaitForAllPendingWork();
 }
 

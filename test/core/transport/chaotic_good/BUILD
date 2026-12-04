@@ -106,6 +106,7 @@ grpc_fuzz_test(
     deps = [
         ":test_frame",
         ":test_frame_cc_proto",
+        "//:ref_counted_ptr",
         "//src/core:chaotic_good_frame_transport",
         "//src/core:chaotic_good_tcp_frame_transport",
         "//src/core:inter_activity_latch",
@@ -329,6 +330,7 @@ grpc_fuzz_test(
         "//src/core:match",
         "//src/core:message",
         "//src/core:mpsc",
+        "//src/core:poll",
         "//src/core:race",
         "//src/core:sleep",
         "//src/core:slice",
