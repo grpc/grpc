@@ -1165,6 +1165,29 @@ RefCountedPtr<channelz::ServerNode> CreateChannelzNode(
   return channelz_node;
 }
 
+// A grpc.server_config_fetcher channel arg is only trustworthy if it
+// carries the ServerConfigFetcher channel-arg vtable. Channel args
+// supplied from outside core can otherwise smuggle in an arbitrary
+// address: e.g. the Python layer turns any object with __int__ into a
+// raw pointer with the generic default vtable, and GetObjectRef() would
+// then Ref() that address, crashing the process with SIGSEGV on the
+// refcount increment. Ignore such args instead of dereferencing them.
+RefCountedPtr<ServerConfigFetcher> GetValidatedConfigFetcher(
+    const ChannelArgs& args) {
+  const ChannelArgs::Value* value = args.Get(GRPC_ARG_SERVER_CONFIG_FETCHER);
+  if (value == nullptr) return nullptr;
+  const ChannelArgs::Pointer* pointer = value->GetIfPointer();
+  if (pointer == nullptr) return nullptr;
+  if (pointer->c_vtable() !=
+      ChannelArgTypeTraits<ServerConfigFetcher>::VTable()) {
+    LOG(ERROR) << "Ignoring grpc.server_config_fetcher channel arg with "
+                  "unexpected pointer vtable; the arg was not created by "
+                  "core and cannot be trusted.";
+    return nullptr;
+  }
+  return args.GetObjectRef<ServerConfigFetcher>();
+}
+
 absl::StatusOr<ClientMetadataHandle> CheckClientMetadata(
     ValueOrFailure<ClientMetadataHandle> md) {
   if (!md.ok()) {
@@ -1277,7 +1300,7 @@ Server::Server(const ChannelArgs& args)
                          ? nullptr
                          : channelz::DataSource::channelz_node()
                                ->RefAsSubclass<channelz::ServerNode>()),
-      config_fetcher_(channel_args_.GetObjectRef<ServerConfigFetcher>()),
+      config_fetcher_(GetValidatedConfigFetcher(channel_args_)),
       server_call_tracer_factory_(ServerCallTracerFactory::Get(channel_args_)),
       compression_options_(CompressionOptionsFromChannelArgs(channel_args_)),
       max_time_in_pending_queue_(Duration::Seconds(
