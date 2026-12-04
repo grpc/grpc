@@ -117,6 +117,28 @@ class ReflectionClientTest(unittest.TestCase):
         self.assertEqual(empty_message_desc, method_desc.input_type)
         self.assertEqual(empty_message_desc, method_desc.output_type)
 
+    def testFindMethodByFullName(self):
+        # Regression test for https://github.com/grpc/grpc/issues/34743.
+        # Query the reflection database directly so the fully-qualified method
+        # name is sent to the server regardless of the protobuf backend.
+        service_name = self._SERVICE_NAMES[0]
+        method_name = service_name + ".EmptyCall"
+        file_desc_proto = self._reflection_db.FindFileContainingSymbol(
+            method_name
+        )
+        self.assertEqual(_PROTO_FILE_NAME, file_desc_proto.name)
+
+        method_desc = self.desc_pool.FindMethodByName(method_name)
+        self.assertEqual(method_name, method_desc.full_name)
+        self.assertEqual(service_name, method_desc.containing_service.full_name)
+
+    def testFindMethodByFullNameError(self):
+        service_name = self._SERVICE_NAMES[0]
+        with self.assertRaises(KeyError):
+            self._reflection_db.FindFileContainingSymbol(
+                service_name + ".DoesNotExist"
+            )
+
     def testFindServiceError(self):
         with self.assertRaises(KeyError):
             self.desc_pool.FindServiceByName(_INVALID_SYMBOL_NAME)
