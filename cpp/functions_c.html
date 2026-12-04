@@ -22,7 +22,7 @@
  <tr style="height: 56px;">
   <td id="projectalign" style="padding-left: 0.5em;">
    <div id="projectname">GRPC C++
-   &#160;<span id="projectnumber">1.85.0</span>
+   &#160;<span id="projectnumber">1.86.0</span>
    </div>
   </td>
  </tr>
@@ -265,8 +265,14 @@ $(function() {
 <li>channel_tag()
 : <a class="el" href="classgrpc_1_1internal_1_1_rpc_method.html#a32ba89bda8a4242ff6e18f66d84d671d">grpc::internal::RpcMethod</a>
 </li>
+<li>ChannelArgName()
+: <a class="el" href="classgrpc__core_1_1experimental_1_1_channel_factory.html#ac681f145b069f8bcabc4ac75cbc71c19">grpc_core::experimental::ChannelFactory</a>
+</li>
 <li>ChannelArguments()
 : <a class="el" href="classgrpc_1_1_channel_arguments.html#aecabf1ea1c78a3202544571cf857e8eb">grpc::ChannelArguments</a>
+</li>
+<li>ChannelArgVtable()
+: <a class="el" href="classgrpc__core_1_1experimental_1_1_channel_factory.html#add6f4d24c844767d21dfc2125aee9bd6">grpc_core::experimental::ChannelFactory</a>
 </li>
 <li>ChannelCredentials()
 : <a class="el" href="classgrpc_1_1_channel_credentials.html#ad1a72613910f0fd1a8825a31e7fe8290">grpc::ChannelCredentials</a>
@@ -365,7 +371,7 @@ $(function() {
 : <a class="el" href="classgrpc_1_1internal_1_1_call_op_client_recv_status.html#ab45c6af5adf25f0da123f1db9d9a2d64">grpc::internal::CallOpClientRecvStatus</a>
 </li>
 <li>ClientRpcInfo()
-: <a class="el" href="classgrpc_1_1experimental_1_1_client_rpc_info.html#a1bbddf9e41ecd9445376031b66af67c7">grpc::experimental::ClientRpcInfo</a>
+: <a class="el" href="classgrpc_1_1experimental_1_1_client_rpc_info.html#a42aeb98ab3b464d26b78338f9595122f">grpc::experimental::ClientRpcInfo</a>
 </li>
 <li>ClientSendClose()
 : <a class="el" href="classgrpc_1_1internal_1_1_call_op_client_send_close.html#a56860a96c2e6f8e34c1f6b29a4988189">grpc::internal::CallOpClientSendClose</a>
@@ -416,7 +422,7 @@ $(function() {
 : <a class="el" href="classgrpc_1_1_server_context_base.html#a942b0a431630f987d558550bf9d49dd1">grpc::ServerContextBase</a>
 </li>
 <li>CondVar()
-: <a class="el" href="classgrpc_1_1internal_1_1_cond_var.html#a3d961f0ea2c7b8929ac1b16f02a8133a">grpc::internal::CondVar</a>
+: <a class="el" href="classgrpc_1_1internal_1_1_cond_var.html#a33ce590ba2b22d31e37a92f57509b2ef">grpc::internal::CondVar</a>
 , <a class="el" href="classgrpc_1_1internal_1_1_mutex.html#a7f15caac4fd04184afa33f61e738fb41">grpc::internal::Mutex</a>
 </li>
 <li>Connect()
@@ -511,11 +517,20 @@ $(function() {
 <li>CreateAuditLogger()
 : <a class="el" href="classgrpc__core_1_1experimental_1_1_audit_logger_factory.html#afa0847ce8ba652ac2d65f827b3b84d15">grpc_core::experimental::AuditLoggerFactory</a>
 </li>
+<li>CreateChannel()
+: <a class="el" href="classgrpc__core_1_1experimental_1_1_channel_factory.html#a88c000de1c405491a299d600e5ac6c21">grpc_core::experimental::ChannelFactory</a>
+</li>
 <li>CreateClientInterceptor()
 : <a class="el" href="classgrpc_1_1experimental_1_1_client_interceptor_factory_interface.html#a3874e0a3fda624a77c47f1c5b97a38a1">grpc::experimental::ClientInterceptorFactoryInterface</a>
 </li>
+<li>CreateCoreChannel()
+: <a class="el" href="classgrpc__core_1_1experimental_1_1_channel_factory.html#a5fd3bf9186242e2a5a16ebca41169168">grpc_core::experimental::ChannelFactory</a>
+</li>
 <li>CreateCustomChannel
 : <a class="el" href="classgrpc_1_1_channel_credentials.html#a7ee0416f7e1fc38d75a911f67397cfb0">grpc::ChannelCredentials</a>
+</li>
+<li>CreateLameChannel()
+: <a class="el" href="classgrpc__core_1_1experimental_1_1_channel_factory.html#a8cd9a71bad7888a48a36769ad213d159">grpc_core::experimental::ChannelFactory</a>
 </li>
 <li>CreateListener()
 : <a class="el" href="classgrpc__event__engine_1_1experimental_1_1_event_engine.html#a42219352c1ecf679da50671e9a1b35fb">grpc_event_engine::experimental::EventEngine</a>
@@ -551,7 +566,7 @@ $(function() {
 </div><!-- contents -->
 <!-- start footer part -->
 <hr class="footer"/><address class="footer"><small>
-Generated on Mon Oct 26 2026 05:53:58 for GRPC C++ by &#160;<a href="http://www.doxygen.org/index.html">
+Generated on Thu Dec 3 2026 16:07:29 for GRPC C++ by &#160;<a href="http://www.doxygen.org/index.html">
 <img class="footer" src="doxygen.png" alt="doxygen"/>
 </a> 1.8.17
 </small></address>
