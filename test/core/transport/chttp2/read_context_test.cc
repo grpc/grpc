@@ -611,8 +611,8 @@ TEST_P(ReadContextTest, ParseAndDiscardHeadersCorruptedBufferedFragments) {
   // Inject the garbage into the HeaderAssembler's internal state.
   // We set the stream ID first to satisfy the internal GRPC_DCHECK.
   readContext->header_assembler().SetStreamId(5u);
-  Http2Status append_status =
-      readContext->header_assembler().AppendFrame(bad_header_frame);
+  Http2Status append_status = readContext->header_assembler().AppendFrame(
+      bad_header_frame, /*max_header_list_size=*/1024);
 
   EXPECT_TRUE(append_status.IsOk());
 
@@ -621,7 +621,8 @@ TEST_P(ReadContextTest, ParseAndDiscardHeadersCorruptedBufferedFragments) {
   Http2ContinuationFrame continuation_frame =
       GenerateContinuationFrame("", 5u, /*end_headers=*/true);
   const Http2Status continuation_status =
-      readContext->header_assembler().AppendFrame(continuation_frame);
+      readContext->header_assembler().AppendFrame(
+          continuation_frame, /*max_header_list_size=*/1024);
   EXPECT_TRUE(continuation_status.IsOk());
 
   // By passing an empty buffer and is_end_headers = true

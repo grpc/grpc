@@ -235,11 +235,13 @@ class StreamDataQueueFuzzTest : public YodelTest {
           allow_true_binary_metadata);
     }
     void operator()(Http2HeaderFrame frame) {
-      auto status = header_assembler_.AppendFrame(frame);
+      auto status = header_assembler_.AppendFrame(
+          frame, default_settings_.max_header_list_size());
       EXPECT_TRUE(status.IsOk());
     }
     void operator()(Http2ContinuationFrame frame) {
-      auto status = header_assembler_.AppendFrame(frame);
+      auto status = header_assembler_.AppendFrame(
+          frame, default_settings_.max_header_list_size());
       EXPECT_TRUE(status.IsOk());
     }
     void operator()(Http2DataFrame frame) {

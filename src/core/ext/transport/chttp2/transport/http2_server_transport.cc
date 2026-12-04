@@ -408,8 +408,8 @@ Http2Status Http2ServerTransport::ProcessIncomingMetadata(
     }
   }
 
-  Http2Status append_result =
-      read_context_.header_assembler().AppendFrame(frame);
+  Http2Status append_result = read_context_.header_assembler().AppendFrame(
+      frame, settings_->local().max_header_list_size());
   if (GPR_UNLIKELY(!append_result.IsOk())) {
     return read_context_.ParseAndDiscardHeaders(
         std::move(frame.payload), frame.end_headers, std::move(append_result),
