@@ -350,6 +350,39 @@ grpc_cc_test(
     ],
 )
 
+grpc_cc_library(
+    name = "lrs_client_test_peer",
+    hdrs = ["lrs_client_test_peer.h"],
+    external_deps = [
+        "absl/status",
+        "absl/strings",
+    ],
+    deps = [
+        "//:gpr",
+        "//:xds_client",
+    ],
+)
+
+grpc_cc_test(
+    name = "lrs_client_test",
+    srcs = ["lrs_client_test.cc"],
+    external_deps = [
+        "gtest",
+        "absl/status",
+        "absl/strings",
+    ],
+    tags = ["xds_test"],
+    deps = [
+        ":lrs_client_test_peer",
+        "//:gpr",
+        "//:xds_client",
+        "//src/core:ref_counted",
+        "//src/core:sync",
+        "//src/core:time",
+        "//test/core/test_util:grpc_test_util",
+    ],
+)
+
 grpc_cc_test(
     name = "xds_transport_grpc_test",
     srcs = ["xds_transport_grpc_test.cc"],
