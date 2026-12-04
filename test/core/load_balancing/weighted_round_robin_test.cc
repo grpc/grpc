@@ -811,6 +811,111 @@ TEST_F(WeightedRoundRobinTest, OobReportingAppUtilOverCpuUtil) {
   }
 }
 
+// One backend forges an extreme ORCA report (qps=1e9, cpu=1e-9, weight
+// 1e18) while the other reports honestly (qps=100, cpu=0.5, weight 200).
+// Pre-fix, the attacker takes 99.5% of picks. The median cap bounds the
+// attacker's scheduler weight at 10x the median (2000), bounding its share
+// near 91%. We assert a bound, not an exact count: the stride scheduler
+// quantizes shares, so the exact count over a finite sample depends on
+// the starting sequence offset.
+TEST_F(WeightedRoundRobinTest, ForgedOrcaReportShareIsBoundedByMedianCap) {
+  const std::array<absl::string_view, 2> kAddresses = {
+      "ipv4:127.0.0.1:441", "ipv4:127.0.0.1:442"};
+  auto picker = SendInitialUpdateAndWaitForConnected(kAddresses);
+  ASSERT_NE(picker, nullptr);
+  const std::map<absl::string_view, BackendMetricData> backend_metrics = {
+      {kAddresses[0], MakeBackendMetricData(/*app_utilization=*/0,
+                                            /*qps=*/1e9, /*eps=*/0.0,
+                                            /*cpu_utilization=*/1e-9)},
+      {kAddresses[1], MakeBackendMetricData(/*app_utilization=*/0,
+                                            /*qps=*/100.0, /*eps=*/0.0,
+                                            /*cpu_utilization=*/0.5)}};
+  // Drive picks in batches, reporting the metrics after each batch, and
+  // count the attacker's share over the last batches, after the weights
+  // have converged.
+  size_t attacker_picks = 0;
+  size_t total_picks = 0;
+  for (int batch = 0; batch < 20; ++batch) {
+    std::vector<std::unique_ptr<
+        LoadBalancingPolicy::SubchannelCallTrackerInterface>>
+        subchannel_call_trackers;
+    auto picks = GetCompletePicks(picker.get(), 100, {},
+                                  &subchannel_call_trackers, SourceLocation());
+    ASSERT_TRUE(picks.has_value());
+    ReportBackendMetrics(*picks, subchannel_call_trackers, backend_metrics);
+    if (batch >= 10) {
+      for (const auto& address : *picks) {
+        ++total_picks;
+        if (absl::string_view(address) == kAddresses[0]) ++attacker_picks;
+      }
+    }
+    if (!helper_->QueueEmpty()) {
+      picker = ExpectState(GRPC_CHANNEL_READY, absl::OkStatus(),
+                           SourceLocation());
+      ASSERT_NE(picker, nullptr);
+    } else {
+      IncrementTimeBy(Duration::Seconds(1));
+    }
+  }
+  ASSERT_GT(total_picks, 0u);
+  const double attacker_share =
+      static_cast<double>(attacker_picks) / total_picks;
+  EXPECT_GT(attacker_share, 0.85);
+  EXPECT_LT(attacker_share, 0.95);
+}
+
+// Same as ForgedOrcaReportShareIsBoundedByMedianCap, but the forged
+// report arrives over the out-of-band path.
+TEST_F(WeightedRoundRobinTest,
+       ForgedOrcaReportShareIsBoundedByMedianCapOob) {
+  const std::array<absl::string_view, 2> kAddresses = {
+      "ipv4:127.0.0.1:441", "ipv4:127.0.0.1:442"};
+  auto picker = SendInitialUpdateAndWaitForConnected(
+      kAddresses, ConfigBuilder()
+                      .SetEnableOobLoadReport(true)
+                      .SetOobReportingPeriod(Duration::Seconds(1)));
+  ASSERT_NE(picker, nullptr);
+  const std::map<absl::string_view, BackendMetricData> backend_metrics = {
+      {kAddresses[0], MakeBackendMetricData(/*app_utilization=*/0,
+                                            /*qps=*/1e9, /*eps=*/0.0,
+                                            /*cpu_utilization=*/1e-9)},
+      {kAddresses[1], MakeBackendMetricData(/*app_utilization=*/0,
+                                            /*qps=*/100.0, /*eps=*/0.0,
+                                            /*cpu_utilization=*/0.5)}};
+  size_t attacker_picks = 0;
+  size_t total_picks = 0;
+  for (int batch = 0; batch < 20; ++batch) {
+    ReportOobBackendMetrics(backend_metrics);
+    std::vector<std::unique_ptr<
+        LoadBalancingPolicy::SubchannelCallTrackerInterface>>
+        subchannel_call_trackers;
+    auto picks = GetCompletePicks(picker.get(), 100, {},
+                                  &subchannel_call_trackers, SourceLocation());
+    ASSERT_TRUE(picks.has_value());
+    // Finish the calls without per-call metrics; the weights come from
+    // the OOB reports above.
+    ReportBackendMetrics(*picks, subchannel_call_trackers, {});
+    if (batch >= 10) {
+      for (const auto& address : *picks) {
+        ++total_picks;
+        if (absl::string_view(address) == kAddresses[0]) ++attacker_picks;
+      }
+    }
+    if (!helper_->QueueEmpty()) {
+      picker = ExpectState(GRPC_CHANNEL_READY, absl::OkStatus(),
+                           SourceLocation());
+      ASSERT_NE(picker, nullptr);
+    } else {
+      IncrementTimeBy(Duration::Seconds(1));
+    }
+  }
+  ASSERT_GT(total_picks, 0u);
+  const double attacker_share =
+      static_cast<double>(attacker_picks) / total_picks;
+  EXPECT_GT(attacker_share, 0.85);
+  EXPECT_LT(attacker_share, 0.95);
+}
+
 TEST_F(WeightedRoundRobinTest, HonorsOobReportingPeriod) {
   const std::array<absl::string_view, 3> kAddresses = {
       "ipv4:127.0.0.1:441", "ipv4:127.0.0.1:442", "ipv4:127.0.0.1:443"};

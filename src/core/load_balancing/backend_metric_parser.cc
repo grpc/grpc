@@ -19,6 +19,8 @@
 #include <grpc/support/port_platform.h>
 #include <string.h>
 
+#include <algorithm>
+#include <cmath>
 #include <map>
 
 #include "upb/base/string_view.h"
@@ -48,6 +50,20 @@ std::map<absl::string_view, double> ParseMap(
   return result;
 }
 
+// Returns true if `value` is a usable ORCA metric value: finite and
+// non-negative. ORCA metrics are counts, fractions, or opaque measurements,
+// so NaN, infinities, and negative values can only come from a corrupt or
+// malicious report.
+bool IsValidMetricValue(double value) {
+  return std::isfinite(value) && value >= 0;
+}
+
+// Clamps a metric the ORCA specification defines as a fraction of available
+// resources to [0, 1].
+double ClampToUnitInterval(double value) {
+  return std::clamp(value, 0.0, 1.0);
+}
+
 }  // namespace
 
 const BackendMetricData* ParseBackendMetricData(
@@ -75,6 +91,35 @@ const BackendMetricData* ParseBackendMetricData(
       msg, xds_data_orca_v3_OrcaLoadReport_utilization_next, allocator);
   backend_metric_data->named_metrics = ParseMap(
       msg, xds_data_orca_v3_OrcaLoadReport_named_metrics_next, allocator);
+  // Validate the report: a report containing a non-finite or negative value
+  // anywhere is ignored, exactly like an unparseable one. Both the
+  // per-call path (client_channel_filter.cc) and the out-of-band path
+  // (oob_backend_metric.cc) treat a null return as "ignore this report".
+  if (!IsValidMetricValue(backend_metric_data->cpu_utilization) ||
+      !IsValidMetricValue(backend_metric_data->mem_utilization) ||
+      !IsValidMetricValue(backend_metric_data->application_utilization) ||
+      !IsValidMetricValue(backend_metric_data->qps) ||
+      !IsValidMetricValue(backend_metric_data->eps)) {
+    return nullptr;
+  }
+  for (const auto& entry : backend_metric_data->request_cost) {
+    if (!IsValidMetricValue(entry.second)) return nullptr;
+  }
+  for (const auto& entry : backend_metric_data->utilization) {
+    if (!IsValidMetricValue(entry.second)) return nullptr;
+  }
+  for (const auto& entry : backend_metric_data->named_metrics) {
+    if (!IsValidMetricValue(entry.second)) return nullptr;
+  }
+  // Clamp the metrics the ORCA specification defines as fractions of
+  // available resources to [0, 1]. cpu_utilization and
+  // application_utilization are deliberately not clamped: the
+  // specification allows them to exceed 1.0 when usage passes soft limits.
+  backend_metric_data->mem_utilization =
+      ClampToUnitInterval(backend_metric_data->mem_utilization);
+  for (auto& entry : backend_metric_data->utilization) {
+    entry.second = ClampToUnitInterval(entry.second);
+  }
   return backend_metric_data;
 }
 
