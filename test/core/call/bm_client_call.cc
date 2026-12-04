@@ -19,6 +19,7 @@
 
 #include "src/core/call/call_arena_allocator.h"
 #include "src/core/call/client_call.h"
+#include "src/core/channelz/channelz.h"
 #include "src/core/lib/event_engine/default_event_engine.h"
 #include "src/core/lib/event_engine/event_engine_context.h"
 #include "src/core/lib/promise/all_ok.h"
@@ -27,6 +28,7 @@
 #include "src/core/lib/resource_quota/resource_quota.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/telemetry/metrics.h"
+#include "src/core/util/ref_counted_ptr.h"
 
 namespace grpc_core {
 namespace {
@@ -67,7 +69,8 @@ class Helper {
     return std::unique_ptr<grpc_call, void (*)(grpc_call*)>(
         MakeClientCall(nullptr, 0, cq_, path_.Copy(), std::nullopt, true,
                        Timestamp::InfFuture(), compression_options_,
-                       std::move(arena), destination_, &stats_plugin_group_),
+                       std::move(arena), destination_, &stats_plugin_group_,
+                       channelz_node_.get()),
         grpc_call_unref);
   }
 
@@ -93,6 +96,9 @@ class Helper {
   RefCountedPtr<TestCallDestination> destination_ =
       MakeRefCounted<TestCallDestination>();
   GlobalStatsPluginRegistry::StatsPluginGroup stats_plugin_group_;
+  RefCountedPtr<channelz::ChannelNode> channelz_node_ =
+      MakeRefCounted<channelz::ChannelNode>("test_target", 0u,
+                                            /*is_internal_channel=*/false);
 };
 
 void BM_CreateDestroy(benchmark::State& state) {

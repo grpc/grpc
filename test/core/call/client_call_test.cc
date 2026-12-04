@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "src/core/call/metadata.h"
+#include "src/core/channelz/channelz.h"
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/surface/call.h"
@@ -86,6 +87,9 @@ class ClientCallTest : public YodelTest {
     GlobalStatsPluginRegistry::StatsPluginGroup* GetStatsPluginGroup() const {
       return stats_plugin_group_;
     }
+    channelz::ChannelNode* GetChannelzChannel() const {
+      return channelz_channel_;
+    }
 
     CallOptions& SetTimeout(Duration timeout) {
       timeout_ = timeout;
@@ -112,6 +116,12 @@ class ClientCallTest : public YodelTest {
       return *this;
     }
 
+    CallOptions& SetChannelzChannel(
+        channelz::ChannelNode* const channelz_channel) {
+      channelz_channel_ = channelz_channel;
+      return *this;
+    }
+
    private:
     Slice path_ = Slice::FromCopiedString(kDefaultPath);
     std::optional<Slice> authority_;
@@ -124,6 +134,7 @@ class ClientCallTest : public YodelTest {
     };
     bool enable_call_tracer_ = false;
     GlobalStatsPluginRegistry::StatsPluginGroup* stats_plugin_group_ = nullptr;
+    channelz::ChannelNode* channelz_channel_ = nullptr;
   };
 
   grpc_call* InitCall(const CallOptions& options) {
@@ -139,7 +150,7 @@ class ClientCallTest : public YodelTest {
         nullptr, 0u, cq_, options.GetPath(), options.GetAuthority(),
         options.GetRegisteredMethod(), options.GetTimeout() + Timestamp::Now(),
         options.GetCompressionOptions(), std::move(arena), destination_,
-        options.GetStatsPluginGroup());
+        options.GetStatsPluginGroup(), options.GetChannelzChannel());
     return call_;
   }
 
@@ -471,6 +482,93 @@ CLIENT_CALL_TEST(NoStatsPluginGroup) {
   EXPECT_EQ(GetClientCallTracerFactory()->GetLastFakeClientCallTracer(),
             nullptr);
   EXPECT_EQ(grpc_call_get_arena(call)->GetContext<CallSpan>(), nullptr);
+}
+
+// Verifies that ClientCall records calls_started on creation and
+// calls_succeeded when the call completes with GRPC_STATUS_OK.
+CLIENT_CALL_TEST(ChannelzRecordsCallSucceeded) {
+  RefCountedPtr<channelz::ChannelNode> channelz_node =
+      MakeRefCounted<channelz::ChannelNode>("test_target", 0u,
+                                            /*is_internal_channel=*/false);
+  InitCall(CallOptions().SetChannelzChannel(channelz_node.get()));
+  const channelz::CallCounts counts_after_start =
+      channelz_node->GetCallCounts();
+  EXPECT_EQ(counts_after_start.calls_started, 1);
+  EXPECT_EQ(counts_after_start.calls_succeeded, 0);
+  EXPECT_EQ(counts_after_start.calls_failed, 0);
+
+  IncomingStatusOnClient status;
+  NewBatch(1).SendInitialMetadata({}).RecvStatusOnClient(status);
+  SpawnTestSeq(
+      handler(), "pull-initial-metadata",
+      [this]() { return handler().PullClientInitialMetadata(); },
+      [this](ValueOrFailure<ClientMetadataHandle> md) {
+        EXPECT_TRUE(md.ok());
+        handler().PushServerTrailingMetadata(
+            ServerMetadataFromStatus(absl::OkStatus()));
+        return Immediate(Empty{});
+      });
+  Expect(1, true);
+  TickThroughCqExpectations();
+  EXPECT_EQ(status.status(), GRPC_STATUS_OK);
+
+  const channelz::CallCounts counts_after_end = channelz_node->GetCallCounts();
+  EXPECT_EQ(counts_after_end.calls_started, 1);
+  EXPECT_EQ(counts_after_end.calls_succeeded, 1);
+  EXPECT_EQ(counts_after_end.calls_failed, 0);
+  WaitForAllPendingWork();
+}
+
+// Verifies that ClientCall records calls_failed when the call completes with a
+// non-OK status from the server.
+CLIENT_CALL_TEST(ChannelzRecordsCallFailedOnErrorStatus) {
+  RefCountedPtr<channelz::ChannelNode> channelz_node =
+      MakeRefCounted<channelz::ChannelNode>("test_target", 0u,
+                                            /*is_internal_channel=*/false);
+  InitCall(CallOptions().SetChannelzChannel(channelz_node.get()));
+
+  IncomingStatusOnClient status;
+  NewBatch(1).SendInitialMetadata({}).RecvStatusOnClient(status);
+  SpawnTestSeq(
+      handler(), "pull-initial-metadata",
+      [this]() { return handler().PullClientInitialMetadata(); },
+      [this](ValueOrFailure<ClientMetadataHandle> md) {
+        EXPECT_TRUE(md.ok());
+        handler().PushServerTrailingMetadata(
+            ServerMetadataFromStatus(GRPC_STATUS_INTERNAL, "test error"));
+        return Immediate(Empty{});
+      });
+  Expect(1, true);
+  TickThroughCqExpectations();
+  EXPECT_EQ(status.status(), GRPC_STATUS_INTERNAL);
+
+  const channelz::CallCounts counts = channelz_node->GetCallCounts();
+  EXPECT_EQ(counts.calls_started, 1);
+  EXPECT_EQ(counts.calls_succeeded, 0);
+  EXPECT_EQ(counts.calls_failed, 1);
+  WaitForAllPendingWork();
+}
+
+// Verifies that ClientCall records calls_failed when the call is cancelled
+// before SendInitialMetadata (exercising the OnCancelFactory path).
+CLIENT_CALL_TEST(ChannelzRecordsCallFailedOnCancelBeforeInvoke) {
+  RefCountedPtr<channelz::ChannelNode> channelz_node =
+      MakeRefCounted<channelz::ChannelNode>("test_target", 0u,
+                                            /*is_internal_channel=*/false);
+  grpc_call* const call =
+      InitCall(CallOptions().SetChannelzChannel(channelz_node.get()));
+  grpc_call_cancel(call, nullptr);
+
+  IncomingStatusOnClient status;
+  NewBatch(1).RecvStatusOnClient(status);
+  Expect(1, true);
+  TickThroughCqExpectations();
+  EXPECT_EQ(status.status(), GRPC_STATUS_CANCELLED);
+
+  const channelz::CallCounts counts = channelz_node->GetCallCounts();
+  EXPECT_EQ(counts.calls_started, 1);
+  EXPECT_EQ(counts.calls_succeeded, 0);
+  EXPECT_EQ(counts.calls_failed, 1);
 }
 
 TEST(ClientCallTest, NoOpRegression1) {
