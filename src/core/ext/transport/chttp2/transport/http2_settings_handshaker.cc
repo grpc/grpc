@@ -151,6 +151,10 @@ void Http2SettingsHandshaker::Shutdown(absl::Status /*error*/) {
   if (on_handshake_done_ != nullptr) args_->endpoint.reset();
 }
 
+// This callback can be invoked inline while already holding onto the mutex. To
+// avoid deadlocks, schedule OnWriteDone on EventEngine.
+// TODO(roth): This hop will no longer be needed when we migrate to the
+// EventEngine endpoint API.
 void Http2SettingsHandshaker::OnWriteDoneScheduler(void* arg,
                                                    grpc_error_handle error) {
   auto* self = static_cast<Http2SettingsHandshaker*>(arg);
@@ -176,6 +180,10 @@ void Http2SettingsHandshaker::OnWriteDoneLocked(absl::Status error) {
   }
 }
 
+// This callback can be invoked inline while already holding onto the mutex. To
+// avoid deadlocks, schedule OnWriteDone on EventEngine.
+// TODO(roth): This hop will no longer be needed when we migrate to the
+// EventEngine endpoint API.
 void Http2SettingsHandshaker::OnReadDoneScheduler(void* arg,
                                                   grpc_error_handle error) {
   auto* self = static_cast<Http2SettingsHandshaker*>(arg);
