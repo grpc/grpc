@@ -232,6 +232,7 @@ to perform code generation. Here is an overview of the available `grpc_csharp_pl
 | internal_access | off       | Generate classes with "internal" visibility              |
 | file_suffix     | Grpc.cs   | The suffix that will get appended to the name of the generated file. **Can only be used on the command line.** |
 | base_namespace | none       | *Experimental - may change or be removed.* Same as `base_namespace` for `protoc` [C# options](https://protobuf.dev/reference/csharp/csharp-generated/#compiler_options) .  **Can only be used on the command line.** |
+| enable_nrt     | off        | *Experimental - may change or be removed.* Enable (`enable_nrt` or `enable_nrt=true`) or explicitly disable (`enable_nrt=false`) C# 8+ nullable reference type annotations in generated `*Grpc.cs` files. When using Protobuf Edition 2026+ (`features.(pb.csharp).nullable_reference_types`), this option overrides the `.proto` file setting. Can also be configured project-wide in `Grpc.Tools` via `<gRPC_NullableReferenceTypes>enable</gRPC_NullableReferenceTypes>` or `disable`. |
 
 To use these options with `Grpc.Tools` specify them in the __GrpcOutputOptions__
 metadata in the `<Protobuf>` item.

@@ -44,6 +44,12 @@
       <Protobuf_Compile Condition=" '%(Protobuf_Compile.GrpcServices)' == 'Server' ">
         <_GrpcOutputOptions>%(Protobuf_Compile._GrpcOutputOptions);no_client</_GrpcOutputOptions>
       </Protobuf_Compile>
+      <Protobuf_Compile Condition=" '$(gRPC_NullableReferenceTypes)' == 'enable' ">
+        <_GrpcOutputOptions>%(Protobuf_Compile._GrpcOutputOptions);enable_nrt</_GrpcOutputOptions>
+      </Protobuf_Compile>
+      <Protobuf_Compile Condition=" '$(gRPC_NullableReferenceTypes)' == 'disable' ">
+        <_GrpcOutputOptions>%(Protobuf_Compile._GrpcOutputOptions);enable_nrt=false</_GrpcOutputOptions>
+      </Protobuf_Compile>
     </ItemGroup>
   </Target>
 </Project>

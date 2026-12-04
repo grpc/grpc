@@ -19,10 +19,24 @@
 // Generates C# gRPC service interface out of Protobuf IDL.
 
 #include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "src/compiler/config.h"
 #include "src/compiler/csharp_generator.h"
 #include "src/compiler/csharp_generator_helpers.h"
+
+#if defined(GRPC_PROTOBUF_EDITION_SUPPORT) && \
+    (!defined(GOOGLE_PROTOBUF_VERSION) || GOOGLE_PROTOBUF_VERSION >= 7036000)
+#if defined(__has_include)
+#if __has_include("google/protobuf/compiler/csharp/c_sharp_features.pb.h")
+#define GRPC_CSHARP_FEATURES_SUPPORT 1
+#include "google/protobuf/compiler/csharp/c_sharp_features.pb.h"
+#endif
+#endif
+#endif
 
 class CSharpGrpcGenerator : public grpc::protobuf::compiler::CodeGenerator {
  public:
@@ -42,14 +56,22 @@ class CSharpGrpcGenerator : public grpc::protobuf::compiler::CodeGenerator {
     return grpc::protobuf::Edition::EDITION_PROTO2;
   }
   grpc::protobuf::Edition GetMaximumEdition() const override {
+#if defined(GRPC_CSHARP_FEATURES_SUPPORT)
+    return grpc::protobuf::Edition::EDITION_2026;
+#elif !defined(GOOGLE_PROTOBUF_VERSION) || GOOGLE_PROTOBUF_VERSION >= 6032000
     // TODO(yuanweiz): Remove when the protobuf is updated to a version
     //      that supports edition 2024.
-#if !defined(GOOGLE_PROTOBUF_VERSION) || GOOGLE_PROTOBUF_VERSION >= 6032000
     return grpc::protobuf::Edition::EDITION_2024;
 #else
     return grpc::protobuf::Edition::EDITION_2023;
 #endif
   }
+#if defined(GRPC_CSHARP_FEATURES_SUPPORT)
+  std::vector<const grpc::protobuf::FieldDescriptor*> GetFeatureExtensions()
+      const override {
+    return {::google::protobuf::GetExtensionReflection(::pb::csharp)};
+  }
+#endif
 #endif
 
   bool Generate(const grpc::protobuf::FileDescriptor* file,
@@ -63,6 +85,7 @@ class CSharpGrpcGenerator : public grpc::protobuf::compiler::CodeGenerator {
     bool generate_server = true;
     bool internal_access = false;
     bool append_async_suffix = false;
+    std::optional<bool> enable_nrt;
     std::string base_namespace = "";
     bool base_namespace_present = false;
 
@@ -86,15 +109,36 @@ class CSharpGrpcGenerator : public grpc::protobuf::compiler::CodeGenerator {
         base_namespace_present = true;
       } else if (options[i].first == "append_async_suffix") {
         append_async_suffix = (options[i].second == "true");
+      } else if (options[i].first == "enable_nrt") {
+        // Enable C# nullable reference types annotations.
+        // Support for enable_nrt option in this plugin is experimental.
+        // The option may be removed in the future.
+        if (options[i].second.empty() || options[i].second == "true") {
+          enable_nrt = true;
+        } else if (options[i].second == "false") {
+          enable_nrt = false;
+        } else {
+          *error = "Invalid value for enable_nrt option: " + options[i].second;
+          return false;
+        }
       } else {
         *error = "Unknown generator option: " + options[i].first;
         return false;
       }
     }
 
+    bool resolved_enable_nrt = enable_nrt.value_or(false);
+#if defined(GRPC_CSHARP_FEATURES_SUPPORT)
+    if (!enable_nrt.has_value()) {
+      resolved_enable_nrt = GetResolvedSourceFeatures(*file)
+                                .GetExtension(::pb::csharp)
+                                .nullable_reference_types();
+    }
+#endif
+
     std::string code = grpc_csharp_generator::GetServices(
         file, generate_client, generate_server, internal_access,
-        append_async_suffix);
+        append_async_suffix, resolved_enable_nrt);
     if (code.size() == 0) {
       return true;  // don't generate a file if there are no services
     }
