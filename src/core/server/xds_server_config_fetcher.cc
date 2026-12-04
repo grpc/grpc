@@ -801,8 +801,13 @@ const XdsListenerResource::FilterChainData* FindFilterChainDataForSourceIp(
 }
 
 bool IsLoopbackIp(const grpc_resolved_address* address) {
+  // Normalise a v4-mapped address to its v4 form first, so ::ffff:127.0.0.1
+  // is recognised as loopback like 127.0.0.1 is.
+  grpc_resolved_address norm = *address;
+  grpc_resolved_address v4;
+  if (grpc_sockaddr_is_v4mapped(&norm, &v4) != 0) norm = v4;
   const grpc_sockaddr* sock_addr =
-      reinterpret_cast<const grpc_sockaddr*>(&address->addr);
+      reinterpret_cast<const grpc_sockaddr*>(&norm.addr);
   if (sock_addr->sa_family == GRPC_AF_INET) {
     const grpc_sockaddr_in* addr4 =
         reinterpret_cast<const grpc_sockaddr_in*>(sock_addr);

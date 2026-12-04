@@ -79,6 +79,21 @@ void DNSServiceResolverImpl::LookupHostname(
     return;
   }
 
+  // Non-canonical IP literals (inet_aton spellings like "2130706433" or
+  // "127.1") must not reach the resolver: some resolvers read them as
+  // addresses while gRPC's own literal check does not, so a target the
+  // caller meant as a name could silently dial an internal address. The
+  // caller must write the canonical dotted-quad or IPv6 form.
+  if (grpc_core::IsNonCanonicalIpLiteral(host)) {
+    engine_->Run([on_resolve = std::move(on_resolve),
+                  status = absl::InvalidArgumentError(absl::StrCat(
+                      "Non-canonical IP literal in name: ", name,
+                      ". Write the canonical dotted-quad or IPv6 form"))]() mutable {
+      on_resolve(status);
+    });
+    return;
+  }
+
   // TODO(yijiem): Change this when refactoring code in
   // src/core/lib/address_utils to use EventEngine::ResolvedAddress.
   grpc_resolved_address addr;

@@ -87,6 +87,25 @@ grpc_error_handle UnixAbstractSockaddrPopulate(
 /// Populate \a resolved_addr to be a vsock at \a path
 grpc_error_handle VSockaddrPopulate(absl::string_view path,
                                     grpc_resolved_address* resolved_addr);
+
+// Parses a non-canonical IP literal into a sockaddr: legacy inet_aton-style
+// IPv4 spellings (1-4 dot-separated parts, each decimal, octal (leading 0)
+// or hexadecimal (0x prefix), e.g. "2130706433", "127.1", "0177.0.0.1") and
+// the c-ares decimal-lenient reading of the same forms (e.g. "127.000.0.1",
+// "09.0.0.1"), plus IPv6 literals whose embedded IPv4 tail is such a form
+// (e.g. "::ffff:127.1"). Returns false for canonical literals, hostnames
+// and anything else. Used by the proxy no_proxy check so a target the proxy
+// would resolve to an internal address is recognised as one, and by the DNS
+// resolvers (see IsNonCanonicalIpLiteral).
+bool ParseNonCanonicalIpLiteral(absl::string_view host,
+                                grpc_resolved_address* addr);
+
+// Returns true if host is a non-canonical IP literal: a string that an
+// IP-literal parser (inet_aton or c-ares' decimal-lenient parser) reads as
+// an address, but which is not the canonical dotted-quad or IPv6 spelling.
+// Canonical literals, hostnames and trailing-dot numerics return false.
+bool IsNonCanonicalIpLiteral(absl::string_view host);
+
 }  // namespace grpc_core
 
 #endif  // GRPC_SRC_CORE_LIB_ADDRESS_UTILS_PARSE_ADDRESS_H

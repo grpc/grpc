@@ -68,12 +68,37 @@ bool ServerInCIDRRange(const grpc_resolved_address& server_address,
     return false;
   }
   uint32_t mask_bits = 0;
-  if (absl::SimpleAtoi(possible_cidr.second, &mask_bits)) {
-    grpc_sockaddr_mask_bits(&*proxy_address, mask_bits);
-    return grpc_sockaddr_match_subnet(&server_address, &*proxy_address,
-                                      mask_bits);
+  if (!absl::SimpleAtoi(possible_cidr.second, &mask_bits)) {
+    return false;
   }
-  return false;
+  // Normalise both sides: a v4-mapped entry/target compares as its v4 form,
+  // so a mapped address matches a v4 CIDR and vice versa.
+  grpc_resolved_address entry = *proxy_address;
+  grpc_resolved_address target = server_address;
+  grpc_resolved_address entry4, target4;
+  const bool entry_mapped =
+      grpc_sockaddr_is_v4mapped(&entry, &entry4) != 0;
+  if (grpc_sockaddr_is_v4mapped(&target, &target4) != 0) target = target4;
+  if (entry_mapped) {
+    if (mask_bits > 96) {
+      // The range contains only mapped addresses: ::ffff:a.b.c.d/p is the
+      // v4 range a.b.c.d/(p-96).
+      const uint32_t v4_bits = mask_bits - 96;
+      grpc_sockaddr_mask_bits(&entry4, v4_bits);
+      return grpc_sockaddr_match_subnet(&target, &entry4, v4_bits);
+    }
+    // The range covers all mapped addresses: any IPv4 target is inside
+    // it. Keep the original v6 rule for genuine IPv6 targets.
+    if (grpc_sockaddr_get_family(&target) == GRPC_AF_INET) {
+      LOG(WARNING) << "no_proxy CIDR entry \"" << cidr_range
+                   << "\" covers all IPv4-mapped addresses; treating it as "
+                      "0.0.0.0/0 for IPv4 targets (original IPv6 range kept "
+                      "for IPv6 targets)";
+      return true;
+    }
+  }
+  grpc_sockaddr_mask_bits(&entry, mask_bits);
+  return grpc_sockaddr_match_subnet(&target, &entry, mask_bits);
 }
 
 bool ExactMatchOrSubdomain(absl::string_view host_name,
@@ -115,10 +140,38 @@ bool AddressIncluded(const std::optional<grpc_resolved_address>& target_address,
   for (absl::string_view entry :
        absl::StrSplit(addresses_and_subnets, ',', absl::SkipEmpty())) {
     absl::string_view sanitized_entry = absl::StripAsciiWhitespace(entry);
-    if (ExactMatchOrSubdomain(host_name, sanitized_entry) ||
-        (target_address.has_value() &&
-         ServerInCIDRRange(*target_address, sanitized_entry))) {
+    if (ExactMatchOrSubdomain(host_name, sanitized_entry)) {
       return true;
+    }
+    if (!target_address.has_value()) continue;
+    // CIDR leg: the entry must contain '/'; ServerInCIDRRange rejects the
+    // rest.
+    if (ServerInCIDRRange(*target_address, sanitized_entry)) {
+      return true;
+    }
+    // Bare-IP exact leg: the entry must parse as a strict IP literal (this
+    // rejects hostnames, ported entries and legacy spellings). Compare the
+    // normalised bytes, ignoring scope like the CIDR leg, so a mapped
+    // spelling of an address matches its v4 spelling and vice versa.
+    auto entry_addr = StringToSockaddr(sanitized_entry, 0);
+    if (entry_addr.ok()) {
+      grpc_resolved_address entry_norm = *entry_addr;
+      grpc_resolved_address target_norm = *target_address;
+      grpc_resolved_address entry4, target4;
+      if (grpc_sockaddr_is_v4mapped(&entry_norm, &entry4) != 0) {
+        entry_norm = entry4;
+      }
+      if (grpc_sockaddr_is_v4mapped(&target_norm, &target4) != 0) {
+        target_norm = target4;
+      }
+      if (grpc_sockaddr_get_family(&entry_norm) ==
+          grpc_sockaddr_get_family(&target_norm)) {
+        const uint32_t bits =
+            grpc_sockaddr_get_family(&entry_norm) == GRPC_AF_INET ? 32 : 128;
+        if (grpc_sockaddr_match_subnet(&target_norm, &entry_norm, bits)) {
+          return true;
+        }
+      }
     }
   }
   return false;
@@ -248,6 +301,18 @@ std::optional<std::string> HttpProxyMapper::MapName(
               << server_uri << "'";
     } else {
       auto address = StringToSockaddr(server_host, 0);
+      if (!address.ok()) {
+        // The target may be a legacy inet_aton-style literal
+        // (e.g. "2130706433") that the proxy would resolve to an internal
+        // address. Parse it with the legacy-tolerant parser so the
+        // no_proxy check sees the address the proxy will dial. This is
+        // proxy-check-path only; StringToSockaddr stays strict everywhere
+        // else.
+        grpc_resolved_address legacy_address;
+        if (ParseNonCanonicalIpLiteral(server_host, &legacy_address)) {
+          address = legacy_address;
+        }
+      }
       if (AddressIncluded(address.ok()
                               ? std::optional<grpc_resolved_address>(*address)
                               : std::nullopt,

@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "src/core/config/core_configuration.h"
+#include "src/core/lib/address_utils/parse_address.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/debug/trace.h"
 #include "src/core/lib/event_engine/resolved_address_internal.h"
@@ -43,6 +44,7 @@
 #include "src/core/util/backoff.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/grpc_check.h"
+#include "src/core/util/host_port.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/sync.h"
 #include "src/core/util/time.h"
@@ -219,15 +221,44 @@ ClientChannelDNSResolver::EventEngineDNSRequestWrapper::
       << resolver_.get() << " Starting hostname resolution for "
       << resolver_->name_to_resolve();
   is_hostname_inflight_ = true;
-  event_engine_resolver_->LookupHostname(
-      [self = Ref(DEBUG_LOCATION, "OnHostnameResolved")](
-          absl::StatusOr<std::vector<EventEngine::ResolvedAddress>>
-              addresses) mutable {
-        ExecCtx exec_ctx;
-        self->OnHostnameResolved(std::move(addresses));
-        self.reset();
-      },
-      resolver_->name_to_resolve(), kDefaultSecurePort);
+  {
+    // Reject non-canonical IP literals (inet_aton spellings like
+    // "2130706433" or "127.1") before they reach any resolver: some
+    // resolvers read them as addresses while gRPC's own literal check
+    // does not, so a target the caller meant as a name could silently dial
+    // an internal address. This also covers custom resolvers, which the
+    // per-resolver checks cannot see. The caller must write the canonical
+    // dotted-quad or IPv6 form. The error is delivered asynchronously,
+    // like a real resolution result, because OnResolvedLocked waits for
+    // all inflight queries.
+    std::string host;
+    std::string port;
+    if (grpc_core::SplitHostPort(resolver_->name_to_resolve(), &host,
+                                 &port) &&
+        grpc_core::IsNonCanonicalIpLiteral(host)) {
+      auto self = Ref(DEBUG_LOCATION, "OnHostnameResolved");
+      resolver_->event_engine_->Run(
+          [self,
+           status = absl::InvalidArgumentError(absl::StrCat(
+               "Non-canonical IP literal in name: ",
+               resolver_->name_to_resolve(),
+               ". Write the canonical dotted-quad or IPv6 form"))]() mutable {
+            ExecCtx exec_ctx;
+            self->OnHostnameResolved(status);
+            self.reset();
+          });
+    } else {
+      event_engine_resolver_->LookupHostname(
+          [self = Ref(DEBUG_LOCATION, "OnHostnameResolved")](
+              absl::StatusOr<std::vector<EventEngine::ResolvedAddress>>
+                  addresses) mutable {
+            ExecCtx exec_ctx;
+            self->OnHostnameResolved(std::move(addresses));
+            self.reset();
+          },
+          resolver_->name_to_resolve(), kDefaultSecurePort);
+    }
+  }
   if (resolver_->enable_srv_queries_) {
     GRPC_TRACE_VLOG(event_engine_client_channel_resolver, 2)
         << "(event_engine client channel resolver) DNSResolver::"
@@ -362,6 +393,23 @@ void ClientChannelDNSResolver::EventEngineDNSRequestWrapper::OnSRVResolved(
         << resolver_.get() << " Starting balancer hostname resolution for "
         << srv_record.host << ":" << srv_record.port;
     ++number_of_balancer_hostnames_initiated_;
+    if (grpc_core::IsNonCanonicalIpLiteral(srv_record.host)) {
+      // A balancer hostname that is a non-canonical IP literal (e.g. an
+      // SRV target of "2130706433") must not reach the resolver; deliver
+      // the same error asynchronously instead. (OnBalancerHostnamesResolved
+      // is called on the event engine, not under on_resolved_mu_.)
+      auto self = Ref(DEBUG_LOCATION, "OnBalancerHostnamesResolved");
+      resolver_->event_engine_->Run(
+          [host = srv_record.host, self,
+           status = absl::InvalidArgumentError(absl::StrCat(
+               "Non-canonical IP literal in name: ", srv_record.host,
+               ". Write the canonical dotted-quad or IPv6 form"))]() mutable {
+            ExecCtx exec_ctx;
+            self->OnBalancerHostnamesResolved(std::move(host), status);
+            self.reset();
+          });
+      continue;
+    }
     event_engine_resolver_->LookupHostname(
         [host = srv_record.host,
          self = Ref(DEBUG_LOCATION, "OnBalancerHostnamesResolved")](
