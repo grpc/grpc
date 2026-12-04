@@ -221,7 +221,7 @@ std::variant<size_t, absl::Status> grpc_chttp2_perform_read(
   const uint8_t* cur = beg;
   grpc_error_handle err;
 
-  if (cur == end) return absl::OkStatus();
+  if (cur == end || t->IsClosedOrClosing()) return absl::OkStatus();
 
   switch (t->deframe_state) {
     case GRPC_DTS_CLIENT_PREFIX_0:
@@ -269,6 +269,9 @@ std::variant<size_t, absl::Status> grpc_chttp2_perform_read(
         return absl::OkStatus();
       }
     dts_fh_0:
+      if (t->IsClosedOrClosing()) {
+        return absl::OkStatus();
+      }
       if (requests_started >= t->max_requests_per_read) {
         t->deframe_state = GRPC_DTS_FH_0;
         return static_cast<size_t>(cur - beg);
@@ -771,7 +774,8 @@ static grpc_error_handle init_header_frame_parser(grpc_chttp2_transport* t,
                         nullptr, &t->http2_ztrace_collector));
       grpc_chttp2_initiate_write(t, GRPC_CHTTP2_INITIATE_WRITE_RST_STREAM);
       return init_header_skip_frame_parser(t, priority_type, is_eoh);
-    } else if (t->sent_goaway_state == GRPC_CHTTP2_FINAL_GOAWAY_SENT ||
+    } else if (t->IsClosedOrClosing() ||
+               t->sent_goaway_state == GRPC_CHTTP2_FINAL_GOAWAY_SENT ||
                t->sent_goaway_state ==
                    GRPC_CHTTP2_FINAL_GOAWAY_SEND_SCHEDULED) {
       GRPC_CHTTP2_IF_TRACING(INFO)
@@ -824,9 +828,14 @@ static grpc_error_handle init_header_frame_parser(grpc_chttp2_transport* t,
         t->stream_quota->GetConnectionMaxConcurrentRequests(
             current_open_streams));
 
+    if (t->IsClosedOrClosing()) {
+      t->incoming_stream = nullptr;
+      return init_header_skip_frame_parser(t, priority_type, is_eoh);
+    }
     if (GRPC_TRACE_FLAG_ENABLED(http) ||
         GRPC_TRACE_FLAG_ENABLED(chttp2_new_stream)) {
-      LOG(INFO) << "[t:" << t << " fd:" << grpc_endpoint_get_fd(t->ep.get())
+      LOG(INFO) << "[t:" << t << " fd:"
+                << (t->ep != nullptr ? grpc_endpoint_get_fd(t->ep.get()) : -1)
                 << " peer:" << t->peer_string.as_string_view()
                 << "] Accepting new stream; "
                    "num_incoming_streams_before_settings_ack="

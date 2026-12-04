@@ -514,6 +514,22 @@ struct grpc_chttp2_transport final : public grpc_core::FilterStackTransport,
 
   // if non-NULL, close the transport with this error when writes are finished
   grpc_error_handle close_transport_on_writes_finished;
+  bool close_started = false;
+  bool in_begin_write = false;
+  bool defer_close_on_stream_removal = false;
+  bool writing_deferred_goaway_flush = false;
+  grpc_event_engine::experimental::EventEngine::TaskHandle
+      goaway_flush_timer_handle =
+          grpc_event_engine::experimental::EventEngine::TaskHandle::kInvalid;
+
+  bool IsClosedOrClosing() const {
+    return !closed_with_error.ok() || !close_transport_on_writes_finished.ok();
+  }
+
+  grpc_error_handle ClosingError() const {
+    return !closed_with_error.ok() ? closed_with_error
+                                   : close_transport_on_writes_finished;
+  }
 
   // a list of closures to run after writes are finished
   grpc_closure_list run_after_write = GRPC_CLOSURE_LIST_INIT;
