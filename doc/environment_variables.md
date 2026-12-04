@@ -22,8 +22,10 @@ some configuration as environment variables that can be set.
   The path to find the credentials to use when Google credentials are created
 
 * GOOGLE_CLOUD_UNIVERSE_DOMAIN
-  The universe domain for Google Cloud credentials. Defaults to
-  `googleapis.com` when unset or empty. Refresh token (`authorized_user`)
+  Currently only inspected by refresh token (`authorized_user`) credentials;
+  other Google Cloud credential types in gRPC (such as service account JWT,
+  Compute Engine, and external account credentials) do not currently inspect
+  this variable. Defaults to `googleapis.com` when unset or empty. Refresh token
   credentials only support the default universe domain (`googleapis.com`) and
   will fail creation if this variable is set to another value.
 

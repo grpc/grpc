@@ -1164,6 +1164,42 @@ TEST_F(CredentialsTest,
   EXPECT_TRUE(log_sink.HasMessageContaining(kExpectedError));
 }
 
+TEST_F(CredentialsTest, TestRefreshTokenCredsEscapesUniverseDomainInErrorLogs) {
+  ExecCtx exec_ctx;
+  const char refresh_token_str[] =
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": "
+      "\"example.com\\nforged\\r\\t\\\"quote\\\"\\u0007\","
+      "  \"type\": \"authorized_user\"}";
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(
+      grpc_google_refresh_token_credentials_create(refresh_token_str, nullptr),
+      nullptr);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Refresh token credentials only support the default universe domain "
+      "(googleapis.com), got \"example.com\\nforged\\r\\t\\\"quote\\\"\\007\" "
+      "in credential JSON"));
+  EXPECT_FALSE(log_sink.HasMessageContaining("\n"));
+  EXPECT_FALSE(log_sink.HasMessageContaining("\r"));
+  EXPECT_FALSE(log_sink.HasMessageContaining("\x07"));
+
+  log_sink.Clear();
+  testing::ScopedEnvVar env_var("GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+                                "example.com\nforged\r\t\"quote\"\x07");
+  EXPECT_EQ(grpc_google_refresh_token_credentials_create(test_refresh_token_str,
+                                                         nullptr),
+            nullptr);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Refresh token credentials only support the default universe domain "
+      "(googleapis.com), got \"example.com\\nforged\\r\\t\\\"quote\\\"\\007\" "
+      "from GOOGLE_CLOUD_UNIVERSE_DOMAIN"));
+  EXPECT_FALSE(log_sink.HasMessageContaining("\n"));
+  EXPECT_FALSE(log_sink.HasMessageContaining("\r"));
+  EXPECT_FALSE(log_sink.HasMessageContaining("\x07"));
+}
+
 TEST_F(CredentialsTest, TestRefreshTokenCredsDirectEmptyUniverseDomainFails) {
   ExecCtx exec_ctx;
   grpc_auth_refresh_token token =

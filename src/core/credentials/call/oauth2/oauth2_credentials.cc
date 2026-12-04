@@ -57,6 +57,7 @@
 #include "src/core/util/uri.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
@@ -430,7 +431,8 @@ grpc_refresh_token_credentials_create_from_auth_refresh_token(
     LOG(ERROR) << "Refresh token credentials only support the default universe "
                   "domain ("
                << kDefaultUniverseDomain << "), got \""
-               << refresh_token.universe_domain << "\" in credential JSON";
+               << absl::CEscape(refresh_token.universe_domain)
+               << "\" in credential JSON";
     grpc_auth_refresh_token_destruct(&refresh_token);
     return nullptr;
   }
@@ -439,8 +441,9 @@ grpc_refresh_token_credentials_create_from_auth_refresh_token(
       *env_universe_domain != kDefaultUniverseDomain) {
     LOG(ERROR) << "Refresh token credentials only support the default universe "
                   "domain ("
-               << kDefaultUniverseDomain << "), got \"" << *env_universe_domain
-               << "\" from " << kUniverseDomainEnvVar;
+               << kDefaultUniverseDomain << "), got \""
+               << absl::CEscape(*env_universe_domain) << "\" from "
+               << kUniverseDomainEnvVar;
     grpc_auth_refresh_token_destruct(&refresh_token);
     return nullptr;
   }
