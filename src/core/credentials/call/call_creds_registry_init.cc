@@ -150,7 +150,7 @@ class AccessTokenCallCredsFactory : public CallCredsFactory<> {
     }
 
     std::string ToString() const override {
-      return absl::StrCat("{token=\"", token_, "\"}");
+      return "{token=<redacted>}";
     }
 
     const std::string& token() const { return token_; }

@@ -36,6 +36,7 @@
 #include "envoy/config/endpoint/v3/endpoint.pb.h"
 #include "envoy/extensions/clusters/aggregate/v3/cluster.pb.h"
 #include "envoy/extensions/filters/http/gcp_authn/v3/gcp_authn.pb.h"
+#include "envoy/extensions/grpc_service/call_credentials/access_token/v3/access_token_credentials.pb.h"
 #include "envoy/extensions/grpc_service/channel_credentials/insecure/v3/insecure_credentials.pb.h"
 #include "envoy/extensions/load_balancing_policies/autosharding/v3/autosharding.pb.h"
 #include "envoy/extensions/load_balancing_policies/round_robin/v3/round_robin.pb.h"
@@ -877,6 +878,10 @@ TEST_F(LbPolicyTest, AutoshardingPolicyFillsGrpcServiceMap) {
   google_grpc->set_target_uri("dns:///autosharding.example.com");
   google_grpc->add_channel_credentials_plugin()->PackFrom(
       InsecureCredentials());
+  envoy::extensions::grpc_service::call_credentials::access_token::v3::
+      AccessTokenCredentials call_creds;
+  call_creds.set_token("secret-token");
+  google_grpc->add_call_credentials_plugin()->PackFrom(call_creds);
   autosharding.set_autosharding_target("target");
   autosharding.set_key_header_name("x-shard-key");
   Cluster cluster;
@@ -902,12 +907,17 @@ TEST_F(LbPolicyTest, AutoshardingPolicyFillsGrpcServiceMap) {
   const auto& [key, grpc_service] = *resource.lb_policy_grpc_services.begin();
   EXPECT_EQ(key,
             "{server_uri=dns:///autosharding.example.com, "
-            "channel_creds={type=insecure, config={}}, timeout=\xE2\x88\x9E}");
+            "channel_creds={type=insecure, config={}}, "
+            "call_creds={type=, config={token=<redacted>}}, "
+            "timeout=\xE2\x88\x9E}");
+  EXPECT_THAT(key, ::testing::Not(::testing::HasSubstr("secret-token")));
   EXPECT_EQ(grpc_service->server_uri(), "dns:///autosharding.example.com");
   // The LB policy config refers to the map entry by its key.
   EXPECT_THAT(JsonDump(Json::FromArray(resource.lb_policy_config)),
               ::testing::HasSubstr(absl::StrCat(
                   "\"channelFactoryKey\":", JsonDump(Json::FromString(key)))));
+  EXPECT_THAT(JsonDump(Json::FromArray(resource.lb_policy_config)),
+              ::testing::Not(::testing::HasSubstr("secret-token")));
 }
 
 // This tests that we're passing along errors from XdsLbPolicyRegistry.
