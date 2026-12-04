@@ -282,6 +282,9 @@ func validateBazelErrors(errs []byte) (string, bool) {
 // nevertheless give an exit code of 2. This function only returns an error if
 // it's something we haven't ruled in as acceptable.
 func validateExitError(commandErr error, stdoutBytes []byte, stderrBytes []byte, commandString string) error {
+	if commandErr == nil {
+		return nil
+	}
 	var exitErr *exec.ExitError
 	if !errors.As(commandErr, &exitErr) || exitErr.ExitCode() != 2 {
 		return fmt.Errorf("ERROR: %s failed\n%w\n%s", commandString, commandErr, string(stderrBytes))
