@@ -58,10 +58,7 @@ class SliceBuffer {
     Append(std::move(slice));
   }
   SliceBuffer(const SliceBuffer& other) = delete;
-  SliceBuffer(SliceBuffer&& other) noexcept {
-    grpc_slice_buffer_init(&slice_buffer_);
-    grpc_slice_buffer_swap(&slice_buffer_, &other.slice_buffer_);
-  }
+  SliceBuffer(SliceBuffer&& other) noexcept;
   /// Upon destruction, the underlying raw slice buffer is cleaned out and all
   /// slices are unreffed.
   ~SliceBuffer() { grpc_slice_buffer_destroy(&slice_buffer_); }
