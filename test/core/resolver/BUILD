@@ -53,6 +53,8 @@ grpc_cc_test(
     srcs = ["dns_resolver_test.cc"],
     external_deps = [
         "absl/log:log",
+        "absl/status:statusor",
+        "absl/synchronization",
         "gtest",
     ],
     tags = [
@@ -60,8 +62,12 @@ grpc_cc_test(
         "grpc:fails-internally",
     ],
     deps = [
+        "//:event_engine_base_hdrs",
         "//:gpr",
         "//:grpc",
+        "//:grpc_grpclb_balancer_addresses",
+        "//src/core:event_engine_tcp_socket_utils",
+        "//test/core/event_engine:mock_event_engine",
         "//test/core/test_util:grpc_test_util",
     ],
 )

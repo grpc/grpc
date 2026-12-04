@@ -74,8 +74,6 @@ using grpc_event_engine::experimental::EventEngine;
 // TODO(hork): Investigate adding a resolver test scenario where the first
 // balancer hostname lookup result is an error, and the second contains valid
 // addresses.
-// TODO(hork): Add a test that checks for proper authority from balancer
-// addresses.
 
 // ----------------------------------------------------------------------------
 // ClientChannelDNSResolver
@@ -111,7 +109,7 @@ class ClientChannelDNSResolver final : public PollingResolver {
         absl::StatusOr<std::vector<EventEngine::DNSResolver::SRVRecord>>
             srv_records);
     void OnBalancerHostnamesResolved(
-        std::string authority,
+        std::string srv_host,
         absl::StatusOr<std::vector<EventEngine::ResolvedAddress>> addresses);
     void OnTXTResolved(absl::StatusOr<std::vector<std::string>> service_config);
     // Returns a Result if resolution is complete.
@@ -378,7 +376,7 @@ void ClientChannelDNSResolver::EventEngineDNSRequestWrapper::OnSRVResolved(
 
 void ClientChannelDNSResolver::EventEngineDNSRequestWrapper::
     OnBalancerHostnamesResolved(
-        std::string authority,
+        std::string srv_host,
         absl::StatusOr<std::vector<EventEngine::ResolvedAddress>>
             new_balancer_addresses) {
   std::optional<Resolver::Result> result;
@@ -390,7 +388,7 @@ void ClientChannelDNSResolver::EventEngineDNSRequestWrapper::
   MutexLock lock(on_resolved_mu_);
   // Make sure field destroys before cleanup.
   ValidationErrors::ScopedField field(
-      &errors_, absl::StrCat("balancer lookup for ", authority));
+      &errors_, absl::StrCat("balancer lookup for ", srv_host));
   if (orphaned_) return;
   ++number_of_balancer_hostnames_resolved_;
   if (!new_balancer_addresses.ok()) {
@@ -400,8 +398,13 @@ void ClientChannelDNSResolver::EventEngineDNSRequestWrapper::
     // Capture the addresses and finish resolving.
     balancer_addresses_.reserve(balancer_addresses_.size() +
                                 new_balancer_addresses->size());
-    auto srv_channel_args =
-        ChannelArgs().Set(GRPC_ARG_DEFAULT_AUTHORITY, authority);
+    // The SRV host is the balancer to dial, but it must not become the
+    // TLS identity of the balancer channel: a DNS answer for the target
+    // must not be able to move the verified name away from the target
+    // the channel was created for. Pin the balancer channel's authority
+    // to the original target; the SRV host remains the dial address.
+    auto srv_channel_args = ChannelArgs().Set(
+        GRPC_ARG_DEFAULT_AUTHORITY, resolver_->name_to_resolve());
     for (const auto& addr : *new_balancer_addresses) {
       balancer_addresses_.emplace_back(CreateGRPCResolvedAddress(addr),
                                        srv_channel_args);
