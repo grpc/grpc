@@ -144,7 +144,21 @@ TEST(Http2SettingsTest, DiffOnFreshlyInitializedSettings) {
   const Http2Settings settings2;
   EXPECT_THAT(Diff(settings1, settings2, false), ::testing::IsEmpty());
   EXPECT_THAT(Diff(settings1, settings2, true),
-              ::testing::UnorderedElementsAre(KeyValue{4, 65535}));
+              ::testing::UnorderedElementsAre(KeyValue{3, 100},
+                                              KeyValue{4, 65535}));
+}
+
+// The default MAX_CONCURRENT_STREAMS is a finite bound (100) and is
+// advertised on the first SETTINGS frame, so a peer learns the limit
+// instead of assuming the RFC 9113 effectively-unlimited default.
+TEST(Http2SettingsTest, DefaultMaxConcurrentStreamsIsBoundedAndAdvertised) {
+  const Http2Settings settings;
+  EXPECT_EQ(settings.max_concurrent_streams(), 100u);
+  EXPECT_THAT(Diff(settings, Http2Settings(), true),
+              ::testing::UnorderedElementsAre(KeyValue{3, 100},
+                                              KeyValue{4, 65535}));
+  EXPECT_THAT(Diff(settings, Http2Settings(), false),
+              ::testing::IsEmpty());
 }
 
 TEST(Http2SettingsTest, DiffOnSettingsWithOneValueSet) {
@@ -153,9 +167,9 @@ TEST(Http2SettingsTest, DiffOnSettingsWithOneValueSet) {
   settings1.SetHeaderTableSize(1);
   EXPECT_THAT(Diff(settings1, settings2, false),
               ::testing::UnorderedElementsAre(KeyValue{1, 1}));
-  EXPECT_THAT(
-      Diff(settings1, settings2, true),
-      ::testing::UnorderedElementsAre(KeyValue{1, 1}, KeyValue{4, 65535}));
+  EXPECT_THAT(Diff(settings1, settings2, true),
+              ::testing::UnorderedElementsAre(KeyValue{1, 1}, KeyValue{3, 100},
+                                              KeyValue{4, 65535}));
 }
 
 TEST(Http2SettingsTest, DiffOnSettingsWithTwoValuesSet) {
@@ -167,6 +181,7 @@ TEST(Http2SettingsTest, DiffOnSettingsWithTwoValuesSet) {
               ::testing::UnorderedElementsAre(KeyValue{1, 1}, KeyValue{2, 0}));
   EXPECT_THAT(Diff(settings1, settings2, true),
               ::testing::UnorderedElementsAre(KeyValue{1, 1}, KeyValue{2, 0},
+                                              KeyValue{3, 100},
                                               KeyValue{4, 65535}));
 }
 
@@ -556,7 +571,7 @@ MATCHER_P(SettingsFrame, settings, "") {
 TEST(Http2SettingsManagerTest, ImmediatelyNeedsToSend) {
   Http2SettingsManager settings_manager;
   EXPECT_THAT(settings_manager.MaybeSendUpdate(),
-              SettingsFrame(KeyValueVec{{4, 65535}}));
+              SettingsFrame(KeyValueVec{{3, 100}, {4, 65535}}));
 }
 
 TEST(Http2SettingsManagerTest, SendAckWorks) {
@@ -564,7 +579,7 @@ TEST(Http2SettingsManagerTest, SendAckWorks) {
   settings_manager.mutable_local().SetInitialWindowSize(100000);
   EXPECT_EQ(settings_manager.acked().initial_window_size(), 65535u);
   EXPECT_THAT(settings_manager.MaybeSendUpdate(),
-              SettingsFrame(KeyValueVec{{4, 100000}}));
+              SettingsFrame(KeyValueVec{{3, 100}, {4, 100000}}));
   EXPECT_TRUE(settings_manager.AckLastSend());
   EXPECT_EQ(settings_manager.acked().initial_window_size(), 100000u);
 }
@@ -578,7 +593,7 @@ TEST(Http2SettingsManagerTest, AckAfterAckFails) {
   Http2SettingsManager settings_manager;
   settings_manager.mutable_local().SetInitialWindowSize(100000);
   EXPECT_THAT(settings_manager.MaybeSendUpdate(),
-              SettingsFrame(KeyValueVec{{4, 100000}}));
+              SettingsFrame(KeyValueVec{{3, 100}, {4, 100000}}));
   EXPECT_TRUE(settings_manager.AckLastSend());
   EXPECT_FALSE(settings_manager.AckLastSend());
 }
