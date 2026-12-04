@@ -41,6 +41,7 @@
 
 #include "src/core/call/metadata.h"
 #include "src/core/call/metadata_batch.h"
+#include "src/core/channelz/channelz.h"
 #include "src/core/lib/promise/poll.h"
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/surface/call.h"
@@ -74,6 +75,12 @@ class ServerCall final : public Call, public DualRefCounted<ServerCall> {
         cq_(cq),
         server_(server) {
     global_stats().IncrementServerCallsCreated();
+    if (server_ != nullptr) {
+      channelz::ServerNode* const channelz_node = server_->channelz_node();
+      if (channelz_node != nullptr) {
+        channelz_node->RecordCallStarted();
+      }
+    }
     if (parent_arena != nullptr) {
       auto* parent_ctx = arena()->New<ParentCallContext>();
       parent_ctx->arena = std::move(parent_arena);
@@ -184,6 +191,7 @@ class ServerCall final : public Call, public DualRefCounted<ServerCall> {
   CallHandler call_handler_;
   CallOpInvariantsValidator call_op_invariants_validator_;
   std::atomic<bool> sent_server_initial_metadata_batch_{false};
+  std::atomic<bool> sent_status_ok_{false};
   Latch<void> server_initial_metadata_scheduled_;
   MessageReceiver message_receiver_;
   ClientMetadataHandle client_initial_metadata_stored_;

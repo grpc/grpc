@@ -40,6 +40,7 @@
 
 #include "src/core/call/metadata.h"
 #include "src/core/call/metadata_batch.h"
+#include "src/core/channelz/channelz.h"
 #include "src/core/lib/promise/all_ok.h"
 #include "src/core/lib/promise/map.h"
 #include "src/core/lib/promise/poll.h"
@@ -159,11 +160,23 @@ void ServerCall::CommitBatch(const grpc_op* ops, size_t nops, void* notify_tag,
           [self = WeakRef(),
            cancelled = op->data.recv_close_on_server.cancelled]() {
             return Map(self->call_handler_.WasCancelled(),
-                       [cancelled, self](bool result) -> Success {
+                       [cancelled, self](const bool result) -> Success {
                          self->saw_was_cancelled_.store(
                              true, std::memory_order_relaxed);
                          self->ResetDeadline();
                          *cancelled = result ? 1 : 0;
+                         if (self->server_ != nullptr) {
+                           channelz::ServerNode* const channelz_node =
+                               self->server_->channelz_node();
+                           if (channelz_node != nullptr) {
+                             if (result || !self->sent_status_ok_.load(
+                                               std::memory_order_relaxed)) {
+                               channelz_node->RecordCallFailed();
+                             } else {
+                               channelz_node->RecordCallSucceeded();
+                             }
+                           }
+                         }
                          return Success{};
                        });
           });
@@ -197,9 +210,11 @@ void ServerCall::CommitBatch(const grpc_op* ops, size_t nops, void* notify_tag,
       metadata->Set(GrpcMessageMetadata(), Slice(grpc_slice_copy(*details)));
     }
     GRPC_CHECK(metadata != nullptr);
+    const bool is_status_ok =
+        op.data.send_status_from_server.status == GRPC_STATUS_OK;
     bool wait_for_initial_metadata_scheduled =
         sent_server_initial_metadata_batch_.load(std::memory_order_relaxed);
-    return [this, metadata = std::move(metadata),
+    return [this, metadata = std::move(metadata), is_status_ok,
             wait_for_initial_metadata_scheduled]() mutable {
       GRPC_CHECK(metadata != nullptr);
       // If there was a send initial metadata batch sent prior to this one, then
@@ -210,8 +225,10 @@ void ServerCall::CommitBatch(const grpc_op* ops, size_t nops, void* notify_tag,
               wait_for_initial_metadata_scheduled,
               [this]() { return server_initial_metadata_scheduled_.Wait(); },
               []() { return Empty{}; }),
-          [this, metadata = std::move(metadata)]() mutable -> Poll<StatusFlag> {
+          [this, metadata = std::move(metadata),
+           is_status_ok]() mutable -> Poll<StatusFlag> {
             GRPC_CHECK(metadata != nullptr);
+            sent_status_ok_.store(is_status_ok, std::memory_order_relaxed);
             return call_handler_.PushServerTrailingMetadata(
                 std::move(metadata));
           });
