@@ -1093,6 +1093,40 @@ TEST_F(GrpclbEnd2endTest, Fallback) {
   EXPECT_EQ(1U, balancer_->service().response_count());
 }
 
+TEST_F(GrpclbEnd2endTest, OversizedServerlistRejected) {
+  const size_t kNumBackends = 2;
+  CreateBackends(kNumBackends);
+  // Inject resolver result that contains the fallback backends.
+  SetNextResolution({balancer_->port()}, GetBackendPorts(0, 1));
+  // Balancer sends a serverlist with more than the maximum number of
+  // servers (1024).  The client should reject it and fall back to the
+  // resolver backends.
+  std::vector<int> oversized_backend_ports(1025, backends_[1]->port());
+  SendBalancerResponse(BuildResponseForBackends(oversized_backend_ports, {}));
+  // Balancer has not sent a usable serverlist, so we should use fallback.
+  // Wait until the fallback backend is reachable.
+  WaitForBackend(0, WaitForBackendOptions().SetTimeoutSeconds(20));
+  // Send more RPCs; none of them should reach backend 1, because the
+  // oversized serverlist was rejected.
+  CheckRpcSendOk(10);
+  EXPECT_EQ(10U, backends_[0]->service().request_count());
+  EXPECT_EQ(0U, backends_[1]->service().request_count());
+  // Now send a serverlist with exactly the maximum number of servers.
+  // The client should honor it.
+  std::vector<int> max_backend_ports;
+  for (size_t i = 0; i < 1023; ++i) {
+    max_backend_ports.push_back(grpc_pick_unused_port_or_die());
+  }
+  max_backend_ports.push_back(backends_[1]->port());
+  SendBalancerResponse(BuildResponseForBackends(max_backend_ports, {}));
+  // Now we should be using the backends from the balancer.
+  WaitForBackend(1, WaitForBackendOptions().SetTimeoutSeconds(20));
+  // The balancer got a single request.
+  EXPECT_EQ(1U, balancer_->service().request_count());
+  // and sent two responses.
+  EXPECT_EQ(2U, balancer_->service().response_count());
+}
+
 TEST_F(GrpclbEnd2endTest, FallbackUpdate) {
   const size_t kNumBackends = 6;
   const size_t kNumBackendsInResolution = kNumBackends / 3;
