@@ -1124,7 +1124,7 @@ class _UnaryUnaryMultiCallable(grpc.UnaryUnaryMultiCallable):
         credentials: Optional[grpc.CallCredentials] = None,
         wait_for_ready: Optional[bool] = None,
         compression: Optional[grpc.Compression] = None,
-    ) -> Tuple[_RPCState, cygrpc.SegregatedCall]:
+    ) -> Tuple[_RPCState, cygrpc.SegregatedCall, Optional[float]]:
         state, operations, deadline, rendezvous = self._prepare(
             request, timeout, metadata, wait_for_ready, compression
         )
@@ -1151,7 +1151,7 @@ class _UnaryUnaryMultiCallable(grpc.UnaryUnaryMultiCallable):
         )
         event = call.next_event()
         _handle_event(event, state, self._response_deserializer)
-        return state, call
+        return state, call, deadline
 
     def __call__(
         self,
@@ -1162,10 +1162,10 @@ class _UnaryUnaryMultiCallable(grpc.UnaryUnaryMultiCallable):
         wait_for_ready: Optional[bool] = None,
         compression: Optional[grpc.Compression] = None,
     ) -> Any:
-        state, call = self._blocking(
+        state, call, deadline = self._blocking(
             request, timeout, metadata, credentials, wait_for_ready, compression
         )
-        return _end_unary_response_blocking(state, call, False, None)
+        return _end_unary_response_blocking(state, call, False, deadline)
 
     def with_call(
         self,
@@ -1176,10 +1176,10 @@ class _UnaryUnaryMultiCallable(grpc.UnaryUnaryMultiCallable):
         wait_for_ready: Optional[bool] = None,
         compression: Optional[grpc.Compression] = None,
     ) -> Tuple[Any, grpc.Call]:
-        state, call = self._blocking(
+        state, call, deadline = self._blocking(
             request, timeout, metadata, credentials, wait_for_ready, compression
         )
-        return _end_unary_response_blocking(state, call, True, None)
+        return _end_unary_response_blocking(state, call, True, deadline)
 
     def future(
         self,
@@ -1456,7 +1456,7 @@ class _StreamUnaryMultiCallable(grpc.StreamUnaryMultiCallable):
         credentials: Optional[grpc.CallCredentials],
         wait_for_ready: Optional[bool],
         compression: Optional[grpc.Compression],
-    ) -> Tuple[_RPCState, cygrpc.SegregatedCall]:
+    ) -> Tuple[_RPCState, cygrpc.SegregatedCall, Optional[float]]:
         deadline = _deadline(timeout)
         state = _RPCState(_STREAM_UNARY_INITIAL_DUE, None, None, None, None)
         initial_metadata_flags = _InitialMetadataFlags().with_wait_for_ready(
@@ -1491,7 +1491,7 @@ class _StreamUnaryMultiCallable(grpc.StreamUnaryMultiCallable):
                 state.condition.notify_all()
                 if not state.due:
                     break
-        return state, call
+        return state, call, deadline
 
     def __call__(
         self,
@@ -1502,7 +1502,7 @@ class _StreamUnaryMultiCallable(grpc.StreamUnaryMultiCallable):
         wait_for_ready: Optional[bool] = None,
         compression: Optional[grpc.Compression] = None,
     ) -> Any:
-        state, call = self._blocking(
+        state, call, deadline = self._blocking(
             request_iterator,
             timeout,
             metadata,
@@ -1510,7 +1510,7 @@ class _StreamUnaryMultiCallable(grpc.StreamUnaryMultiCallable):
             wait_for_ready,
             compression,
         )
-        return _end_unary_response_blocking(state, call, False, None)
+        return _end_unary_response_blocking(state, call, False, deadline)
 
     def with_call(
         self,
@@ -1521,7 +1521,7 @@ class _StreamUnaryMultiCallable(grpc.StreamUnaryMultiCallable):
         wait_for_ready: Optional[bool] = None,
         compression: Optional[grpc.Compression] = None,
     ) -> Tuple[Any, grpc.Call]:
-        state, call = self._blocking(
+        state, call, deadline = self._blocking(
             request_iterator,
             timeout,
             metadata,
@@ -1529,7 +1529,7 @@ class _StreamUnaryMultiCallable(grpc.StreamUnaryMultiCallable):
             wait_for_ready,
             compression,
         )
-        return _end_unary_response_blocking(state, call, True, None)
+        return _end_unary_response_blocking(state, call, True, deadline)
 
     def future(
         self,
