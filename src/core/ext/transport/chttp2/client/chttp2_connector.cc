@@ -410,7 +410,8 @@ void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
           result_->transport, (*result)->read_buffer.c_slice_buffer(),
           /*notify_on_receive_settings=*/nullptr,
           /*interested_parties_until_recv_settings=*/nullptr,
-          /*notify_on_close=*/nullptr);
+          /*notify_on_close=*/nullptr,
+          settings_handshake_result->settings_sent_time());
 #ifdef GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2
       // GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2 is a temporary fix to help
       // some customers who are having severe memory constraints. This macro

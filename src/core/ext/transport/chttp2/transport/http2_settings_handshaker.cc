@@ -51,6 +51,7 @@
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/sync.h"
+#include "src/core/util/time.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
@@ -94,6 +95,7 @@ class Http2SettingsHandshaker final : public Handshaker {
       ABSL_GUARDED_BY(mu_);
 
   Http2SettingsManager settings_ ABSL_GUARDED_BY(mu_);
+  Timestamp settings_sent_time_ ABSL_GUARDED_BY(mu_);
   SliceBuffer write_buffer_ ABSL_GUARDED_BY(mu_);
   SliceBuffer read_buffer_ ABSL_GUARDED_BY(mu_);
   bool prefix_read_ ABSL_GUARDED_BY(mu_);
@@ -135,6 +137,7 @@ void Http2SettingsHandshaker::DoHandshake(
   // Start write.
   grpc_event_engine::experimental::EventEngine::Endpoint::WriteArgs write_args;
   write_args.set_max_frame_size(INT_MAX);
+  settings_sent_time_ = Timestamp::Now();
   grpc_endpoint_write(
       args_->endpoint.get(), write_buffer_.c_slice_buffer(),
       GRPC_CLOSURE_INIT(&on_write_done_scheduler_, &OnWriteDoneScheduler,
@@ -327,7 +330,7 @@ void Http2SettingsHandshaker::MaybeFinishLocked() {
     read_buffer_.Swap(&args_->read_buffer);
     args_->args =
         args_->args.SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
-            settings_.local(), settings_.peer()));
+            settings_.local(), settings_.peer(), settings_sent_time_));
   }
   InvokeOnHandshakeDone(args_, std::move(on_handshake_done_),
                         std::move(status_));

@@ -112,12 +112,15 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
   }
 
   void InitFromHandshake(const Http2Settings& local_settings_sent,
-                         const Http2Settings& peer_initial_settings) {
+                         const Http2Settings& peer_initial_settings,
+                         Timestamp settings_sent_time) {
+    GRPC_DCHECK_NE(settings_sent_time, Timestamp::InfFuture());
     settings_.InitFromHandshake(local_settings_sent, peer_initial_settings);
     state_ = SettingsState::kReady;
     should_spawn_security_frame_loop_ = true;
     ++num_acks_to_send_;
     WillSendSettings();
+    sent_time_ = settings_sent_time;
   }
 
   //////////////////////////////////////////////////////////////////////////////
@@ -169,19 +172,22 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
     GRPC_SETTINGS_TIMEOUT_DLOG
         << "SettingsPromiseManager::WaitForSettingsTimeout Factory timeout_"
         << settings_ack_timeout_;
-    StartSettingsTimeoutTimer();
+    const bool from_handshake = sent_time_ != Timestamp::InfFuture();
+    const Timestamp sent_time = StartSettingsTimeoutTimer();
     return AssertResultType<absl::Status>(Race(
-        [self = this->Ref()]() -> Poll<absl::Status> {
+        [self = this->Ref(), from_handshake,
+         sent_time]() -> Poll<absl::Status> {
           GRPC_SETTINGS_TIMEOUT_DLOG
               << "SettingsPromiseManager::WaitForSettingsTimeout Race";
           // This Promise will "win" the race if we receive the SETTINGS
           // ACK from the peer within the timeout time.
           if (self->HasReceivedAck()) {
             GRPC_DCHECK(
-                self->sent_time_ +
-                    (self->settings_ack_timeout_ *
-                     1.2 /* Grace time for this promise to be scheduled*/) >
-                Timestamp::Now())
+                from_handshake ||
+                sent_time +
+                        (self->settings_ack_timeout_ *
+                         1.2 /* Grace time for this promise to be scheduled*/) >
+                    Timestamp::Now())
                 << "Should have timed out";
             self->MarkReceivedAckAsProcessed();
             self->did_previous_settings_promise_resolve_ = true;
@@ -192,8 +198,8 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
         },
         // This promise will "Win" the Race if timeout is crossed and we did
         // not receive the ACK. The transport must close when this happens.
-        TrySeq(Sleep(settings_ack_timeout_),
-               [sent_time = sent_time_, timeout = settings_ack_timeout_]() {
+        TrySeq(Sleep(sent_time + settings_ack_timeout_),
+               [sent_time, timeout = settings_ack_timeout_]() {
                  const std::string message = absl::StrCat(
                      RFC9113::kSettingsTimeout,
                      " Sent Time : ", sent_time.ToString(),
@@ -393,15 +399,21 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
 
   void TimeoutWaiterSpawned() { should_wait_for_settings_ack_ = false; }
 
-  inline void StartSettingsTimeoutTimer() {
+  inline Timestamp StartSettingsTimeoutTimer() {
     GRPC_SETTINGS_TIMEOUT_DLOG
         << "SettingsPromiseManager::StartSettingsTimeoutTimer "
            "did_register_waker_ "
         << did_register_ack_timeout_waker_
         << " number_of_acks_unprocessed_ : " << number_of_acks_unprocessed_;
-    GRPC_DCHECK_EQ(number_of_acks_unprocessed_, 0);
     GRPC_DCHECK(!did_register_ack_timeout_waker_);
-    sent_time_ = Timestamp::Now();
+    if (sent_time_ != Timestamp::InfFuture()) {
+      // ReadLoop may already have processed a buffered SETTINGS ACK received
+      // during the handshake before WaitForSettingsTimeout() is spawned.
+      GRPC_DCHECK_LE(number_of_acks_unprocessed_, 1);
+      return std::exchange(sent_time_, Timestamp::InfFuture());
+    }
+    GRPC_DCHECK_EQ(number_of_acks_unprocessed_, 0);
+    return Timestamp::Now();
   }
 
   inline bool HasReceivedAck() {
@@ -455,9 +467,8 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
   // Data Members for SETTINGS being sent from our transport to the peer.
 
   Duration settings_ack_timeout_;
-  // TODO(tjagtap) [PH2][P5][Settings] Delete sent_time_. We don't actually use
-  // sent_time_ for the timeout. We are just keeping this as book keeping for
-  // better debuggability.
+  // Holds the send timestamp of the initial handshake SETTINGS frame until
+  // WaitForSettingsTimeout() consumes it; InfFuture() otherwise.
   Timestamp sent_time_ = Timestamp::InfFuture();
   Waker ack_timeout_waker_;
   int number_of_acks_unprocessed_ = 0;

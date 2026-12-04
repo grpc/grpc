@@ -584,6 +584,11 @@ void NewChttp2ServerListener::HandshakingConnection::OnHandshakeDoneLocked(
   // code, so we can just clean up here without creating a transport.
   if (handshake_mgr_ != nullptr && result.ok() &&
       (*result)->endpoint != nullptr) {
+    const auto* settings_handshake_result =
+        (*result)->args.GetObject<Http2SettingsHandshakeResult>();
+    GRPC_CHECK_NE(settings_handshake_result, nullptr);
+    const ChannelArgs channel_args =
+        (*result)->args.Remove(Http2SettingsHandshakeResult::ChannelArgName());
     const bool is_callv3 =
         (*result)->args.GetBool(GRPC_ARG_USE_V3_STACK).value_or(false);
     if (!is_callv3) {
@@ -593,7 +598,7 @@ void NewChttp2ServerListener::HandshakingConnection::OnHandshakeDoneLocked(
               ->Ref();
       grpc_error_handle channel_init_err =
           listener_state_->server()->SetupTransport(
-              transport.get(), accepting_pollset_, (*result)->args);
+              transport.get(), accepting_pollset_, channel_args);
       if (channel_init_err.ok()) {
         transport_ = DownCast<grpc_chttp2_transport*>(transport.get())->Ref();
         grpc_chttp2_transport_start_reading(
@@ -601,7 +606,8 @@ void NewChttp2ServerListener::HandshakingConnection::OnHandshakeDoneLocked(
             /*notify_on_receive_settings=*/nullptr, nullptr,
             [self = RefAsSubclass<HandshakingConnection>()]() {
               self->OnClose();
-            });
+            },
+            settings_handshake_result->settings_sent_time());
       } else {
         // Failed to create channel from transport. Clean up.
         LOG(ERROR) << "Failed to create channel: "
@@ -630,7 +636,7 @@ void NewChttp2ServerListener::HandshakingConnection::OnHandshakeDoneLocked(
         // SetupTransport will spawn the initial transport promises.
         grpc_error_handle channel_init_err =
             listener_state_->server()->SetupTransport(
-                ph2_transport, accepting_pollset_, (*result)->args);
+                ph2_transport, accepting_pollset_, channel_args);
         if (GPR_LIKELY(channel_init_err.ok())) {
           ph2_transport->Ref().release();
           transport_ =

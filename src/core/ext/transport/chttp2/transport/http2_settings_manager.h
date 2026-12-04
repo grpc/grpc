@@ -31,6 +31,7 @@
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/util/ref_counted.h"
+#include "src/core/util/time.h"
 #include "src/core/util/useful.h"
 #include "absl/strings/string_view.h"
 
@@ -87,6 +88,8 @@ class Http2SettingsManager {
   // Call when we receive an ACK from our peer.
   // This function is not idempotent.
   GRPC_MUST_USE_RESULT bool AckLastSend();
+
+  bool IsAwaitingAck() const { return update_state_ == UpdateState::kSending; }
 
  private:
   struct CountUpdates {
@@ -151,9 +154,11 @@ class Http2SettingsHandshakeResult final
     : public RefCounted<Http2SettingsHandshakeResult> {
  public:
   Http2SettingsHandshakeResult(const Http2Settings& local_settings_sent,
-                               const Http2Settings& peer_initial_settings)
+                               const Http2Settings& peer_initial_settings,
+                               Timestamp settings_sent_time)
       : local_settings_sent_(local_settings_sent),
-        peer_initial_settings_(peer_initial_settings) {}
+        peer_initial_settings_(peer_initial_settings),
+        settings_sent_time_(settings_sent_time) {}
 
   static absl::string_view ChannelArgName() {
     return "grpc.internal.http2.settings_handshake_result";
@@ -169,10 +174,12 @@ class Http2SettingsHandshakeResult final
   const Http2Settings& peer_initial_settings() const {
     return peer_initial_settings_;
   }
+  Timestamp settings_sent_time() const { return settings_sent_time_; }
 
  private:
   Http2Settings local_settings_sent_;
   Http2Settings peer_initial_settings_;
+  Timestamp settings_sent_time_;
 };
 
 void InitLocalSettings(Http2Settings& settings, bool is_client);

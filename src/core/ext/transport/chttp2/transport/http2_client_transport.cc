@@ -1251,7 +1251,8 @@ Http2ClientTransport::Http2ClientTransport(
       channel_args.GetObject<Http2SettingsHandshakeResult>();
   if (handshake_result != nullptr) {
     settings_->InitFromHandshake(handshake_result->local_settings_sent(),
-                                 handshake_result->peer_initial_settings());
+                                 handshake_result->peer_initial_settings(),
+                                 handshake_result->settings_sent_time());
     flow_control_.FlushedSettings();
     EnforceLatestIncomingSettings();
     transport_write_context_.SetFirstWriteCompleted();
@@ -1276,13 +1277,13 @@ Http2ClientTransport::Http2ClientTransport(
 void Http2ClientTransport::SpawnTransportLoops() {
   GRPC_HTTP2_CLIENT_DLOG << "Http2ClientTransport::SpawnTransportLoops Begin";
   MaybeSpawnKeepaliveLoop();
-  MaybeSpawnWaitForSettingsTimeout();
   if (!TriggerWriteCycleOrHandleError()) {
     return;
   }
   if (!transport_write_context_.IsFirstWrite()) {
     SpawnGuardedTransportParty("ReadLoop", UntilTransportClosed(ReadLoop()));
   }
+  MaybeSpawnWaitForSettingsTimeout();
   // For Client, write happens before read. So MultiplexerLoop is spawned first.
   // ReadLoop is spawned after the first write.
   // For Server, read happens before write. So ReadLoop is spawned first.

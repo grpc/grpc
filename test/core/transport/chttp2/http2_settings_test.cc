@@ -670,8 +670,10 @@ TEST(Http2SettingsManagerTest, InitFromHandshakeWorks) {
   peer_initial.SetMaxConcurrentStreams(50);
   peer_initial.SetAllowTrueBinaryMetadata(true);
 
+  EXPECT_FALSE(settings_manager.IsAwaitingAck());
   settings_manager.InitFromHandshake(local_sent, peer_initial);
 
+  EXPECT_TRUE(settings_manager.IsAwaitingAck());
   EXPECT_EQ(settings_manager.local(), local_sent);
   EXPECT_EQ(settings_manager.acked().initial_window_size(), 65535u);
   EXPECT_EQ(settings_manager.peer(), peer_initial);
@@ -680,6 +682,7 @@ TEST(Http2SettingsManagerTest, InitFromHandshakeWorks) {
   EXPECT_EQ(settings_manager.MaybeSendUpdate(), std::nullopt);
   // Receiving the peer's ACK of the handshake SETTINGS frame should succeed.
   EXPECT_TRUE(settings_manager.AckLastSend());
+  EXPECT_FALSE(settings_manager.IsAwaitingAck());
   EXPECT_EQ(settings_manager.acked(), local_sent);
   // A second unsolicited ACK should fail.
   EXPECT_FALSE(settings_manager.AckLastSend());
