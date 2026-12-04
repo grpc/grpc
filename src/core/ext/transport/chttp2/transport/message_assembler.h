@@ -19,8 +19,10 @@
 #ifndef GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_MESSAGE_ASSEMBLER_H
 #define GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_MESSAGE_ASSEMBLER_H
 
+#include <grpc/slice.h>
 #include <grpc/support/port_platform.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
@@ -54,6 +56,10 @@ constexpr uint32_t kOneGb = (1024u * 1024u * 1024u);
 // payloads by processing the payloads one at a time.
 class GrpcMessageAssembler {
  public:
+  // Minimum number of DATA frames received for the current message before small
+  // frame payloads are coalesced into inline slices.
+  static constexpr uint64_t kMinFramesBeforeCoalescing = 64u;
+
   // Input : The input must contain the payload from the Http2DataFrame.
   // This function will move the payload into an internal buffer.
   Http2Status AppendNewDataFrame(SliceBuffer& payload,
@@ -62,15 +68,31 @@ class GrpcMessageAssembler {
         << "Calling this function when a previous frame was marked as the last "
            "frame does not make sense.";
     is_end_stream_ = is_end_stream;
+    const size_t payload_length = payload.Length();
     if constexpr (sizeof(size_t) == 4) {
       if (GPR_UNLIKELY(message_buffer_.Length() >=
-                       UINT32_MAX - payload.Length())) {
+                       UINT32_MAX - payload_length)) {
         return Http2Status::Http2StreamError(
             Http2ErrorCode::kInternalError,
             "Stream Error: SliceBuffer overflow for 32 bit platforms.");
       }
     }
-    payload.MoveFirstNBytesIntoSliceBuffer(payload.Length(), message_buffer_);
+    ++num_frames_;
+    const bool is_small_frame =
+        payload_length > 0u && payload_length < GRPC_SLICE_INLINED_SIZE;
+    const bool has_many_small_frames =
+        (num_frames_ >= kMinFramesBeforeCoalescing) &&
+        ((message_buffer_.Length() / num_frames_) < GRPC_SLICE_INLINED_SIZE);
+    if (GPR_UNLIKELY(has_many_small_frames && is_small_frame)) {
+      GRPC_MESSAGE_ASSEMBLER_DEBUG
+          << "Coalescing small DATA frame of length " << payload_length
+          << " (num_frames=" << num_frames_
+          << ", buffered_bytes=" << message_buffer_.Length() << ")";
+      uint8_t* const dst = message_buffer_.AddTiny(payload_length);
+      payload.MoveFirstNBytesIntoBuffer(payload_length, dst);
+    } else {
+      payload.MoveFirstNBytesIntoSliceBuffer(payload_length, message_buffer_);
+    }
     GRPC_DCHECK_EQ(payload.Length(), 0u);
     return Http2Status::Ok();
   }
@@ -110,6 +132,7 @@ class GrpcMessageAssembler {
       message_buffer_.MoveFirstNBytesIntoSliceBuffer(
           header_length, *(grpc_message->payload()));
       grpc_message->mutable_flags() = header.value().flags;
+      num_frames_ = 0u;
       return std::move(grpc_message);
     }
     return ReturnNullOrError();
@@ -127,6 +150,7 @@ class GrpcMessageAssembler {
   }
 
   bool is_end_stream_ = false;
+  uint64_t num_frames_ = 0u;
   SliceBuffer message_buffer_;
 };
 
