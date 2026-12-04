@@ -255,6 +255,58 @@ TEST(GrpcMessageAssemblerTest, ThreeMessageInOneFrameMiddleMessageEmpty) {
   ExpectMessageNull(std::move(result4));
 }
 
+TEST(GrpcMessageAssemblerTest, MessageExceedingMaxRecvLengthIsRejected) {
+  // A declared message longer than the configured max_recv_message_length
+  // is rejected at the header, before its payload is buffered.
+  GrpcMessageAssembler assembler;
+  assembler.SetMaxRecvMessageLength(1024);
+  SliceBuffer frame;
+  AppendHeaderAndPartialMessage(frame, kFlags0, /*length=*/2048, kStr1024);
+  Http2Status append = assembler.AppendNewDataFrame(frame, kNotEndStream);
+  EXPECT_TRUE(append.IsOk());
+  ValueOrHttp2Status<MessageHandle> result = assembler.ExtractMessage();
+  ExpectStreamError(result, Http2ErrorCode::kInternalError,
+                    "Stream Error: message length exceeds "
+                    "max_recv_message_length.");
+}
+
+TEST(GrpcMessageAssemblerTest, MessageAtMaxRecvLengthIsAccepted) {
+  // A declared message exactly equal to the limit is accepted (the check
+  // is length > max).
+  GrpcMessageAssembler assembler;
+  assembler.SetMaxRecvMessageLength(1024);
+  SliceBuffer frame;
+  AppendHeaderAndMessage(frame, kStr1024);
+  Http2Status append = assembler.AppendNewDataFrame(frame, kEndStream);
+  EXPECT_TRUE(append.IsOk());
+  ValueOrHttp2Status<MessageHandle> result = assembler.ExtractMessage();
+  ExpectMessagePayload(std::move(result), kStr1024.size(), kFlags0, kStr1024);
+}
+
+TEST(GrpcMessageAssemblerTest, MessageUnderMaxRecvLengthIsAccepted) {
+  GrpcMessageAssembler assembler;
+  assembler.SetMaxRecvMessageLength(2048);
+  SliceBuffer frame;
+  AppendHeaderAndMessage(frame, kStr1024);
+  Http2Status append = assembler.AppendNewDataFrame(frame, kEndStream);
+  EXPECT_TRUE(append.IsOk());
+  ValueOrHttp2Status<MessageHandle> result = assembler.ExtractMessage();
+  ExpectMessagePayload(std::move(result), kStr1024.size(), kFlags0, kStr1024);
+}
+
+TEST(GrpcMessageAssemblerTest, NoMaxRecvLengthSetMeansNoEnforcement) {
+  // Without a configured limit, a declared message larger than the
+  // default 4 MiB max is not rejected by the assembler.
+  GrpcMessageAssembler assembler;
+  SliceBuffer frame;
+  AppendHeaderAndPartialMessage(frame, kFlags0,
+                                /*length=*/(5 * 1024 * 1024), "");
+  Http2Status append = assembler.AppendNewDataFrame(frame, kNotEndStream);
+  EXPECT_TRUE(append.IsOk());
+  ValueOrHttp2Status<MessageHandle> result = assembler.ExtractMessage();
+  ExpectMessageNull(std::move(result));
+}
+
 TEST(GrpcMessageAssemblerTest, FourMessageInThreeFrames) {
   SliceBuffer frame1;
   AppendHeaderAndMessage(frame1, kStr1024);  // Message 1 complete
