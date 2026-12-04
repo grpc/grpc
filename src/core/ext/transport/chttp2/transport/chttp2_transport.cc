@@ -2074,22 +2074,21 @@ void grpc_chttp2_ping_timeout(
 static void settings_timeout_locked(grpc_chttp2_transport* t) {
   GRPC_TRACE_LOG(http, INFO) << t->peer_string.as_string_view()
                              << ": Settings timeout. Closing transport.";
-  send_goaway(
-      t,
-      grpc_error_set_int(
-          GRPC_ERROR_CREATE("settings_timeout"),
-          grpc_core::StatusIntProperty::kHttp2Error,
-          static_cast<intptr_t>(Http2ErrorCode::kSettingsTimeout)),
-      /*immediate_disconnect_hint=*/true);
+  send_goaway(t,
+              grpc_error_set_int(
+                  GRPC_ERROR_CREATE("settings_timeout"),
+                  grpc_core::StatusIntProperty::kHttp2Error,
+                  static_cast<intptr_t>(Http2ErrorCode::kSettingsTimeout)),
+              /*immediate_disconnect_hint=*/true);
   close_transport_locked(t, absl::UnavailableError("settings timeout"));
 }
 
 void grpc_chttp2_settings_timeout(
     grpc_core::RefCountedPtr<grpc_chttp2_transport> t) {
-  t->combiner->Run(
-      grpc_core::NewClosure(
-          [t](grpc_error_handle) { settings_timeout_locked(t.get()); }),
-      absl::OkStatus());
+  t->combiner->Run(grpc_core::NewClosure([t](grpc_error_handle) {
+                     settings_timeout_locked(t.get());
+                   }),
+                   absl::OkStatus());
 }
 
 namespace {
@@ -3589,42 +3588,42 @@ void grpc_chttp2_transport_start_reading(
   }
   auto* tp = t.get();
   tp->combiner->Run(
-      grpc_core::NewClosure([t = std::move(t),
-                             notify_on_receive_settings =
-                                 std::move(notify_on_receive_settings),
-                             interested_parties_until_recv_settings,
-                             notify_on_close = std::move(notify_on_close),
-                             handshake_settings_sent_time](
-                                grpc_error_handle) mutable {
-        t->interested_parties_until_recv_settings =
-            interested_parties_until_recv_settings;
-        t->notify_on_receive_settings = std::move(notify_on_receive_settings);
-        t->notify_on_close = std::move(notify_on_close);
-        if (!t->closed_with_error.ok()) {
-          t->MaybeNotifyOnReceiveSettingsLocked(t->closed_with_error);
-          t->MaybeNotifyOnCloseLocked();
-          return;
-        }
-        auto* tp = t.get();
-        read_action_locked(t->Ref(), absl::OkStatus());
-        if (handshake_settings_sent_time.has_value() &&
-            tp->keepalive_timeout != grpc_core::Duration::Infinity() &&
-            tp->closed_with_error.ok() && tp->settings.IsAwaitingAck() &&
-            tp->settings_ack_watchdog == TaskHandle::kInvalid) {
-          const grpc_core::Duration remaining =
-              *handshake_settings_sent_time + tp->settings_timeout -
-              grpc_core::Timestamp::Now();
-          if (remaining <= grpc_core::Duration::Zero()) {
-            settings_timeout_locked(tp);
-          } else {
-            tp->settings_ack_watchdog = tp->event_engine->RunAfter(
-                remaining, [t = std::move(t)]() mutable {
-                  grpc_core::ExecCtx exec_ctx;
-                  grpc_chttp2_settings_timeout(std::move(t));
-                });
-          }
-        }
-      }),
+      grpc_core::NewClosure(
+          [t = std::move(t),
+           notify_on_receive_settings = std::move(notify_on_receive_settings),
+           interested_parties_until_recv_settings,
+           notify_on_close = std::move(notify_on_close),
+           handshake_settings_sent_time](grpc_error_handle) mutable {
+            t->interested_parties_until_recv_settings =
+                interested_parties_until_recv_settings;
+            t->notify_on_receive_settings =
+                std::move(notify_on_receive_settings);
+            t->notify_on_close = std::move(notify_on_close);
+            if (!t->closed_with_error.ok()) {
+              t->MaybeNotifyOnReceiveSettingsLocked(t->closed_with_error);
+              t->MaybeNotifyOnCloseLocked();
+              return;
+            }
+            auto* tp = t.get();
+            read_action_locked(t->Ref(), absl::OkStatus());
+            if (handshake_settings_sent_time.has_value() &&
+                tp->keepalive_timeout != grpc_core::Duration::Infinity() &&
+                tp->closed_with_error.ok() && tp->settings.IsAwaitingAck() &&
+                tp->settings_ack_watchdog == TaskHandle::kInvalid) {
+              const grpc_core::Duration remaining =
+                  *handshake_settings_sent_time + tp->settings_timeout -
+                  grpc_core::Timestamp::Now();
+              if (remaining <= grpc_core::Duration::Zero()) {
+                settings_timeout_locked(tp);
+              } else {
+                tp->settings_ack_watchdog = tp->event_engine->RunAfter(
+                    remaining, [t = std::move(t)]() mutable {
+                      grpc_core::ExecCtx exec_ctx;
+                      grpc_chttp2_settings_timeout(std::move(t));
+                    });
+              }
+            }
+          }),
       absl::OkStatus());
 }
 

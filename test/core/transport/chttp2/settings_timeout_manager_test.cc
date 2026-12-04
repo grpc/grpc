@@ -766,7 +766,8 @@ TEST_P(SettingsPromiseManagerTest, InitFromHandshakeExpiredTimeout) {
   notification.WaitForNotification();
 }
 
-TEST_P(SettingsPromiseManagerTest, InitFromHandshakeBufferedAckAlreadyReceived) {
+TEST_P(SettingsPromiseManagerTest,
+       InitFromHandshakeBufferedAckAlreadyReceived) {
   auto party = MakeParty();
   auto manager = MakeRefCountedManager();
   ExecCtx exec_ctx;
@@ -788,14 +789,14 @@ TEST_P(SettingsPromiseManagerTest, InitFromHandshakeBufferedAckAlreadyReceived) 
   // Verify a subsequent SETTINGS frame uses Timestamp::Now() rather than the
   // stale handshake send time.
   Notification second_notification;
-  party->Spawn("SubsequentSettingsAfterHandshake",
-               TryJoin<absl::StatusOr>(manager->WaitForSettingsTimeout(),
-                                       MockSettingsAckReceived(*manager)),
-               [&second_notification](
-                   absl::StatusOr<std::tuple<Empty, Empty>> status) {
-                 EXPECT_TRUE(status.ok()) << status.status();
-                 second_notification.Notify();
-               });
+  party->Spawn(
+      "SubsequentSettingsAfterHandshake",
+      TryJoin<absl::StatusOr>(manager->WaitForSettingsTimeout(),
+                              MockSettingsAckReceived(*manager)),
+      [&second_notification](absl::StatusOr<std::tuple<Empty, Empty>> status) {
+        EXPECT_TRUE(status.ok()) << status.status();
+        second_notification.Notify();
+      });
   second_notification.WaitForNotification();
 }
 
