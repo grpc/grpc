@@ -531,6 +531,28 @@ TEST_P(LdsRdsTest, ChooseLastRoute) {
   EXPECT_EQ(response_state->state, AdsServiceImpl::ResponseState::ACKED);
 }
 
+// Regression test for L203-C1: a single xDS resource larger than the 4 MiB
+// default receive limit used to kill the ADS stream (RESOURCE_EXHAUSTED:
+// "Received message larger than max (... vs. 4194304)"), and the client
+// retried forever without ever converging, so no CDS/EDS config was ever
+// obtained. The ADS channel must not apply the generic 4 MiB default (see
+// GrpcXdsTransportFactory). 200,000 cloned routes make the serialized
+// DiscoveryResponse ~5 MB, comfortably over the old cap.
+TEST_P(LdsRdsTest, LargeRouteConfigurationOver4MibIsAccepted) {
+  RouteConfiguration route_config = default_route_config_;
+  for (int i = 0; i < 200000; ++i) {
+    auto* route = route_config.mutable_virtual_hosts(0)->add_routes();
+    *route = route_config.virtual_hosts(0).routes(0);
+    route->mutable_match()->set_prefix(absl::StrCat("/p", i));
+  }
+  SetRouteConfiguration(balancer_.get(), route_config);
+  (void)SendRpc();
+  auto response_state = RouteConfigurationResponseState(balancer_.get());
+  ASSERT_TRUE(response_state.has_value())
+      << "timed out waiting for RDS ACK: the ADS stream never converged";
+  EXPECT_EQ(response_state->state, AdsServiceImpl::ResponseState::ACKED);
+}
+
 TEST_P(LdsRdsTest, NoMatchingRoute) {
   EdsResourceArgs args({{"locality0", {MakeNonExistentEndpoint()}}});
   balancer_->ads_service()->SetEdsResource(BuildEdsResource(args));
