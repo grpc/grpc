@@ -50,6 +50,7 @@
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/time.h"
 #include "src/core/xds/grpc/xds_server_grpc.h"
+#include "src/core/xds/grpc/xds_side_channel.h"
 #include "test/core/filters/ext_proc_test_util.h"
 #include "test/core/filters/filter_matchers.h"
 #include "test/core/filters/filter_test.h"
@@ -207,7 +208,7 @@ class ExtProcFilterTest : public FilterTest {
     }
 
     RefCountedPtr<ExtProcFilter::Config> Build(
-        RefCountedPtr<ExtProcFilter::ExtProcChannel> channel) {
+        RefCountedPtr<XdsSideChannel> channel) {
       config_->channel_info = std::move(channel);
       return std::move(config_);
     }
@@ -244,8 +245,8 @@ class ExtProcFilterTest : public FilterTest {
     absl::Status chain_status = CreateFilterChain<ExtProcFilter>(
         args.Set(GRPC_ARG_USE_V3_STACK, true)
             .Set(GRPC_ARG_SERVER_URI, kServerUri),
-        builder.Build(MakeRefCounted<ExtProcFilter::ExtProcChannel>(
-            target_, std::move(transport))));
+        builder.Build(
+            MakeRefCounted<XdsSideChannel>(target_, std::move(transport))));
     ASSERT_TRUE(chain_status.ok()) << chain_status;
   }
 
@@ -924,6 +925,64 @@ FILTER_TEST(ExtProcFilterTest, BidiStreamNormalHalfCloseSuccess) {
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_THAT(PullServerMessage(client), IsEndOfStream());
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
+}
+
+// The request body is not sent to the ext_proc server, so client messages
+// and the half-close are forwarded directly to the backend. However, the
+// child call is not started until the ext_proc server responds to the request
+// headers, so the filter must hold them until then.
+FILTER_TEST(ExtProcFilterTest, ClientMessageBeforeRequestHeadersResponse) {
+  Init(ConfigBuilder().SetRequestHeaderMode(true).SetResponseHeaderMode(false));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesRequestHeaders(Contains(Pair(":path", kPath)))));
+  PushClientMessage(client, NewMessage(kMessage1));
+  PushClientHalfClose(client);
+  side_stream->SendMessageToClient(
+      MakeRequestHeadersMutationResponse({}).SerializeAsString());
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage1));
+  EXPECT_THAT(PullClientMessage(*backend), IsEndOfStream());
+  PushServerInitialMetadata(*backend, NewServerMetadata());
+  PushServerMessage(*backend, NewMessage(kMessage1));
+  EXPECT_TRUE(PullServerInitialMetadata(client).ok());
+  EXPECT_THAT(PullServerMessage(client), IsMessage(kMessage1));
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  WaitForAllPendingWork();
+}
+
+// As above, but the client half-closes without sending any message, so the
+// half-close is the first thing the filter has to hold.
+FILTER_TEST(ExtProcFilterTest,
+            ClientHalfCloseWithoutMessageBeforeRequestHeadersResponse) {
+  Init(ConfigBuilder().SetRequestHeaderMode(true).SetResponseHeaderMode(false));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesRequestHeaders(Contains(Pair(":path", kPath)))));
+  PushClientHalfClose(client);
+  side_stream->SendMessageToClient(
+      MakeRequestHeadersMutationResponse({}).SerializeAsString());
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  EXPECT_THAT(PullClientMessage(*backend), IsEndOfStream());
+  PushServerInitialMetadata(*backend, NewServerMetadata());
+  EXPECT_TRUE(PullServerInitialMetadata(client).ok());
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_THAT(PullServerMessage(client), IsEndOfStream());
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
   WaitForAllPendingWork();
 }
 
@@ -2169,6 +2228,8 @@ FILTER_TEST(ExtProcFilterTest,
           .SerializeAsString());
   EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
               Optional(MatchesRequestBodyDrainComplete()));
+  // The backend reads the message, which unblocks the side-stream read loop.
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage1));
   // The ext_proc server closes the stream without acknowledging the drain.
   side_stream->MaybeSendStatusToClient(absl::OkStatus());
   EXPECT_EQ(PullServerTrailingStatus(client),
@@ -2202,6 +2263,9 @@ FILTER_TEST(ExtProcFilterTest,
           .SerializeAsString());
   EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
               Optional(MatchesResponseBodyDrainComplete()));
+  // The client reads the message, which unblocks the side-stream read loop.
+  EXPECT_TRUE(PullServerInitialMetadata(client).ok());
+  EXPECT_THAT(PullServerMessage(client), IsMessage(kMessage1));
   // The ext_proc server closes the stream without acknowledging the drain.
   side_stream->MaybeSendStatusToClient(absl::OkStatus());
   PushClientHalfClose(client);
@@ -2290,6 +2354,59 @@ FILTER_TEST(ExtProcFilterTest,
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
+}
+
+// The client message and half-close are held while waiting for the ext_proc
+// server to respond to the request headers. If the side stream fails during
+// that wait, fail-open starts the child call and forwards them.
+FILTER_TEST(ExtProcFilterTest,
+            StreamErrorFailureModeAllowWhileClientMessageHeldSuccess) {
+  Init(ConfigBuilder()
+           .SetFailureModeAllow(true)
+           .SetRequestHeaderMode(true)
+           .SetResponseHeaderMode(false));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesRequestHeaders(Contains(Pair(":path", kPath)))));
+  PushClientMessage(client, NewMessage(kMessage1));
+  PushClientHalfClose(client);
+  side_stream->MaybeSendStatusToClient(
+      absl::UnavailableError("Call closed by ext_proc server on headers"));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage1));
+  EXPECT_THAT(PullClientMessage(*backend), IsEndOfStream());
+  PushServerInitialMetadata(*backend, NewServerMetadata());
+  PushServerMessage(*backend, NewMessage(kMessage1));
+  EXPECT_TRUE(PullServerInitialMetadata(client).ok());
+  EXPECT_THAT(PullServerMessage(client), IsMessage(kMessage1));
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
+}
+
+// As above, but without fail-open the call fails instead of waiting forever.
+FILTER_TEST(ExtProcFilterTest,
+            StreamErrorFailureModeFalseWhileClientMessageHeld) {
+  Init(ConfigBuilder().SetRequestHeaderMode(true).SetResponseHeaderMode(false));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesRequestHeaders(Contains(Pair(":path", kPath)))));
+  PushClientMessage(client, NewMessage(kMessage1));
+  PushClientHalfClose(client);
+  side_stream->MaybeSendStatusToClient(absl::UnavailableError(
+      "Call closed by ext_proc server on request headers"));
+  EXPECT_EQ(
+      PullServerTrailingStatus(client),
+      absl::InternalError("External processor stream failed: UNAVAILABLE: Call "
+                          "closed by ext_proc server on request headers"));
   WaitForAllPendingWork();
 }
 

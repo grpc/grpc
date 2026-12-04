@@ -400,6 +400,7 @@ grpc_cc_test(
         "//src/core:slice_buffer",
         "//src/core:status_helper",
         "//test/core/test_util:grpc_test_util",
+        "//test/core/test_util:mock_transport_filter",
     ],
 )
 
@@ -431,6 +432,7 @@ grpc_fuzz_test(
         "fuzztest_main",
         "gtest",
     ],
+    shard_count = 50,
     deps = [
         ":ext_proc_test_util",
         ":filter_matchers",
@@ -452,6 +454,7 @@ grpc_fuzz_test(
         "//src/core:metrics",
         "//src/core:time",
         "//src/core:xds_server_grpc",
+        "//src/core:xds_side_channel",
         "//test/core/test_util:fake_stats_plugin",
         "//test/core/xds:xds_transport_fake",
         "@com_google_protobuf//:struct_cc_proto",
