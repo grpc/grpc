@@ -7097,6 +7097,9 @@ targets:
   - test/core/test_util/test_call_creds.cc
   deps:
   - gtest
+  - absl/log:log_entry
+  - absl/log:log_sink
+  - absl/log:log_sink_registry
   - protobuf
   - grpc_test_util
 - name: call_creds_registry_test
