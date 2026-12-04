@@ -1037,6 +1037,19 @@ TEST_F(CredentialsTest, TestInvalidStsCredsOptions) {
   };
   url_should_be_invalid = ValidateStsCredentialsOptions(&invalid_options);
   GRPC_CHECK(!url_should_be_invalid.ok());
+  invalid_options = {
+      "http://foo.com:5555/token",  // sts_endpoint_url (https-only)
+      nullptr,                      // resource
+      nullptr,                      // audience
+      nullptr,                      // scope
+      nullptr,                      // requested_token_type
+      test_signed_jwt_path_prefix,  // subject_token_path
+      test_signed_jwt_token_type,   // subject_token_type (Required)
+      nullptr,                      // actor_token_path
+      nullptr                       // actor_token_type
+  };
+  url_should_be_invalid = ValidateStsCredentialsOptions(&invalid_options);
+  GRPC_CHECK(!url_should_be_invalid.ok());
 }
 
 void validate_sts_token_http_request(const grpc_http_request* request,
@@ -3265,6 +3278,24 @@ TEST_F(ExternalAccountCredentialsTest,
             creds.status().message());
 }
 
+TEST_F(ExternalAccountCredentialsTest, FailureHttpTokenUrl) {
+  const char* options_string =
+      "{\"type\":\"external_account\",\"audience\":\"audience\","
+      "\"subject_token_type\":\"subject_token_type\","
+      "\"token_url\":\"http://foo.com:5555/token\","
+      "\"token_info_url\":\"https://foo.com:5555/token_info\","
+      "\"credential_source\":{\"url\":\"https://foo.com:5555/"
+      "generate_subject_token_format_json\","
+      "\"headers\":{\"Metadata-Flavor\":\"Google\"},"
+      "\"format\":{\"type\":\"json\",\"subject_token_field_name\":\"access_"
+      "token\"}},\"quota_project_id\":\"quota_project_id\","
+      "\"client_id\":\"client_id\",\"client_secret\":\"client_secret\"}";
+  auto json = JsonParse(options_string);
+  ASSERT_TRUE(json.ok()) << json.status();
+  auto creds = ExternalAccountCredentials::Create(*json, {"scope1", "scope2"});
+  EXPECT_EQ("token_url must use https.", creds.status().message());
+}
+
 TEST_F(ExternalAccountCredentialsTest, FailureInvalidTokenUrl) {
   ExecCtx exec_ctx;
   Json credential_source = Json::FromString("");
@@ -3565,6 +3596,74 @@ TEST_F(ExternalAccountCredentialsTest,
   ASSERT_FALSE(creds.ok());
   EXPECT_THAT(creds.status().message(),
               ::testing::StartsWith("Invalid credential source url."));
+}
+
+TEST_F(ExternalAccountCredentialsTest,
+       UrlExternalAccountCredsHttpLoopbackAndMetadataHostsAllowed) {
+  // Plaintext http credential-source URLs stay allowed for loopback,
+  // link-local, and well-known metadata hosts (the GCE metadata server and
+  // loopback test servers).
+  const char* allowed_urls[] = {
+      "http://metadata.google.internal/computeMetadata/v1/instance/"
+      "service-accounts/default/token",
+      "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+      "http://[fd00:ec2::254]/latest/meta-data/iam/security-credentials/",
+      "http://localhost:5555/token", "http://127.0.0.1:5555/token",
+      "http://[::1]:5555/token"};
+  for (const char* url : allowed_urls) {
+    auto credential_source = JsonParse(absl::StrFormat(
+        "{\"url\":\"%s\",\"headers\":{\"Metadata-Flavor\":\"Google\"}}", url));
+    ASSERT_TRUE(credential_source.ok()) << credential_source.status();
+    TestExternalAccountCredentials::ServiceAccountImpersonation
+        service_account_impersonation;
+    service_account_impersonation.token_lifetime_seconds = 3600;
+    ExternalAccountCredentials::Options options = {
+        "external_account",                 // type;
+        "audience",                         // audience;
+        "subject_token_type",               // subject_token_type;
+        "",                                 // service_account_impersonation_url;
+        service_account_impersonation,      // service_account_impersonation;
+        "https://foo.com:5555/token",       // token_url;
+        "https://foo.com:5555/token_info",  // token_info_url;
+        *credential_source,                 // credential_source;
+        "quota_project_id",                 // quota_project_id;
+        "client_id",                        // client_id;
+        "client_secret",                    // client_secret;
+        "",                                 // workforce_pool_user_project;
+    };
+    auto creds = UrlExternalAccountCredentials::Create(options, {});
+    ASSERT_TRUE(creds.ok()) << url << ": " << creds.status();
+  }
+}
+
+TEST_F(ExternalAccountCredentialsTest,
+       UrlExternalAccountCredsHttpArbitraryHostRejected) {
+  auto credential_source = JsonParse(
+      "{\"url\":\"http://foo.com:5555/token\","
+      "\"headers\":{\"Metadata-Flavor\":\"Google\"}}");
+  ASSERT_TRUE(credential_source.ok()) << credential_source.status();
+  TestExternalAccountCredentials::ServiceAccountImpersonation
+      service_account_impersonation;
+  service_account_impersonation.token_lifetime_seconds = 3600;
+  ExternalAccountCredentials::Options options = {
+      "external_account",                 // type;
+      "audience",                         // audience;
+      "subject_token_type",               // subject_token_type;
+      "",                                 // service_account_impersonation_url;
+      service_account_impersonation,      // service_account_impersonation;
+      "https://foo.com:5555/token",       // token_url;
+      "https://foo.com:5555/token_info",  // token_info_url;
+      *credential_source,                 // credential_source;
+      "quota_project_id",                 // quota_project_id;
+      "client_id",                        // client_id;
+      "client_secret",                    // client_secret;
+      "",                                 // workforce_pool_user_project;
+  };
+  auto creds = UrlExternalAccountCredentials::Create(options, {});
+  ASSERT_FALSE(creds.ok());
+  EXPECT_THAT(creds.status().message(),
+              ::testing::StartsWith(
+                  "Credential source url must use https"));
 }
 
 TEST_F(ExternalAccountCredentialsTest,

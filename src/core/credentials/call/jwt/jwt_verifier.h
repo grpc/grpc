@@ -44,6 +44,7 @@ typedef enum {
   GRPC_JWT_VERIFIER_KEY_RETRIEVAL_ERROR,
   GRPC_JWT_VERIFIER_TIME_CONSTRAINT_FAILURE,
   GRPC_JWT_VERIFIER_BAD_SUBJECT,
+  GRPC_JWT_VERIFIER_BAD_ISSUER,
   GRPC_JWT_VERIFIER_GENERIC_ERROR
 } grpc_jwt_verifier_status;
 
@@ -105,10 +106,13 @@ typedef void (*grpc_jwt_verification_done_cb)(void* user_data,
                                               grpc_jwt_verifier_status status,
                                               grpc_jwt_claims* claims);
 
-// Verifies for the JWT for the given expected audience.
+// Verifies the JWT for the given expected audience. If expected_issuer is
+// non-null, the token's issuer must match it exactly; a null expected_issuer
+// preserves the previous behavior of not constraining the issuer.
 void grpc_jwt_verifier_verify(grpc_jwt_verifier* verifier,
                               grpc_pollset* pollset, const char* jwt,
                               const char* audience,
+                              const char* expected_issuer,
                               grpc_jwt_verification_done_cb cb,
                               void* user_data);
 
@@ -116,7 +120,8 @@ void grpc_jwt_verifier_verify(grpc_jwt_verifier* verifier,
 
 grpc_jwt_claims* grpc_jwt_claims_from_json(grpc_core::Json json);
 grpc_jwt_verifier_status grpc_jwt_claims_check(const grpc_jwt_claims* claims,
-                                               const char* audience);
+                                               const char* audience,
+                                               const char* expected_issuer);
 const char* grpc_jwt_issuer_email_domain(const char* issuer);
 
 #endif  // GRPC_SRC_CORE_CREDENTIALS_CALL_JWT_JWT_VERIFIER_H

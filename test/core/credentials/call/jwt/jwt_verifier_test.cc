@@ -219,7 +219,7 @@ TEST(JwtVerifierTest, ClaimsSuccess) {
   ASSERT_STREQ(grpc_jwt_claims_issuer(claims), "blah.foo.com");
   ASSERT_STREQ(grpc_jwt_claims_subject(claims), "juju@blah.foo.com");
   ASSERT_STREQ(grpc_jwt_claims_id(claims), "jwtuniqueid");
-  ASSERT_EQ(grpc_jwt_claims_check(claims, "https://foo.com"),
+  ASSERT_EQ(grpc_jwt_claims_check(claims, "https://foo.com", nullptr),
             GRPC_JWT_VERIFIER_OK);
   grpc_jwt_claims_destroy(claims);
 }
@@ -243,7 +243,7 @@ TEST(JwtVerifierTest, ExpiredClaimsFailure) {
   ASSERT_EQ(gpr_time_cmp(grpc_jwt_claims_issued_at(claims), exp_iat), 0);
   ASSERT_EQ(gpr_time_cmp(grpc_jwt_claims_expires_at(claims), exp_exp), 0);
   ASSERT_EQ(gpr_time_cmp(grpc_jwt_claims_not_before(claims), exp_nbf), 0);
-  ASSERT_EQ(grpc_jwt_claims_check(claims, "https://foo.com"),
+  ASSERT_EQ(grpc_jwt_claims_check(claims, "https://foo.com", nullptr),
             GRPC_JWT_VERIFIER_TIME_CONSTRAINT_FAILURE);
   grpc_jwt_claims_destroy(claims);
 }
@@ -264,7 +264,7 @@ TEST(JwtVerifierTest, BadAudienceClaimsFailure) {
   grpc_core::ExecCtx exec_ctx;
   claims = grpc_jwt_claims_from_json(*json);
   ASSERT_NE(claims, nullptr);
-  ASSERT_EQ(grpc_jwt_claims_check(claims, "https://bar.com"),
+  ASSERT_EQ(grpc_jwt_claims_check(claims, "https://bar.com", nullptr),
             GRPC_JWT_VERIFIER_BAD_AUDIENCE);
   grpc_jwt_claims_destroy(claims);
 }
@@ -277,8 +277,43 @@ TEST(JwtVerifierTest, BadSubjectClaimsFailure) {
   grpc_core::ExecCtx exec_ctx;
   claims = grpc_jwt_claims_from_json(*json);
   ASSERT_NE(claims, nullptr);
-  ASSERT_EQ(grpc_jwt_claims_check(claims, "https://foo.com"),
+  ASSERT_EQ(grpc_jwt_claims_check(claims, "https://foo.com", nullptr),
             GRPC_JWT_VERIFIER_BAD_SUBJECT);
+  grpc_jwt_claims_destroy(claims);
+}
+
+TEST(JwtVerifierTest, BadIssuerClaimsFailure) {
+  grpc_jwt_claims* claims;
+  auto json = grpc_core::JsonParse(claims_without_time_constraint);
+  ASSERT_TRUE(json.ok()) << json.status();
+  ASSERT_EQ(json->type(), Json::Type::kObject);
+  grpc_core::ExecCtx exec_ctx;
+  claims = grpc_jwt_claims_from_json(*json);
+  ASSERT_NE(claims, nullptr);
+  // The claims carry iss "blah.foo.com"; any other expected issuer fails.
+  ASSERT_EQ(grpc_jwt_claims_check(claims, "https://foo.com",
+                                  "https://other.example.com"),
+            GRPC_JWT_VERIFIER_BAD_ISSUER);
+  grpc_jwt_claims_destroy(claims);
+}
+
+TEST(JwtVerifierTest, ExpectedIssuerClaimsSuccess) {
+  grpc_jwt_claims* claims;
+  auto json = grpc_core::JsonParse(claims_without_time_constraint);
+  ASSERT_TRUE(json.ok()) << json.status();
+  ASSERT_EQ(json->type(), Json::Type::kObject);
+  grpc_core::ExecCtx exec_ctx;
+  claims = grpc_jwt_claims_from_json(*json);
+  ASSERT_NE(claims, nullptr);
+  // The comparison is exact-string on the issuer as presented: the bare-host
+  // issuer matches the bare-host expected issuer, with no scheme
+  // normalization.
+  ASSERT_EQ(grpc_jwt_claims_check(claims, "https://foo.com", "blah.foo.com"),
+            GRPC_JWT_VERIFIER_OK);
+  // The same issuer against a schemed expected issuer does not match.
+  ASSERT_EQ(grpc_jwt_claims_check(claims, "https://foo.com",
+                                  "https://blah.foo.com"),
+            GRPC_JWT_VERIFIER_BAD_ISSUER);
   grpc_jwt_claims_destroy(claims);
 }
 
@@ -355,6 +390,14 @@ static void on_verification_success(void* user_data,
   grpc_jwt_claims_destroy(claims);
 }
 
+static void on_verification_bad_issuer(void* user_data,
+                                       grpc_jwt_verifier_status status,
+                                       grpc_jwt_claims* claims) {
+  ASSERT_EQ(status, GRPC_JWT_VERIFIER_BAD_ISSUER);
+  ASSERT_EQ(claims, nullptr);
+  ASSERT_EQ(user_data, (void*)expected_user_data);
+}
+
 TEST(JwtVerifierTest, JwtVerifierGoogleEmailIssuerSuccess) {
   grpc_core::ExecCtx exec_ctx;
   grpc_jwt_verifier* verifier = grpc_jwt_verifier_create(nullptr, 0);
@@ -370,7 +413,7 @@ TEST(JwtVerifierTest, JwtVerifierGoogleEmailIssuerSuccess) {
                                  nullptr);
   grpc_auth_json_key_destruct(&key);
   ASSERT_NE(jwt, nullptr);
-  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience, nullptr,
                            on_verification_success,
                            const_cast<char*>(expected_user_data));
   grpc_jwt_verifier_destroy(verifier);
@@ -405,7 +448,7 @@ TEST(JwtVerifierTest, JwtVerifierCustomEmailIssuerSuccess) {
                                  nullptr);
   grpc_auth_json_key_destruct(&key);
   ASSERT_NE(jwt, nullptr);
-  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience, nullptr,
                            on_verification_success,
                            const_cast<char*>(expected_user_data));
   grpc_jwt_verifier_destroy(verifier);
@@ -456,8 +499,63 @@ TEST(JwtVerifierTest, JwtVerifierUrlIssuerSuccess) {
                                  nullptr);
   grpc_auth_json_key_destruct(&key);
   ASSERT_NE(jwt, nullptr);
-  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience, nullptr,
                            on_verification_success,
+                           const_cast<char*>(expected_user_data));
+  grpc_jwt_verifier_destroy(verifier);
+  grpc_core::ExecCtx::Get()->Flush();
+  gpr_free(jwt);
+  grpc_core::HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST(JwtVerifierTest, JwtVerifierUrlIssuerExpectedIssuerSuccess) {
+  grpc_core::ExecCtx exec_ctx;
+  grpc_jwt_verifier* verifier = grpc_jwt_verifier_create(nullptr, 0);
+  char* jwt = nullptr;
+  char* key_str = json_key_str(json_key_str_part3_for_url_issuer);
+  grpc_auth_json_key key = grpc_auth_json_key_create_from_string(key_str);
+  gpr_free(key_str);
+  ASSERT_TRUE(grpc_auth_json_key_is_valid(&key));
+  grpc_core::HttpRequest::SetOverride(httpcli_get_openid_config,
+                                      httpcli_post_should_not_be_called,
+                                      httpcli_put_should_not_be_called);
+  jwt = grpc_jwt_encode_and_sign(&key, expected_audience, expected_lifetime,
+                                 nullptr);
+  grpc_auth_json_key_destruct(&key);
+  ASSERT_NE(jwt, nullptr);
+  // The token's issuer is accounts.google.com; the matching expected issuer
+  // is accepted.
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience,
+                           "accounts.google.com", on_verification_success,
+                           const_cast<char*>(expected_user_data));
+  grpc_jwt_verifier_destroy(verifier);
+  grpc_core::ExecCtx::Get()->Flush();
+  gpr_free(jwt);
+  grpc_core::HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST(JwtVerifierTest, JwtVerifierUrlIssuerBadIssuer) {
+  grpc_core::ExecCtx exec_ctx;
+  grpc_jwt_verifier* verifier = grpc_jwt_verifier_create(nullptr, 0);
+  char* jwt = nullptr;
+  char* key_str = json_key_str(json_key_str_part3_for_url_issuer);
+  grpc_auth_json_key key = grpc_auth_json_key_create_from_string(key_str);
+  gpr_free(key_str);
+  ASSERT_TRUE(grpc_auth_json_key_is_valid(&key));
+  // No key discovery may happen at all: the issuer check short-circuits
+  // before any HTTP fetch, so the override asserts no request is attempted.
+  grpc_core::HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                                      httpcli_post_should_not_be_called,
+                                      httpcli_put_should_not_be_called);
+  jwt = grpc_jwt_encode_and_sign(&key, expected_audience, expected_lifetime,
+                                 nullptr);
+  grpc_auth_json_key_destruct(&key);
+  ASSERT_NE(jwt, nullptr);
+  // The token's issuer is accounts.google.com; an unrelated expected issuer
+  // is rejected with BAD_ISSUER.
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience,
+                           "https://attacker.example.com",
+                           on_verification_bad_issuer,
                            const_cast<char*>(expected_user_data));
   grpc_jwt_verifier_destroy(verifier);
   grpc_core::ExecCtx::Get()->Flush();
@@ -498,7 +596,7 @@ TEST(JwtVerifierTest, JwtVerifierUrlIssuerBadConfig) {
                                  nullptr);
   grpc_auth_json_key_destruct(&key);
   ASSERT_NE(jwt, nullptr);
-  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience, nullptr,
                            on_verification_key_retrieval_error,
                            const_cast<char*>(expected_user_data));
   grpc_jwt_verifier_destroy(verifier);
@@ -522,7 +620,7 @@ TEST(JwtVerifierTest, JwtVerifierBadJsonKey) {
                                  nullptr);
   grpc_auth_json_key_destruct(&key);
   ASSERT_NE(jwt, nullptr);
-  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience, nullptr,
                            on_verification_key_retrieval_error,
                            const_cast<char*>(expected_user_data));
   grpc_jwt_verifier_destroy(verifier);
@@ -566,7 +664,7 @@ TEST(JwtVerifierTest, JwtVerifierBadSignature) {
   grpc_auth_json_key_destruct(&key);
   corrupt_jwt_sig(jwt);
   ASSERT_NE(jwt, nullptr);
-  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience, nullptr,
                            on_verification_bad_signature,
                            const_cast<char*>(expected_user_data));
   gpr_free(jwt);
@@ -597,7 +695,7 @@ TEST(JwtVerifierTest, JwtVerifierBadFormat) {
   grpc_core::HttpRequest::SetOverride(httpcli_get_should_not_be_called,
                                       httpcli_post_should_not_be_called,
                                       httpcli_put_should_not_be_called);
-  grpc_jwt_verifier_verify(verifier, nullptr, "bad jwt", expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, "bad jwt", expected_audience, nullptr,
                            on_verification_bad_format,
                            const_cast<char*>(expected_user_data));
   grpc_jwt_verifier_destroy(verifier);
@@ -721,7 +819,7 @@ TEST(JwtVerifierTest, NonObjectPayloadIsRejectedBeforeSignatureCheck) {
   std::string payload = absl::WebSafeBase64Escape("\"not-an-object\"");
   std::string signature = absl::WebSafeBase64Escape("ignored-signature");
   std::string jwt = absl::StrCat(header, ".", payload, ".", signature);
-  grpc_jwt_verifier_verify(verifier, nullptr, jwt.c_str(), expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt.c_str(), expected_audience, nullptr,
                            on_verification_bad_format,
                            const_cast<char*>(expected_user_data));
   grpc_jwt_verifier_destroy(verifier);
@@ -752,7 +850,7 @@ TEST(JwtVerifierTest, HeaderWithNonStringAlgIsRejectedBeforeSignatureCheck) {
     std::string payload = absl::WebSafeBase64Escape("{\"iss\":\"foo\"}");
     std::string signature = absl::WebSafeBase64Escape("ignored-signature");
     std::string jwt = absl::StrCat(header, ".", payload, ".", signature);
-    grpc_jwt_verifier_verify(verifier, nullptr, jwt.c_str(), expected_audience,
+    grpc_jwt_verifier_verify(verifier, nullptr, jwt.c_str(), expected_audience, nullptr,
                              on_verification_bad_format,
                              const_cast<char*>(expected_user_data));
   }
@@ -779,7 +877,7 @@ TEST(JwtVerifierTest, NonObjectOpenidConfigResponseReturnsKeyRetrievalError) {
                                  nullptr);
   grpc_auth_json_key_destruct(&key);
   ASSERT_NE(jwt, nullptr);
-  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience, nullptr,
                            on_verification_key_retrieval_error,
                            const_cast<char*>(expected_user_data));
   grpc_jwt_verifier_destroy(verifier);
@@ -807,7 +905,7 @@ TEST(JwtVerifierTest, NonObjectKeyResponseReturnsKeyRetrievalError) {
                                  nullptr);
   grpc_auth_json_key_destruct(&key);
   ASSERT_NE(jwt, nullptr);
-  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience, nullptr,
                            on_verification_key_retrieval_error,
                            const_cast<char*>(expected_user_data));
   grpc_jwt_verifier_destroy(verifier);
@@ -835,7 +933,7 @@ TEST(JwtVerifierTest, NonStringKeyResponseReturnsKeyRetrievalError) {
                                  nullptr);
   grpc_auth_json_key_destruct(&key);
   ASSERT_NE(jwt, nullptr);
-  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience, nullptr,
                            on_verification_key_retrieval_error,
                            const_cast<char*>(expected_user_data));
   grpc_jwt_verifier_destroy(verifier);
@@ -859,7 +957,7 @@ TEST(JwtVerifierTest, MissingKidHeaderReturnsKeyRetrievalError) {
       "com\",\"aud\":\"https://foo.com\"}");
   std::string signature = absl::WebSafeBase64Escape("ignored-signature");
   std::string jwt = absl::StrCat(header, ".", payload, ".", signature);
-  grpc_jwt_verifier_verify(verifier, nullptr, jwt.c_str(), expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt.c_str(), expected_audience, nullptr,
                            on_verification_key_retrieval_error,
                            const_cast<char*>(expected_user_data));
   grpc_jwt_verifier_destroy(verifier);
@@ -885,7 +983,7 @@ TEST(JwtVerifierTest, NonStringJwksUriInOpenidConfigReturnsKeyRetrievalError) {
                                  nullptr);
   grpc_auth_json_key_destruct(&key);
   ASSERT_NE(jwt, nullptr);
-  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience, nullptr,
                            on_verification_key_retrieval_error,
                            const_cast<char*>(expected_user_data));
   grpc_jwt_verifier_destroy(verifier);
@@ -913,7 +1011,7 @@ TEST(JwtVerifierTest, JwksNonArrayKeysResponseReturnsKeyRetrievalError) {
                                  nullptr);
   grpc_auth_json_key_destruct(&key);
   ASSERT_NE(jwt, nullptr);
-  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience, nullptr,
                            on_verification_key_retrieval_error,
                            const_cast<char*>(expected_user_data));
   grpc_jwt_verifier_destroy(verifier);
@@ -941,7 +1039,7 @@ TEST(JwtVerifierTest, JwksMalformedKeyEntriesReturnsKeyRetrievalError) {
                                  nullptr);
   grpc_auth_json_key_destruct(&key);
   ASSERT_NE(jwt, nullptr);
-  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience,
+  grpc_jwt_verifier_verify(verifier, nullptr, jwt, expected_audience, nullptr,
                            on_verification_key_retrieval_error,
                            const_cast<char*>(expected_user_data));
   grpc_jwt_verifier_destroy(verifier);
