@@ -154,8 +154,19 @@ class GrpcXdsTransportFactory::XdsSharedChannel final
 GrpcXdsTransportFactory::GrpcXdsTransportFactory(
     const ChannelArgs& args,
     RefCountedPtr<CertificateProviderStoreInterface> certificate_provider_store)
-    : args_(
-          args.Set(GRPC_ARG_KEEPALIVE_TIME_MS, Duration::Minutes(5).millis())),
+    : args_(args.Set(GRPC_ARG_KEEPALIVE_TIME_MS, Duration::Minutes(5).millis())
+                // The ADS channel talks to the trusted xDS control plane,
+                // which sends whole configuration resources. The generic
+                // 4 MiB per-message default would silently kill the stream
+                // when a single resource grows past it, and the client
+                // then retries forever without ever converging. Do not
+                // apply that default here: leave the receive limit unset
+                // (-1, unlimited), matching the send direction, which
+                // already defaults to unlimited. An explicitly configured
+                // value is still honoured (SetIfUnset), as is one supplied
+                // via GRPC_ARG_CHILD_CHANNEL_ARGS, which wins over these
+                // factory defaults in CreateXdsChannel.
+                .SetIfUnset(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH, -1)),
       certificate_provider_store_(std::move(certificate_provider_store)),
       interested_parties_(grpc_pollset_set_create()) {
   // Calling grpc_init to ensure gRPC does not shut down until the XdsClient is
