@@ -136,19 +136,25 @@ class SimulatedTransport : public RefCounted<SimulatedTransport> {
     });
   }
 
-  void MaybeAppendSecurityFrame() {
+  absl::Status MaybeAppendSecurityFrame() {
     LOG(INFO) << "SimulatedTransport::MaybeAppendSecurityFrame";
     const uint32_t previous_length = output_buffer.Length();
     WriteCycle& write_cycle = transport_write_context_.GetWriteCycle();
     http2::FrameSender frame_sender = write_cycle.GetFrameSender();
-    security_frame_handler_->MaybeAppendSecurityFrame(frame_sender);
-    if (write_cycle.CanSerializeRegularFrames()) {
-      bool unused = false;
-      SliceBuffer serialized =
-          write_cycle.SerializeRegularFrames({unused, http2_transport_stats_});
-      output_buffer.Append(serialized);
+    const absl::Status status =
+        security_frame_handler_->MaybeAppendSecurityFrame(frame_sender);
+    if (status.ok()) {
+      if (write_cycle.CanSerializeRegularFrames()) {
+        bool unused = false;
+        SliceBuffer serialized = write_cycle.SerializeRegularFrames(
+            {unused, http2_transport_stats_});
+        output_buffer.Append(serialized);
+      }
+      EXPECT_GE(output_buffer.Length(), previous_length);
+    } else {
+      EXPECT_FALSE(write_cycle.CanSerializeRegularFrames());
     }
-    EXPECT_GE(output_buffer.Length(), previous_length);
+    return status;
   }
 
   void ProcessHttp2SecurityFrame(SliceBuffer&& payload) {
@@ -271,13 +277,13 @@ TEST_P(SecurityFrameHandlerTest,
   EXPECT_EQ(transport->security_frame_handler_->TestOnlySleepState(),
             SecurityFrameHandler::SleepState::kWaitingForFrame);
   // Must be a NOOP if in kWaitingForFrame state.
-  transport->MaybeAppendSecurityFrame();
+  EXPECT_TRUE(transport->MaybeAppendSecurityFrame().ok());
   EXPECT_EQ(transport->output_buffer.JoinIntoString(), "existing");
   EXPECT_EQ(transport->security_frame_handler_->TestOnlySleepState(),
             SecurityFrameHandler::SleepState::kWaitingForFrame);
   transport->OnTransportClosed();
   // Must be a NOOP if transport is closed.
-  transport->MaybeAppendSecurityFrame();
+  EXPECT_TRUE(transport->MaybeAppendSecurityFrame().ok());
   EXPECT_EQ(transport->output_buffer.JoinIntoString(), "existing");
   EXPECT_EQ(transport->security_frame_handler_->TestOnlySleepState(),
             SecurityFrameHandler::SleepState::kTransportClosed);
@@ -304,7 +310,7 @@ TEST_P(SecurityFrameHandlerTest, ExtensionNullTest) {
 
   SliceBuffer outbuf;
   http2::FrameSender frame_sender = GetWriteCycle().GetFrameSender();
-  handler->MaybeAppendSecurityFrame(frame_sender);
+  EXPECT_TRUE(handler->MaybeAppendSecurityFrame(frame_sender).ok());
   if (GetWriteCycle().CanSerializeRegularFrames()) {
     bool should_reset = false;
     outbuf.Append(GetWriteCycle().SerializeRegularFrames(
@@ -339,7 +345,7 @@ TEST_P(SecurityFrameHandlerTest, MaybeAppendSecurityFrameWithPayload) {
             EXPECT_THAT(
                 transport->security_frame_handler_->TestOnlyDebugString(),
                 ::testing::HasSubstr("payload_length=5"));
-            transport->MaybeAppendSecurityFrame();
+            EXPECT_TRUE(transport->MaybeAppendSecurityFrame().ok());
             EXPECT_EQ(transport->security_frame_handler_->TestOnlySleepState(),
                       SecurityFrameHandler::SleepState::kWaitingForFrame);
             EXPECT_THAT(
@@ -376,6 +382,92 @@ TEST_P(SecurityFrameHandlerTest, MaybeAppendSecurityFrameWithPayload) {
   transport->mock_extension_->TriggerSendFrameCallback(std::move(payload));
 
   n.WaitForNotification();
+}
+
+TEST_P(SecurityFrameHandlerTest, MaybeAppendSecurityFrameMaxSizeLimit) {
+  // Verify outgoing SECURITY frames enforce GrpcErrors::kMaxSecurityFrameSize
+  // (16 KB): an exact 16 KB payload is accepted and serialized, while a
+  // 16 KB + 1 byte payload returns FailedPreconditionError, clears the pending
+  // payload, resets state to kWaitingForFrame, and queues no frame.
+
+  // Step 1: Verify an exact 16 KB payload is accepted and serialized.
+  {
+    const std::string max_payload(GrpcErrors::kMaxSecurityFrameSize, 'a');
+    RefCountedPtr<Party> party = MakeParty(transport.get());
+    Notification done;
+    party->Spawn(
+        "AppendMaxSizeFrame",
+        Seq(transport->security_frame_handler_->WaitForSecurityFrameSending(),
+            [this]() {
+              EXPECT_FALSE(transport->security_frame_handler_
+                               ->TriggerWriteSecurityFrame()
+                               .terminate);
+              EXPECT_TRUE(transport->MaybeAppendSecurityFrame().ok());
+              EXPECT_EQ(
+                  transport->security_frame_handler_->TestOnlySleepState(),
+                  SecurityFrameHandler::SleepState::kWaitingForFrame);
+              EXPECT_THAT(
+                  transport->security_frame_handler_->TestOnlyDebugString(),
+                  ::testing::HasSubstr("payload_length=0"));
+
+              // Verify total serialized length and the 9-byte header's length
+              // field (header fields and payload bytes are covered by
+              // MaybeAppendSecurityFrameWithPayload).
+              EXPECT_EQ(transport->output_buffer.Length(),
+                        kFrameHeaderSize + GrpcErrors::kMaxSecurityFrameSize);
+              uint8_t header_buf[kFrameHeaderSize];
+              transport->output_buffer.MoveFirstNBytesIntoBuffer(
+                  kFrameHeaderSize, header_buf);
+              const Http2FrameHeader header =
+                  Http2FrameHeader::Parse(header_buf);
+              EXPECT_EQ(header.length, GrpcErrors::kMaxSecurityFrameSize);
+              transport->output_buffer.Clear();
+              return Empty{};
+            }),
+        [&done](Empty) { done.Notify(); });
+
+    SliceBuffer payload;
+    payload.Append(Slice::FromCopiedString(max_payload));
+    transport->mock_extension_->TriggerSendFrameCallback(std::move(payload));
+    done.WaitForNotification();
+  }
+
+  // Step 2: Verify a 16 KB + 1 byte payload is rejected without queuing a frame
+  // and leaves the handler clean in kWaitingForFrame.
+  {
+    const std::string oversized_payload(GrpcErrors::kMaxSecurityFrameSize + 1u,
+                                        'a');
+    RefCountedPtr<Party> party = MakeParty(transport.get());
+    Notification done;
+    party->Spawn(
+        "AppendOversizedFrame",
+        Seq(transport->security_frame_handler_->WaitForSecurityFrameSending(),
+            [this]() {
+              EXPECT_FALSE(transport->security_frame_handler_
+                               ->TriggerWriteSecurityFrame()
+                               .terminate);
+              const absl::Status status = transport->MaybeAppendSecurityFrame();
+              EXPECT_EQ(status.code(), absl::StatusCode::kFailedPrecondition);
+              EXPECT_EQ(
+                  status.message(),
+                  "gRPC Transport Error : Security frame is larger than the "
+                  "maximum allowed size : 16384, Payload size : 16385");
+              EXPECT_EQ(
+                  transport->security_frame_handler_->TestOnlySleepState(),
+                  SecurityFrameHandler::SleepState::kWaitingForFrame);
+              EXPECT_THAT(
+                  transport->security_frame_handler_->TestOnlyDebugString(),
+                  ::testing::HasSubstr("payload_length=0"));
+              EXPECT_EQ(transport->output_buffer.Length(), 0u);
+              return Empty{};
+            }),
+        [&done](Empty) { done.Notify(); });
+
+    SliceBuffer payload;
+    payload.Append(Slice::FromCopiedString(oversized_payload));
+    transport->mock_extension_->TriggerSendFrameCallback(std::move(payload));
+    done.WaitForNotification();
+  }
 }
 
 TEST_P(SecurityFrameHandlerTest, SimulatorTest) {
@@ -419,7 +511,7 @@ TEST_P(SecurityFrameHandlerTest, SimulatorTest) {
               LOG(INFO) << "Transport: MaybeAppendSecurityFrame";
               EXPECT_EQ(self->security_frame_handler_->TestOnlySleepState(),
                         SecurityFrameHandler::SleepState::kScheduledWrite);
-              self->MaybeAppendSecurityFrame();
+              EXPECT_TRUE(self->MaybeAppendSecurityFrame().ok());
               EXPECT_EQ(self->security_frame_handler_->TestOnlySleepState(),
                         SecurityFrameHandler::SleepState::kWaitingForFrame);
               EXPECT_EQ(self->output_buffer.Length(), 4 + 9 + 5);
@@ -439,7 +531,7 @@ TEST_P(SecurityFrameHandlerTest, SimulatorTest) {
             [self]() {
               EXPECT_EQ(self->security_frame_handler_->TestOnlySleepState(),
                         SecurityFrameHandler::SleepState::kScheduledWrite);
-              self->MaybeAppendSecurityFrame();
+              EXPECT_TRUE(self->MaybeAppendSecurityFrame().ok());
               EXPECT_EQ(self->security_frame_handler_->TestOnlySleepState(),
                         SecurityFrameHandler::SleepState::kWaitingForFrame);
               EXPECT_EQ(self->output_buffer.Length(), 9 + 5);

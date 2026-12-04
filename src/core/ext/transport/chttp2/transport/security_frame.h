@@ -20,6 +20,7 @@
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/support/port_platform.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -39,6 +40,7 @@
 #include "src/core/util/sync.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/strings/str_format.h"
 
 namespace grpc_core {
@@ -190,25 +192,37 @@ class SecurityFrameHandler final : public RefCounted<SecurityFrameHandler> {
   // TriggerWriteSecurityFrame by merging the two.
 
   // Only run on the Transport Party - From MultiplexerLoop Promise
-  void MaybeAppendSecurityFrame(http2::FrameSender& frame_sender) {
+  GRPC_MUST_USE_RESULT absl::Status MaybeAppendSecurityFrame(
+      http2::FrameSender& frame_sender) {
     GRPC_DCHECK(sleep_state_ != SleepState::kWriteOneFrame);
     if (sleep_state_ == SleepState::kScheduledWrite &&
         endpoint_extension_ != nullptr) {
+      sleep_state_ = SleepState::kWaitingForFrame;
       Http2Frame frame = Http2SecurityFrame();
       {
         MutexLock lock(mutex_);
-        GRPC_DCHECK(payload_.Length() != 0);
-        GRPC_DCHECK(payload_.Length() <= GrpcErrors::kMaxSecurityFrameSize);
+        const size_t payload_length = payload_.Length();
+        GRPC_DCHECK(payload_length != 0u);
+        if (GPR_UNLIKELY(payload_length > GrpcErrors::kMaxSecurityFrameSize)) {
+          LOG(ERROR) << "SecurityFrameHandler::MaybeAppendSecurityFrame "
+                        "Dropping outgoing security frame. Payload size : "
+                     << payload_length << " exceeds the maximum allowed size : "
+                     << GrpcErrors::kMaxSecurityFrameSize;
+          payload_.Clear();
+          return absl::FailedPreconditionError(absl::StrFormat(
+              "%s%u, Payload size : %zu", GrpcErrors::kSecurityFrameTooLarge,
+              GrpcErrors::kMaxSecurityFrameSize, payload_length));
+        }
         GRPC_HTTP2_SECURITY_FRAME_DLOG
             << "SecurityFrameHandler::MaybeAppendSecurityFrame Write Frame "
                "Length "
-            << payload_.Length();
+            << payload_length;
         std::get<Http2SecurityFrame>(frame).payload.Swap(&payload_);
-        GRPC_DCHECK(payload_.Length() == 0);
+        GRPC_DCHECK(payload_.Length() == 0u);
       }
       frame_sender.AddRegularFrame(std::move(frame));
-      sleep_state_ = SleepState::kWaitingForFrame;
     }
+    return absl::OkStatus();
   }
 
   //////////////////////////////////////////////////////////////////////////////
