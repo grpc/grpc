@@ -39,6 +39,7 @@
 #include "src/core/ext/transport/chttp2/transport/stream_data_queue.h"
 #include "src/core/ext/transport/chttp2/transport/write_cycle.h"
 #include "src/core/lib/resource_quota/arena.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/ref_counted_ptr.h"
@@ -544,6 +545,19 @@ class Stream : public RefCounted<Stream> {
     return std::holds_alternative<CallInitiator>(call_);
   }
 
+  CallTracer* GetCallTracer() {
+    Arena* const arena = is_client() ? GetCallHandler().arena()
+                                     : GetCallInitiator().arena();
+    return arena != nullptr ? arena->GetContext<CallTracer>() : nullptr;
+  }
+
+  // Tracks whether kHeadWritten was already recorded for this stream.
+  // Accessed only from the transport party.
+  bool HasRecordedHttpHeadWritten() const {
+    return did_record_http_head_written_;
+  }
+  void MarkHttpHeadWrittenRecorded() { did_record_http_head_written_ = true; }
+
  private:
   void InitializeStream(const bool allow_true_binary_metadata_peer) {
     GRPC_HTTP2_STREAM_LOG << "Stream::InitializeStream stream_id="
@@ -573,6 +587,7 @@ class Stream : public RefCounted<Stream> {
   bool did_receive_trailing_metadata_ = false;
   bool did_push_server_trailing_metadata_ = false;
   bool did_cancel_ = false;
+  bool did_record_http_head_written_ = false;
   Timestamp last_window_update_time_ = Timestamp::InfPast();
   std::atomic<TarpitState> tarpit_state_{TarpitState::kNone};
   // Change this if ClientMetadataHandle and ServerMetadataHandle are changed

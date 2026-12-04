@@ -21,6 +21,7 @@
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/grpc.h>
 #include <grpc/support/port_platform.h>
+#include <grpc/support/time.h>
 #include <limits.h>
 
 #include <cstddef>
@@ -78,6 +79,7 @@
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/promise_endpoint.h"
 #include "src/core/lib/transport/transport.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/latent_see.h"
@@ -951,6 +953,24 @@ absl::Status Http2ClientTransport::DequeueStreamFrames(
       stream->DequeueFrames(tokens, stream_flow_control_tokens,
                             settings_->peer().max_frame_size(), encoder_,
                             frame_sender);
+  // Record kHeadWritten before consuming outgoing DATA frame flow-control
+  // tokens so flow-control snapshots reflect pre-DATA window state.
+  CallTracer* const call_tracer = stream->GetCallTracer();
+  const bool is_sampled_call =
+      (call_tracer != nullptr && call_tracer->IsSampled());
+  if (GPR_UNLIKELY(is_sampled_call && result.IsInitialMetadataDequeued())) {
+    GRPC_HTTP2_CLIENT_DLOG
+        << "Http2ClientTransport::DequeueStreamFrames Recording kHeadWritten "
+           "Http2Annotation stream_id = "
+        << stream->GetStreamId();
+    call_tracer->RecordAnnotation(
+        Http2Annotation(Http2Annotation::Type::kHeadWritten,
+                        gpr_now(GPR_CLOCK_REALTIME))
+            .Add(flow_control_.stats())
+            .Add(stream->GetStreamFlowControl().stats())
+            .Add(Http2Annotation::WriteStats{
+                write_cycle.GetTargetWriteSize()}));
+  }
   ProcessOutgoingDataFrameFlowControl(stream->GetStreamFlowControl(),
                                       result.flow_control_tokens_consumed);
 
@@ -1002,6 +1022,17 @@ absl::Status Http2ClientTransport::DequeueStreamFrames(
                               "HalfCloseDequeued stream_id = "
                            << stream->GetStreamId();
     HandleStreamStateChange(*stream, stream->OnHalfCloseSent());
+    if (GPR_UNLIKELY(is_sampled_call)) {
+      GRPC_HTTP2_CLIENT_DLOG
+          << "Http2ClientTransport::DequeueStreamFrames Recording kEnd "
+             "Http2Annotation stream_id = "
+          << stream->GetStreamId();
+      call_tracer->RecordAnnotation(
+          Http2Annotation(Http2Annotation::Type::kEnd,
+                          gpr_now(GPR_CLOCK_REALTIME))
+              .Add(flow_control_.stats())
+              .Add(stream->GetStreamFlowControl().stats()));
+    }
   }
   if (result.IsResetStreamDequeued()) {
     GRPC_HTTP2_CLIENT_DLOG
@@ -1070,6 +1101,19 @@ auto Http2ClientTransport::MultiplexerLoop() {
 
               if (stream->GetStreamId() == kInvalidStreamId) {
                 GRPC_DCHECK(stream->IsStreamIdle());
+                CallTracer* const call_tracer = stream->GetCallTracer();
+                if (GPR_UNLIKELY(call_tracer != nullptr &&
+                                 call_tracer->IsSampled())) {
+                  GRPC_HTTP2_CLIENT_DLOG
+                      << "Http2ClientTransport::MultiplexerLoop Recording "
+                         "kStart Http2Annotation for new stream: "
+                      << stream.get();
+                  call_tracer->RecordAnnotation(
+                      Http2Annotation(Http2Annotation::Type::kStart,
+                                      gpr_now(GPR_CLOCK_REALTIME))
+                          .Add(flow_control_.stats())
+                          .Add(stream->GetStreamFlowControl().stats()));
+                }
                 // TODO(akshitpatel) : [PH2][P5] : We will waste a stream id in
                 // the rare scenario where the stream is aborted before it can
                 // be written to. This is a possible area to optimize in future.
