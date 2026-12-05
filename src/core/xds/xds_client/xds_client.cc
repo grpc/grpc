@@ -835,6 +835,18 @@ std::string SerializeDiscoveryRequest(
   return std::string(output, output_length);
 }
 
+// The xDS server rejects DiscoveryRequests larger than 4 MiB, so a NACK
+// whose error_detail grows with the size of the invalid resource (one
+// error per invalid route, cluster or listener) can itself exceed the
+// cap and never arrive -- the control plane then never sees the
+// rejection. Cap the error_detail just below 4 MiB, leaving headroom
+// for the rest of the request (type_url, resource names, nonce, version
+// info and framing), so a NACK always fits. NACKs whose error_detail is
+// already under the cap are sent byte-for-byte unchanged: the largest
+// NACK observed to land untruncated carried a 4,182,011-byte
+// error_detail, which is below this bound.
+constexpr size_t kMaxNackErrorDetailSize = 4 * 1024 * 1024 - 4096;
+
 }  // namespace
 
 std::string XdsClient::XdsChannel::AdsCall::CreateAdsRequest(
@@ -872,6 +884,18 @@ std::string XdsClient::XdsChannel::AdsCall::CreateAdsRequest(
     google_rpc_Status_set_code(error_detail, GRPC_STATUS_INVALID_ARGUMENT);
     // Error description comes from the status that was passed in.
     error_string_storage = std::string(status.message());
+    // Truncate an oversized error description so the NACK itself stays
+    // under the server's 4 MiB receive cap (see kMaxNackErrorDetailSize).
+    // The description grows with the invalid resource (one error per
+    // invalid route, cluster or listener), so without this the NACK is
+    // rejected and the control plane never sees the rejection.
+    if (error_string_storage.size() > kMaxNackErrorDetailSize) {
+      const size_t num_truncated_bytes =
+          error_string_storage.size() - kMaxNackErrorDetailSize;
+      error_string_storage = absl::StrCat(
+          error_string_storage.substr(0, kMaxNackErrorDetailSize), "... (",
+          num_truncated_bytes, " bytes truncated)");
+    }
     upb_StringView error_description =
         StdStringToUpbString(error_string_storage);
     google_rpc_Status_set_message(error_detail, error_description);

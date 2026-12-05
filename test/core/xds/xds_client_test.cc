@@ -1926,6 +1926,69 @@ TEST_F(XdsClientTest, ResourceValidationFailure) {
   EXPECT_TRUE(stream->IsOrphaned());
 }
 
+TEST_F(XdsClientTest, NackErrorDetailTruncatedWhenOversized) {
+  InitXdsClient();
+  // Start a watch for "foo1".
+  auto watcher = StartFooWatch("foo1");
+  // Watcher should initially not see any resource reported.
+  EXPECT_FALSE(watcher->HasEvent());
+  // XdsClient should have created an ADS stream.
+  auto stream = WaitForAdsStream();
+  ASSERT_TRUE(stream != nullptr);
+  // XdsClient should have sent a subscription request on the ADS stream.
+  auto request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"", /*response_nonce=*/"",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1"});
+  // Send a response containing enough invalid resources that the NACK
+  // error_detail would exceed the server's 4 MiB receive cap if sent
+  // untruncated: each invalid resource contributes ~107 bytes of error
+  // text, so 45000 resources produce an error_detail of ~5 MB.
+  ResponseBuilder response_builder(XdsFooResourceType::Get()->type_url());
+  response_builder.set_version_info("1").set_nonce("A");
+  for (int i = 0; i < 45000; ++i) {
+    response_builder.AddInvalidResource(
+        XdsFooResourceType::Get()->type_url(),
+        "{\"name\":\"foo1\",\"value\":[]}");
+  }
+  stream->SendMessageToClient(response_builder.Serialize());
+  // XdsClient should deliver an error to the watcher.
+  auto error = watcher->WaitForNextError();
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(error->code(), absl::StatusCode::kInvalidArgument);
+  // XdsClient should NACK the update, with the error_detail truncated
+  // so the NACK itself stays under the 4 MiB cap.
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  EXPECT_EQ(request->type_url(),
+            absl::StrCat("type.googleapis.com/",
+                         XdsFooResourceType::Get()->type_url()));
+  EXPECT_EQ(request->response_nonce(), "A");
+  EXPECT_TRUE(request->has_error_detail());
+  EXPECT_EQ(request->error_detail().code(),
+            static_cast<int>(absl::StatusCode::kInvalidArgument));
+  const std::string& error_detail = request->error_detail().message();
+  const size_t kFourMiB = 4 * 1024 * 1024;
+  // The truncated error_detail must fit under the 4 MiB receive cap...
+  EXPECT_LT(error_detail.size(), kFourMiB);
+  // ...but must retain most of the bound (i.e. the fix must not
+  // over-truncate to a small size)...
+  EXPECT_GT(error_detail.size(), kFourMiB - 4096);
+  // ...must keep the first errors intact...
+  EXPECT_THAT(error_detail, ::testing::StartsWith(
+                                "xDS response validation errors: ["
+                                "resource index 0: foo1: "));
+  // ...and must end with the truncation marker, showing the tail was cut.
+  EXPECT_THAT(error_detail, ::testing::EndsWith(" bytes truncated)"));
+  EXPECT_THAT(error_detail,
+              ::testing::Not(::testing::HasSubstr("resource index 44999")));
+  // Cancel watch.
+  CancelFooWatch(watcher.get(), "foo1");
+  EXPECT_TRUE(stream->IsOrphaned());
+}
+
 TEST_F(XdsClientTest, ResourceValidationFailureMultipleResources) {
   InitXdsClient();
   // Start a watch for "foo1".
