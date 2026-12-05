@@ -148,6 +148,15 @@ std::map<std::string, std::string> AwsRequestSigner::GetSignedRequestHeaders() {
     request_date_full =
         absl::FormatTime(kXAmzDateFormat, request_date, absl::UTCTimeZone());
   }
+  // A previous signing left an "Authorization" entry in request_headers_.
+  // It must not take part in a later signing: the canonical request would
+  // then contain the previous attempt's Authorization value, which no
+  // verifier can recover from the request carrying the new Authorization
+  // header, so every retry's signature would be unverifiable
+  // (SignatureDoesNotMatch). Drop it so each signing starts from the same
+  // header set as the first attempt. This is a no-op on the first call,
+  // when request_headers_ is empty.
+  request_headers_.erase("Authorization");
   std::string request_date_short = request_date_full.substr(0, 8);
   // TASK 1: Create a canonical request for Signature Version 4
   // https://docs.aws.amazon.com/general/latest/gr/sigv4-create-canonical-request.html

@@ -61,6 +61,17 @@ const char* kBotoTestSecretAccessKey =
     "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
 const char* kBotoTestToken = "";
 const char* kBotoTestDate = "Mon, 09 Sep 2011 23:36:00 GMT";
+
+// Returns the SignedHeaders list embedded in an Authorization header value,
+// or "" if the value has no SignedHeaders field.
+std::string SignedHeadersOf(const std::string& authorization_header) {
+  const std::string kPrefix = "SignedHeaders=";
+  size_t begin = authorization_header.find(kPrefix);
+  if (begin == std::string::npos) return "";
+  begin += kPrefix.size();
+  size_t end = authorization_header.find(',', begin);
+  return authorization_header.substr(begin, end - begin);
+}
 }  // namespace
 
 // AWS official example from the developer doc.
@@ -150,6 +161,32 @@ TEST(GrpcAwsRequestSignerTest, PostGetCallerIdentityNoToken) {
       "SignedHeaders=host;x-amz-date, "
       "Signature="
       "d095ba304919cd0d5570ba8a3787884ee78b860f268ed040ba23831d55536d56");
+}
+
+// Regression test for C-L902-1: signing the same request twice (as the
+// credentials layer does on a retry after a transient STS failure) must not
+// let the first attempt's Authorization header take part in the second
+// signing. Before the fix, the second call's SignedHeaders included
+// "Authorization" and its signature was computed over the previous
+// Authorization value, so no verifier could accept it
+// (SignatureDoesNotMatch) and the retry could never succeed.
+TEST(GrpcAwsRequestSignerTest, RetrySigningExcludesPreviousAuthorization) {
+  grpc_error_handle error;
+  grpc_core::AwsRequestSigner signer(
+      kAmzTestAccessKeyId, kAmzTestSecretAccessKey, kAmzTestToken, "POST",
+      "https://"
+      "sts.us-east-2.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15",
+      "us-east-2", "", {}, &error);
+  EXPECT_EQ(error, absl::OkStatus());
+  // No static date: each call signs with the current time, as the retry
+  // path does.
+  std::string first_auth =
+      signer.GetSignedRequestHeaders()["Authorization"];
+  std::string second_auth =
+      signer.GetSignedRequestHeaders()["Authorization"];
+  EXPECT_EQ(SignedHeadersOf(first_auth),
+            "host;x-amz-date;x-amz-security-token");
+  EXPECT_EQ(SignedHeadersOf(second_auth), SignedHeadersOf(first_auth));
 }
 
 TEST(GrpcAwsRequestSignerTest, GetHost) {
