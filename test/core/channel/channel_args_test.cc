@@ -74,6 +74,44 @@ TEST(ChannelArgsTest, SetGetRemove) {
   gpr_free(ptr);
 }
 
+TEST(ChannelArgsTest, IntAndPointerValuesWithSameAddressAreNotEqual) {
+  // A pointer arg holding the same raw address as an int arg must not
+  // compare equal to it. ChannelArgs::Value(int) stores the integer as a
+  // pointer-sized value with the int vtable, while a pointer arg carries its
+  // own vtable; before the fix, PointerCompare returned 0 on equal raw
+  // pointers without comparing vtables, so Value(50) compared equal to a
+  // pointer value of (void*)50 and two channels to the same target could
+  // share one subchannel-pool entry (L641-C1).
+  const grpc_arg_pointer_vtable other_vtable = {
+      // copy
+      [](void* p) { return p; },
+      // destroy
+      [](void*) {},
+      // equal
+      [](void* p1, void* p2) { return QsortCompare(p1, p2); },
+  };
+  void* ptr = reinterpret_cast<void*>(static_cast<intptr_t>(50));
+  ChannelArgs::Value int_value(50);
+  ChannelArgs::Value pointer_value(
+      ChannelArgs::Pointer(ptr, &other_vtable));
+  // The regression itself: same raw address, different vtables.
+  EXPECT_NE(int_value, pointer_value);
+  EXPECT_EQ(int_value.GetIfInt(), 50);
+  EXPECT_EQ(pointer_value.GetIfInt(), std::nullopt);
+  // No behavior change for identical representations.
+  EXPECT_EQ(int_value, ChannelArgs::Value(50));
+  EXPECT_EQ(pointer_value,
+            ChannelArgs::Value(ChannelArgs::Pointer(ptr, &other_vtable)));
+  // And at the ChannelArgs level: the two arg sets must compare non-equal,
+  // so they produce different subchannel keys.
+  ChannelArgs int_args = ChannelArgs().Set("key", 50);
+  ChannelArgs pointer_args =
+      ChannelArgs().Set("key", ChannelArgs::Pointer(ptr, &other_vtable));
+  EXPECT_NE(int_args, pointer_args);
+  EXPECT_NE(QsortCompare(int_args, pointer_args), 0);
+  EXPECT_EQ(int_args, ChannelArgs().Set("key", 50));
+}
+
 TEST(ChannelArgsTest, RemoveAllKeysWithPrefix) {
   ChannelArgs args;
   args = args.Set("foo", 1);
