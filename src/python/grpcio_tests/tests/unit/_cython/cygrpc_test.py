@@ -84,6 +84,47 @@ class TypeSmokeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Test method anyway!"):
             channel.next_call_event()
 
+    def test_auth_helpers_on_empty_call(self):
+        """peer_identities/peer_identity_key/auth_context on an empty Call.
+
+        A fresh Call() has c_call == NULL, and grpc_call_auth_context(NULL)
+        dereferences the call before it can return NULL, segfaulting the
+        process. With the NULL check in the helpers, the same "no auth
+        context" values are returned as for a call with no auth context.
+        A regression here crashes the test runner rather than failing
+        this test.
+        """
+        empty_call = cygrpc.Call()
+        self.assertIsNone(cygrpc.peer_identities(empty_call))
+        self.assertIsNone(cygrpc.peer_identity_key(empty_call))
+        self.assertEqual(cygrpc.auth_context(empty_call), {})
+
+    def test_aio_servicer_context_auth_helpers_on_null_call(self):
+        """aio _ServicerContext peer_identities/auth_context on a NULL call.
+
+        A fresh RPCState has call == NULL, and _ServicerContext builds a
+        throwaway Call around it before calling the cygrpc auth helpers,
+        so the same grpc_call_auth_context(NULL) segfault fired through
+        the aio server-side path. With the NULL check in the helpers,
+        the aio wrappers return the same "no auth context" values.
+        A regression here crashes the test runner rather than failing
+        this test.
+        """
+        import asyncio
+
+        loop = asyncio.new_event_loop()
+        try:
+            server = cygrpc.AioServer(loop, None, [], (), (), None)
+            rpc_state = cygrpc.RPCState(server)
+            context = cygrpc._ServicerContext(
+                rpc_state, None, None, loop
+            )
+            self.assertIsNone(context.peer_identities())
+            self.assertIsNone(context.peer_identity_key())
+            self.assertEqual(context.auth_context(), {})
+        finally:
+            loop.close()
+
     def test_metadata_plugin_call_credentials_up_down(self):
         cygrpc.MetadataPluginCallCredentials(
             _metadata_plugin, b"test plugin name!"
