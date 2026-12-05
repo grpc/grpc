@@ -74,7 +74,14 @@ inline int PointerCompare(void* a_ptr, const grpc_arg_pointer_vtable* a_vtable,
                           void* b_ptr,
                           const grpc_arg_pointer_vtable* b_vtable) {
   int c = QsortCompare(a_ptr, b_ptr);
-  if (c == 0) return 0;
+  if (c != 0) return c;
+  // The raw pointers are equal, but the values are only equal if the vtables
+  // agree too: an int arg stores its value as a pointer-sized integer with
+  // the int vtable, while a pointer arg may legitimately hold the same raw
+  // address with a different vtable (e.g. a float channel arg coerced to a
+  // pointer). Returning 0 here made ChannelArgs::Value(50) compare equal to
+  // a pointer value of (void*)50, so two channels to the same target with
+  // those args shared one subchannel-pool entry.
   c = QsortCompare(a_vtable, b_vtable);
   if (c != 0) return c;
   return a_vtable->cmp(a_ptr, b_ptr);
