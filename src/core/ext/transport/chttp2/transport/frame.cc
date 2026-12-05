@@ -107,6 +107,13 @@ enum class FrameType : uint8_t {
   kCustomSecurity = 200,  // Custom Frame Type
 };
 
+// RFC 9113 §5.1: PRIORITY (type 2) is the one frame type an idle stream
+// may receive besides HEADERS. Priority signaling was removed from the
+// wire format (hence no kPriority enumerator above), but peers still send
+// PRIORITY frames; retain the type number so ValidateFrameHeader can
+// exempt it from the idle-stream connection error.
+constexpr uint8_t kPriorityFrameType = 2;
+
 constexpr uint8_t kFlagEndStream = 1;
 constexpr uint8_t kFlagAck = 1;
 constexpr uint8_t kFlagEndHeaders = 4;
@@ -897,9 +904,16 @@ Http2Status ValidateFrameHeader(const uint32_t max_frame_size_setting,
         current_frame_header.type == static_cast<uint8_t>(FrameType::kHeader) ||
         is_continuation_frame;
     if (GPR_UNLIKELY(is_client)) {
-      return Http2Status::Http2ConnectionError(
-          Http2ErrorCode::kProtocolError,
-          std::string(RFC9113::kUnknownStreamId));
+      // RFC 9113 §5.1: an idle stream may receive HEADERS or PRIORITY. A
+      // PRIORITY frame on an idle stream is not a connection error; once it
+      // passes validation it is parsed as Http2UnknownFrame and ignored
+      // (ParseFramePayload / ProcessIncomingFrame), matching how this
+      // transport already treats unknown frame types.
+      if (GPR_UNLIKELY(current_frame_header.type != kPriorityFrameType)) {
+        return Http2Status::Http2ConnectionError(
+            Http2ErrorCode::kProtocolError,
+            std::string(RFC9113::kUnknownStreamId));
+      }
     } else if (GPR_UNLIKELY(!is_metadata_frame)) {
       // For servers, if the stream id is not known, it means the Headers have
       // not been received for this stream yet. This means that the stream is
