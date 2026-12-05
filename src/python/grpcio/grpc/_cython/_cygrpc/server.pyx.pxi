@@ -146,6 +146,8 @@ cdef class Server:
     self.registered_completion_queues.append(queue)
 
   def register_method(self, str fully_qualified_method):
+    if self.c_server == NULL:
+      raise ValueError("the server has been destroyed")
     method_bytes = str_to_bytes(fully_qualified_method)
     if method_bytes in self.registered_methods.keys():
       # Ignore already registered method
