@@ -34,6 +34,7 @@ cdef class _ChannelArg:
   cdef void c(self, argument, references) except *:
     key, value = argument
     cdef bytes encoded_key = _encode(key)
+    cdef grpc_arg unwrapped_arg
     if encoded_key is not key:
       references.append(encoded_key)
     self.c_argument.key = encoded_key
@@ -47,9 +48,26 @@ cdef class _ChannelArg:
         references.append(encoded_value)
       self.c_argument.value.string = encoded_value
     elif isinstance(value, _GrpcArgWrapper):
+      # A bare _GrpcArgWrapper() (never initialized through
+      # _wrap_grpc_arg) carries a NULL key; copying the whole struct
+      # would discard the encoded key and crash core in strlen(NULL).
+      # Reject it loudly, and never let the copy discard the key.
+      if (<_GrpcArgWrapper>value).arg.key == NULL:
+        raise TypeError(
+            "Invalid _GrpcArgWrapper: uninitialized (NULL key)")
       self.c_argument = (<_GrpcArgWrapper>value).arg
+      self.c_argument.key = encoded_key
     elif isinstance(value, tuple) and len(value) == 2 and value[0] == "grpc.python._cygrpc._GrpcArgWrapper":
-      self.c_argument = _unwrap_grpc_arg(value)
+      # Same validation for the magic-tuple form: _unwrap_grpc_arg
+      # returns the bare wrapper's never-initialized arg (NULL key),
+      # so check the unwrapped struct before copying it, and keep
+      # the encoded key after the copy.
+      unwrapped_arg = _unwrap_grpc_arg(value)
+      if unwrapped_arg.key == NULL:
+        raise TypeError(
+            "Invalid _GrpcArgWrapper: uninitialized (NULL key)")
+      self.c_argument = unwrapped_arg
+      self.c_argument.key = encoded_key
     elif hasattr(value, '__int__'):
       # Pointer objects must override __int__() to return
       # the underlying C address (Python ints are word size). The
