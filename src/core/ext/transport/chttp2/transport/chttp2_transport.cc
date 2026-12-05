@@ -2420,17 +2420,19 @@ void grpc_chttp2_maybe_complete_recv_message(grpc_chttp2_transport* t,
         *s->call_failed_before_recv_message =
             (s->published_metadata[1] != GRPC_METADATA_PUBLISHED_AT_CLOSE);
       }
-      if (s->seen_error && s->message_size_limit_exceeded) {
+      if (s->seen_error &&
+          (s->message_size_limit_exceeded || !error.ok())) {
         null_then_sched_closure_with_error(&s->recv_message_ready, error);
       } else {
         null_then_sched_closure(&s->recv_message_ready);
       }
-    } else if (s->seen_error && s->message_size_limit_exceeded) {
+    } else if (s->seen_error &&
+               (s->message_size_limit_exceeded || !error.ok())) {
       null_then_sched_closure_with_error(&s->recv_message_ready, error);
     }
 
     if (grpc_core::IsMessageSizeRefactoringEnabled() && s->seen_error &&
-        s->message_size_limit_exceeded) {
+        (s->message_size_limit_exceeded || !error.ok())) {
       s->message_size_limit_exceeded = false;
       // Explicitly cancel the stream to fail the RPC immediately.
       // We delay the cancellation until the recv_message_ready closure is
@@ -2449,6 +2451,11 @@ void grpc_chttp2_maybe_complete_recv_message(grpc_chttp2_transport* t,
       // deframing loop to execute `null_then_sched_closure_with_error`, the
       // closure pointer is already null, causing the original error context to
       // be discarded.
+      //
+      // A non-size deframe error (e.g. a bad gRPC message-flag byte) is
+      // cancelled the same way: without this, the error is dropped on the
+      // floor above and the stream completes normally with the trailers'
+      // status, so the call returns success with a truncated stream.
       grpc_chttp2_cancel_stream(t, s, error, true, nullptr);
     }
   }();

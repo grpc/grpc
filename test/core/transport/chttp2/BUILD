@@ -330,6 +330,35 @@ grpc_cc_test(
 )
 
 grpc_cc_test(
+    name = "deframe_flag_error_test",
+    srcs = ["deframe_flag_error_test.cc"],
+    external_deps = [
+        "absl/time",
+        "gtest",
+    ],
+    tags = ["no_windows"],
+    deps = [
+        "//:channel",
+        "//:channel_arg_names",
+        "//:channel_create",
+        "//:channelz",
+        "//:exec_ctx",
+        "//:gpr",
+        "//:grpc",
+        "//:grpc_base",
+        "//:grpc_transport_chttp2",
+        "//:iomgr",
+        "//:orphanable",
+        "//:ref_counted_ptr",
+        "//src/core:channel_args",
+        "//src/core:channel_stack_type",
+        "//src/core:grpc_check",
+        "//src/core:iomgr_port",
+        "//test/core/test_util:grpc_test_util",
+    ],
+)
+
+grpc_cc_test(
     name = "ping_configuration_test",
     srcs = ["ping_configuration_test.cc"],
     external_deps = ["gtest"],
