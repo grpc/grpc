@@ -682,7 +682,7 @@ absl::StatusOr<std::shared_ptr<const XdsClusterResource>> CdsResourceParse(
                 outlier_detection));
         if (threshold.has_value()) {
           failure_percentage_ejection.threshold = *threshold;
-          if (*enforcement_percentage > 100) {
+          if (*threshold > 100) {
             ValidationErrors::ScopedField field(
                 &errors, ".failure_percentage_threshold");
             errors.AddError("value must be <= 100");
