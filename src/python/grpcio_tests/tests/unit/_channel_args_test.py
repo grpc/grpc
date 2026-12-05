@@ -58,6 +58,24 @@ class ChannelArgsTest(unittest.TestCase):
                 options=invalid_arg,
             )
 
+    def test_float_channel_arg_rejected(self):
+        # A float value for an integer-valued channel arg must fail
+        # loudly at channel/server construction instead of silently
+        # becoming a GRPC_ARG_POINTER with address (void*)int(value),
+        # which C-core then reads as "no value set" and leaves the
+        # limit unenforced (C-L243-1).
+        for value in (10.5, 100.5):
+            with self.assertRaises(TypeError):
+                grpc.insecure_channel(
+                    "localhost:8080",
+                    options=(("grpc.max_receive_message_length", value),),
+                )
+            with self.assertRaises(TypeError):
+                grpc.server(
+                    futures.ThreadPoolExecutor(max_workers=1),
+                    options=(("grpc.max_receive_message_length", value),),
+                )
+
 
 if __name__ == "__main__":
     logging.basicConfig()
