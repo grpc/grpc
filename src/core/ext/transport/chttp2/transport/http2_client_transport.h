@@ -713,6 +713,24 @@ class Http2ClientTransport final : public ClientTransport,
   // graceful GOAWAY frame.
   uint32_t max_allowed_stream_id_ = RFC9113::kMaxStreamId31Bit;
 
+  // Set when a GOAWAY frame has been received while streams that the server
+  // is still processing are in flight. While this is set, the transport is
+  // draining: no new streams may start (enforced by
+  // max_allowed_stream_id_), streams the server never processed have
+  // already been failed, and the disconnection is reported to the
+  // StateWatcher only once the streams the server is still processing
+  // have all closed (see goaway_status_ / goaway_disconnect_info_).
+  // Reporting the disconnection any earlier would orphan the transport
+  // and fail those in-flight calls with UNAVAILABLE ("Orphaned"), even
+  // though the server is still processing them (RFC 9113 Section 5.4.1).
+  // The connectivity state is still moved to TRANSIENT_FAILURE
+  // immediately on GOAWAY receipt, so the subchannel stops routing new
+  // calls here and starts a new connection.
+  bool goaway_received_ ABSL_GUARDED_BY(transport_mutex_) = false;
+  absl::Status goaway_status_ ABSL_GUARDED_BY(transport_mutex_);
+  StateWatcher::DisconnectInfo goaway_disconnect_info_
+      ABSL_GUARDED_BY(transport_mutex_);
+
   // Duration between two consecutive keepalive pings.
   Duration keepalive_time_;
   bool test_only_ack_pings_;

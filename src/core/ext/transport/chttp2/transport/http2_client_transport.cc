@@ -474,11 +474,18 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(
       << "Received GOAWAY frame with error code: " << frame.error_code;
 
   uint32_t last_stream_id = 0;
-  absl::Status status(ErrorCodeToAbslStatusCode(
-                          FrameErrorCodeToHttp2ErrorCode(frame.error_code)),
-                      frame.debug_data.empty()
-                          ? absl::string_view("GOAWAY received")
-                          : frame.debug_data.as_string_view());
+  // The status reported for the GOAWAY. Unlike the mapped error-code
+  // status, this is always UNAVAILABLE: a GOAWAY is a drain signal, not
+  // a per-call error, and the calls it ends must fail with the retryable
+  // UNAVAILABLE code (matching the legacy transport, which reports
+  // "GOAWAY received; Error code: %u; Debug Text: %s" as UNAVAILABLE).
+  // This also keeps the status non-OK for graceful GOAWAYs, whose mapped
+  // code would be OK.
+  absl::Status goaway_status = absl::UnavailableError(absl::StrCat(
+      "GOAWAY received; Error code: ", frame.error_code,
+      "; Debug Text: ",
+      frame.debug_data.empty() ? absl::string_view("")
+                               : frame.debug_data.as_string_view()));
   if (GoawayManager::IsGracefulGoaway(frame)) {
     const uint32_t next_stream_id = PeekNextStreamId();
     last_stream_id = (next_stream_id > 1) ? next_stream_id - 2 : 0;
@@ -512,9 +519,64 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(
         Duration::Milliseconds(throttled_keepalive_time);
   }
 
-  // lie: use transient failure from the transport to indicate goaway has been
-  // received.
-  ReportDisconnection(status, disconnect_info, "got_goaway");
+  // Fail the streams the server never processed (stream id above
+  // last_stream_id) right away, with RST_STREAM REFUSED_STREAM: per
+  // RFC 9113 Section 5.4.1 the server will not process them, so they
+  // must not hang until the connection drains. They fail with the
+  // retryable GOAWAY status, so a retry policy (or the application)
+  // can retry them on a new connection. Streams at or below
+  // last_stream_id are still being processed by the server and are
+  // left alone to complete.
+  {
+    absl::flat_hash_map<uint32_t, RefCountedPtr<Stream>> streams_above;
+    {
+      MutexLock lock(transport_mutex_);
+      for (const auto& [stream_id, stream] : stream_list_) {
+        if (stream_id > last_stream_id) {
+          streams_above.emplace(stream_id, stream);
+        }
+      }
+    }
+    for (const auto& [stream_id, stream] : streams_above) {
+      GRPC_HTTP2_CLIENT_DLOG
+          << "Http2ClientTransport::ProcessIncomingFrame(GoawayFrame) "
+             "failing unprocessed stream id="
+          << stream_id;
+      BeginCloseStream(
+          stream,
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kRefusedStream),
+          goaway_status, DEBUG_LOCATION);
+    }
+  }
+
+  // Move the connectivity state to TRANSIENT_FAILURE immediately, so
+  // the subchannel stops routing new calls to this transport and starts
+  // a new connection (matching the legacy transport, which reports
+  // transient failure on GOAWAY receipt).
+  //
+  // Do NOT report the disconnection to the StateWatcher yet if streams
+  // the server is still processing remain in flight: the watcher
+  // notification drops this connection from the subchannel, which
+  // orphans the transport and fails those calls with UNAVAILABLE
+  // ("Orphaned") even though their responses are still deliverable.
+  // Instead, remember the GOAWAY and report the disconnection once the
+  // last such stream has closed (see CleanupStream). If no such stream
+  // remains, report it now, exactly as before.
+  bool streams_remain = false;
+  {
+    MutexLock lock(transport_mutex_);
+    state_tracker_.SetState(GRPC_CHANNEL_TRANSIENT_FAILURE, goaway_status,
+                            "got_goaway");
+    streams_remain = !stream_list_.empty();
+    if (streams_remain) {
+      goaway_received_ = true;
+      goaway_status_ = goaway_status;
+      goaway_disconnect_info_ = disconnect_info;
+    }
+  }
+  if (!streams_remain) {
+    ReportDisconnection(goaway_status, disconnect_info, "got_goaway");
+  }
   return Http2Status::Ok();
 }
 
@@ -1369,13 +1431,32 @@ void Http2ClientTransport::HandleStreamStateChange(Stream& stream,
 }
 
 void Http2ClientTransport::CleanupStream(Stream& stream) {
+  // If a GOAWAY was received while streams were in flight, its
+  // disconnection was deferred (see ProcessIncomingFrame(GoawayFrame));
+  // report it now that the last such stream has closed, so the
+  // subchannel drops this connection and the transport can be orphaned
+  // and closed. Report exactly once.
+  bool goaway_drained = false;
+  absl::Status goaway_status;
+  StateWatcher::DisconnectInfo goaway_disconnect_info;
   {
     MutexLock lock(transport_mutex_);
     stream_list_.erase(stream.GetStreamId());
+    if (goaway_received_ && stream_list_.empty() &&
+        !shutdown_tracker_.IsShutdownInitiated(transport_mutex_)) {
+      goaway_drained = true;
+      goaway_status = goaway_status_;
+      goaway_disconnect_info = goaway_disconnect_info_;
+      goaway_received_ = false;
+    }
   }
   // Subtract any positive announced window delta of closed stream from the
   // transport flow control.
   stream.GetStreamFlowControl().OnStreamClosed();
+  if (goaway_drained) {
+    ReportDisconnection(goaway_status, goaway_disconnect_info,
+                        "goaway_drained");
+  }
 }
 
 void Http2ClientTransport::BeginCloseStream(

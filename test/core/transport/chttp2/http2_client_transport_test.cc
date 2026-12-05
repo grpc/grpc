@@ -1503,6 +1503,213 @@ TEST_F(Http2ClientTransportTest, TestActiveStreamAllowedToDrainAfterGoaway) {
   step3->Wait();
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// GOAWAY Drain Tests
+
+// Regression test for C-L766-2: a GOAWAY must fail only the streams the
+// server never processed (stream id above last_stream_id), promptly and
+// with the retryable UNAVAILABLE status, while letting the streams the
+// server is still processing finish.
+TEST_F(Http2ClientTransportTest, GoawayFailsStreamsAboveLastStreamId) {
+  ExecCtx ctx;
+  // 1. Initialize the transport and exchange settings.
+  // 2. Disable BDP because it alters the order of the writes.
+  InitTransport(GetChannelArgs().Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
+  SpawnTransportLoopsAndExchangeSettings();
+
+  StrictMock<MockFunction<void()>> on_done1;
+  StrictMock<MockFunction<void()>> on_done2;
+  EXPECT_CALL(on_done1, Call());
+  EXPECT_CALL(on_done2, Call());
+
+  // 1. Client starts stream 1 and sends Initial Metadata.
+  std::shared_ptr<EventSequenceEndpoint::Step> step1 = endpoint()->NewStep();
+  step1->ThenExpectWrite({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1,
+          /*end_headers=*/true, /*end_stream=*/false),
+  });
+  CallInitiator initiator1 = StartCall(TestInitialMetadata());
+
+  bool call1_completed = false;
+  initiator1.SpawnInfallible(
+      "test-wait-1", [initiator1, &on_done1, &call1_completed]() mutable {
+        return Seq(
+            initiator1.PullServerTrailingMetadata(),
+            [&on_done1, &call1_completed](ServerMetadataHandle metadata) {
+              EXPECT_EQ(metadata->DebugString(),
+                        ":path: /demo.Service/Step, GrpcStatusFromWire: true");
+              call1_completed = true;
+              on_done1.Call();
+              return Empty{};
+            });
+      });
+
+  step1->Wait();
+
+  // 2. Client starts stream 3 and sends Initial Metadata.
+  std::shared_ptr<EventSequenceEndpoint::Step> step2 = endpoint()->NewStep();
+  step2->ThenExpectWrite({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/3,
+          /*end_headers=*/true, /*end_stream=*/false),
+  });
+  CallInitiator initiator2 = StartCall(TestInitialMetadata());
+
+  bool call2_completed = false;
+  initiator2.SpawnInfallible(
+      "test-wait-2", [initiator2, &on_done2, &call2_completed]() mutable {
+        return Seq(
+            initiator2.PullServerTrailingMetadata(),
+            [&on_done2, &call2_completed](ServerMetadataHandle metadata) {
+              EXPECT_EQ(metadata->get(GrpcStatusMetadata()).value(),
+                        GRPC_STATUS_UNAVAILABLE);
+              EXPECT_THAT(
+                  metadata->DebugString(),
+                  ::testing::HasSubstr(
+                      "grpc-message: GOAWAY received; Error code: 0; "
+                      "Debug Text: drain"));
+              call2_completed = true;
+              on_done2.Call();
+              return Empty{};
+            });
+      });
+
+  step2->Wait();
+
+  // 3. Server sends a GOAWAY frame with last_stream_id=1: stream 1 is
+  //    still being processed, stream 3 was never processed.
+  // 4. Client fails stream 3 with RST_STREAM REFUSED_STREAM, but leaves
+  //    stream 1 alone.
+  std::shared_ptr<EventSequenceEndpoint::Step> step3 = endpoint()->NewStep();
+  step3->ThenPerformRead({
+      helper_.SerializedGoawayFrame(
+          /*debug_data=*/"drain", /*last_stream_id=*/1,
+          /*error_code=*/Http2ErrorCodeToFrameErrorCode(
+              Http2ErrorCode::kNoError)),
+  });
+  step3->ThenExpectWrite({helper_.SerializedResetStreamFrame(
+      /*stream_id=*/3, /*error_code=*/Http2ErrorCodeToFrameErrorCode(
+                            Http2ErrorCode::kRefusedStream))});
+
+  step3->Wait();
+  // Tick the event engine to process the GOAWAY read and the stream failure.
+  event_engine()->Tick();
+
+  // Stream 3 was never processed by the server, so it must fail promptly
+  // with the retryable GOAWAY status. Stream 1 is still being processed,
+  // so it must NOT be aborted yet.
+  EXPECT_TRUE(call2_completed);
+  EXPECT_FALSE(call1_completed);
+
+  // 5. Server now sends trailing metadata for stream 1.
+  std::shared_ptr<EventSequenceEndpoint::Step> step4 = endpoint()->NewStep();
+  step4->ThenPerformRead({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1,
+          /*end_headers=*/true,
+          /*end_stream=*/true),
+  });
+
+  step4->Wait();
+  // Tick the event engine to process the server response.
+  event_engine()->Tick();
+
+  // Now that the server has finished stream 1, the call must complete
+  // successfully.
+  EXPECT_TRUE(call1_completed);
+
+  // Tear down the transport.
+  std::shared_ptr<EventSequenceEndpoint::Step> step5 = endpoint()->NewStep();
+  AddTransportCloseExpectations(step5.get());
+  step5->Wait();
+}
+
+// Regression test for C-L766-2 (live leg a5): a non-graceful GOAWAY whose
+// last_stream_id still covers the in-flight stream must not fail that
+// stream; the call completes once the server responds.
+TEST_F(Http2ClientTransportTest, GoawayWithNoErrorLetsProcessedStreamFinish) {
+  ExecCtx ctx;
+  // 1. Initialize the transport and exchange settings.
+  // 2. Disable BDP because it alters the order of the writes.
+  InitTransport(GetChannelArgs().Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
+  SpawnTransportLoopsAndExchangeSettings();
+
+  StrictMock<MockFunction<void()>> on_done;
+  EXPECT_CALL(on_done, Call());
+
+  // 1. Client starts a new stream and sends Initial Metadata.
+  // 2. Server sends a GOAWAY frame with last_stream_id=5 (stream 1 is
+  //    still being processed) and error code NO_ERROR.
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+
+  step->ThenExpectWrite({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1,
+          /*end_headers=*/true, /*end_stream=*/false),
+  });
+
+  step->ThenPerformRead({
+      helper_.SerializedGoawayFrame(
+          /*debug_data=*/"drain", /*last_stream_id=*/5,
+          /*error_code=*/Http2ErrorCodeToFrameErrorCode(
+              Http2ErrorCode::kNoError)),
+  });
+
+  CallInitiator initiator = StartCall(TestInitialMetadata());
+
+  bool call_completed = false;
+  initiator.SpawnInfallible(
+      "test-wait", [initiator, &on_done, &call_completed]() mutable {
+        return Seq(
+            initiator.PullServerTrailingMetadata(),
+            [&on_done, &call_completed](ServerMetadataHandle metadata) {
+              EXPECT_EQ(metadata->DebugString(),
+                        ":path: /demo.Service/Step, GrpcStatusFromWire: true");
+              call_completed = true;
+              on_done.Call();
+              return Empty{};
+            });
+      });
+
+  step->Wait();
+  // Tick the event engine to process the GOAWAY read.
+  event_engine()->Tick();
+
+  // At this point, the client transport has processed the GOAWAY, but
+  // the server has not yet sent any trailing metadata. Since stream 1
+  // is still being processed by the server, the call must NOT be
+  // aborted immediately.
+  EXPECT_FALSE(call_completed);
+
+  // 3. Server now sends trailing metadata for stream 1.
+  std::shared_ptr<EventSequenceEndpoint::Step> step2 = endpoint()->NewStep();
+  step2->ThenPerformRead({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1,
+          /*end_headers=*/true,
+          /*end_stream=*/true),
+  });
+
+  step2->Wait();
+  // Tick the event engine to process the server response.
+  event_engine()->Tick();
+
+  // Now that the server has finished the stream, the call must be
+  // completed successfully.
+  EXPECT_TRUE(call_completed);
+
+  // Tear down the transport.
+  std::shared_ptr<EventSequenceEndpoint::Step> step3 = endpoint()->NewStep();
+  AddTransportCloseExpectations(step3.get());
+  step3->Wait();
+}
+
 TEST_F(Http2ClientTransportTest, TestHttp2ClientTransportRecordsStats) {
   // Verifies that Http2ClientTransport records all Http2TransportStats metrics
   // (excluding window update periods):
