@@ -1203,6 +1203,12 @@ void MaybeLogDiscoveryResponse(
 
 absl::Status XdsClient::XdsChannel::AdsCall::DecodeAdsResponse(
     absl::string_view encoded_response, DecodeContext* context) {
+  // Create the read-delay handle up front, so that the next
+  // StartRecvMessage() is issued when the context is destroyed even if
+  // we return early below (e.g. for an unparsable response or an
+  // unknown resource type). Otherwise a single bad response would
+  // strand the ADS stream with no further reads ever issued.
+  context->read_delay_handle = MakeRefCounted<AdsReadDelayHandle>(Ref());
   // Decode the response.
   const envoy_service_discovery_v3_DiscoveryResponse* response =
       envoy_service_discovery_v3_DiscoveryResponse_parse(
@@ -1245,7 +1251,6 @@ absl::Status XdsClient::XdsChannel::AdsCall::DecodeAdsResponse(
     return absl::InvalidArgumentError(
         absl::StrCat("unknown resource type ", context->type_url));
   }
-  context->read_delay_handle = MakeRefCounted<AdsReadDelayHandle>(Ref());
   // Process each resource.
   for (size_t i = 0; i < num_resources; ++i) {
     absl::string_view type_url = absl::StripPrefix(
