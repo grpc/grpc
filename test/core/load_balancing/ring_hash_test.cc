@@ -108,6 +108,31 @@ TEST_F(RingHashTest, Basic) {
   EXPECT_EQ(address, kAddresses[0]);
 }
 
+TEST_F(RingHashTest, ExitIdleTriggersConnectionWithoutPick) {
+  const std::array<absl::string_view, 3> kAddresses = {
+      "ipv4:127.0.0.1:441", "ipv4:127.0.0.1:442", "ipv4:127.0.0.1:443"};
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate(kAddresses, MakeRingHashConfig()), lb_policy()),
+      absl::OkStatus());
+  ExpectState(GRPC_CHANNEL_IDLE);
+  // Without any pick, RingHash has not yet triggered a connection
+  // attempt, so no subchannel exists for any endpoint.
+  EXPECT_EQ(nullptr, FindSubchannel(kAddresses[0]));
+  EXPECT_EQ(nullptr, FindSubchannel(kAddresses[1]));
+  EXPECT_EQ(nullptr, FindSubchannel(kAddresses[2]));
+  // ExitIdle must trigger a connection attempt on every IDLE endpoint,
+  // even though no pick ever reached the RingHash picker. This is the
+  // path taken when RingHash is nested under a parent that installs a
+  // QueuePicker while the child is IDLE (e.g. weighted_target under
+  // wrr_locality), so picks never reach the picker.
+  ExitIdle();
+  for (auto address : kAddresses) {
+    auto* subchannel = FindSubchannel(address);
+    ASSERT_NE(subchannel, nullptr);
+    EXPECT_TRUE(subchannel->ConnectionRequested());
+  }
+}
+
 TEST_F(RingHashTest, SameAddressListedMultipleTimes) {
   const std::array<absl::string_view, 3> kAddresses = {
       "ipv4:127.0.0.1:441", "ipv4:127.0.0.1:442", "ipv4:127.0.0.1:441"};
