@@ -138,8 +138,12 @@ ChannelArgs ChannelArgs::Set(grpc_arg arg) const {
       return Set(arg.key,
                  Pointer(arg.value.pointer.vtable->copy(arg.value.pointer.p),
                          arg.value.pointer.vtable));
+    default:
+      // The type field is attacker-controlled wherever channel args arrive
+      // from an untrusted producer, so an out-of-range type must not abort
+      // the process. Drop the malformed entry and keep the remaining args.
+      return *this;
   }
-  GPR_UNREACHABLE_CODE(return ChannelArgs());
 }
 
 ChannelArgs ChannelArgs::FromC(const grpc_channel_args* args) {

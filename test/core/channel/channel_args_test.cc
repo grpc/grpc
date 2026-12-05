@@ -140,6 +140,41 @@ TEST(ChannelArgsTest, ToAndFromC) {
   gpr_free(ptr);
 }
 
+// An out-of-range grpc_arg.type must not abort the process: Set drops the
+// malformed entry and returns the remaining args unchanged.
+TEST(ChannelArgsTest, SetIgnoresOutOfRangeArgType) {
+  ChannelArgs a = ChannelArgs().Set("answer", 42);
+  grpc_arg bad_arg;
+  bad_arg.key = const_cast<char*>("forged");
+  bad_arg.value.integer = 0;
+  bad_arg.type = static_cast<grpc_arg_type>(3);
+  EXPECT_EQ(a.Set(bad_arg), a);
+  bad_arg.type = static_cast<grpc_arg_type>(-1);
+  EXPECT_EQ(a.Set(bad_arg), a);
+  // A forged entry on an empty ChannelArgs is dropped as well.
+  EXPECT_EQ(ChannelArgs().Set(bad_arg), ChannelArgs());
+}
+
+// FromC must not abort on a struct carrying an out-of-range type entry:
+// the entry is absent from the result and the valid entries survive.
+TEST(ChannelArgsTest, FromCIgnoresOutOfRangeArgType) {
+  grpc_arg good_arg;
+  good_arg.type = GRPC_ARG_INTEGER;
+  good_arg.key = const_cast<char*>("answer");
+  good_arg.value.integer = 42;
+  grpc_arg bad_arg;
+  bad_arg.type = static_cast<grpc_arg_type>(3);
+  bad_arg.key = const_cast<char*>("forged");
+  bad_arg.value.integer = 0;
+  grpc_arg args_array[2] = {good_arg, bad_arg};
+  grpc_channel_args c_args;
+  c_args.num_args = 2;
+  c_args.args = args_array;
+  EXPECT_EQ(ChannelArgs::FromC(&c_args), ChannelArgs().Set("answer", 42));
+  bad_arg.type = static_cast<grpc_arg_type>(-1);
+  EXPECT_EQ(ChannelArgs::FromC(&c_args), ChannelArgs().Set("answer", 42));
+}
+
 // shared_ptrs in ChannelArgs must support enable_shared_from_this
 class ShareableObject : public std::enable_shared_from_this<ShareableObject> {
  public:
