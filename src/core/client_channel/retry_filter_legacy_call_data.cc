@@ -1886,6 +1886,20 @@ void RetryFilter::LegacyCallData::StartRetryTimer(
   GRPC_TRACE_LOG(retry, INFO)
       << "chand=" << chand_ << " calld=" << this << ": retrying failed call in "
       << next_attempt_timeout.millis() << " ms";
+  if (next_attempt_timeout == Duration::Zero()) {
+    // A zero delay must not be routed through RunAfter(): the Posix event
+    // engine runs the callback immediately on the executor and returns
+    // TaskHandle::kInvalid, which OnRetryTimerLocked() would misread as
+    // "timer cancelled" and silently drop the retry. Drive the retry
+    // directly instead, with no timer pending (retry_timer_handle_ stays
+    // kInvalid): the new attempt is created synchronously under the call
+    // combiner, exactly as StartTransparentRetry() does. The guard is on
+    // the computed delay, so it covers a zero from either source: server
+    // pushback (grpc-retry-pushback-ms: 0) and BackOff::NextAttemptDelay()
+    // (a 1 ms base truncated to zero by jitter).
+    CreateCallAttempt(/*is_transparent_retry=*/false);
+    return;
+  }
   // Schedule retry after computed delay.
   GRPC_CALL_STACK_REF(owning_call_, "OnRetryTimer");
   retry_timer_handle_ =
