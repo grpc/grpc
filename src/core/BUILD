@@ -9243,6 +9243,8 @@ grpc_cc_library(
         "grpc_service_config",
         "grpc_xds_client",
         "iomgr_fwd",
+        "json",
+        "json_writer",
         "match",
         "metadata_batch",
         "pollset_set",
