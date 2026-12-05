@@ -292,6 +292,56 @@ TEST_F(RetryParserTest, InvalidRetryPolicyInitialBackoffBadValue) {
       << service_config.status();
 }
 
+TEST_F(RetryParserTest, InvalidRetryPolicyInitialBackoffNegativeNanos) {
+  const char* test_json =
+      "{\n"
+      "  \"methodConfig\": [ {\n"
+      "    \"name\": [\n"
+      "      { \"service\": \"TestServ\", \"method\": \"TestMethod\" }\n"
+      "    ],\n"
+      "    \"retryPolicy\": {\n"
+      "      \"maxAttempts\": 2,\n"
+      "      \"initialBackoff\": \"0.-5s\",\n"
+      "      \"maxBackoff\": \"120s\",\n"
+      "      \"backoffMultiplier\": 1.6,\n"
+      "      \"retryableStatusCodes\": [ \"ABORTED\" ]\n"
+      "    }\n"
+      "  } ]\n"
+      "}";
+  auto service_config = ServiceConfigImpl::Create(ChannelArgs(), test_json);
+  EXPECT_EQ(service_config.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(service_config.status().message(),
+            "errors validating service config: ["
+            "field:methodConfig[0].retryPolicy.initialBackoff "
+            "error:duration must not be negative]")
+      << service_config.status();
+}
+
+TEST_F(RetryParserTest, InvalidRetryPolicyInitialBackoffSubMillisecondNegative) {
+  const char* test_json =
+      "{\n"
+      "  \"methodConfig\": [ {\n"
+      "    \"name\": [\n"
+      "      { \"service\": \"TestServ\", \"method\": \"TestMethod\" }\n"
+      "    ],\n"
+      "    \"retryPolicy\": {\n"
+      "      \"maxAttempts\": 2,\n"
+      "      \"initialBackoff\": \"0.-001s\",\n"
+      "      \"maxBackoff\": \"120s\",\n"
+      "      \"backoffMultiplier\": 1.6,\n"
+      "      \"retryableStatusCodes\": [ \"ABORTED\" ]\n"
+      "    }\n"
+      "  } ]\n"
+      "}";
+  auto service_config = ServiceConfigImpl::Create(ChannelArgs(), test_json);
+  EXPECT_EQ(service_config.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(service_config.status().message(),
+            "errors validating service config: ["
+            "field:methodConfig[0].retryPolicy.initialBackoff "
+            "error:must be greater than 0]")
+      << service_config.status();
+}
+
 TEST_F(RetryParserTest, InvalidRetryPolicyMaxBackoffWrongType) {
   const char* test_json =
       "{\n"
@@ -339,6 +389,31 @@ TEST_F(RetryParserTest, InvalidRetryPolicyMaxBackoffBadValue) {
             "errors validating service config: ["
             "field:methodConfig[0].retryPolicy.maxBackoff "
             "error:must be greater than 0]")
+      << service_config.status();
+}
+
+TEST_F(RetryParserTest, InvalidRetryPolicyMaxBackoffNegativeNanos) {
+  const char* test_json =
+      "{\n"
+      "  \"methodConfig\": [ {\n"
+      "    \"name\": [\n"
+      "      { \"service\": \"TestServ\", \"method\": \"TestMethod\" }\n"
+      "    ],\n"
+      "    \"retryPolicy\": {\n"
+      "      \"maxAttempts\": 2,\n"
+      "      \"initialBackoff\": \"1s\",\n"
+      "      \"maxBackoff\": \"0.-5s\",\n"
+      "      \"backoffMultiplier\": 1.6,\n"
+      "      \"retryableStatusCodes\": [ \"ABORTED\" ]\n"
+      "    }\n"
+      "  } ]\n"
+      "}";
+  auto service_config = ServiceConfigImpl::Create(ChannelArgs(), test_json);
+  EXPECT_EQ(service_config.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(service_config.status().message(),
+            "errors validating service config: ["
+            "field:methodConfig[0].retryPolicy.maxBackoff "
+            "error:duration must not be negative]")
       << service_config.status();
 }
 

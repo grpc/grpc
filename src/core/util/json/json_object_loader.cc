@@ -90,6 +90,15 @@ void LoadDuration::LoadInto(const std::string& value, void* dst,
   // https://developers.google.com/protocol-buffers/docs/reference/google.protobuf#google.protobuf.Duration
   if (seconds < 0 || seconds > 315576000000) {
     errors->AddError("seconds must be in the range [0, 315576000000]");
+  } else if (Duration::FromSecondsAndNanoseconds(seconds, nanos) <
+             Duration::Zero()) {
+    // A duration written with negative nanoseconds and zero seconds
+    // (e.g. "0.-5s") parses to a negative duration. Reject it here
+    // instead of letting it silently pass validation downstream (e.g.
+    // a negative retry backoff whose timer never fires). Sub-millisecond
+    // negatives (e.g. "0.-001s") truncate to zero and are left for the
+    // field's own validation.
+    errors->AddError("duration must not be negative");
   }
   *static_cast<Duration*>(dst) =
       Duration::FromSecondsAndNanoseconds(seconds, nanos);

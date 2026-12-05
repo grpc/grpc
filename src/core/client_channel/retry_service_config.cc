@@ -148,14 +148,18 @@ void RetryMethodConfig::JsonPostLoad(const Json& json, const JsonArgs& args,
   // Validate initialBackoff.
   {
     ValidationErrors::ScopedField field(errors, ".initialBackoff");
-    if (!errors->FieldHasErrors() && initial_backoff_ == Duration::Zero()) {
+    // Reject anything below 1 ms, not just zero: a negative backoff
+    // would otherwise pass validation and its retry timer would never
+    // fire, hanging the call until the client deadline.
+    if (!errors->FieldHasErrors() && initial_backoff_ < Duration::Epsilon()) {
       errors->AddError("must be greater than 0");
     }
   }
   // Validate maxBackoff.
   {
     ValidationErrors::ScopedField field(errors, ".maxBackoff");
-    if (!errors->FieldHasErrors() && max_backoff_ == Duration::Zero()) {
+    // See initialBackoff above.
+    if (!errors->FieldHasErrors() && max_backoff_ < Duration::Epsilon()) {
       errors->AddError("must be greater than 0");
     }
   }
