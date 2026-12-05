@@ -162,6 +162,7 @@ class RingHash final : public LoadBalancingPolicy {
 
   absl::Status UpdateLocked(UpdateArgs args) override;
   void ResetBackoffLocked() override;
+  void ExitIdleLocked() override;
 
  private:
   // A ring computed based on a config and address list.
@@ -664,6 +665,20 @@ void RingHash::ShutdownLocked() {
 void RingHash::ResetBackoffLocked() {
   for (const auto& [_, endpoint] : endpoint_map_) {
     endpoint->ResetBackoffLocked();
+  }
+}
+
+void RingHash::ExitIdleLocked() {
+  // RingHash normally triggers connection attempts from its picker, but
+  // picks never reach the picker when RingHash is nested under a parent
+  // that installs a QueuePicker while the child is IDLE (e.g.
+  // weighted_target under wrr_locality). Trigger a connection attempt on
+  // every IDLE endpoint, mirroring what the picker does on the IDLE
+  // branch of the pick loop.
+  for (const auto& [_, endpoint] : endpoint_map_) {
+    if (endpoint->connectivity_state() == GRPC_CHANNEL_IDLE) {
+      endpoint->RequestConnectionLocked();
+    }
   }
 }
 

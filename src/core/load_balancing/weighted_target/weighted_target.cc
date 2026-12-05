@@ -120,6 +120,7 @@ class WeightedTargetLb final : public LoadBalancingPolicy {
 
   absl::Status UpdateLocked(UpdateArgs args) override;
   void ResetBackoffLocked() override;
+  void ExitIdleLocked() override;
 
  private:
   // Picks a child using stateless WRR and then delegates to that
@@ -156,6 +157,7 @@ class WeightedTargetLb final : public LoadBalancingPolicy {
         absl::StatusOr<std::shared_ptr<EndpointAddressesIterator>> addresses,
         const std::string& resolution_note, ChannelArgs args);
     void ResetBackoffLocked();
+    void ExitIdleLocked();
     void DeactivateLocked();
 
     uint32_t weight() const { return weight_; }
@@ -295,6 +297,10 @@ void WeightedTargetLb::ShutdownLocked() {
 
 void WeightedTargetLb::ResetBackoffLocked() {
   for (auto& [_, child] : targets_) child->ResetBackoffLocked();
+}
+
+void WeightedTargetLb::ExitIdleLocked() {
+  for (auto& [_, child] : targets_) child->ExitIdleLocked();
 }
 
 absl::Status WeightedTargetLb::UpdateLocked(UpdateArgs args) {
@@ -591,6 +597,10 @@ absl::Status WeightedTargetLb::WeightedChild::UpdateLocked(
 
 void WeightedTargetLb::WeightedChild::ResetBackoffLocked() {
   child_policy_->ResetBackoffLocked();
+}
+
+void WeightedTargetLb::WeightedChild::ExitIdleLocked() {
+  child_policy_->ExitIdleLocked();
 }
 
 void WeightedTargetLb::WeightedChild::OnConnectivityStateUpdateLocked(
