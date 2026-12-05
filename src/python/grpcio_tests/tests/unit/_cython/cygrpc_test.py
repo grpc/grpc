@@ -84,6 +84,24 @@ class TypeSmokeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Test method anyway!"):
             channel.next_call_event()
 
+    def test_set_credentials_on_empty_call(self):
+        """set_credentials() on an empty Call raises instead of crashing.
+
+        A fresh Call() has a NULL c_call. Without the is_valid check in
+        set_credentials(), the NULL pointer would be passed to
+        grpc_call_set_credentials() and segfault the process. With it,
+        ValueError is raised, matching cancel() and start_client_batch() /
+        start_server_batch() on an empty Call. A regression here crashes
+        the test runner rather than failing this test.
+        """
+        credentials = cygrpc.MetadataPluginCallCredentials(
+            _metadata_plugin, b"test plugin name!"
+        )
+        with self.assertRaisesRegex(
+            ValueError, "invalid call object cannot be used from Python"
+        ):
+            cygrpc.Call().set_credentials(credentials)
+
     def test_metadata_plugin_call_credentials_up_down(self):
         cygrpc.MetadataPluginCallCredentials(
             _metadata_plugin, b"test plugin name!"
@@ -558,6 +576,72 @@ class ServerClientMixin:
 
         client_events_future.result()  # force completion
         server_event_future.result()
+
+    def test_set_credentials_on_live_call(self):
+        """set_credentials() on a live call still reaches core.
+
+        The is_valid guard in set_credentials() must only refuse empty
+        calls. A live server-side call passes the guard and core answers
+        with GRPC_CALL_ERROR_NOT_ON_SERVER (set_credentials is
+        client-side only), proving the guard does not break the working
+        path. A regression that raised ValueError here would fail this
+        test; a regression that dropped the guard would crash the
+        empty-call test above instead.
+        """
+        DEADLINE = time.time() + 5
+        METHOD = b"twinkies"
+
+        server_request_tag = object()
+        request_call_result = self.server.request_call(
+            self.server_completion_queue,
+            self.server_completion_queue,
+            server_request_tag,
+        )
+        self.assertEqual(cygrpc.CallError.ok, request_call_result)
+
+        client_call_tag = object()
+        client_call = self.client_channel.integrated_call(
+            0,
+            METHOD,
+            self.host_argument,
+            DEADLINE,
+            (),
+            None,
+            [
+                (
+                    [
+                        cygrpc.SendInitialMetadataOperation(
+                            (), _EMPTY_FLAGS
+                        ),
+                        cygrpc.ReceiveInitialMetadataOperation(
+                            _EMPTY_FLAGS
+                        ),
+                        cygrpc.ReceiveStatusOnClientOperation(
+                            _EMPTY_FLAGS
+                        ),
+                    ],
+                    client_call_tag,
+                ),
+            ],
+        )
+
+        request_event = self.server_completion_queue.poll(deadline=DEADLINE)
+        self.assertEqual(
+            cygrpc.CompletionType.operation_complete,
+            request_event.completion_type,
+        )
+        self.assertIsInstance(request_event.call, cygrpc.Call)
+
+        credentials = cygrpc.MetadataPluginCallCredentials(
+            _metadata_plugin, b"test plugin name!"
+        )
+        self.assertEqual(
+            cygrpc.CallError.not_on_server,
+            request_event.call.set_credentials(credentials),
+        )
+
+        # Clean up the still-pending client call before tearDown.
+        client_call.cancel(cygrpc.StatusCode.cancelled, "test done")
 
 
 class InsecureServerInsecureClient(unittest.TestCase, ServerClientMixin):
