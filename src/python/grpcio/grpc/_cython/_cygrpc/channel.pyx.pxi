@@ -110,13 +110,28 @@ cdef class _ChannelState:
 cdef class CallHandle:
 
   def __cinit__(self, object channel, object method):
+    cdef grpc_channel *c_channel
+    # The channel must be a live Channel (or AioChannel) object: a raw
+    # integer is never a valid channel pointer, and passing one straight
+    # to grpc_channel_register_call() segfaults (or hangs, if the bytes
+    # it points at look like a contended mutex) inside
+    # Channel::RegisterCall. Accept only the channel object and read the
+    # pointer back out of it, so hostile ints cannot reach core.
+    if isinstance(channel, Channel):
+      c_channel = (<Channel>channel)._state.c_channel
+    elif isinstance(channel, AioChannel):
+      c_channel = (<AioChannel>channel).channel
+    else:
+      raise TypeError("channel must be a Channel or AioChannel")
+    if c_channel == NULL:
+      raise ValueError("cannot register call: the channel is closed")
     self.method = method
     cpython.Py_INCREF(method)
     # Note that since we always pass None for host, we set the
     # second-to-last parameter of grpc_channel_register_call to a fixed
     # NULL value.
     self.c_call_handle = grpc_channel_register_call(
-      <grpc_channel*>cpython.PyLong_AsVoidPtr(channel),
+      c_channel,
       <const char *>method,
       NULL,
       NULL)
@@ -640,7 +655,8 @@ cdef class Channel:
     Returns:
       The registered call handle pointer in the form of a Python Long.
     """
+    if self._state.c_channel == NULL:
+      raise ValueError("cannot register call: the channel is closed")
     if method not in self._registered_call_handles:
-      self._registered_call_handles[method] = CallHandle(
-        cpython.PyLong_FromVoidPtr(self._state.c_channel), method)
+      self._registered_call_handles[method] = CallHandle(self, method)
     return self._registered_call_handles[method].call_handle
