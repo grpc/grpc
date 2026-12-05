@@ -251,7 +251,8 @@ RetryFilter::LegacyCallData::CallAttempt::MaybeCreateBatchForReplay() {
                                 << " calld=" << calld_ << " attempt=" << this
                                 << ": replaying previously completed "
                                    "send_initial_metadata op";
-    replay_batch_data = CreateBatch(1, true /* set_on_complete */);
+    replay_batch_data =
+        CreateBatch(1, true /* set_on_complete */, true /* is_replay_batch */);
     replay_batch_data->AddRetriableSendInitialMetadataOp();
   }
   // send_message.
@@ -264,7 +265,8 @@ RetryFilter::LegacyCallData::CallAttempt::MaybeCreateBatchForReplay() {
                                 << ": replaying previously completed "
                                    "send_message op";
     if (replay_batch_data == nullptr) {
-      replay_batch_data = CreateBatch(1, true /* set_on_complete */);
+      replay_batch_data =
+          CreateBatch(1, true /* set_on_complete */, true /* is_replay_batch */);
     }
     replay_batch_data->AddRetriableSendMessageOp();
   }
@@ -281,7 +283,8 @@ RetryFilter::LegacyCallData::CallAttempt::MaybeCreateBatchForReplay() {
                                 << ": replaying previously completed "
                                    "send_trailing_metadata op";
     if (replay_batch_data == nullptr) {
-      replay_batch_data = CreateBatch(1, true /* set_on_complete */);
+      replay_batch_data =
+          CreateBatch(1, true /* set_on_complete */, true /* is_replay_batch */);
     }
     replay_batch_data->AddRetriableSendTrailingMetadataOp();
   }
@@ -695,10 +698,12 @@ void RetryFilter::LegacyCallData::CallAttempt::
 //
 
 RetryFilter::LegacyCallData::CallAttempt::BatchData::BatchData(
-    RefCountedPtr<CallAttempt> attempt, int refcount, bool set_on_complete)
+    RefCountedPtr<CallAttempt> attempt, int refcount, bool set_on_complete,
+    bool is_replay_batch)
     : RefCounted(GRPC_TRACE_FLAG_ENABLED(retry) ? "BatchData" : nullptr,
                  refcount),
-      call_attempt_(attempt.release()) {
+      call_attempt_(attempt.release()),
+      is_replay_batch_(is_replay_batch) {
   GRPC_TRACE_LOG(retry, INFO)
       << "chand=" << call_attempt_->calld_->chand_
       << " calld=" << call_attempt_->calld_ << " attempt=" << call_attempt_
@@ -1163,6 +1168,17 @@ void RetryFilter::LegacyCallData::CallAttempt::BatchData::
 void RetryFilter::LegacyCallData::CallAttempt::BatchData::
     AddClosuresForCompletedPendingBatch(grpc_error_handle error,
                                         CallCombinerClosureList* closures) {
+  // A replay batch replays send ops whose surface batches already had
+  // their on_complete callbacks invoked on the previous attempt, so it
+  // has no pending batch to complete. The op-set matcher below cannot
+  // tell a replay batch from a fresh pending batch carrying the same
+  // set of send ops, so without this check a replay send_message
+  // completion fires the fresh batch's on_complete and clears it even
+  // though its message was never sent (see C-L713-1). Skip the lookup
+  // entirely for replay batches.
+  if (is_replay_batch_) {
+    return;
+  }
   auto* calld = call_attempt_->calld_;
   PendingBatch* pending = calld->PendingBatchFind(
       "completed", [this](grpc_transport_stream_op_batch* batch) {

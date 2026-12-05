@@ -102,7 +102,7 @@ class RetryFilter::LegacyCallData final {
         : public RefCounted<BatchData, PolymorphicRefCount, UnrefCallDtor> {
      public:
       BatchData(RefCountedPtr<CallAttempt> call_attempt, int refcount,
-                bool set_on_complete);
+                bool set_on_complete, bool is_replay_batch = false);
       ~BatchData() override;
 
       grpc_transport_stream_op_batch* batch() { return &batch_; }
@@ -189,15 +189,23 @@ class RetryFilter::LegacyCallData final {
       grpc_transport_stream_op_batch batch_;
       // For intercepting on_complete.
       grpc_closure on_complete_;
+      // True if this batch replays previously completed send ops onto a
+      // new call attempt (see MaybeCreateBatchForReplay). A replay batch
+      // never corresponds to a pending batch from the surface, so its
+      // completion must never complete one (see
+      // AddClosuresForCompletedPendingBatch).
+      bool is_replay_batch_ = false;
     };
 
     // Creates a BatchData object on the call's arena with the
     // specified refcount.  If set_on_complete is true, the batch's
     // on_complete callback will be set to point to on_complete();
     // otherwise, the batch's on_complete callback will be null.
-    BatchData* CreateBatch(int refcount, bool set_on_complete) {
+    BatchData* CreateBatch(int refcount, bool set_on_complete,
+                           bool is_replay_batch = false) {
       return calld_->arena_->New<BatchData>(Ref(DEBUG_LOCATION, "CreateBatch"),
-                                            refcount, set_on_complete);
+                                            refcount, set_on_complete,
+                                            is_replay_batch);
     }
 
     // If there are any cached send ops that need to be replayed on this
