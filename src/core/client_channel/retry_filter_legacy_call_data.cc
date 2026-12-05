@@ -55,6 +55,14 @@ namespace grpc_core {
 
 using TaskHandle = grpc_event_engine::experimental::EventEngine::TaskHandle;
 
+// Maximum number of attempts for a call when no retry policy is
+// configured. Transparent retries for streams that were never sent on
+// the wire are bounded by this when there is no configured maxAttempts.
+// This matches MAX_MAX_RETRY_ATTEMPTS, the ceiling the service config
+// parser applies to retryPolicy.maxAttempts (see
+// retry_service_config.cc).
+constexpr int kMaxAttemptsWithoutRetryPolicy = 5;
+
 //
 // RetryFilter::LegacyCallData::CallStackDestructionBarrier
 //
@@ -1109,10 +1117,26 @@ void RetryFilter::LegacyCallData::CallAttempt::BatchData::
     enum { kNoRetry, kTransparentRetry, kConfigurableRetry } retry = kNoRetry;
     // Handle transparent retries.
     if (stream_network_state.has_value() && !calld->retry_committed_) {
-      // If not sent on wire, then always retry.
-      // If sent on wire but not seen by server, retry exactly once.
+      // If not sent on wire, then retry, subject to the attempt budget
+      // below. If sent on wire but not seen by server, retry exactly once.
       if (*stream_network_state == GrpcStreamNetworkState::kNotSentOnWire) {
-        retry = kTransparentRetry;
+        // Bound transparent retries for streams that were never sent on
+        // the wire. Without a bound, a server that GOAWAYs every new
+        // connection wedges the call in an unbounded immediate-retry
+        // loop: this path never consults ShouldRetry(), so maxAttempts
+        // is never enforced and no backoff is ever applied. Count each
+        // such retry against the attempt budget -- the configured
+        // maxAttempts when a retry policy is present, and
+        // kMaxAttemptsWithoutRetryPolicy otherwise -- and fail the call
+        // once the budget is exhausted.
+        ++calld->num_attempts_completed_;
+        const int max_attempts =
+            calld->retry_policy_ == nullptr
+                ? kMaxAttemptsWithoutRetryPolicy
+                : calld->retry_policy_->max_attempts();
+        if (calld->num_attempts_completed_ < max_attempts) {
+          retry = kTransparentRetry;
+        }
       } else if (*stream_network_state ==
                      GrpcStreamNetworkState::kNotSeenByServer &&
                  !calld->sent_transparent_retry_not_seen_by_server_) {
