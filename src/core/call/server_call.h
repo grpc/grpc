@@ -83,6 +83,19 @@ class ServerCall final : public Call, public DualRefCounted<ServerCall> {
     PublishMetadataArray(client_initial_metadata_stored_.get(),
                          publish_initial_metadata, false);
     SourceConstructed();
+    // Arm the call deadline from the client's grpc-timeout header. The
+    // timeout is stored as the call's send deadline above, but the
+    // receive/call deadline (deadline_) is only armed by UpdateDeadline();
+    // without this call it stays InfFuture and the deadline is never
+    // enforced on promise-based server transports (PH2), so every
+    // deadline-bearing call runs to completion and returns OK. Mirrors
+    // ClientCall's constructor and the legacy server path
+    // (Server::CallData::RecvInitialMetadataReady). An absent or
+    // unparseable grpc-timeout resolves to InfFuture, so UpdateDeadline()
+    // is a no-op for those calls.
+    UpdateDeadline(client_initial_metadata_stored_->get(GrpcTimeoutMetadata())
+                       .value_or(Timestamp::InfFuture()))
+        .IgnoreError();
   }
 
   void CancelWithError(grpc_error_handle error) override {
