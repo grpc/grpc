@@ -18,6 +18,7 @@ import time
 import unittest
 
 import grpc
+from grpc._cython import cygrpc
 from grpc.experimental import aio
 
 from tests.unit import resources
@@ -427,6 +428,42 @@ class TestServer(AioTestBase):
     async def test_shutdown(self):
         await self._server.stop(None)
         # Ensures no SIGSEGV triggered, and ends within timeout.
+
+    async def test_request_call_after_shutdown(self):
+        await self._server.stop(None)
+
+        # Regression test: requesting a call on a stopped server used to
+        # dereference the freed Core server (NULL c_server) and crash the
+        # process with SIGSEGV. It must now fail loudly instead.
+        with self.assertRaises(cygrpc._ServerStoppedError):
+            await self._server._server._request_call()
+
+    async def test_request_registered_call_after_shutdown(self):
+        await self._server.stop(None)
+
+        # Same guard for the registered-method path: the Core server is
+        # already destroyed, so no new call may be requested.
+        with self.assertRaises(cygrpc._ServerStoppedError):
+            await self._server._server._request_registered_call(
+                _SIMPLE_UNARY_UNARY_REGISTERED.encode()
+            )
+
+    async def test_request_registered_call_after_shutdown_direct(self):
+        # Lane L959 leg A08 shape: a registered method on a cygrpc
+        # AioServer built directly (no public-API server in between),
+        # requested after shutdown. Before the stopped-server guard
+        # this dereferenced the freed Core server (NULL c_server) and
+        # crashed the process with SIGSEGV; it must now fail loudly.
+        loop = asyncio.get_running_loop()
+        srv = cygrpc.AioServer(loop, None, [], (), (), None)
+        srv.add_registered_method_handlers(
+            {"/t/M": grpc.unary_unary_rpc_method_handler(lambda r, c: b"ok")}
+        )
+        srv.add_insecure_port(b"127.0.0.1:0")
+        await srv.start()
+        await srv.shutdown(None)
+        with self.assertRaises(cygrpc._ServerStoppedError):
+            await srv._request_registered_call(b"/t/M")
 
     async def test_shutdown_after_call(self):
         await self._channel.unary_unary(_SIMPLE_UNARY_UNARY)(_REQUEST)
