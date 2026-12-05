@@ -153,4 +153,7 @@ cdef class AioChannel:
         else:
             cython_call_credentials = None
 
+        _check_registered_call_handle(
+            self._registered_call_handles, registered_call_handle)
+
         return _AioCall(self, deadline, method, cython_call_credentials, wait_for_ready, registered_call_handle)

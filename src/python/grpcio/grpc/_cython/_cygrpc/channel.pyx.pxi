@@ -129,6 +129,30 @@ cdef class CallHandle:
     return cpython.PyLong_FromVoidPtr(self.c_call_handle)
 
 
+cdef void _check_registered_call_handle(
+    dict registered_call_handles, object registered_call_handle) except *:
+  """Rejects a registered-call handle not issued by this channel.
+
+  `registered_call_handle` is the int produced by
+  `Channel.get_registered_call_handle()` /
+  `AioChannel.get_registered_call_handle()` (the raw `RegisteredCall*`
+  pointer as a Python long). Passing any other truthy int to
+  `grpc_channel_create_registered_call()` lets Core dereference an
+  arbitrary pointer as a `RegisteredCall*` (grpc/grpc L965-C2: SIGSEGV
+  reading method/host at +0x40). A falsy handle (None or 0) takes the
+  normal `grpc_channel_create_call()` branch and needs no check. The
+  legitimate handle for a method always comes from this channel's own
+  `_registered_call_handles` dict, so membership there is the exact
+  validity test.
+  """
+  if registered_call_handle:
+    for call_handle in registered_call_handles.values():
+      if registered_call_handle == call_handle.call_handle:
+        return
+    raise ValueError(
+        'Invalid registered call handle: the handle was not issued by '
+        'this channel')
+
 
 cdef tuple _operate(grpc_call *c_call, object operations, object user_tag):
   cdef grpc_call_error c_call_error
@@ -563,6 +587,8 @@ cdef class Channel:
       self, int flags, method, host, object deadline, object metadata,
       CallCredentials credentials, operationses_and_tags,
       object context = None, object registered_call_handle = None):
+    _check_registered_call_handle(
+        self._registered_call_handles, registered_call_handle)
     return _integrated_call(
         self._state, flags, method, host, deadline, metadata, credentials,
         operationses_and_tags, context, registered_call_handle)
@@ -603,6 +629,8 @@ cdef class Channel:
       self, int flags, method, host, object deadline, object metadata,
       CallCredentials credentials, operationses_and_tags,
       object context = None, object registered_call_handle = None):
+    _check_registered_call_handle(
+        self._registered_call_handles, registered_call_handle)
     return _segregated_call(
         self._state, flags, method, host, deadline, metadata, credentials,
         operationses_and_tags, context, registered_call_handle)
