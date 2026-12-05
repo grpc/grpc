@@ -62,6 +62,8 @@
 #include "src/core/util/debug_location.h"
 #include "src/core/util/dual_ref_counted.h"
 #include "src/core/util/grpc_check.h"
+#include "src/core/util/json/json.h"
+#include "src/core/util/json/json_writer.h"
 #include "src/core/util/match.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted.h"
@@ -960,6 +962,18 @@ void XdsResolver::OnUpdate(
   GenerateResult();
 }
 
+// Returns `value` as a JSON string literal (including the surrounding
+// double quotes), escaping any characters that would otherwise break
+// the synthesized JSON (double quotes, backslashes, and control
+// characters). Cluster names come from the control plane and may
+// contain arbitrary characters; interpolating them raw into the
+// service-config JSON makes ServiceConfigImpl::Create() fail to parse,
+// and the resolver then regenerates the same broken config in a tight
+// loop via MaybeRemoveUnusedClusters().
+std::string JsonEscapeString(absl::string_view value) {
+  return JsonDump(Json::FromString(std::string(value)));
+}
+
 absl::StatusOr<RefCountedPtr<ServiceConfig>>
 XdsResolver::CreateServiceConfig() {
   std::vector<std::string> clusters;
@@ -967,23 +981,24 @@ XdsResolver::CreateServiceConfig() {
     absl::string_view cluster_name = child_name;
     if (absl::ConsumePrefix(&cluster_name, "cluster_specifier_plugin:")) {
       clusters.push_back(absl::StrFormat(
-          "      \"%s\":{\n"
+          "      %s:{\n"
           "        \"childPolicy\": %s\n"
           "       }",
-          child_name,
+          JsonEscapeString(child_name),
           current_config_->route_config->cluster_specifier_plugin_map.at(
               std::string(cluster_name))));
     } else {
       absl::ConsumePrefix(&cluster_name, "cluster:");
       clusters.push_back(
-          absl::StrFormat("      \"%s\":{\n"
+          absl::StrFormat("      %s:{\n"
                           "        \"childPolicy\":[ {\n"
                           "          \"cds_experimental\":{\n"
-                          "            \"cluster\": \"%s\"\n"
+                          "            \"cluster\": %s\n"
                           "          }\n"
                           "        } ]\n"
                           "       }",
-                          child_name, cluster_name));
+                          JsonEscapeString(child_name),
+                          JsonEscapeString(cluster_name)));
     }
   }
   std::vector<std::string> config_parts;
