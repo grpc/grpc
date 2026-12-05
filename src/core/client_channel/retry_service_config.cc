@@ -148,14 +148,14 @@ void RetryMethodConfig::JsonPostLoad(const Json& json, const JsonArgs& args,
   // Validate initialBackoff.
   {
     ValidationErrors::ScopedField field(errors, ".initialBackoff");
-    if (!errors->FieldHasErrors() && initial_backoff_ == Duration::Zero()) {
+    if (!errors->FieldHasErrors() && initial_backoff_ <= Duration::Zero()) {
       errors->AddError("must be greater than 0");
     }
   }
   // Validate maxBackoff.
   {
     ValidationErrors::ScopedField field(errors, ".maxBackoff");
-    if (!errors->FieldHasErrors() && max_backoff_ == Duration::Zero()) {
+    if (!errors->FieldHasErrors() && max_backoff_ <= Duration::Zero()) {
       errors->AddError("must be greater than 0");
     }
   }
@@ -190,7 +190,7 @@ void RetryMethodConfig::JsonPostLoad(const Json& json, const JsonArgs& args,
       // TODO(roth): As part of implementing hedging, relax this check such
       // that we allow a value of 0 if a hedging policy is specified.
       if (!errors->FieldHasErrors() &&
-          *per_attempt_recv_timeout_ == Duration::Zero()) {
+          *per_attempt_recv_timeout_ <= Duration::Zero()) {
         errors->AddError("must be greater than 0");
       }
     } else if (retryable_status_codes_.Empty()) {
