@@ -51,6 +51,15 @@ cdef class _ChannelArg:
     elif isinstance(value, tuple) and len(value) == 2 and value[0] == "grpc.python._cygrpc._GrpcArgWrapper":
       self.c_argument = _unwrap_grpc_arg(value)
     elif hasattr(value, '__int__'):
+      if isinstance(value, float):
+        # A float silently truncates to a bogus pointer address
+        # (e.g. 10.5 -> (void*)10) that C-core then reads as "no
+        # value set", so an explicitly configured limit is silently
+        # unenforced. Fail loudly instead of silently misbehaving.
+        raise TypeError(
+            'Channel-arg values must not be float (use int for '
+            'integer-valued args); got {} for key {!r}'.format(
+                type(value).__name__, key))
       # Pointer objects must override __int__() to return
       # the underlying C address (Python ints are word size). The
       # lifecycle of the pointer is fixed to the lifecycle of the
