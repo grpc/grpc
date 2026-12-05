@@ -205,4 +205,21 @@ SERVER_CALL_TEST(SendStatusFromServerAfterCancelFails) {
   WaitForAllPendingWork();
 }
 
+// Asserts that a grpc-timeout in the client initial metadata arms the call
+// deadline: once it fires, the call is cancelled and RECV_CLOSE_ON_SERVER
+// reports it as cancelled (previously the timeout was stored as the send
+// deadline only, deadline_ stayed InfFuture, and the call ran to
+// completion).
+SERVER_CALL_TEST(DeadlineExceededFromClientTimeout) {
+  grpc_call* const call =
+      InitCall(MakeClientInitialMetadata({{"grpc-timeout", "1S"}}));
+  EXPECT_NE(Call::FromC(call)->deadline(), Timestamp::InfFuture());
+  IncomingCloseOnServer close;
+  NewBatch(1).RecvCloseOnServer(close);
+  Expect(1, true);
+  TickThroughCqExpectations();
+  EXPECT_TRUE(close.was_cancelled());
+  WaitForAllPendingWork();
+}
+
 }  // namespace grpc_core
