@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import platform
 import threading
 import time
@@ -83,6 +84,166 @@ class TypeSmokeTest(unittest.TestCase):
         channel.close(cygrpc.StatusCode.cancelled, "Test method anyway!")
         with self.assertRaisesRegex(ValueError, "Test method anyway!"):
             channel.next_call_event()
+
+    def test_integrated_call_hostile_registered_call_handle(self):
+        """integrated_call() with a hostile handle raises, not crashes.
+
+        The handle int was passed straight to
+        grpc_channel_create_registered_call() as a RegisteredCall* with no
+        validation, so 0xDEADBEEF / 1 segfaulted the process (grpc/grpc
+        L965-C2: SIGSEGV, si_addr=0xdeadbf2f, reading method/host at
+        +0x40). With the fix only handles issued by this channel are
+        accepted; anything else raises ValueError. A regression here
+        crashes the test runner rather than failing this test.
+        """
+        channel = cygrpc.Channel(b"127.0.0.1:1", (), None)
+        try:
+            operations = [
+                cygrpc.SendInitialMetadataOperation((), _EMPTY_FLAGS),
+                cygrpc.ReceiveStatusOnClientOperation(_EMPTY_FLAGS),
+            ]
+            for hostile_handle in (0xDEADBEEF, 1):
+                with self.assertRaisesRegex(
+                    ValueError, "Invalid registered call handle"
+                ):
+                    channel.integrated_call(
+                        0,
+                        b"/t/M",
+                        None,
+                        time.time() + 5,
+                        None,
+                        None,
+                        [(operations, object())],
+                        None,
+                        hostile_handle,
+                    )
+        finally:
+            channel.close(cygrpc.StatusCode.cancelled, "Test done")
+
+    def test_segregated_call_hostile_registered_call_handle(self):
+        """segregated_call() with a hostile handle raises, not crashes.
+
+        Same unchecked grpc_channel_create_registered_call() sink as the
+        integrated entry (grpc/grpc L965-C2 leg H40: SIGSEGV, same pin).
+        A regression here crashes the test runner rather than failing
+        this test.
+        """
+        channel = cygrpc.Channel(b"127.0.0.1:1", (), None)
+        try:
+            operations = [
+                cygrpc.SendInitialMetadataOperation((), _EMPTY_FLAGS),
+                cygrpc.ReceiveStatusOnClientOperation(_EMPTY_FLAGS),
+            ]
+            with self.assertRaisesRegex(
+                ValueError, "Invalid registered call handle"
+            ):
+                channel.segregated_call(
+                    0,
+                    b"/t/M",
+                    None,
+                    time.time() + 5,
+                    None,
+                    None,
+                    [(operations, object())],
+                    None,
+                    0xDEADBEEF,
+                )
+        finally:
+            channel.close(cygrpc.StatusCode.cancelled, "Test done")
+
+    def test_integrated_call_registered_call_handle_controls(self):
+        """The legitimate handle works and handle=0 keeps the old branch.
+
+        A handle from this channel's own get_registered_call_handle()
+        must still be accepted (the guard must not break the normal
+        registered-call path), and handle=0 is falsy so it takes the
+        normal grpc_channel_create_call() branch, as before.
+        """
+        channel = cygrpc.Channel(b"127.0.0.1:1", (), None)
+        try:
+            operations = [
+                cygrpc.SendInitialMetadataOperation((), _EMPTY_FLAGS),
+                cygrpc.ReceiveStatusOnClientOperation(_EMPTY_FLAGS),
+            ]
+            handle = channel.get_registered_call_handle(b"/t/M")
+            call = channel.integrated_call(
+                0,
+                b"/t/M",
+                None,
+                time.time() + 5,
+                None,
+                None,
+                [(operations, object())],
+                None,
+                handle,
+            )
+            self.assertIsNotNone(call)
+            del call
+            call = channel.integrated_call(
+                0,
+                b"/t/M",
+                None,
+                time.time() + 5,
+                None,
+                None,
+                [(operations, object())],
+                None,
+                0,
+            )
+            self.assertIsNotNone(call)
+            del call
+        finally:
+            channel.close(cygrpc.StatusCode.cancelled, "Test done")
+
+    def test_aio_call_hostile_registered_call_handle(self):
+        """AioChannel.call() with a hostile handle raises, not crashes.
+
+        The aio entry passed the handle int straight to
+        grpc_channel_create_registered_call() with no validation, the
+        same sink as the sync entries (grpc/grpc L965-C2 leg H41:
+        SIGSEGV, pin identical to the sync pin, si_addr=0xdeadbf2f).
+        A regression here crashes the test runner rather than failing
+        this test.
+        """
+        loop = asyncio.new_event_loop()
+        try:
+            channel = cygrpc.AioChannel(b"127.0.0.1:1", (), None, loop)
+            try:
+                with self.assertRaisesRegex(
+                    ValueError, "Invalid registered call handle"
+                ):
+                    channel.call(b"/t/M", None, None, None, 0xDEADBEEF)
+                with self.assertRaisesRegex(
+                    ValueError, "Invalid registered call handle"
+                ):
+                    channel.call(b"/t/M", None, None, None, 1)
+            finally:
+                channel.close()
+        finally:
+            loop.close()
+
+    def test_aio_call_registered_call_handle_controls(self):
+        """The aio legitimate handle works and handle=0 keeps the old branch.
+
+        A handle from this channel's own get_registered_call_handle()
+        must still be accepted, and handle=0 is falsy so it takes the
+        normal grpc_channel_create_call() branch, as before.
+        """
+        loop = asyncio.new_event_loop()
+        try:
+            channel = cygrpc.AioChannel(b"127.0.0.1:1", (), None, loop)
+            try:
+                handle = channel.get_registered_call_handle(b"/t/M")
+                call = channel.call(b"/t/M", None, None, None, handle)
+                self.assertIsNotNone(call)
+                del call
+                call = channel.call(b"/t/M", None, None, None, 0)
+                self.assertIsNotNone(call)
+                del call
+            finally:
+                channel.close()
+        finally:
+            loop.close()
 
     def test_metadata_plugin_call_credentials_up_down(self):
         cygrpc.MetadataPluginCallCredentials(
