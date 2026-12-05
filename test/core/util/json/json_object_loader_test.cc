@@ -541,6 +541,22 @@ TEST(JsonObjectLoader, DurationFields) {
             "errors validating JSON: ["
             "field:value error:Not a duration (not a number of nanoseconds)]")
       << test_struct.status();
+  // A duration with negative nanoseconds and zero seconds parses to a
+  // negative duration and is rejected.
+  test_struct = Parse<TestStruct>("{\"value\": \"0.-5s\"}");
+  EXPECT_EQ(test_struct.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(test_struct.status().message(),
+            "errors validating JSON: ["
+            "field:value error:duration must not be negative]")
+      << test_struct.status();
+  // Mixed-sign durations that are still positive overall are accepted:
+  // "1.-5s" is 950 ms, and sub-millisecond negatives truncate to zero.
+  test_struct = Parse<TestStruct>("{\"value\": \"1.-5s\"}");
+  ASSERT_TRUE(test_struct.ok()) << test_struct.status();
+  EXPECT_EQ(test_struct->value, Duration::Milliseconds(950));
+  test_struct = Parse<TestStruct>("{\"value\": \"0.-001s\"}");
+  ASSERT_TRUE(test_struct.ok()) << test_struct.status();
+  EXPECT_EQ(test_struct->value, Duration::Zero());
   // Fails if required field is not present.
   test_struct = Parse<TestStruct>("{}");
   EXPECT_EQ(test_struct.status().code(), absl::StatusCode::kInvalidArgument);
