@@ -529,6 +529,17 @@ absl::string_view MatchWorkforcePoolAudience(absl::string_view audience) {
   return providers_split_result.first;
 }
 
+// Json::string() returns the raw text for numbers but throws
+// std::bad_variant_access for booleans, arrays, objects, and null, so a
+// field read via .string() must first be checked to be a string or a
+// number. Numbers are deliberately still accepted: Json::string() coerces
+// them to their raw text, and existing behaviour (e.g. client_id: 42
+// producing the Basic header for "42:...") depends on that coercion.
+bool IsStringOrNumber(const Json& json) {
+  return json.type() == Json::Type::kString ||
+         json.type() == Json::Type::kNumber;
+}
+
 }  // namespace
 
 absl::StatusOr<RefCountedPtr<ExternalAccountCredentials>>
@@ -570,6 +581,10 @@ ExternalAccountCredentials::Create(
   options.subject_token_type = it->second.string();
   it = json.object().find("service_account_impersonation_url");
   if (it != json.object().end()) {
+    if (!IsStringOrNumber(it->second)) {
+      return GRPC_ERROR_CREATE(
+          "service_account_impersonation_url field must be a string.");
+    }
     options.service_account_impersonation_url = it->second.string();
   }
   it = json.object().find("token_url");
@@ -582,23 +597,38 @@ ExternalAccountCredentials::Create(
   options.token_url = it->second.string();
   it = json.object().find("token_info_url");
   if (it != json.object().end()) {
+    if (!IsStringOrNumber(it->second)) {
+      return GRPC_ERROR_CREATE("token_info_url field must be a string.");
+    }
     options.token_info_url = it->second.string();
   }
   it = json.object().find("credential_source");
   if (it == json.object().end()) {
     return GRPC_ERROR_CREATE("credential_source field not present.");
   }
+  if (it->second.type() != Json::Type::kObject) {
+    return GRPC_ERROR_CREATE("credential_source field must be an object.");
+  }
   options.credential_source = it->second;
   it = json.object().find("quota_project_id");
   if (it != json.object().end()) {
+    if (!IsStringOrNumber(it->second)) {
+      return GRPC_ERROR_CREATE("quota_project_id field must be a string.");
+    }
     options.quota_project_id = it->second.string();
   }
   it = json.object().find("client_id");
   if (it != json.object().end()) {
+    if (!IsStringOrNumber(it->second)) {
+      return GRPC_ERROR_CREATE("client_id field must be a string.");
+    }
     options.client_id = it->second.string();
   }
   it = json.object().find("client_secret");
   if (it != json.object().end()) {
+    if (!IsStringOrNumber(it->second)) {
+      return GRPC_ERROR_CREATE("client_secret field must be a string.");
+    }
     options.client_secret = it->second.string();
   }
   it = json.object().find("workforce_pool_user_project");
@@ -606,6 +636,10 @@ ExternalAccountCredentials::Create(
     if (auto workforce_pool_id = MatchWorkforcePoolAudience(options.audience);
         !workforce_pool_id.empty()) {
       options.workforce_pool_id = std::string(workforce_pool_id);
+      if (!IsStringOrNumber(it->second)) {
+        return GRPC_ERROR_CREATE(
+            "workforce_pool_user_project field must be a string.");
+      }
       options.workforce_pool_user_project = it->second.string();
     } else {
       return GRPC_ERROR_CREATE(
@@ -629,6 +663,9 @@ ExternalAccountCredentials::Create(
     auto service_acc_imp_obj_it =
         service_acc_imp_json.object().find("token_lifetime_seconds");
     if (service_acc_imp_obj_it != service_acc_imp_json.object().end()) {
+      if (!IsStringOrNumber(service_acc_imp_obj_it->second)) {
+        return GRPC_ERROR_CREATE("token_lifetime_seconds must be a number");
+      }
       if (!absl::SimpleAtoi(
               service_acc_imp_obj_it->second.string(),
               &options.service_account_impersonation.token_lifetime_seconds)) {

@@ -87,6 +87,15 @@ UrlExternalAccountCredentials::UrlExternalAccountCredentials(
       return;
     }
     for (auto const& header : it->second.object()) {
+      // Json::string() throws std::bad_variant_access on booleans,
+      // arrays, objects, and null; numbers coerce to their raw text
+      // and are still accepted, matching ExternalAccountCredentials::Create().
+      if (header.second.type() != Json::Type::kString &&
+          header.second.type() != Json::Type::kNumber) {
+        *error = GRPC_ERROR_CREATE(
+            "The JSON value of credential source headers must be a string.");
+        return;
+      }
       headers_[header.first] = header.second.string();
     }
   }

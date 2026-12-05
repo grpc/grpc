@@ -4490,6 +4490,164 @@ TEST_F(ExternalAccountCredentialsTest,
   EXPECT_EQ(creds, nullptr);
 }
 
+TEST_F(ExternalAccountCredentialsTest, CreateFailureNonStringFieldValues) {
+  // A bool, array, object, or null in any field that Create() reads via
+  // Json::string() (or .object() for credential_source) used to throw
+  // std::bad_variant_access out of Create(), aborting the client process
+  // instead of failing credential creation. Each of these documents must
+  // now fail creation cleanly (nullptr) instead.
+  const std::string credential_source =
+      "\"credential_source\":{\"url\":\"https://foo.com:5555/"
+      "generate_subject_token\",\"headers\":{\"Metadata-Flavor\":\"Google\"},"
+      "\"format\":{\"type\":\"json\",\"subject_token_field_name\":"
+      "\"access_token\"}}";
+  const std::string base = absl::StrCat(
+      "{\"type\":\"external_account\",\"audience\":\"audience\","
+      "\"subject_token_type\":\"subject_token_type\","
+      "\"service_account_impersonation_url\":\"https://foo.com:5555/"
+      "service_account_impersonation_url\","
+      "\"token_url\":\"https://foo.com:5555/token\","
+      "\"token_info_url\":\"https://foo.com:5555/token_info\",",
+      credential_source,
+      ",\"quota_project_id\":\"quota_project_id\",\"client_id\":\"client_id\","
+      "\"client_secret\":\"client_secret\"}");
+  const std::string lifetime_base = absl::StrCat(
+      base.substr(0, base.size() - 1),
+      ",\"service_account_impersonation\":{\"token_lifetime_seconds\":3600}}");
+  const std::string workforce_base = absl::StrReplaceAll(
+      base,
+      {{"\"audience\":\"audience\"",
+        "\"audience\":\"//iam.googleapis.com/locations/location/"
+        "workforcePools/pool/providers/provider\""},
+       {"\"client_secret\":\"client_secret\"",
+        "\"client_secret\":\"client_secret\",\"workforce_pool_user_project\":"
+        "\"workforce_pool_user_project\""}});
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {"client_id bool",
+       absl::StrReplaceAll(base, {{"\"client_id\":\"client_id\"",
+                                   "\"client_id\":true"}})},
+      {"client_secret array",
+       absl::StrReplaceAll(base, {{"\"client_secret\":\"client_secret\"",
+                                   "\"client_secret\":[1]"}})},
+      {"quota_project_id object",
+       absl::StrReplaceAll(
+           base, {{"\"quota_project_id\":\"quota_project_id\"",
+                   "\"quota_project_id\":{}"}})},
+      {"token_info_url null",
+       absl::StrReplaceAll(
+           base, {{"\"token_info_url\":\"https://foo.com:5555/token_info\"",
+                   "\"token_info_url\":null"}})},
+      {"service_account_impersonation_url bool",
+       absl::StrReplaceAll(
+           base,
+           {{"\"service_account_impersonation_url\":\"https://foo.com:5555/"
+             "service_account_impersonation_url\"",
+             "\"service_account_impersonation_url\":true"}})},
+      {"credential_source string",
+       absl::StrReplaceAll(base, {{credential_source,
+                                   "\"credential_source\":\"x\""}})},
+      {"credential_source number",
+       absl::StrReplaceAll(base, {{credential_source,
+                                   "\"credential_source\":42"}})},
+      {"headers value bool",
+       absl::StrReplaceAll(base, {{"\"Metadata-Flavor\":\"Google\"",
+                                   "\"Metadata-Flavor\":true"}})},
+      {"headers value array",
+       absl::StrReplaceAll(base, {{"\"Metadata-Flavor\":\"Google\"",
+                                   "\"Metadata-Flavor\":[1]"}})},
+      {"token_lifetime_seconds bool",
+       absl::StrReplaceAll(lifetime_base,
+                           {{"\"token_lifetime_seconds\":3600",
+                             "\"token_lifetime_seconds\":true"}})},
+      {"token_lifetime_seconds array",
+       absl::StrReplaceAll(lifetime_base,
+                           {{"\"token_lifetime_seconds\":3600",
+                             "\"token_lifetime_seconds\":[600]"}})},
+      {"workforce_pool_user_project bool",
+       absl::StrReplaceAll(
+           workforce_base,
+           {{"\"workforce_pool_user_project\":\"workforce_pool_user_project\"",
+             "\"workforce_pool_user_project\":true"}})},
+  };
+  for (const auto& [name, options] : cases) {
+    grpc_call_credentials* creds =
+        grpc_external_account_credentials_create(options.c_str(), "");
+    EXPECT_EQ(creds, nullptr) << name;
+  }
+}
+
+TEST_F(ExternalAccountCredentialsTest, CreateSuccessNumericFieldValues) {
+  // Numbers still coerce to their raw text via Json::string() and are
+  // accepted: client_id 42 behaves as "42", and so on. These documents
+  // must keep creating credentials.
+  const std::string credential_source =
+      "\"credential_source\":{\"url\":\"https://foo.com:5555/"
+      "generate_subject_token\",\"headers\":{\"Metadata-Flavor\":\"Google\"},"
+      "\"format\":{\"type\":\"json\",\"subject_token_field_name\":"
+      "\"access_token\"}}";
+  const std::string base = absl::StrCat(
+      "{\"type\":\"external_account\",\"audience\":\"audience\","
+      "\"subject_token_type\":\"subject_token_type\","
+      "\"service_account_impersonation_url\":\"https://foo.com:5555/"
+      "service_account_impersonation_url\","
+      "\"token_url\":\"https://foo.com:5555/token\","
+      "\"token_info_url\":\"https://foo.com:5555/token_info\",",
+      credential_source,
+      ",\"quota_project_id\":\"quota_project_id\",\"client_id\":\"client_id\","
+      "\"client_secret\":\"client_secret\"}");
+  const std::string lifetime_base = absl::StrCat(
+      base.substr(0, base.size() - 1),
+      ",\"service_account_impersonation\":{\"token_lifetime_seconds\":3600}}");
+  const std::string workforce_base = absl::StrReplaceAll(
+      base,
+      {{"\"audience\":\"audience\"",
+        "\"audience\":\"//iam.googleapis.com/locations/location/"
+        "workforcePools/pool/providers/provider\""},
+       {"\"client_secret\":\"client_secret\"",
+        "\"client_secret\":\"client_secret\",\"workforce_pool_user_project\":"
+        "\"workforce_pool_user_project\""}});
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {"client_id number",
+       absl::StrReplaceAll(base, {{"\"client_id\":\"client_id\"",
+                                   "\"client_id\":42"}})},
+      {"client_secret number",
+       absl::StrReplaceAll(base, {{"\"client_secret\":\"client_secret\"",
+                                   "\"client_secret\":42"}})},
+      {"quota_project_id number",
+       absl::StrReplaceAll(
+           base, {{"\"quota_project_id\":\"quota_project_id\"",
+                   "\"quota_project_id\":42"}})},
+      {"token_info_url number",
+       absl::StrReplaceAll(
+           base, {{"\"token_info_url\":\"https://foo.com:5555/token_info\"",
+                   "\"token_info_url\":42"}})},
+      {"service_account_impersonation_url number",
+       absl::StrReplaceAll(
+           base,
+           {{"\"service_account_impersonation_url\":\"https://foo.com:5555/"
+             "service_account_impersonation_url\"",
+             "\"service_account_impersonation_url\":42"}})},
+      {"headers value number",
+       absl::StrReplaceAll(base, {{"\"Metadata-Flavor\":\"Google\"",
+                                   "\"Metadata-Flavor\":42"}})},
+      {"token_lifetime_seconds number",
+       absl::StrReplaceAll(lifetime_base,
+                           {{"\"token_lifetime_seconds\":3600",
+                             "\"token_lifetime_seconds\":600"}})},
+      {"workforce_pool_user_project number",
+       absl::StrReplaceAll(
+           workforce_base,
+           {{"\"workforce_pool_user_project\":\"workforce_pool_user_project\"",
+             "\"workforce_pool_user_project\":42"}})},
+  };
+  for (const auto& [name, options] : cases) {
+    grpc_call_credentials* creds =
+        grpc_external_account_credentials_create(options.c_str(), "");
+    ASSERT_NE(creds, nullptr) << name;
+    creds->Unref();
+  }
+}
+
 TEST_F(ExternalAccountCredentialsTest, CreateSuccessWorkforcePool) {
   const char* url_options_string =
       "{\"type\":\"external_account\",\"audience\":\"//iam.googleapis.com/"
