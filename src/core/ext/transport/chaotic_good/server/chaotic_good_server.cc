@@ -272,6 +272,13 @@ absl::Status ChaoticGoodServerListener::BindExternal(std::string addr,
   }
   ee_listener_ = std::move(*listener);
   TcpServerFdHandler** arg_val = args.GetPointer<TcpServerFdHandler*>(addr);
+  if (arg_val == nullptr) {
+    auto error = absl::InternalError(
+        "No fd handler provided for external: address (missing or "
+        "mismatched channel arg)");
+    LogInitFailure(server_, "BindExternal failed", error);
+    return error;
+  }
   *arg_val = new FdHandler(RefAsSubclass<ChaoticGoodServerListener>(),
                            listener_supports_fd);
   return absl::OkStatus();

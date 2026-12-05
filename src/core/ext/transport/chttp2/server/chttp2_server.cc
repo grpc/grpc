@@ -549,6 +549,11 @@ grpc_error_handle NewChttp2ServerListener::CreateWithAcceptor(
   if (!error.ok()) return error;
   // TODO(yangg) channelz
   TcpServerFdHandler** arg_val = args.GetPointer<TcpServerFdHandler*>(name);
+  if (arg_val == nullptr) {
+    return GRPC_ERROR_CREATE(
+        "No fd handler provided for external: address (missing or "
+        "mismatched channel arg)");
+  }
   *arg_val = grpc_tcp_server_create_fd_handler(listener->tcp_server_);
   server->AddListener(std::move(listener));
   return absl::OkStatus();
