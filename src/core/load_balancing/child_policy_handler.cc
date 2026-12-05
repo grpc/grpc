@@ -210,7 +210,6 @@ absl::Status ChildPolicyHandler::UpdateLocked(UpdateArgs args) {
       // cases 2b and 3b
       ConfigChangeRequiresNewPolicyInstance(current_config_.get(),
                                             args.config.get());
-  current_config_ = args.config;
   LoadBalancingPolicy* policy_to_update = nullptr;
   if (create_policy) {
     // Cases 1, 2b, and 3b: create a new child policy.
@@ -237,7 +236,20 @@ absl::Status ChildPolicyHandler::UpdateLocked(UpdateArgs args) {
                            ? pending_child_policy_.get()
                            : child_policy_.get();
   }
-  GRPC_CHECK_NE(policy_to_update, nullptr);
+  if (policy_to_update == nullptr) {
+    // The factory could not create the child policy (e.g.,
+    // xds_cluster_impl with no XdsClient in the channel args).
+    // Return an error instead of aborting: the caller propagates the
+    // status, and the resolver treats the result as unhealthy and
+    // retries with backoff.
+    return absl::UnavailableError(absl::StrCat(
+        "could not create LB policy \"", args.config->name(), "\""));
+  }
+  // Record the new config only now that we have a policy to apply it
+  // to.  If creation failed, current_config_ must keep naming the
+  // previous config, so that a retry takes the create path again
+  // instead of delivering the new config to the old child policy.
+  current_config_ = args.config;
   // Update the policy.
   if (GRPC_TRACE_FLAG_ENABLED_OBJ(*tracer_)) {
     LOG(INFO) << "[child_policy_handler " << this << "] updating "
