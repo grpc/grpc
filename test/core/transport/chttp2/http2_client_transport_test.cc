@@ -699,6 +699,68 @@ TEST_F(Http2ClientTransportTest, StreamCleanupResetStream) {
   step2->Wait();
 }
 
+// RST_STREAM with error code NO_ERROR (0) must fail the call as UNAVAILABLE,
+// not report it as a success: without this, the kNoError code maps to
+// absl::StatusCode::kOk and the call completes with no trailing status.
+TEST_F(Http2ClientTransportTest, StreamCleanupResetStreamNoError) {
+  ExecCtx ctx;
+  // 1. Initialize the transport and exchange settings.
+  InitTransport(GetChannelArgs());
+  SpawnTransportLoopsAndExchangeSettings();
+
+  StrictMock<MockFunction<void()>> on_done;
+  EXPECT_CALL(on_done, Call());
+
+  // 1. Client starts a new stream and sends Initial Metadata.
+  // 2. Server sends RST_STREAM with error code NO_ERROR (0).
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+
+  step->ThenExpectWrite({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1,
+          /*end_headers=*/true, /*end_stream=*/false),
+  });
+  step->ThenPerformRead({
+      helper_.SerializedResetStreamFrame(
+          /*stream_id=*/1,
+          /*error_code=*/static_cast<uint32_t>(
+              http2::Http2ErrorCode::kNoError)),
+  });
+
+  CallInitiator initiator = StartCall(TestInitialMetadata());
+
+  initiator.SpawnGuarded("wait-for-trailing-metadata", [&]() {
+    return Map(
+        initiator.PullServerTrailingMetadata(),
+        [&](absl::StatusOr<ServerMetadataHandle> metadata) {
+          EXPECT_TRUE(metadata.ok());
+          std::string debug_str = (*metadata)->DebugString();
+          // The call must fail: the reset carries no error code, so the
+          // transport reports UNAVAILABLE rather than a successful RPC.
+          EXPECT_THAT(
+              debug_str,
+              ::testing::HasSubstr(
+                  "grpc-message: RST_STREAM frame received with no error."));
+          EXPECT_THAT(debug_str,
+                      ::testing::HasSubstr("grpc-status: UNAVAILABLE"));
+          EXPECT_THAT(debug_str,
+                      ::testing::HasSubstr("GrpcCallWasCancelled: true"));
+          on_done.Call();
+          return absl::OkStatus();
+        });
+  });
+
+  step->Wait();
+  // Tick to allow the transport to process the reset stream frame.
+  event_engine()->Tick();
+
+  // Tear down the transport.
+  std::shared_ptr<EventSequenceEndpoint::Step> step2 = endpoint()->NewStep();
+  AddTransportCloseExpectations(step2.get());
+  step2->Wait();
+}
+
 TEST_F(Http2ClientTransportTest, Http2ClientTransportStreamAbortTest) {
   ExecCtx ctx;
   // 1. Initialize the transport and exchange settings.

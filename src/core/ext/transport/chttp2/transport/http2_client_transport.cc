@@ -391,8 +391,11 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(
 
   read_context_.OnResetFrameReceived();
   Http2ErrorCode error_code = FrameErrorCodeToHttp2ErrorCode(frame.error_code);
-  absl::Status status = absl::Status(ErrorCodeToAbslStatusCode(error_code),
-                                     "Reset stream frame received.");
+  absl::Status status =
+      error_code == Http2ErrorCode::kNoError
+          ? absl::UnavailableError("RST_STREAM frame received with no error.")
+          : absl::Status(ErrorCodeToAbslStatusCode(error_code),
+                         "Reset stream frame received.");
   RefCountedPtr<Stream> stream = LookupStream(frame.stream_id);
   if (stream != nullptr) {
     HandleStreamStateChange(*stream, stream->OnResetReceived(status));
