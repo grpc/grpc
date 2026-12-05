@@ -1002,6 +1002,8 @@ cdef class AioServer:
             self._loop,
             REQUEST_REGISTERED_CALL_FAILURE_HANDLER)
         cdef RegisteredMethod registered_method = self._server.registered_methods[method]
+        if self._status == AIO_SERVER_STATUS_STOPPED or self._server.c_server == NULL:
+            raise _ServerStoppedError(_SERVER_STOPPED_DETAILS)
         error = grpc_server_request_registered_call(
             self._server.c_server, 
             registered_method.c_registered_method,
@@ -1027,6 +1029,8 @@ cdef class AioServer:
             future,
             self._loop,
             REQUEST_CALL_FAILURE_HANDLER)
+        if self._status == AIO_SERVER_STATUS_STOPPED or self._server.c_server == NULL:
+            raise _ServerStoppedError(_SERVER_STOPPED_DETAILS)
         error = grpc_server_request_call(
             self._server.c_server, &rpc_state.call, &rpc_state.details,
             &rpc_state.request_metadata,
