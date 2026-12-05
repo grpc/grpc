@@ -2133,6 +2133,26 @@ TEST(ApplyXdsHeaderMutationsRemovalTest,
   EXPECT_EQ(metadata.GetStringValue("x-target-2", &val), "bar");
 }
 
+TEST(ApplyXdsHeaderMutationsRemovalTest,
+     DoesNotRemoveNeverAllowedHeadersWhenMutationRulesPointerIsNotSet) {
+  grpc_metadata_batch metadata;
+  metadata.Append(":path", Slice::FromCopiedString("/service/method"),
+                  [](absl::string_view, const Slice&) {});
+  metadata.Append("host", Slice::FromCopiedString("foo.example.com"),
+                  [](absl::string_view, const Slice&) {});
+  metadata.Append("grpc-foo", Slice::FromCopiedString("bar"),
+                  [](absl::string_view, const Slice&) {});
+  for (absl::string_view header : {":path", "host", "grpc-foo"}) {
+    absl::Status status =
+        ApplyXdsHeaderMutationsRemoval(header, /*rules=*/nullptr, metadata);
+    EXPECT_TRUE(status.ok()) << status;
+  }
+  std::string val;
+  EXPECT_EQ(metadata.GetStringValue(":path", &val), "/service/method");
+  EXPECT_EQ(metadata.GetStringValue("host", &val), "foo.example.com");
+  EXPECT_EQ(metadata.GetStringValue("grpc-foo", &val), "bar");
+}
+
 //
 // ApplyXdsHeaderMutationsAddition() tests
 //
@@ -2385,6 +2405,23 @@ TEST(ApplyHeaderMutationsAdditionTest,
   EXPECT_TRUE(status.ok()) << status;
   std::string val;
   EXPECT_EQ(metadata.GetStringValue("x-target-1", &val), "new");
+}
+
+TEST(ApplyHeaderMutationsAdditionTest,
+     DoesNotAddNeverAllowedHeaderWhenMutationRulesPointerIsNotSet) {
+  grpc_metadata_batch metadata;
+  metadata.Append(":path", Slice::FromCopiedString("/service/method"),
+                  [](absl::string_view, const Slice&) {});
+  XdsHeaderValueOption opt;
+  opt.header.first = ":path";
+  opt.header.second = "/other/method";
+  opt.append_action =
+      XdsHeaderValueOption::AppendAction::kOverwriteIfExistsOrAdd;
+  absl::Status status =
+      ApplyXdsHeaderMutationsAddition(opt, /*rules=*/nullptr, metadata);
+  EXPECT_TRUE(status.ok()) << status;
+  std::string val;
+  EXPECT_EQ(metadata.GetStringValue(":path", &val), "/service/method");
 }
 
 //
