@@ -12,30 +12,55 @@
 @rem See the License for the specific language governing permissions and
 @rem limitations under the License.
 
-mkdir -p %ARTIFACTS_OUT%
+@echo off
+setlocal
+if not defined ARTIFACTS_OUT goto :error
+if not exist "%ARTIFACTS_OUT%\" (
+  mkdir "%ARTIFACTS_OUT%" || goto :error
+)
 
 @rem enter repo root
 cd /d %~dp0\..\..\..
-
-mkdir cmake
-cd cmake
-mkdir build
-cd build
 
 @rem Use externally provided env to determine build parallelism, otherwise use default.
 if "%GRPC_PROTOC_BUILD_COMPILER_JOBS%"=="" (
   set GRPC_PROTOC_BUILD_COMPILER_JOBS=2
 )
 
-@rem set cl.exe build environment to build with VS2022 tooling
-@rem this is required for Ninja build to work
-call "%VS170COMNTOOLS%..\..\VC\Auxiliary\Build\vcvarsall.bat" %ARCHITECTURE%
-@rem restore command echo
-echo on
+set "VCVARS=%VS170COMNTOOLS%..\..\VC\Auxiliary\Build\vcvarsall.bat"
+set "PLUGIN_TARGET=plugins"
+if /i "%ARCHITECTURE%"=="x64_arm64" (
+  call :build_host_tools || goto :error
+  set "PLUGIN_TARGET=grpc_csharp_plugin"
+)
 
-@rem Select MSVC compiler (cl.exe) explicitly to make sure we don't end up gcc from mingw or cygwin
-@rem (both are on path in kokoro win workers)
-cmake -G Ninja ^
+call "%VCVARS%" %ARCHITECTURE% || goto :error
+if /i "%ARCHITECTURE%"=="x64_arm64" (
+  call :configure cmake\build ^
+    "-DCMAKE_SYSTEM_NAME=Windows" "-DCMAKE_SYSTEM_PROCESSOR=ARM64" ^
+    "-DOPENSSL_NO_ASM=ON" ^
+    "-D_gRPC_PROTOBUF_PROTOC_EXECUTABLE=%CD%\cmake\build-host\third_party\protobuf\protoc.exe" ^
+    "-D_gRPC_CPP_PLUGIN=%CD%\cmake\build-host\grpc_cpp_plugin.exe" || goto :error
+) else (
+  call :configure cmake\build || goto :error
+)
+
+ninja -C cmake\build -j%GRPC_PROTOC_BUILD_COMPILER_JOBS% protoc %PLUGIN_TARGET% || goto :error
+xcopy /Y "cmake\build\third_party\protobuf\protoc.exe" "%ARTIFACTS_OUT%\" || goto :error
+xcopy /Y "cmake\build\*_plugin.exe" "%ARTIFACTS_OUT%\" || goto :error
+exit /b 0
+
+:build_host_tools
+@rem Use host executables for CMake code generation during cross-compilation.
+@rem Neither codegen executable links BoringSSL; no assembler is needed for this configure.
+setlocal
+call "%VCVARS%" x64 || exit /b 1
+call :configure cmake\build-host "-DOPENSSL_NO_ASM=ON" || exit /b 1
+ninja -C cmake\build-host -j%GRPC_PROTOC_BUILD_COMPILER_JOBS% protoc grpc_cpp_plugin || exit /b 1
+exit /b 0
+
+:configure
+cmake -S . -B "%~1" -G Ninja ^
   -DCMAKE_C_COMPILER="cl.exe" ^
   -DCMAKE_CXX_COMPILER="cl.exe" ^
   -DCMAKE_BUILD_TYPE=Release ^
@@ -44,15 +69,8 @@ cmake -G Ninja ^
   -DgRPC_MSVC_STATIC_RUNTIME=ON ^
   -Dprotobuf_MSVC_STATIC_RUNTIME=ON ^
   -DABSL_MSVC_STATIC_RUNTIME=ON ^
-  ../../.. || goto :error
-
-ninja -j%GRPC_PROTOC_BUILD_COMPILER_JOBS% protoc plugins || goto :error
-cd ..\..
-
-xcopy /Y cmake\build\third_party\protobuf\protoc.exe %ARTIFACTS_OUT%\ || goto :error
-xcopy /Y cmake\build\*_plugin.exe %ARTIFACTS_OUT%\ || goto :error
-
-goto :EOF
+  %2 %3 %4 %5 %6
+exit /b %errorlevel%
 
 :error
 exit /b 1
