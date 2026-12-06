@@ -391,10 +391,9 @@ class ProtocArtifact:
                     use_workspace=True,
                 )
         else:
-            vs_tools_architecture = (
-                self.arch
-            )  # architecture selector passed to vcvarsall.bat
-            environ["ARCHITECTURE"] = vs_tools_architecture
+            environ["ARCHITECTURE"] = (
+                "x64_arm64" if self.arch == "arm64" else self.arch
+            )
             return create_jobspec(
                 self.name,
                 ["tools\\run_tests\\artifacts\\build_artifact_protoc.bat"],
@@ -431,6 +430,7 @@ def targets():
             ),  # builds universal binary (x64 + arm64)
             ProtocArtifact("windows", "x64", presubmit=True),
             ProtocArtifact("windows", "x86", presubmit=True),
+            ProtocArtifact("windows", "arm64", presubmit=True),
             PythonArtifact(
                 "manylinux2014", "x64", "cp310-cp310", presubmit=True
             ),
