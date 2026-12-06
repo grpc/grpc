@@ -91,12 +91,52 @@ namespace Grpc.Core.Internal
                    return CpuArchitecture.Unknown;
             }
 #else
-            // on legacy .NET Framework, RuntimeInformation is not available
-            // but our choice of supported architectures there
-            // is also very limited, so we simply take our best guess.
-            return Environment.Is64BitProcess ? CpuArchitecture.X64 : CpuArchitecture.X86;
+            if (!Environment.Is64BitProcess)
+            {
+                return CpuArchitecture.X86;
+            }
+
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+            {
+                try
+                {
+                    // Query the process, not the OS: x64 MSBuild can be emulated on ARM64.
+                    const int processMachineTypeInfo = 9;
+                    const ushort imageFileMachineArm64 = 0xAA64;
+                    if (GetProcessInformation(GetCurrentProcess(), processMachineTypeInfo,
+                        out ProcessMachineInformation machine, Marshal.SizeOf(typeof(ProcessMachineInformation))) &&
+                        machine.ProcessMachine == imageFileMachineArm64)
+                    {
+                        return CpuArchitecture.Arm64;
+                    }
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    // Older Windows versions do not export GetProcessInformation.
+                }
+            }
+
+            return CpuArchitecture.X64;
 #endif
         }
+
+#if !NETSTANDARD && !NETCORE
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessMachineInformation
+        {
+            public ushort ProcessMachine;
+            public ushort Reserved;
+            public uint MachineAttributes;
+        }
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetProcessInformation(IntPtr process, int informationClass,
+            out ProcessMachineInformation information, int informationSize);
+#endif
 
         [DllImport("libc")]
         static extern int uname(IntPtr buf);

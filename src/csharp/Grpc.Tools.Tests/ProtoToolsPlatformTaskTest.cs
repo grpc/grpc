@@ -16,7 +16,7 @@
 
 #endregion
 
-using System.Runtime.InteropServices;  // For NETCORE tests.
+using System.Runtime.InteropServices;
 using Microsoft.Build.Framework;
 using Moq;
 using NUnit.Framework;
@@ -135,10 +135,12 @@ namespace Grpc.Tools.Tests
         }
 
         [Test, Platform(Include = "64-Bit", Exclude = "MacOSX")]
-        public void CpuIsX64()
+        public void CpuIs64Bit()
         {
             _cpuMatched++;
-            Assert.AreEqual("x64", _task.Cpu);
+            var expected = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                && RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "arm64" : "x64";
+            Assert.AreEqual(expected, _task.Cpu);
         }
 
         // On macosx a single universal binary is shipped
