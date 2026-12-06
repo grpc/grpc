@@ -66,6 +66,18 @@ cdef class _BoundEventLoop:
 cdef class PollerCompletionQueue(BaseCompletionQueue):
 
     def __cinit__(self):
+        # Every other cygrpc constructor that touches Core
+        # (Channel, CompletionQueue, ...) calls
+        # fork_handlers_and_grpc_init() first; this one did not, so
+        # constructing a PollerCompletionQueue before any aio
+        # initialization jumped through a NULL function pointer and
+        # segfaulted. grpc_init() (called here) is the missing piece:
+        # _initialize_poller() likewise calls grpc_init() before
+        # constructing the global poller. Do NOT call init_grpc_aio()
+        # here instead: it creates the global PollerCompletionQueue
+        # itself, so calling it from this constructor would recurse
+        # and inflate the aio refcount.
+        fork_handlers_and_grpc_init()
         self._cq = grpc_completion_queue_create_for_next(NULL)
         self._shutdown.store(False)
         self._poller_thread = threading.Thread(target=self._poll_wrapper, daemon=True)
