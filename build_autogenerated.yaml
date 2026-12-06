@@ -10217,6 +10217,22 @@ targets:
   - gtest
   - grpc_test_util
   uses_polling: false
+- name: delayed_close_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/end2end/cq_verifier.h
+  src:
+  - test/core/end2end/cq_verifier.cc
+  - test/core/transport/chttp2/delayed_close_test.cc
+  deps:
+  - gtest
+  - grpc_test_util
+  platforms:
+  - linux
+  - posix
+  - mac
 - name: delegating_channel_test
   gtest: true
   build: test
