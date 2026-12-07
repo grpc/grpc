@@ -599,12 +599,16 @@ cdef class Channel:
 
     Returns:
       The registered call handle pointer in the form of a Python Long.
+
+    Raises:
+      ValueError: If the channel is closed.
     """
     with self._state.condition:
-      if not self._state.open:
+      if self._state.open:
+        if method not in self._registered_call_handles:
+          self._registered_call_handles[method] = CallHandle(
+              cpython.PyLong_FromVoidPtr(self._state.c_channel), method)
+        return self._registered_call_handles[method].call_handle
+      else:
         raise ValueError(
             'Cannot register call handle: %s' % self._state.closed_reason)
-      if method not in self._registered_call_handles:
-        self._registered_call_handles[method] = CallHandle(
-            cpython.PyLong_FromVoidPtr(self._state.c_channel), method)
-      return self._registered_call_handles[method].call_handle

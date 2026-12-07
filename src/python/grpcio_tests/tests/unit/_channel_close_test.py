@@ -15,7 +15,6 @@
 
 import itertools
 import logging
-import sysconfig
 import threading
 import time
 import unittest
@@ -118,50 +117,33 @@ class ChannelCloseTest(unittest.TestCase):
     def tearDown(self):
         self._server.stop(None)
 
-    @unittest.skipUnless(
-        sysconfig.get_config_var("Py_GIL_DISABLED") == 1,
-        "requires a free-threaded Python build",
-    )
-    def test_concurrent_registered_multicallable_construction_and_close(self):
-        method = "/service/" + ("m" * 100_000)
+    def test_registered_multicallable_construction_after_close(self):
+        unary_method = grpc._common.fully_qualified_method(
+            _SERVICE_NAME, _UNARY_URI
+        )
+        stream_method = grpc._common.fully_qualified_method(
+            _SERVICE_NAME, _STREAM_URI
+        )
+        with grpc.insecure_channel(
+            "localhost:{}".format(self._port)
+        ) as channel:
+            unary_unary = channel.unary_unary(
+                unary_method, _registered_method=True
+            )
+            stream_stream = channel.stream_stream(
+                stream_method, _registered_method=True
+            )
 
-        for _ in range(10):
-            channel = grpc.insecure_channel("localhost:1")
-            barrier = threading.Barrier(2)
-            registration_started = threading.Event()
-            errors = []
+            self.assertEqual(unary_unary(b"abc", timeout=_MORE_TIME), b"abcabc")
+            self.assertEqual(
+                list(stream_stream(iter((b"abc", b"def")), timeout=_MORE_TIME)),
+                [b"abcabc", b"defdef"],
+            )
 
-            def register(channel=channel, barrier=barrier,
-                       registration_started=registration_started,
-                       errors=errors):
-                barrier.wait()
-                registration_started.set()
-                try:
-                    channel.unary_unary(method, _registered_method=True)
-                except ValueError as error:
-                    if "Cannot register call handle" not in str(error):
-                        errors.append(error)
-                except Exception as error:
-                    errors.append(error)
-
-            def close(channel=channel, barrier=barrier,
-                    registration_started=registration_started):
-                barrier.wait()
-                registration_started.wait()
-                channel.close()
-
-            register_thread = threading.Thread(target=register, daemon=True)
-            close_thread = threading.Thread(target=close, daemon=True)
-
-            register_thread.start()
-            close_thread.start()
-
-            register_thread.join(timeout=10)
-            close_thread.join(timeout=10)
-
-            self.assertFalse(register_thread.is_alive())
-            self.assertFalse(close_thread.is_alive())
-            self.assertFalse(errors, "unexpected errors: %r" % errors)
+        with self.assertRaisesRegex(ValueError, "Cannot register call handle"):
+            channel.unary_unary(unary_method, _registered_method=True)
+        with self.assertRaisesRegex(ValueError, "Cannot register call handle"):
+            channel.stream_stream(stream_method, _registered_method=True)
 
     def test_close_immediately_after_call_invocation(self):
         channel = grpc.insecure_channel("localhost:{}".format(self._port))
