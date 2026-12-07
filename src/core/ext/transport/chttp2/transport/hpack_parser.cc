@@ -83,10 +83,12 @@ struct Base64InverseTable {
 
 constexpr Base64InverseTable kBase64InverseTable;
 
-// Strip one trailing dot and an optional :port (a trailing colon followed
-// only by digits) from a host or :authority value, for comparison.
+// Strip an optional :port (a trailing colon followed only by digits)
+// and one trailing dot from a host or :authority value, for comparison.
+// The port must be stripped FIRST: in "foo.:80" the trailing dot sits
+// before the port, so stripping the dot first would leave "foo." and
+// falsely mismatch "foo".
 absl::string_view NormalizedHostForComparison(absl::string_view value) {
-  if (!value.empty() && value.back() == '.') value.remove_suffix(1);
   size_t colon = value.rfind(':');
   if (colon != absl::string_view::npos && colon != 0) {
     absl::string_view port = value.substr(colon + 1);
@@ -99,6 +101,7 @@ absl::string_view NormalizedHostForComparison(absl::string_view value) {
     }
     if (all_digits) value.remove_suffix(value.size() - colon);
   }
+  if (!value.empty() && value.back() == '.') value.remove_suffix(1);
   return value;
 }
 
