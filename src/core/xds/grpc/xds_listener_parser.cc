@@ -62,6 +62,16 @@ namespace grpc_core {
 
 namespace {
 
+// Maximum number of HTTP filters allowed in a single HttpConnectionManager.
+// Each filter in the chain adds stack frames when the filter chain is
+// instantiated for an RPC, so an unbounded filter list lets a control plane
+// crash the process with a stack overflow: a Listener with ~14,100 fault
+// filters segfaults a client using the default 8 MB stack (the crash goes
+// away with a 64 MB stack, and no RPC is needed for the config to be
+// accepted). Realistic configurations use a handful of filters; 100 leaves
+// ample headroom while staying far below the observed crash threshold.
+constexpr size_t kMaxHttpFilters = 100;
+
 struct FilterChain {
   struct FilterChainMatch {
     uint32_t destination_port = 0;
@@ -313,6 +323,12 @@ XdsListenerResource::HttpConnectionManager HttpConnectionManagerParse(
         entry.filter_config =
             factory->ParseTopLevelConfig(name, context, *extension, errors);
       }
+    }
+    if (http_connection_manager.http_filters.size() > kMaxHttpFilters) {
+      errors->AddError(absl::StrCat(
+          "too many HTTP filters: ",
+          http_connection_manager.http_filters.size(), " (max ",
+          kMaxHttpFilters, ")"));
     }
     if (errors->size() == original_error_size &&
         http_connection_manager.http_filters.empty()) {

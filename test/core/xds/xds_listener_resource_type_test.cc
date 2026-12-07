@@ -588,6 +588,44 @@ TEST_P(HttpConnectionManagerTest, DuplicateHttpFilterName) {
       << decode_result.resource.status();
 }
 
+TEST_P(HttpConnectionManagerTest, TooManyHttpFilters) {
+  HttpConnectionManager hcm;
+  for (int i = 0; i < 101; ++i) {
+    auto* filter = hcm.add_http_filters();
+    if (GetParam().in_api_listener) {
+      // Client.
+      filter->set_name(absl::StrCat("fault-", i));
+      filter->mutable_typed_config()->PackFrom(HTTPFault());
+    } else {
+      // Server (fault filter is client-only).
+      filter->set_name(absl::StrCat("rbac-", i));
+      filter->mutable_typed_config()->PackFrom(RBAC());
+    }
+  }
+  auto* filter = hcm.add_http_filters();
+  filter->set_name("router");
+  filter->mutable_typed_config()->PackFrom(Router());
+  auto* rds = hcm.mutable_rds();
+  rds->set_route_config_name("rds_name");
+  rds->mutable_config_source()->mutable_self();
+  Listener listener = MakeListener(hcm);
+  std::string serialized_resource;
+  ASSERT_TRUE(listener.SerializeToString(&serialized_resource));
+  auto* resource_type = XdsListenerResourceType::Get();
+  auto decode_result =
+      resource_type->Decode(decode_context_, serialized_resource);
+  EXPECT_EQ(decode_result.resource.status().code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      decode_result.resource.status().message(),
+      absl::StrCat(ErrorPrefix(), "[field:", FieldPrefix(),
+                   ".value["
+                   "envoy.extensions.filters.network.http_connection_manager.v3"
+                   ".HttpConnectionManager].http_filters "
+                   "error:too many HTTP filters: 102 (max 100)]"))
+      << decode_result.resource.status();
+}
+
 TEST_P(HttpConnectionManagerTest, HttpFilterMissingConfig) {
   HttpConnectionManager hcm;
   auto* filter = hcm.add_http_filters();
