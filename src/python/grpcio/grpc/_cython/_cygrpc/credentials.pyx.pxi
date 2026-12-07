@@ -251,6 +251,10 @@ cdef class SSLChannelCredentials(ChannelCredentials):
 cdef class CompositeChannelCredentials(ChannelCredentials):
 
   def __cinit__(self, call_credentialses, channel_credentials):
+    if call_credentialses is None:
+      raise ValueError('Call credentials may not be None.')
+    if channel_credentials is None:
+      raise ValueError('Channel credentials may not be None.')
     self._call_credentialses = call_credentialses
     self._channel_credentials = channel_credentials
 
@@ -270,6 +274,8 @@ cdef class CompositeChannelCredentials(ChannelCredentials):
 cdef class XDSChannelCredentials(ChannelCredentials):
 
     def __cinit__(self, fallback_credentials):
+        if fallback_credentials is None:
+            raise ValueError('Fallback credentials may not be None.')
         self._fallback_credentials = fallback_credentials
 
     cdef grpc_channel_credentials *c(self) except *:
