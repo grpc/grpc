@@ -14,6 +14,8 @@
 """Tests of channel arguments on client/server side."""
 
 from concurrent import futures
+from decimal import Decimal
+from fractions import Fraction
 import logging
 import unittest
 
@@ -64,7 +66,9 @@ class ChannelArgsTest(unittest.TestCase):
         # becoming a GRPC_ARG_POINTER with address (void*)int(value),
         # which C-core then reads as "no value set" and leaves the
         # limit unenforced (C-L243-1).
-        for value in (10.5, 100.5):
+        # decimal.Decimal and fractions.Fraction truncate the same way
+        # (they define __int__), so they must be rejected too.
+        for value in (10.5, 100.5, Decimal("10.5"), Fraction(21, 2)):
             with self.assertRaises(TypeError):
                 grpc.insecure_channel(
                     "localhost:8080",
