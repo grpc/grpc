@@ -45,6 +45,10 @@ cdef class Server:
     cdef _ChannelArgs channel_args
     cdef list arguments_list
     fork_handlers_and_grpc_init()
+    # Record that this object performed grpc_init(): __dealloc__ runs
+    # even when __cinit__ never ran (a bare __new__ fails the arity check
+    # before the body executes), and only this flag tells the two apart.
+    self._grpc_initialized = True
     self.references = []
     self.registered_completion_queues = []
     self.is_started = False
@@ -255,5 +259,11 @@ cdef class Server:
         self.c_server = NULL
 
   def __dealloc__(self):
-    if self.c_server == NULL:
+    # __dealloc__ runs even when __cinit__ never ran: a bare
+    # Server.__new__(Server) fails the __cinit__ arity check before the
+    # body executes, so grpc_init() never ran for this object, c_server
+    # is still NULL, and the grpc_shutdown() below is unbalanced and
+    # segfaults (L983-C1). Only shut down if this object performed the
+    # init.
+    if self.c_server == NULL and self._grpc_initialized:
       grpc_shutdown()
