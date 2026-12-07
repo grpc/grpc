@@ -94,6 +94,10 @@ cdef class PollerCompletionQueue(BaseCompletionQueue):
 
         self._queue = cpp_event_queue()
 
+    def __dealloc__(self):
+        self.shutdown()
+        grpc_shutdown()
+
     def bind_loop(self, object loop):
         if loop in self._loops:
             return
@@ -134,6 +138,9 @@ cdef class PollerCompletionQueue(BaseCompletionQueue):
             self._poll()
 
     cdef shutdown(self):
+        if self._cq == NULL:
+            return
+
         # Removes the socket hook from loops
         for loop in self._loops:
             self._loops.get(loop).close()
@@ -150,6 +157,7 @@ cdef class PollerCompletionQueue(BaseCompletionQueue):
         while not self._shutdown.load():
             self._poller_thread.join(timeout=_POLL_AWAKE_INTERVAL_S)
         grpc_completion_queue_destroy(self._cq)
+        self._cq = NULL
 
         # Clean up the write socket
         self._write_socket.close()
