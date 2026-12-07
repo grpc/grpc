@@ -58,6 +58,9 @@ cdef class _ChannelArg:
       self.c_argument = (<_GrpcArgWrapper>value).arg
       self.c_argument.key = encoded_key
     elif isinstance(value, tuple) and len(value) == 2 and value[0] == "grpc.python._cygrpc._GrpcArgWrapper":
+      if not isinstance(value[1], _GrpcArgWrapper):
+        raise TypeError(
+            "Invalid magic-tuple: second element must be a _GrpcArgWrapper")
       # Same validation for the magic-tuple form: _unwrap_grpc_arg
       # returns the bare wrapper's never-initialized arg (NULL key),
       # so check the unwrapped struct before copying it, and keep
