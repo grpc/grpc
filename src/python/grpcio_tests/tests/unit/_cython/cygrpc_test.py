@@ -84,6 +84,53 @@ class TypeSmokeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Test method anyway!"):
             channel.next_call_event()
 
+    def test_operate_with_none_operation_raises(self):
+        """operate() with a None operation raises TypeError, not SIGSEGV.
+
+        _BatchOperationTag.prepare() dispatches each operation through
+        the Cython vtable (operation.c()). None passes the
+        extension-type check that rejects ints, so the vtable load at
+        +0x10 of None yields 0 and the indirect call jumps to NULL
+        (SIGSEGV, rip_off 0x82dde9; lane L983 leg c92r, rc=-11 x2,
+        integrated_call with ops=(None,)). With the guard, prepare()
+        rejects None items before any operation is dispatched. A
+        regression here crashes the test runner rather than failing
+        this test.
+        """
+        channel = cygrpc.Channel(
+            ("unix:/tmp/cygrpc_none_op_test_%d.sock" % int(time.time()))
+            .encode(),
+            (),
+            None,
+        )
+        try:
+            call = channel.integrated_call(
+                0,
+                b"/t/M",
+                None,
+                time.time() + 30,
+                None,
+                None,
+                [
+                    (
+                        [
+                            cygrpc.SendInitialMetadataOperation(
+                                (), _EMPTY_FLAGS
+                            ),
+                            cygrpc.ReceiveStatusOnClientOperation(
+                                _EMPTY_FLAGS
+                            ),
+                        ],
+                        "t",
+                    )
+                ],
+                None,
+            )
+            with self.assertRaises(TypeError):
+                call.operate((None,), "t2")
+        finally:
+            channel.close(cygrpc.StatusCode.ok, "test being torn down!")
+
     def test_metadata_plugin_call_credentials_up_down(self):
         cygrpc.MetadataPluginCallCredentials(
             _metadata_plugin, b"test plugin name!"
