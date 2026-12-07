@@ -1128,13 +1128,18 @@ void RetryFilter::LegacyCallData::CallAttempt::BatchData::
         // such retry against the attempt budget -- the configured
         // maxAttempts when a retry policy is present, and
         // kMaxAttemptsWithoutRetryPolicy otherwise -- and fail the call
-        // once the budget is exhausted.
-        ++calld->num_attempts_completed_;
+        // once the budget is exhausted. Count them in a separate
+        // counter: per gRFC A6, transparent retries were never sent on
+        // the wire and must not count as RPC attempts, so they must not
+        // inflate num_attempts_completed_ (which feeds the
+        // grpc-retry-attempts header and the configurable-retry budget).
+        ++calld->num_transparent_retries_not_sent_on_wire_;
         const int max_attempts =
             calld->retry_policy_ == nullptr
                 ? kMaxAttemptsWithoutRetryPolicy
                 : calld->retry_policy_->max_attempts();
-        if (calld->num_attempts_completed_ < max_attempts) {
+        if (calld->num_transparent_retries_not_sent_on_wire_ <
+            max_attempts) {
           retry = kTransparentRetry;
         }
       } else if (*stream_network_state ==

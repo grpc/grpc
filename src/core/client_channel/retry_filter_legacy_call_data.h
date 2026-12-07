@@ -408,6 +408,11 @@ class RetryFilter::LegacyCallData final {
   bool retry_codepath_started_ : 1;
   bool sent_transparent_retry_not_seen_by_server_ : 1;
   int num_attempts_completed_ = 0;
+  // Transparent retries for streams never sent on the wire are counted
+  // separately: per gRFC A6 they must not count as RPC attempts, so
+  // they must not increment num_attempts_completed_ (which feeds the
+  // grpc-retry-attempts header and the configurable-retry budget).
+  int num_transparent_retries_not_sent_on_wire_ = 0;
   grpc_event_engine::experimental::EventEngine::TaskHandle retry_timer_handle_ =
       grpc_event_engine::experimental::EventEngine::TaskHandle::kInvalid;
   grpc_closure retry_closure_;
