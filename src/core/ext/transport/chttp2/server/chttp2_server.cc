@@ -586,15 +586,15 @@ void NewChttp2ServerListener::HandshakingConnection::OnHandshakeDoneLocked(
       // v1 stack
       OrphanablePtr<Transport> transport(grpc_create_chttp2_transport(
           args, std::move((*result)->endpoint), false));
+      auto settings_sent_time = settings_handshake_result->settings_sent_time();
+      args = args.Remove(Http2SettingsHandshakeResult::ChannelArgName());
       auto transport_ref = transport->Ref();
       if (listener_state_->OnHandshakeDone(this, std::move(transport),
                                            accepting_pollset_, args)) {
-        args = args.Remove(Http2SettingsHandshakeResult::ChannelArgName());
         grpc_chttp2_transport_start_reading(
             transport_ref.get(), (*result)->read_buffer.c_slice_buffer(),
             /*notify_on_receive_settings=*/nullptr, nullptr,
-            /*notify_on_close=*/nullptr,
-            settings_handshake_result->settings_sent_time());
+            /*notify_on_close=*/nullptr, settings_sent_time);
       }
       transport_passed_to_server = true;
     } else {
