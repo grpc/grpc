@@ -161,6 +161,7 @@ grpc_cc_test(
         "//:grpc++_base",
         "//:grpc_base",
         "//src/core:channel_args_endpoint_config",
+        "//src/core:histogram",
         "//src/core:instrument",
         "//src/cpp/ext/otel:otel_plugin",
         "//test/core/promise:test_context",

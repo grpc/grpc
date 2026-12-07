@@ -2245,7 +2245,8 @@ Http2ServerTransport::Http2ServerTransport(
       channel_args.GetObject<Http2SettingsHandshakeResult>();
   if (handshake_result != nullptr) {
     settings_->InitFromHandshake(handshake_result->local_settings_sent(),
-                                 handshake_result->peer_initial_settings());
+                                 handshake_result->peer_initial_settings(),
+                                 handshake_result->settings_sent_time());
     flow_control_.FlushedSettings();
     EnforceLatestIncomingSettings();
     transport_write_context_.SetFirstWriteCompleted();
@@ -2343,7 +2344,6 @@ void Http2ServerTransport::Orphan() {
 void Http2ServerTransport::SpawnTransportLoops() {
   GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::SpawnTransportLoops Begin";
   MaybeSpawnKeepaliveLoop();
-  MaybeSpawnWaitForSettingsTimeout();
 
   if (!TriggerWriteCycleOrHandleError()) {
     return;
@@ -2352,6 +2352,7 @@ void Http2ServerTransport::SpawnTransportLoops() {
   // ReadLoop is spawned after the first write.
   // For Server, read happens before write. So ReadLoop is spawned first.
   SpawnGuardedTransportParty("ReadLoop", UntilTransportClosed(ReadLoop()));
+  MaybeSpawnWaitForSettingsTimeout();
   GRPC_DCHECK(!is_multiplexer_loop_spawned_);
   SpawnGuardedTransportParty("MultiplexerLoop",
                              UntilTransportClosed(MultiplexerLoop()));

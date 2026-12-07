@@ -143,7 +143,7 @@ void ReadChannelArgs(const ChannelArgs& channel_args,
                                  : kDefaultPingTimeout));
   args.settings_timeout =
       channel_args.GetDurationFromIntMillis(GRPC_ARG_SETTINGS_TIMEOUT)
-          .value_or(std::max(args.keepalive_timeout * 2, Duration::Minutes(1)));
+          .value_or(std::max(args.keepalive_timeout * 2, Duration::Minutes(2)));
 
   args.keepalive_permit_without_calls =
       channel_args.GetBool(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS)

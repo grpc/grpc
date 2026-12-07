@@ -709,6 +709,7 @@ class RustLanguage:
             + _SKIP_DATA_FRAME_PADDING
             + _AUTH_TEST_CASES
             + _ORCA_TEST_CASES
+            + ["cancel_after_begin", "cancel_after_first_response"]
         )
 
     def unimplemented_test_cases_server(self):

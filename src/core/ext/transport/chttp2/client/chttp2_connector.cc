@@ -404,12 +404,14 @@ void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
       result_->transport = grpc_create_chttp2_transport(
           (*result)->args, std::move((*result)->endpoint), true);
       GRPC_CHECK_NE(result_->transport, nullptr);
-      result_->channel_args = std::move((*result)->args);
+      result_->channel_args = (*result)->args.Remove(
+          Http2SettingsHandshakeResult::ChannelArgName());
       grpc_chttp2_transport_start_reading(
           result_->transport, (*result)->read_buffer.c_slice_buffer(),
           /*notify_on_receive_settings=*/nullptr,
           /*interested_parties_until_recv_settings=*/nullptr,
-          /*notify_on_close=*/nullptr);
+          /*notify_on_close=*/nullptr,
+          settings_handshake_result->settings_sent_time());
 #ifdef GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2
       // GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2 is a temporary fix to help
       // some customers who are having severe memory constraints. This macro
@@ -446,7 +448,8 @@ void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
                                           /*on_receive_settings=*/nullptr);
       GRPC_DCHECK_NE(client_transport, nullptr);
       result_->transport = client_transport;
-      result_->channel_args = std::move((*result)->args);
+      result_->channel_args = (*result)->args.Remove(
+          Http2SettingsHandshakeResult::ChannelArgName());
       client_transport->SpawnTransportLoops();
     }
 #endif  // GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2

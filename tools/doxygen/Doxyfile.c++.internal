@@ -3282,6 +3282,8 @@ src/core/xds/grpc/xds_routing.h \
 src/core/xds/grpc/xds_server_grpc.cc \
 src/core/xds/grpc/xds_server_grpc.h \
 src/core/xds/grpc/xds_server_grpc_interface.h \
+src/core/xds/grpc/xds_side_channel.cc \
+src/core/xds/grpc/xds_side_channel.h \
 src/core/xds/grpc/xds_tls_context.cc \
 src/core/xds/grpc/xds_tls_context.h \
 src/core/xds/grpc/xds_tls_context_parser.cc \
@@ -3301,6 +3303,7 @@ src/core/xds/xds_client/xds_bootstrap.h \
 src/core/xds/xds_client/xds_channel_args.h \
 src/core/xds/xds_client/xds_client.cc \
 src/core/xds/xds_client/xds_client.h \
+src/core/xds/xds_client/xds_client_interface.h \
 src/core/xds/xds_client/xds_locality.h \
 src/core/xds/xds_client/xds_metrics.h \
 src/core/xds/xds_client/xds_resource_type.h \
