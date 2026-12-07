@@ -551,7 +551,11 @@ void NewChttp2ServerListener::HandshakingConnection::Start(
 
 void NewChttp2ServerListener::HandshakingConnection::StartLocked(
     OrphanablePtr<grpc_endpoint> endpoint, const ChannelArgs& args) {
-  if (handshake_mgr_ == nullptr) return;  // Already shut down.
+  if (handshake_mgr_ == nullptr) {
+    listener_state_->OnHandshakeDone(this, /*transport=*/nullptr,
+                                     accepting_pollset_, args);
+    return;
+  }
   CoreConfiguration::Get().handshaker_registry().AddHandshakers(
       HANDSHAKER_SERVER, args, interested_parties_, handshake_mgr_.get());
   handshake_mgr_->Add(MakeHttp2SettingsHandshaker(/*is_client=*/false));

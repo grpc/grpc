@@ -1359,6 +1359,7 @@ grpc_cc_test(
         "//:grpc_public_hdrs",
         "//:grpc_security_base",
         "//:server",
+        "//src/core:experiments",
         "//src/core:grpc_insecure_credentials",
         "//src/core:grpc_tls_credentials",
         "//src/core:grpc_transport_chttp2_server",

@@ -273,9 +273,12 @@ class Server : public ServerInterface,
     //
     // Upon success, holds ownership of the connection and returns the
     // channel args to use for the handshake.  The caller is expected to
-    // start the handshake on the connection.
+    // start the handshake on the connection and must subsequently call
+    // OnHandshakeDone() exactly once (passing a null transport if the
+    // connection was orphaned before the handshake started).
     //
-    // Upon failure, orphans the connection and returns nullopt.
+    // Upon failure, orphans the connection, releases the quota, and returns
+    // nullopt.  The caller must not call OnHandshakeDone().
     //
     // TODO(roth): When we eventually need to support transports that
     // are not endpoint-based, we'll need to change this API to not take
