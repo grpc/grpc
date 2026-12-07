@@ -13,6 +13,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -21,11 +24,13 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 
@@ -45,11 +50,19 @@ var workingDirArg = flag.String("workspace", ".", "Working directory for bazel w
 var verifyCpes = flag.Bool("verify_cpes", false, "Check every CPE entry against the NVD CPE dictionary and CVEs in the NVD")
 var ignoreDevDependency = flag.Bool("ignore_dev_dependency", !includeDevDependencies, "Ignore dev dependencies for SBOM generation")
 
+var runCtx = context.Background()
+
 func main() {
 	flag.Parse()
 	if *verifyCpes {
 		os.Exit(runVerifyCpes())
 	}
+
+	// so that cleanup happens even when process killed by SIGTERM or SIGINT
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	runCtx = ctx
+
 	var err error
 	workingDir, err = filepath.Abs(filepath.Clean(*workingDirArg))
 	if err != nil {
@@ -100,7 +113,7 @@ type commandRunner func(dir, name string, args ...string) (stdout, stderr []byte
 // This is always used as the commandRunner for the application proper,
 // alternative commandRunner functions are used in unit tests.
 var runCommand commandRunner = func(dir, name string, args ...string) ([]byte, []byte, error) {
-	cmd := exec.Command(name, args...)
+	cmd := exec.CommandContext(runCtx, name, args...)
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_NO_LAZY_FETCH=1")
@@ -108,6 +121,9 @@ var runCommand commandRunner = func(dir, name string, args ...string) ([]byte, [
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
+	if runCtx.Err() != nil {
+		panic(fmt.Sprintf("interrupted while running %s %v", name, args))
+	}
 	stdoutBytes, stderrBytes := stdout.Bytes(), stderr.Bytes()
 	return stdoutBytes, stderrBytes, err
 }
@@ -206,8 +222,6 @@ func genSupplyChain() {
 	}
 
 	depMap := map[string]sbomDep{}
-	// TODO: confirm that current sbomDep struct actually includes the
-	// information that an sbom.json needs (does it need to track edges?)
 	addBazelGraph(depMap, runCommand)
 	if pyReqFile, err := findPyReqFile(workingDir); err == nil {
 		addPipDeps(depMap, pyReqFile)
@@ -222,7 +236,7 @@ func genSupplyChain() {
 	if err != nil {
 		panic(err)
 	}
-	if err := os.WriteFile(filepath.Join(workingDir, "test_output.json"), jsonBytes, 644); err != nil {
+	if err := os.WriteFile(filepath.Join(workingDir, "test_output.json"), jsonBytes, 0o644); err != nil {
 		panic(err)
 	}
 	// TODO: format dependencies for SBOM
@@ -382,7 +396,7 @@ func getNamePlusVersion(link string) (name, version string, err error) {
 // This should however be modified to fetch all tags, and then find the most
 // tag that's in a suitable version format.
 func hashToVersion(sha string, repoUrl string, command commandRunner, modKey string) (inferredVersion string, err error) {
-	tmpDirPath, err := os.MkdirTemp(workingDir, "tmp-dir")
+	tmpDirPath, err := os.MkdirTemp("", "grpc-supplychain-")
 	// panic because this not working suggests a deeper issue with the setup
 	if err != nil {
 		panic(fmt.Errorf("ERROR: fatal error calling `os.MkdirTemp`: %w", err))
@@ -500,11 +514,6 @@ func processPipDep(depMap map[string]sbomDep, lineBuffer []string) {
 // determining via graph edges whether a Python dependency is effectively a dev
 // dependency (which would add significant complexity)
 
-// TODO: get hashes from pip deps and other relevant metadat
-// we can use the output from
-// `bazel mod graph --output=json --extension_info=repos [--ignore_dev_dependency]`
-// to get the hub name from the root's extensionUsages entry for ...pip.bzl%pip.
-// This could be hardcoded, but better to get it dynamically.
 // Then, do a batched call to
 // `bazel mod show_repo --output=streamed_jsonproto [--ignore_dev_dependency] <every module key> @<each http_archive repo> @grpc_python_dependencies`
 // this gives @name for pparentName and @@name for canonicalName.
@@ -602,24 +611,82 @@ func getPurl(rule repoRule) (purl string, urls []string, hash []string, props []
 		panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s points to a local repository, and may not have an upstream URL", rule.CanonicalName, rule.ModuleKey))
 	}
 	for _, attrib := range rule.Attribute {
-		if attrib.Name == "url" {
-			urls = append(urls, attrib.StringValue)
-		}
-		if attrib.Name == "urls" {
-			urls = append(urls, attrib.StringListValue...)
-		}
+		// the integrity attribute is in base64, the sha256 attribute is hex
 		if attrib.Name == "integrity" {
-			hash = append(hash, attrib.StringValue)
-			if hash[0] == "" {
-				if len(attrib.StringListValue) > 0 {
-					hash = attrib.StringListValue
-				} else {
-					panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s hash no hash value", rule.CanonicalName, rule.ModuleKey))
+			if len(attrib.StringValue) > 0 {
+				algorithm, hashVal, found := strings.Cut(attrib.StringValue, "-")
+				if !found {
+					panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s hash no algorithm specification for hash value %s", rule.CanonicalName, rule.ModuleKey, attrib.StringValue))
+				}
+				byteHash, err := base64.StdEncoding.DecodeString(hashVal)
+				if err != nil {
+					panic(err)
+				}
+				hexHash := hex.EncodeToString(byteHash)
+				hash = append(hash, algorithm+"-"+hexHash)
+			} else if len(attrib.StringListValue) > 0 {
+				for _, hashVal := range attrib.StringListValue {
+					if len(hashVal) == 0 {
+						continue
+					}
+					algorithm, hashVal, found := strings.Cut(hashVal, "-")
+					if !found {
+						panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s hash no algorithm specification for hash value %s", rule.CanonicalName, rule.ModuleKey, attrib.StringValue))
+					}
+					byteHash, err := base64.StdEncoding.DecodeString(hashVal)
+					if err != nil {
+						panic(err)
+					}
+					hexHash := hex.EncodeToString(byteHash)
+					hash = append(hash, algorithm+"-"+hexHash)
 				}
 			}
+			continue
 		}
-
+		if attrib.Name == "url" {
+			if len(attrib.StringValue) > 0 {
+				urls = append(urls, attrib.StringValue)
+			}
+			continue
+		}
+		if attrib.Name == "urls" {
+			for _, url := range attrib.StringListValue {
+				if len(url) > 0 {
+					urls = append(urls, url)
+				}
+			}
+			continue
+		}
+		// sha256 always comes after integrity
+		if attrib.Name == "sha256" {
+			if len(attrib.StringValue) > 0 {
+				hash = append(hash, "sha256-"+attrib.StringValue)
+			} else if len(attrib.StringListValue) > 0 {
+				for _, hashValue := range attrib.StringListValue {
+					if len(hashValue) > 0 {
+						hash = append(hash, "sha256-"+hashValue)
+					}
+				}
+			}
+			continue
+		}
 	}
+
+	if len(hash) == 0 {
+		panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s hash no hash value", rule.CanonicalName, rule.ModuleKey))
+	}
+
+	// dedupe hashes
+	hashSet := make(map[string]struct{}, len(hash))
+	uniqueHashes := make([]string, 0, len(hash))
+	for _, hashValue := range hash {
+		if _, ok := hashSet[hashValue]; !ok {
+			uniqueHashes = append(uniqueHashes, hashValue)
+			hashSet[hashValue] = struct{}{}
+		}
+	}
+	hash = uniqueHashes
+
 	if urls == nil {
 		panic(fmt.Sprintf("ERROR: No urls found in attributes for module with canonicalName %s and moduleKey %s\n", rule.CanonicalName, rule.ModuleKey))
 	}
