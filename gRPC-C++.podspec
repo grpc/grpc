@@ -22,7 +22,7 @@
 Pod::Spec.new do |s|
   s.name     = 'gRPC-C++'
   # TODO (mxyan): use version that match gRPC version when pod is stabilized
-  version = '1.86.0-dev'
+  version = '1.87.0-dev'
   s.version  = version
   s.summary  = 'gRPC C++ library'
   s.homepage = 'https://grpc.io'
@@ -647,6 +647,8 @@ Pod::Spec.new do |s|
                       'src/core/ext/upb-gen/envoy/extensions/grpc_service/channel_credentials/xds/v3/xds_credentials.upb_minitable.h',
                       'src/core/ext/upb-gen/envoy/extensions/http/stateful_session/cookie/v3/cookie.upb.h',
                       'src/core/ext/upb-gen/envoy/extensions/http/stateful_session/cookie/v3/cookie.upb_minitable.h',
+                      'src/core/ext/upb-gen/envoy/extensions/load_balancing_policies/autosharding/v3/autosharding.upb.h',
+                      'src/core/ext/upb-gen/envoy/extensions/load_balancing_policies/autosharding/v3/autosharding.upb_minitable.h',
                       'src/core/ext/upb-gen/envoy/extensions/load_balancing_policies/client_side_weighted_round_robin/v3/client_side_weighted_round_robin.upb.h',
                       'src/core/ext/upb-gen/envoy/extensions/load_balancing_policies/client_side_weighted_round_robin/v3/client_side_weighted_round_robin.upb_minitable.h',
                       'src/core/ext/upb-gen/envoy/extensions/load_balancing_policies/common/v3/common.upb.h',
@@ -1512,6 +1514,7 @@ Pod::Spec.new do |s|
                       'src/core/xds/grpc/xds_routing.h',
                       'src/core/xds/grpc/xds_server_grpc.h',
                       'src/core/xds/grpc/xds_server_grpc_interface.h',
+                      'src/core/xds/grpc/xds_side_channel.h',
                       'src/core/xds/grpc/xds_tls_context.h',
                       'src/core/xds/grpc/xds_tls_context_parser.h',
                       'src/core/xds/grpc/xds_transport_factory_grpc.h',
@@ -1522,6 +1525,7 @@ Pod::Spec.new do |s|
                       'src/core/xds/xds_client/xds_bootstrap.h',
                       'src/core/xds/xds_client/xds_channel_args.h',
                       'src/core/xds/xds_client/xds_client.h',
+                      'src/core/xds/xds_client/xds_client_interface.h',
                       'src/core/xds/xds_client/xds_locality.h',
                       'src/core/xds/xds_client/xds_metrics.h',
                       'src/core/xds/xds_client/xds_resource_type.h',
@@ -2115,6 +2119,8 @@ Pod::Spec.new do |s|
                               'src/core/ext/upb-gen/envoy/extensions/grpc_service/channel_credentials/xds/v3/xds_credentials.upb_minitable.h',
                               'src/core/ext/upb-gen/envoy/extensions/http/stateful_session/cookie/v3/cookie.upb.h',
                               'src/core/ext/upb-gen/envoy/extensions/http/stateful_session/cookie/v3/cookie.upb_minitable.h',
+                              'src/core/ext/upb-gen/envoy/extensions/load_balancing_policies/autosharding/v3/autosharding.upb.h',
+                              'src/core/ext/upb-gen/envoy/extensions/load_balancing_policies/autosharding/v3/autosharding.upb_minitable.h',
                               'src/core/ext/upb-gen/envoy/extensions/load_balancing_policies/client_side_weighted_round_robin/v3/client_side_weighted_round_robin.upb.h',
                               'src/core/ext/upb-gen/envoy/extensions/load_balancing_policies/client_side_weighted_round_robin/v3/client_side_weighted_round_robin.upb_minitable.h',
                               'src/core/ext/upb-gen/envoy/extensions/load_balancing_policies/common/v3/common.upb.h',
@@ -2980,6 +2986,7 @@ Pod::Spec.new do |s|
                               'src/core/xds/grpc/xds_routing.h',
                               'src/core/xds/grpc/xds_server_grpc.h',
                               'src/core/xds/grpc/xds_server_grpc_interface.h',
+                              'src/core/xds/grpc/xds_side_channel.h',
                               'src/core/xds/grpc/xds_tls_context.h',
                               'src/core/xds/grpc/xds_tls_context_parser.h',
                               'src/core/xds/grpc/xds_transport_factory_grpc.h',
@@ -2990,6 +2997,7 @@ Pod::Spec.new do |s|
                               'src/core/xds/xds_client/xds_bootstrap.h',
                               'src/core/xds/xds_client/xds_channel_args.h',
                               'src/core/xds/xds_client/xds_client.h',
+                              'src/core/xds/xds_client/xds_client_interface.h',
                               'src/core/xds/xds_client/xds_locality.h',
                               'src/core/xds/xds_client/xds_metrics.h',
                               'src/core/xds/xds_client/xds_resource_type.h',
