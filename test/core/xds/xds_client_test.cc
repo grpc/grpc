@@ -1944,14 +1944,16 @@ TEST_F(XdsClientTest, NackErrorDetailTruncatedWhenOversized) {
                /*resource_names=*/{"foo1"});
   // Send a response containing enough invalid resources that the NACK
   // error_detail would exceed the server's 4 MiB receive cap if sent
-  // untruncated: each invalid resource contributes ~107 bytes of error
-  // text, so 45000 resources produce an error_detail of ~5 MB.
+  // untruncated: each invalid resource contributes ~10 KB of error text
+  // (its ~10 KB name is echoed in the per-resource error prefix), so
+  // 450 resources produce an error_detail of ~5 MB.
   ResponseBuilder response_builder(XdsFooResourceType::Get()->type_url());
   response_builder.set_version_info("1").set_nonce("A");
-  for (int i = 0; i < 45000; ++i) {
+  const std::string long_name = absl::StrCat("foo1", std::string(10000, 'x'));
+  for (int i = 0; i < 450; ++i) {
     response_builder.AddInvalidResource(
         XdsFooResourceType::Get()->type_url(),
-        "{\"name\":\"foo1\",\"value\":[]}");
+        absl::StrCat("{\"name\":\"", long_name, "\",\"value\":[]}"));
   }
   stream->SendMessageToClient(response_builder.Serialize());
   // XdsClient should deliver an error to the watcher.
@@ -1976,14 +1978,15 @@ TEST_F(XdsClientTest, NackErrorDetailTruncatedWhenOversized) {
   // ...but must retain most of the bound (i.e. the fix must not
   // over-truncate to a small size)...
   EXPECT_GT(error_detail.size(), kFourMiB - 4096);
-  // ...must keep the first errors intact...
+  // ...must keep the first errors intact (the long name continues past
+  // "foo1", so only the name prefix is checked here)...
   EXPECT_THAT(error_detail, ::testing::StartsWith(
                                 "xDS response validation errors: ["
-                                "resource index 0: foo1: "));
+                                "resource index 0: foo1"));
   // ...and must end with the truncation marker, showing the tail was cut.
   EXPECT_THAT(error_detail, ::testing::EndsWith(" bytes truncated)"));
   EXPECT_THAT(error_detail,
-              ::testing::Not(::testing::HasSubstr("resource index 44999")));
+              ::testing::Not(::testing::HasSubstr("resource index 449")));
   // Cancel watch.
   CancelFooWatch(watcher.get(), "foo1");
   EXPECT_TRUE(stream->IsOrphaned());

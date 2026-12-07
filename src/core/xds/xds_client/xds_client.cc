@@ -890,10 +890,22 @@ std::string XdsClient::XdsChannel::AdsCall::CreateAdsRequest(
     // invalid route, cluster or listener), so without this the NACK is
     // rejected and the control plane never sees the rejection.
     if (error_string_storage.size() > kMaxNackErrorDetailSize) {
+      // Truncate at a UTF-8 character boundary: cutting mid-character
+      // would leave invalid UTF-8 in the message string field, and the
+      // control plane rejects the whole DiscoveryRequest on UTF-8
+      // validation. Walk back over continuation bytes (10xxxxxx) to the
+      // start of the split character and drop it entirely.
+      size_t truncation_point = kMaxNackErrorDetailSize;
+      while (truncation_point > 0 &&
+             (static_cast<unsigned char>(
+                  error_string_storage[truncation_point]) &
+              0xC0) == 0x80) {
+        --truncation_point;
+      }
       const size_t num_truncated_bytes =
-          error_string_storage.size() - kMaxNackErrorDetailSize;
+          error_string_storage.size() - truncation_point;
       error_string_storage = absl::StrCat(
-          error_string_storage.substr(0, kMaxNackErrorDetailSize), "... (",
+          error_string_storage.substr(0, truncation_point), "... (",
           num_truncated_bytes, " bytes truncated)");
     }
     upb_StringView error_description =
