@@ -549,6 +549,7 @@ grpc_fuzz_test(
     srcs = ["ext_authz_filter_test.cc"],
     external_deps = [
         "absl/status",
+        "absl/status:statusor",
         "absl/strings",
         "fuzztest",
         "fuzztest_main",

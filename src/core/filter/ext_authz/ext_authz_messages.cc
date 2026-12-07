@@ -21,7 +21,6 @@
 #include <grpc/support/time.h>
 
 #include <cstddef>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,12 +35,11 @@
 #include "src/core/call/status_util.h"
 #include "src/core/credentials/transport/tls/tls_utils.h"
 #include "src/core/lib/iomgr/resolved_address.h"
-#include "src/core/lib/slice/percent_encoding.h"
-#include "src/core/lib/slice/slice.h"
 #include "src/core/lib/surface/validate_metadata.h"
 #include "src/core/lib/transport/status_conversion.h"
 #include "src/core/util/time.h"
 #include "src/core/util/upb_utils.h"
+#include "src/core/util/uri.h"
 #include "src/core/util/validation_errors.h"
 #include "src/core/xds/grpc/xds_common_types.h"
 #include "src/core/xds/grpc/xds_common_types_parser.h"
@@ -92,7 +90,7 @@ envoy_config_core_v3_Address* CreateAddress(upb_Arena* arena,
 
 envoy_service_auth_v3_AttributeContext_Peer* CreateSource(
     upb_Arena* arena, const ExtAuthzCheckRequestParams& params) {
-  const EvaluateArgs& args = *params.args;
+  const EvaluateArgs& args = params.args;
   auto* source = envoy_service_auth_v3_AttributeContext_Peer_new(arena);
   auto* address =
       CreateAddress(arena, /*is_ip_address=*/args.GetPeerAddress().len != 0,
@@ -116,7 +114,7 @@ envoy_service_auth_v3_AttributeContext_Peer* CreateSource(
 
 envoy_service_auth_v3_AttributeContext_Peer* CreateDestination(
     upb_Arena* arena, const ExtAuthzCheckRequestParams& params) {
-  const EvaluateArgs& args = *params.args;
+  const EvaluateArgs& args = params.args;
   auto* destination = envoy_service_auth_v3_AttributeContext_Peer_new(arena);
   auto* address =
       CreateAddress(arena, /*is_ip_address=*/args.GetLocalAddress().len != 0,
@@ -146,8 +144,7 @@ envoy_service_auth_v3_AttributeContext_Request* CreateRequest(
   // time
   auto* timestamp = envoy_service_auth_v3_AttributeContext_Request_mutable_time(
       envoy_request, arena);
-  gpr_timespec ts = params.start_time.value_or(Timestamp::Now())
-                        .as_timespec(GPR_CLOCK_REALTIME);
+  gpr_timespec ts = params.start_time.as_timespec(GPR_CLOCK_REALTIME);
   TimestampToUpb(ts, timestamp);
   // http_request
   auto* http_request =
@@ -163,10 +160,10 @@ envoy_service_auth_v3_AttributeContext_Request* CreateRequest(
       http_request, StdStringToUpbString("HTTP/2"));
   // path
   envoy_service_auth_v3_AttributeContext_HttpRequest_set_path(
-      http_request, StdStringToUpbString(params.args->GetPath()));
+      http_request, StdStringToUpbString(params.args.GetPath()));
   // header_map
   auto* header_map = envoy_config_core_v3_HeaderMap_new(arena);
-  PopulateHeaderMap(*params.args->metadata(), params.allowed_headers,
+  PopulateHeaderMap(*params.args.metadata(), params.allowed_headers,
                     params.disallowed_headers, arena, header_map);
   envoy_service_auth_v3_AttributeContext_HttpRequest_set_header_map(
       http_request, header_map);
@@ -210,9 +207,7 @@ std::string GetUrlEncodedPemPeerCertificate(grpc_auth_context* auth_context) {
   // unencoded and encoding '~', neither of which can appear in a PEM
   // certificate, so ext_authz servers see the same value regardless of
   // whether the client is gRPC or Envoy.
-  Slice encoded = PercentEncodeSlice(Slice::FromCopiedString(pem_cert),
-                                     PercentEncodingType::URL);
-  return std::string(encoded.as_string_view());
+  return URI::PercentEncodeAllButUnreserved(pem_cert);
 }
 
 //

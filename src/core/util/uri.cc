@@ -203,6 +203,10 @@ std::string URI::PercentEncodePath(absl::string_view str) {
   return PercentEncode(str, IsPathChar);
 }
 
+std::string URI::PercentEncodeAllButUnreserved(absl::string_view str) {
+  return PercentEncode(str, IsUnreservedChar);
+}
+
 // Similar to `grpc_permissive_percent_decode_slice`, this %-decodes all valid
 // triplets, and passes through the rest verbatim.
 std::string URI::PercentDecode(absl::string_view str) {

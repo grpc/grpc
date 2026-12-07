@@ -5844,9 +5844,7 @@ grpc_cc_library(
         "grpc_check",
         "grpc_matchers",
         "metadata_batch",
-        "percent_encoding",
         "resolved_address",
-        "slice",
         "status_conversion",
         "time",
         "upb_utils",
@@ -5863,6 +5861,7 @@ grpc_cc_library(
         "//:grpc_credentials_util",
         "//:grpc_security_base",
         "//:protobuf_timestamp_upb",
+        "//:uri",
     ],
 )
 

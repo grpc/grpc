@@ -360,24 +360,25 @@ absl::Status ExtAuthzFilter::Call::OnOkResponse(
 }
 
 absl::Status ExtAuthzFilter::Call::OnCheckCallComplete(
-    absl::Status status, const std::optional<std::string>& check_response,
-    ClientMetadata& md, const ExtAuthzFilter* filter) {
+    absl::StatusOr<std::string> check_response, ClientMetadata& md,
+    const ExtAuthzFilter* filter) {
   GRPC_TRACE_LOG(ext_authz_filter, INFO)
-      << DebugTag(filter) << "ext_authz call completed: status=" << status;
+      << DebugTag(filter)
+      << "ext_authz call completed: status=" << check_response.status();
   const auto& config = *filter->config_;
-  if (!status.ok()) {
-    return HandleFailure(*filter, config, md, status.ToString());
-  }
-  if (!check_response.has_value()) {
-    return HandleFailure(*filter, config, md, "No response message received");
+  if (!check_response.ok()) {
+    return HandleFailure(*filter, config, md,
+                         check_response.status().ToString());
   }
   // Parse the received CheckResponse.
   auto response = ExtAuthzResponse::Parse(*check_response);
   if (!response.ok()) {
     return HandleFailure(*filter, config, md, response.status().ToString());
   }
-  // The parsed response is owned here and not used afterwards, so the allowed
-  // mutations are moved out of it rather than copied.
+  // The parsed response is owned here and not used afterwards, so it is passed
+  // by mutable reference, OnDeniedResponse() and OnOkResponse() remove the
+  // disallowed mutations from it in place and move the remaining headers out
+  // of it, rather than copying them.
   return MatchMutable(
       &response->response,
       [&](ExtAuthzResponse::DeniedResponse* denied) {
@@ -423,8 +424,19 @@ auto ExtAuthzFilter::Call::SendCheckRequest(std::string payload,
                    // Holds a ref to call until its status is received, since
                    // dropping the last ref cancels it.
                    [this, &md, filter, call,
-                    result = std::move(result)](absl::Status status) {
-                     return OnCheckCallComplete(std::move(status), result, md,
+                    result = std::move(result)](absl::Status status) mutable {
+                     // As for a unary call, a call that ends with OK but
+                     // without a response message fails.
+                     absl::StatusOr<std::string> check_response;
+                     if (!status.ok()) {
+                       check_response = std::move(status);
+                     } else if (!result.has_value()) {
+                       check_response =
+                           absl::InternalError("No response message received");
+                     } else {
+                       check_response = std::move(*result);
+                     }
+                     return OnCheckCallComplete(std::move(check_response), md,
                                                 filter);
                    });
       });
@@ -435,20 +447,15 @@ auto ExtAuthzFilter::Call::Authorize(ClientMetadata& md,
   const auto& config = *filter->config_;
   // Construct the CheckRequest parameters from client metadata and
   // configuration.
-  ExtAuthzCheckRequestParams params;
+  // Per-channel args are present only on the server side; EvaluateArgs leaves
+  // the connection information empty without them.
+  ExtAuthzCheckRequestParams params(&md, filter->per_channel_args_.has_value()
+                                             ? &*filter->per_channel_args_
+                                             : nullptr);
   params.is_client_call = filter->is_client_;
   params.allowed_headers = config.allowed_headers;
   params.disallowed_headers = config.disallowed_headers;
-  // Per-channel args are present only on the server side; EvaluateArgs leaves
-  // the connection information empty without them.
-  // Note that this must outlive the CreateExtAuthzRequest() call below, which
-  // reads through params.args.
-  EvaluateArgs evaluate_args(&md, filter->per_channel_args_.has_value()
-                                      ? &*filter->per_channel_args_
-                                      : nullptr);
-  params.args = &evaluate_args;
-  // AttributeContext.Request.time is the RPC's start time if it is recorded;
-  // otherwise, CreateExtAuthzRequest() uses the current time.
+  // AttributeContext.Request.time is the RPC's start time.
   // Note that we compute the start time from the time elapsed since the call
   // was created rather than via Timestamp::FromCycleCounterRoundDown(), since
   // the latter can be off by up to 2 seconds (the process epoch that it is
@@ -456,13 +463,10 @@ auto ExtAuthzFilter::Call::Authorize(ClientMetadata& md,
   // The alias is needed because ExtAuthzFilter::Call shadows the core Call
   // type in this scope.
   using CoreCall = ::grpc_core::Call;
-  if (const CoreCall* call = MaybeGetContext<CoreCall>(); call != nullptr) {
-    const Duration elapsed = Duration::FromTimespec(
-        gpr_cycle_counter_sub(gpr_get_cycle_counter(), call->start_time()));
-    params.start_time =
-        Timestamp::FromTimespecRoundDown(gpr_now(GPR_CLOCK_MONOTONIC)) -
-        elapsed;
-  }
+  const Duration elapsed = Duration::FromTimespec(gpr_cycle_counter_sub(
+      gpr_get_cycle_counter(), GetContext<CoreCall>()->start_time()));
+  params.start_time =
+      Timestamp::FromTimespecRoundDown(gpr_now(GPR_CLOCK_MONOTONIC)) - elapsed;
   // Used to populate AttributeContext.source on the server side.
   // Left empty unless the config sets include_peer_certificate.
   params.peer_certificate = filter->peer_certificate_;

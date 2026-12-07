@@ -142,8 +142,10 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
    private:
     std::string DebugTag(const ExtAuthzFilter* filter) const;
 
-    // Sends a CheckRequest for the RPC to the authorization service, and
-    // returns a promise for the status resulting from applying its response.
+    // Constructs and serializes the CheckRequest for the RPC, and then calls
+    // SendCheckRequest() to send it to the authorization service. Returns a
+    // promise for the status resulting from applying the response (or from
+    // HandleFailure(), if the CheckRequest can't be serialized).
     auto Authorize(ClientMetadata& md, ExtAuthzFilter* filter);
 
     // Returns a promise that runs the side-channel call to the authorization
@@ -152,11 +154,12 @@ class ExtAuthzFilter : public ImplementChannelFilter<ExtAuthzFilter> {
     auto SendCheckRequest(std::string payload, ClientMetadata& md,
                           ExtAuthzFilter* filter);
 
-    // Handles the completion of the side-channel call with \a status, applying
-    // the serialized CheckResponse \a check_response if the call succeeded.
-    absl::Status OnCheckCallComplete(
-        absl::Status status, const std::optional<std::string>& check_response,
-        ClientMetadata& md, const ExtAuthzFilter* filter);
+    // Handles the completion of the side-channel call: \a check_response is
+    // the serialized CheckResponse if the call succeeded with a response
+    // message, or else the reason it failed.
+    absl::Status OnCheckCallComplete(absl::StatusOr<std::string> check_response,
+                                     ClientMetadata& md,
+                                     const ExtAuthzFilter* filter);
 
     // Applies an OK or denied response from the authorization service.
     absl::Status OnOkResponse(ExtAuthzResponse::OkResponse& response,

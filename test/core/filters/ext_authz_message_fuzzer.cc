@@ -75,10 +75,8 @@ void CreateExtAuthzRequestRoundTrips(
                  [](absl::string_view, const Slice&) {});
   }
   batch.Set(HttpPathMetadata(), Slice::FromCopiedString(path));
-  EvaluateArgs args(&batch, /*channel_args=*/nullptr);
-  ExtAuthzCheckRequestParams params;
+  ExtAuthzCheckRequestParams params(&batch, /*channel_args=*/nullptr);
   params.is_client_call = is_client_call;
-  params.args = &args;
   auto serialized = CreateExtAuthzRequest(params);
   ASSERT_TRUE(serialized.ok()) << serialized.status();
   CheckRequest request;

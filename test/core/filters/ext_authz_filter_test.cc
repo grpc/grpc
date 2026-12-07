@@ -74,6 +74,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 
@@ -92,22 +93,15 @@ using ::testing::Not;
 using ::testing::Optional;
 using ::testing::Pointee;
 using ::testing::Property;
-using ::testing::StrEq;
 
 //
 // Constants
 //
 
-// The authorization service method the filter calls on its side channel.
-constexpr char kExtAuthzMethod[] = "/envoy.service.auth.v3.Authorization/Check";
 // Target of the data plane channel; also the "grpc.target" label on the
 // client-side metrics.
 constexpr char kServerUri[] = "dns:///server.example.com";
 constexpr char kPath[] = "/package.Service/Method";
-// Status on error for the configs that set one. It differs from both the
-// default status_on_error and the status of a denied response, so that the
-// expected status of a failed RPC shows where it came from.
-constexpr absl::StatusCode kStatusOnError = absl::StatusCode::kUnavailable;
 
 // Headers.
 constexpr char kFailureModeAllowedHeaderKey[] =
@@ -117,26 +111,20 @@ constexpr char kCustomHeaderKey[] = "x-custom-header";
 constexpr char kCustomHeaderValue[] = "custom-value";
 constexpr char kCustomHeaderKey2[] = "x-custom-header-2";
 constexpr char kCustomHeaderValue2[] = "custom-value-2";
-constexpr char kHostHeaderKey[] = "host";
 
 // A CheckResponse that does not parse: field 1 (status) with a length of 255
 // but no payload.
 constexpr char kMalformedCheckResponse[] = "\x0a\xff";
 
 // Status messages.
-constexpr char kCheckResponseStatusMessage[] = "token expired";
+// The status message of a denied CheckResponse, and the message of the status
+// the filter fails the RPC with when it gets that response.
+constexpr char kDeniedMessage[] = "token expired";
 constexpr char kDeniedErrorMessage[] =
     "ExtAuthz request is denied, error message: token expired";
-constexpr char kDeniedNoMessageErrorMessage[] = "ExtAuthz request is denied";
 constexpr char kDisabledErrorMessage[] = "ExtAuthz filter is not enabled";
-constexpr char kFilterConfigMissingErrorMessage[] =
-    "ext_authz filter config is missing";
-constexpr char kNoResponseErrorMessage[] = "No response message received";
-constexpr char kParseErrorMessage[] = "Failed to parse CheckResponse";
 constexpr char kForbiddenHeaderMutationErrorMessage[] =
     "Forbidden header mutation: x-custom-header";
-constexpr char kForbiddenHeaderRemovalErrorMessage[] =
-    "Forbidden header removal: x-custom-header";
 constexpr char kTransportErrorMessage[] = "transport failure";
 
 // Connection attributes used by the server-side tests.
@@ -144,39 +132,36 @@ constexpr char kUriSan[] = "spiffe://foo.com/bar/baz";
 constexpr char kLocalPrincipal[] = "spiffe://foo.com/server";
 constexpr char kPeerAddressUri[] = "ipv4:1.2.3.4:1234";
 constexpr char kPeerAddressHost[] = "1.2.3.4";
-constexpr int kPeerAddressPort = 1234;
 constexpr char kLocalAddressUri[] = "ipv4:5.6.7.8:5678";
 constexpr char kLocalAddressHost[] = "5.6.7.8";
-constexpr int kLocalAddressPort = 5678;
 constexpr char kPemCert[] =
     "-----BEGIN CERTIFICATE-----\n"
     "abc=\n"
     "-----END CERTIFICATE-----\n";
-constexpr char kEncodedCert[] =
-    "-----BEGIN%20CERTIFICATE-----%0Aabc%3D%0A-----END%20CERTIFICATE-----%0A";
 
-MATCHER_P(HasClientMetrics, expected, "") {
+// `target` is the "grpc.target" label of the client-side metrics.
+MATCHER_P2(HasClientMetrics, target, expected, "") {
   return ::testing::ExplainMatchResult(::testing::NotNull(), arg,
                                        result_listener) &&
          ::testing::ExplainMatchResult(
              Optional(::testing::Eq(expected.allowed)),
              arg->GetUInt64MetricValueByName(
-                 "grpc.client_ext_authz.allowed_rpcs", {kServerUri}),
+                 "grpc.client_ext_authz.allowed_rpcs", {target}),
              result_listener) &&
          ::testing::ExplainMatchResult(
              Optional(::testing::Eq(expected.denied)),
              arg->GetUInt64MetricValueByName(
-                 "grpc.client_ext_authz.denied_rpcs", {kServerUri}),
+                 "grpc.client_ext_authz.denied_rpcs", {target}),
              result_listener) &&
          ::testing::ExplainMatchResult(
              Optional(::testing::Eq(expected.failed)),
              arg->GetUInt64MetricValueByName(
-                 "grpc.client_ext_authz.failed_rpcs", {kServerUri}),
+                 "grpc.client_ext_authz.failed_rpcs", {target}),
              result_listener) &&
          ::testing::ExplainMatchResult(
              Optional(::testing::Eq(expected.filter_disabled)),
              arg->GetUInt64MetricValueByName(
-                 "grpc.client_ext_authz.filter_disabled_rpcs", {kServerUri}),
+                 "grpc.client_ext_authz.filter_disabled_rpcs", {target}),
              result_listener);
 }
 
@@ -293,18 +278,18 @@ class ExtAuthzFilterTest : public FilterTest {
     auto channel =
         MakeRefCounted<XdsSideChannel>(target_, std::move(transport));
     absl::Status chain_status = CreateFilterChain<ExtAuthzFilter>(
-        args.Set(GRPC_ARG_SERVER_URI, kServerUri),
-        builder.Build(std::move(channel)));
+        args, builder.Build(std::move(channel)));
     ASSERT_TRUE(chain_status.ok()) << chain_status;
   }
 
-  // As Init(), but also registers a stats plugin for the data plane channel
-  // (or server, if `args` sets GRPC_ARG_IS_SERVER_FILTER_STACK) and returns it.
-  std::shared_ptr<FakeStatsPlugin> InitWithStatsPlugin(
-      ConfigBuilder builder, const ChannelArgs& args = ChannelArgs()) {
-    auto stats_plugin = FakeStatsPluginBuilder()
-                            .UseDisabledByDefaultMetrics(true)
-                            .BuildAndRegister();
+  // Registers stats_plugin() for the data plane channel whose target is
+  // GRPC_ARG_SERVER_URI in `args` (or for the server, if `args` sets
+  // GRPC_ARG_IS_SERVER_FILTER_STACK) and returns `args` with its stats plugin
+  // group added, to be passed to Init().
+  ChannelArgs AddStatsPlugin(ChannelArgs args = ChannelArgs()) {
+    stats_plugin_ = FakeStatsPluginBuilder()
+                        .UseDisabledByDefaultMetrics(true)
+                        .BuildAndRegister();
     if (args.GetBool(GRPC_ARG_IS_SERVER_FILTER_STACK).value_or(false)) {
       stats_plugin_group_ =
           GlobalStatsPluginRegistry::GetStatsPluginsForServer(args);
@@ -312,33 +297,41 @@ class ExtAuthzFilterTest : public FilterTest {
       stats_plugin_group_ =
           GlobalStatsPluginRegistry::GetStatsPluginsForChannel(
               experimental::StatsPluginChannelScope(
-                  kServerUri, /*default_authority=*/"",
+                  args.GetString(GRPC_ARG_SERVER_URI).value_or(""),
+                  /*default_authority=*/"",
                   grpc_event_engine::experimental::ChannelArgsEndpointConfig(
                       args)));
     }
-    Init(std::move(builder), args.SetObject(stats_plugin_group_));
-    return stats_plugin;
+    return args.SetObject(stats_plugin_group_);
+  }
+
+  // The stats plugin registered by AddStatsPlugin().
+  const std::shared_ptr<FakeStatsPlugin>& stats_plugin() const {
+    return stats_plugin_;
   }
 
   // Builds an auth context with the peer and local X.509 properties that
   // AttributeContext.source.principal and .destination.principal are derived
   // from.
-  RefCountedPtr<grpc_auth_context> MakeAuthContext() {
+  RefCountedPtr<grpc_auth_context> MakeAuthContext(
+      const char* peer_uri_san, const char* local_principal) {
     auto auth_context = MakeRefCounted<grpc_auth_context>(nullptr);
-    auth_context->add_cstring_property(GRPC_PEER_URI_PROPERTY_NAME, kUriSan);
+    auth_context->add_cstring_property(GRPC_PEER_URI_PROPERTY_NAME,
+                                       peer_uri_san);
     auth_context->add_cstring_property(GRPC_X509_LOCAL_PRINCIPAL_PROPERTY_NAME,
-                                       kLocalPrincipal);
+                                       local_principal);
     return auth_context;
   }
 
   // Channel args as seen by a filter instantiated on a server filter chain.
   // A null auth_context models a connection that has none.
-  ChannelArgs ServerArgs(RefCountedPtr<grpc_auth_context> auth_context) {
-    ChannelArgs args =
-        ChannelArgs()
-            .Set(GRPC_ARG_IS_SERVER_FILTER_STACK, true)
-            .Set(GRPC_ARG_ENDPOINT_PEER_ADDRESS, kPeerAddressUri)
-            .Set(GRPC_ARG_ENDPOINT_LOCAL_ADDRESS, kLocalAddressUri);
+  ChannelArgs ServerArgs(absl::string_view peer_address,
+                         absl::string_view local_address,
+                         RefCountedPtr<grpc_auth_context> auth_context) {
+    ChannelArgs args = ChannelArgs()
+                           .Set(GRPC_ARG_IS_SERVER_FILTER_STACK, true)
+                           .Set(GRPC_ARG_ENDPOINT_PEER_ADDRESS, peer_address)
+                           .Set(GRPC_ARG_ENDPOINT_LOCAL_ADDRESS, local_address);
     if (auth_context != nullptr) {
       args = args.SetObject(std::move(auth_context));
     }
@@ -403,19 +396,19 @@ class ExtAuthzFilterTest : public FilterTest {
     return response;
   }
 
-  // A CheckResponse that denies the RPC with HTTP status 401, which maps to
-  // UNAUTHENTICATED.
-  static CheckResponse MakeDeniedCheckResponse() {
+  // A CheckResponse that denies the RPC, with status message `message` and
+  // HTTP status `http_status`.
+  static CheckResponse MakeDeniedCheckResponse(
+      absl::string_view message, envoy::type::v3::StatusCode http_status) {
     CheckResponse response;
     response.mutable_status()->set_code(GRPC_STATUS_PERMISSION_DENIED);
-    response.mutable_status()->set_message(kCheckResponseStatusMessage);
-    response.mutable_denied_response()->mutable_status()->set_code(
-        envoy::type::v3::StatusCode::Unauthorized);
+    response.mutable_status()->set_message(std::string(message));
+    response.mutable_denied_response()->mutable_status()->set_code(http_status);
     return response;
   }
 
   // Header mutation rules that disallow every mutation.
-  static HeaderMutationRules DisallowAllRules(bool disallow_is_error) {
+  static HeaderMutationRules MakeDisallowAllRules(bool disallow_is_error) {
     HeaderMutationRules rules;
     rules.disallow_all = true;
     rules.disallow_is_error = disallow_is_error;
@@ -429,49 +422,59 @@ class ExtAuthzFilterTest : public FilterTest {
   // Waits for the Check call opened on the fake authorization service, or
   // returns null if the filter doesn't open one.
   RefCountedPtr<FakeXdsTransportFactory::FakeStreamingCall> WaitForCheckCall() {
-    return transport_factory_->WaitForStream(target_, kExtAuthzMethod);
+    return transport_factory_->WaitForStream(
+        target_, "/envoy.service.auth.v3.Authorization/Check");
   }
 
-  // Returns the CheckRequest the filter sent on `check_call`, or nullopt if
-  // it doesn't send one.
-  std::optional<CheckRequest> GetCheckRequest(
-      FakeXdsTransportFactory::FakeStreamingCall& check_call) {
-    std::optional<std::string> payload = check_call.WaitForMessageFromClient();
-    if (!payload.has_value()) return std::nullopt;
+  // A Check call on the fake authorization service, together with the
+  // CheckRequest that the filter sent on it, which lets a test handle the
+  // call as the unary call that it is.
+  class ExtAuthzRequest {
+   public:
+    ExtAuthzRequest(
+        RefCountedPtr<FakeXdsTransportFactory::FakeStreamingCall> call,
+        CheckRequest request)
+        : call_(std::move(call)), request_(std::move(request)) {}
+
+    const CheckRequest& request() const { return request_; }
+
+    // Ends the call, with the CheckResponse and an OK status if `response` is
+    // OK, or else with just the non-OK status.
+    void SendResponse(absl::StatusOr<CheckResponse> response) {
+      if (response.ok()) {
+        call_->SendMessageToClient(response->SerializeAsString());
+      }
+      call_->MaybeSendStatusToClient(response.status());
+    }
+
+    // For the tests that need to end the call in ways that a unary call
+    // can't (e.g., with no response message or a malformed one).
+    FakeXdsTransportFactory::FakeStreamingCall& call() { return *call_; }
+
+   private:
+    RefCountedPtr<FakeXdsTransportFactory::FakeStreamingCall> call_;
+    CheckRequest request_;
+  };
+
+  // Waits for the filter to open a Check call and send its CheckRequest.
+  // Returns nullopt (and fails the test) if it doesn't.
+  std::optional<ExtAuthzRequest> WaitForExtAuthzRequest() {
+    auto call = WaitForCheckCall();
+    if (call == nullptr) {
+      ADD_FAILURE() << "no Check call started";
+      return std::nullopt;
+    }
+    std::optional<std::string> payload = call->WaitForMessageFromClient();
+    if (!payload.has_value()) {
+      ADD_FAILURE() << "no request message received on ext_authz stream";
+      return std::nullopt;
+    }
     CheckRequest request;
     if (!request.ParseFromString(*payload)) {
       ADD_FAILURE() << "failed to parse CheckRequest from Check call";
       return std::nullopt;
     }
-    return request;
-  }
-
-  // Runs one RPC that the authorization service allows, and returns the
-  // CheckRequest the filter sent for it, or nullopt if it sends none. For the
-  // tests of the CheckRequest contents.
-  std::optional<CheckRequest> CaptureCheckRequest(
-      ClientMetadataHandle client_initial_metadata) {
-    CallInitiator client = StartCall(std::move(client_initial_metadata));
-    std::optional<CallHandler> backend = GetNextHandler();
-    if (!backend.has_value()) {
-      ADD_FAILURE() << "no call started on the backend";
-      return std::nullopt;
-    }
-    auto pull = StartPullClientInitialMetadata(*backend);
-    auto check_call = WaitForCheckCall();
-    if (check_call == nullptr) {
-      ADD_FAILURE() << "no Check call started";
-      return std::nullopt;
-    }
-    std::optional<CheckRequest> request = GetCheckRequest(*check_call);
-    check_call->SendMessageToClient(MakeOkCheckResponse().SerializeAsString());
-    check_call->MaybeSendStatusToClient(absl::OkStatus());
-    EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
-    PushServerTrailingMetadata(*backend,
-                               ServerMetadataFromStatus(GRPC_STATUS_OK));
-    EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
-    WaitForAllPendingWork();
-    return request;
+    return ExtAuthzRequest(std::move(call), std::move(request));
   }
 
  private:
@@ -493,6 +496,7 @@ class ExtAuthzFilterTest : public FilterTest {
     transport_factory_.reset();
     if (stats_plugin_group_ != nullptr) {
       stats_plugin_group_.reset();
+      stats_plugin_.reset();
       GlobalStatsPluginRegistryTestPeer::ResetGlobalStatsPluginRegistry();
     }
   }
@@ -503,9 +507,11 @@ class ExtAuthzFilterTest : public FilterTest {
                                     /*channel_creds_config=*/nullptr,
                                     /*call_creds_configs=*/{}};
   RefCountedPtr<FakeXdsTransportFactory> transport_factory_;
-  // Set by InitWithStatsPlugin(). Held for the whole test, as a channel holds
-  // it via its args: the filter's metrics are only visible to the stats plugin
-  // while the group's collection scope is alive.
+  // Set by AddStatsPlugin().
+  std::shared_ptr<FakeStatsPlugin> stats_plugin_;
+  // Set by AddStatsPlugin(). Held for the whole test, as a channel holds it via
+  // its args: the filter's metrics are only visible to the stats plugin while
+  // the group's collection scope is alive.
   std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
       stats_plugin_group_;
 };
@@ -516,7 +522,7 @@ class ExtAuthzFilterTest : public FilterTest {
 
 FILTER_TEST(ExtAuthzFilterTest, CreateFailsWithoutConfig) {
   EXPECT_EQ(CreateFilterChain<ExtAuthzFilter>(ChannelArgs(), nullptr),
-            absl::InvalidArgumentError(kFilterConfigMissingErrorMessage));
+            absl::InvalidArgumentError("ext_authz filter config is missing"));
 }
 
 //
@@ -526,8 +532,8 @@ FILTER_TEST(ExtAuthzFilterTest, CreateFailsWithoutConfig) {
 // When the filter is disabled, the RPC goes through without a Check call and
 // counts as allowed and filter-disabled.
 FILTER_TEST(ExtAuthzFilterTest, FilterDisabledAllows) {
-  auto stats_plugin = InitWithStatsPlugin(
-      ConfigBuilder().SetFilterEnabled(/*parts_per_million=*/0));
+  Init(ConfigBuilder().SetFilterEnabled(/*parts_per_million=*/0),
+       AddStatsPlugin(ChannelArgs().Set(GRPC_ARG_SERVER_URI, kServerUri)));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
@@ -537,29 +543,31 @@ FILTER_TEST(ExtAuthzFilterTest, FilterDisabledAllows) {
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
-  EXPECT_THAT(stats_plugin,
-              HasClientMetrics(ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
-                                               /*failed=*/0,
-                                               /*filter_disabled=*/1}));
+  EXPECT_THAT(
+      stats_plugin(),
+      HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
+                                                   /*failed=*/0,
+                                                   /*filter_disabled=*/1}));
   WaitForAllPendingWork();
 }
 
 FILTER_TEST(ExtAuthzFilterTest, FilterDisabledWithDenyAtDisableFails) {
-  auto stats_plugin =
-      InitWithStatsPlugin(ConfigBuilder()
-                              .SetFilterEnabled(/*parts_per_million=*/0)
-                              .SetDenyAtDisable(true)
-                              .SetStatusOnError(kStatusOnError));
+  Init(ConfigBuilder()
+           .SetFilterEnabled(/*parts_per_million=*/0)
+           .SetDenyAtDisable(true)
+           .SetStatusOnError(absl::StatusCode::kUnavailable),
+       AddStatsPlugin(ChannelArgs().Set(GRPC_ARG_SERVER_URI, kServerUri)));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   EXPECT_FALSE(PullClientInitialMetadata(*backend).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnavailableError(kDisabledErrorMessage));
-  EXPECT_THAT(stats_plugin,
-              HasClientMetrics(ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
-                                               /*failed=*/0,
-                                               /*filter_disabled=*/1}));
+  EXPECT_THAT(
+      stats_plugin(),
+      HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
+                                                   /*failed=*/0,
+                                                   /*filter_disabled=*/1}));
   WaitForAllPendingWork();
 }
 
@@ -572,7 +580,7 @@ FILTER_TEST(ExtAuthzFilterTest,
            .SetDenyAtDisable(true)
            .SetFailureModeAllow(true)
            .SetFailureModeAllowHeaderAdd(true)
-           .SetStatusOnError(kStatusOnError));
+           .SetStatusOnError(absl::StatusCode::kUnavailable));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
@@ -589,25 +597,24 @@ FILTER_TEST(ExtAuthzFilterTest,
 // The status of a failed Check call is not propagated: the RPC fails with
 // status_on_error and counts as both failed and denied.
 FILTER_TEST(ExtAuthzFilterTest, TransportFailureWithFailureModeDeny) {
-  auto stats_plugin =
-      InitWithStatsPlugin(ConfigBuilder().SetStatusOnError(kStatusOnError));
+  Init(ConfigBuilder().SetStatusOnError(absl::StatusCode::kUnavailable),
+       AddStatsPlugin(ChannelArgs().Set(GRPC_ARG_SERVER_URI, kServerUri)));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  check_call->MaybeSendStatusToClient(
-      absl::InternalError(kTransportErrorMessage));
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  check_call->SendResponse(absl::InternalError(kTransportErrorMessage));
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnavailableError(
                 absl::StrCat("INTERNAL: ", kTransportErrorMessage)));
-  EXPECT_THAT(stats_plugin,
-              HasClientMetrics(ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
-                                               /*failed=*/1,
-                                               /*filter_disabled=*/0}));
+  EXPECT_THAT(
+      stats_plugin(),
+      HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
+                                                   /*failed=*/1,
+                                                   /*filter_disabled=*/0}));
   WaitForAllPendingWork();
 }
 
@@ -615,27 +622,26 @@ FILTER_TEST(ExtAuthzFilterTest, TransportFailureWithFailureModeDeny) {
 // allowed) but, without failure_mode_allow_header_add, does not tell the
 // backend.
 FILTER_TEST(ExtAuthzFilterTest, TransportFailureWithFailureModeAllow) {
-  auto stats_plugin =
-      InitWithStatsPlugin(ConfigBuilder().SetFailureModeAllow(true));
+  Init(ConfigBuilder().SetFailureModeAllow(true),
+       AddStatsPlugin(ChannelArgs().Set(GRPC_ARG_SERVER_URI, kServerUri)));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  check_call->MaybeSendStatusToClient(
-      absl::InternalError(kTransportErrorMessage));
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  check_call->SendResponse(absl::InternalError(kTransportErrorMessage));
   EXPECT_THAT(
       FinishPullClientInitialMetadata(pull),
       IsOkAndHolds(Pointee(LacksMetadataKey(kFailureModeAllowedHeaderKey))));
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
-  EXPECT_THAT(stats_plugin,
-              HasClientMetrics(ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
-                                               /*failed=*/1,
-                                               /*filter_disabled=*/0}));
+  EXPECT_THAT(
+      stats_plugin(),
+      HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
+                                                   /*failed=*/1,
+                                                   /*filter_disabled=*/0}));
   WaitForAllPendingWork();
 }
 
@@ -647,11 +653,9 @@ FILTER_TEST(ExtAuthzFilterTest,
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  check_call->MaybeSendStatusToClient(
-      absl::InternalError(kTransportErrorMessage));
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  check_call->SendResponse(absl::InternalError(kTransportErrorMessage));
   EXPECT_THAT(
       FinishPullClientInitialMetadata(pull),
       IsOkAndHolds(Pointee(HasMetadataKeyValue(
@@ -665,18 +669,17 @@ FILTER_TEST(ExtAuthzFilterTest,
 // The authorization service ends the Check call with OK but never sends a
 // CheckResponse.
 FILTER_TEST(ExtAuthzFilterTest, NoResponseMessageWithFailureModeDeny) {
-  Init(ConfigBuilder().SetStatusOnError(kStatusOnError));
+  Init(ConfigBuilder().SetStatusOnError(absl::StatusCode::kUnavailable));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  check_call->call().MaybeSendStatusToClient(absl::OkStatus());
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
-            absl::UnavailableError(kNoResponseErrorMessage));
+            absl::UnavailableError("INTERNAL: No response message received"));
   WaitForAllPendingWork();
 }
 
@@ -687,10 +690,9 @@ FILTER_TEST(ExtAuthzFilterTest, NoResponseMessageWithFailureModeAllow) {
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  check_call->call().MaybeSendStatusToClient(absl::OkStatus());
   EXPECT_THAT(
       FinishPullClientInitialMetadata(pull),
       IsOkAndHolds(Pointee(HasMetadataKeyValue(
@@ -704,16 +706,16 @@ FILTER_TEST(ExtAuthzFilterTest, NoResponseMessageWithFailureModeAllow) {
 // A valid CheckResponse does not count if the Check call then fails: the
 // call's status is checked before the response is used.
 FILTER_TEST(ExtAuthzFilterTest, OkResponseThenCallFailureWithFailureModeDeny) {
-  Init(ConfigBuilder().SetStatusOnError(kStatusOnError));
+  Init(ConfigBuilder().SetStatusOnError(absl::StatusCode::kUnavailable));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  check_call->SendMessageToClient(MakeOkCheckResponse().SerializeAsString());
-  check_call->MaybeSendStatusToClient(
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  check_call->call().SendMessageToClient(
+      MakeOkCheckResponse().SerializeAsString());
+  check_call->call().MaybeSendStatusToClient(
       absl::InternalError(kTransportErrorMessage));
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
@@ -731,14 +733,13 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseThenCallFailureWithFailureModeAllow) {
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   AddHeader(response.mutable_ok_response()->add_headers(), kCustomHeaderKey,
             kCustomHeaderValue);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(
+  check_call->call().SendMessageToClient(response.SerializeAsString());
+  check_call->call().MaybeSendStatusToClient(
       absl::InternalError(kTransportErrorMessage));
   EXPECT_THAT(FinishPullClientInitialMetadata(pull),
               IsOkAndHolds(Pointee(
@@ -752,20 +753,18 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseThenCallFailureWithFailureModeAllow) {
 }
 
 FILTER_TEST(ExtAuthzFilterTest, MalformedResponseWithFailureModeDeny) {
-  Init(ConfigBuilder().SetStatusOnError(kStatusOnError));
+  Init(ConfigBuilder().SetStatusOnError(absl::StatusCode::kUnavailable));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  check_call->SendMessageToClient(kMalformedCheckResponse);
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  check_call->call().SendMessageToClient(kMalformedCheckResponse);
+  check_call->call().MaybeSendStatusToClient(absl::OkStatus());
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
-  EXPECT_EQ(
-      PullServerTrailingStatus(client),
-      absl::UnavailableError(absl::StrCat("INTERNAL: ", kParseErrorMessage)));
+  EXPECT_EQ(PullServerTrailingStatus(client),
+            absl::UnavailableError("INTERNAL: Failed to parse CheckResponse"));
   WaitForAllPendingWork();
 }
 
@@ -778,11 +777,10 @@ FILTER_TEST(ExtAuthzFilterTest, MalformedResponseWithFailureModeAllow) {
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  check_call->SendMessageToClient(kMalformedCheckResponse);
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  check_call->call().SendMessageToClient(kMalformedCheckResponse);
+  check_call->call().MaybeSendStatusToClient(absl::OkStatus());
   EXPECT_THAT(
       FinishPullClientInitialMetadata(pull),
       IsOkAndHolds(Pointee(HasMetadataKeyValue(
@@ -803,15 +801,14 @@ FILTER_TEST(ExtAuthzFilterTest, CancelWhileCheckPendingOrphansCheckCall) {
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   client->SpawnCancel();
   EXPECT_EQ(PullServerTrailingStatus(*client), absl::CancelledError());
   client.reset();
   backend.reset();
   event_engine()->TickUntilIdle();
-  EXPECT_TRUE(check_call->IsOrphaned());
+  EXPECT_TRUE(check_call->call().IsOrphaned());
   WaitForAllPendingWork();
 }
 
@@ -820,24 +817,24 @@ FILTER_TEST(ExtAuthzFilterTest, CancelWhileCheckPendingOrphansCheckCall) {
 //
 
 FILTER_TEST(ExtAuthzFilterTest, OkResponseAllows) {
-  auto stats_plugin = InitWithStatsPlugin(ConfigBuilder());
+  Init(ConfigBuilder(),
+       AddStatsPlugin(ChannelArgs().Set(GRPC_ARG_SERVER_URI, kServerUri)));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  check_call->SendMessageToClient(MakeOkCheckResponse().SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  check_call->SendResponse(MakeOkCheckResponse());
   EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
-  EXPECT_THAT(stats_plugin,
-              HasClientMetrics(ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
-                                               /*failed=*/0,
-                                               /*filter_disabled=*/0}));
+  EXPECT_THAT(
+      stats_plugin(),
+      HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
+                                                   /*failed=*/0,
+                                                   /*filter_disabled=*/0}));
   WaitForAllPendingWork();
 }
 
@@ -847,22 +844,20 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseAllows) {
 // (PERMISSION_DENIED), and without a status message, the error has no
 // ", error message: ..." suffix.
 FILTER_TEST(ExtAuthzFilterTest, NonOkStatusWithOkResponseDenies) {
-  Init(ConfigBuilder().SetStatusOnError(kStatusOnError));
+  Init(ConfigBuilder().SetStatusOnError(absl::StatusCode::kUnavailable));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   CheckResponse response;
   response.mutable_status()->set_code(GRPC_STATUS_PERMISSION_DENIED);
   response.mutable_ok_response();
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
-            absl::PermissionDeniedError(kDeniedNoMessageErrorMessage));
+            absl::PermissionDeniedError("ExtAuthz request is denied"));
   WaitForAllPendingWork();
 }
 
@@ -872,16 +867,14 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseAdditionsBeforeRemovals) {
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   auto* ok = response.mutable_ok_response();
   AddHeader(ok->add_headers(), kCustomHeaderKey, kCustomHeaderValue);
   AddHeader(ok->add_headers(), kCustomHeaderKey2, kCustomHeaderValue2);
   ok->add_headers_to_remove(kCustomHeaderKey);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_THAT(FinishPullClientInitialMetadata(pull),
               IsOkAndHolds(Pointee(AllOf(
                   HasMetadataKeyValue(kCustomHeaderKey2, kCustomHeaderValue2),
@@ -898,17 +891,15 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseModifyResponseHeaders) {
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   auto* ok = response.mutable_ok_response();
   AddHeader(ok->add_response_headers_to_add(), kCustomHeaderKey,
             kCustomHeaderValue);
   AddHeader(ok->add_response_headers_to_add(), kCustomHeaderKey2,
             kCustomHeaderValue2);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
   PushServerInitialMetadata(*backend, NewServerMetadata());
   EXPECT_THAT(
@@ -934,14 +925,12 @@ FILTER_TEST(ExtAuthzFilterTest, TrailersOnlyAddsResponseHeadersToTrailers) {
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   AddHeader(response.mutable_ok_response()->add_response_headers_to_add(),
             kCustomHeaderKey, kCustomHeaderValue);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
   ServerMetadataHandle trailers_only_md = NewServerMetadata();
   trailers_only_md->Set(GrpcTrailersOnly(), true);
@@ -967,14 +956,12 @@ FILTER_TEST(ExtAuthzFilterTest,
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   AddHeader(response.mutable_ok_response()->add_response_headers_to_add(),
             kCustomHeaderKey, kCustomHeaderValue);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
@@ -992,21 +979,20 @@ FILTER_TEST(ExtAuthzFilterTest,
 // The RPC fails with the denied response's status (not status_on_error), and
 // the denied response's headers are added to the trailing metadata.
 FILTER_TEST(ExtAuthzFilterTest, DeniedResponseFails) {
-  auto stats_plugin =
-      InitWithStatsPlugin(ConfigBuilder().SetStatusOnError(kStatusOnError));
+  Init(ConfigBuilder().SetStatusOnError(absl::StatusCode::kUnavailable),
+       AddStatsPlugin(ChannelArgs().Set(GRPC_ARG_SERVER_URI, kServerUri)));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  CheckResponse response = MakeDeniedCheckResponse();
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  CheckResponse response = MakeDeniedCheckResponse(
+      kDeniedMessage, envoy::type::v3::StatusCode::Unauthorized);
   auto* denied = response.mutable_denied_response();
   AddHeader(denied->add_headers(), kCustomHeaderKey, kCustomHeaderValue);
   AddHeader(denied->add_headers(), kCustomHeaderKey2, kCustomHeaderValue2);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_THAT(
       PullServerTrailingMetadata(client),
@@ -1014,10 +1000,11 @@ FILTER_TEST(ExtAuthzFilterTest, DeniedResponseFails) {
           HasMetadataResult(absl::UnauthenticatedError(kDeniedErrorMessage)),
           HasMetadataKeyValue(kCustomHeaderKey, kCustomHeaderValue),
           HasMetadataKeyValue(kCustomHeaderKey2, kCustomHeaderValue2)))));
-  EXPECT_THAT(stats_plugin,
-              HasClientMetrics(ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
-                                               /*failed=*/0,
-                                               /*filter_disabled=*/0}));
+  EXPECT_THAT(
+      stats_plugin(),
+      HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
+                                                   /*failed=*/0,
+                                                   /*filter_disabled=*/0}));
   WaitForAllPendingWork();
 }
 
@@ -1027,17 +1014,15 @@ FILTER_TEST(ExtAuthzFilterTest, DeniedResponseWithFailureModeAllowStillDenies) {
   Init(ConfigBuilder()
            .SetFailureModeAllow(true)
            .SetFailureModeAllowHeaderAdd(true)
-           .SetStatusOnError(kStatusOnError));
+           .SetStatusOnError(absl::StatusCode::kUnavailable));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  check_call->SendMessageToClient(
-      MakeDeniedCheckResponse().SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  check_call->SendResponse(MakeDeniedCheckResponse(
+      kDeniedMessage, envoy::type::v3::StatusCode::Unauthorized));
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnauthenticatedError(kDeniedErrorMessage));
@@ -1050,54 +1035,51 @@ FILTER_TEST(ExtAuthzFilterTest, DeniedResponseWithFailureModeAllowStillDenies) {
 
 FILTER_TEST(ExtAuthzFilterTest,
             DisallowedRequestHeaderMutationFailureModeDeny) {
-  auto stats_plugin =
-      InitWithStatsPlugin(ConfigBuilder()
-                              .SetStatusOnError(kStatusOnError)
-                              .SetHeaderMutationRules(DisallowAllRules(
-                                  /*disallow_is_error=*/true)));
+  Init(ConfigBuilder()
+           .SetStatusOnError(absl::StatusCode::kUnavailable)
+           .SetHeaderMutationRules(MakeDisallowAllRules(
+               /*disallow_is_error=*/true)),
+       AddStatsPlugin(ChannelArgs().Set(GRPC_ARG_SERVER_URI, kServerUri)));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   AddHeader(response.mutable_ok_response()->add_headers(), kCustomHeaderKey,
             kCustomHeaderValue);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnavailableError(absl::StrCat(
                 "INTERNAL: ", kForbiddenHeaderMutationErrorMessage)));
-  EXPECT_THAT(stats_plugin,
-              HasClientMetrics(ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
-                                               /*failed=*/1,
-                                               /*filter_disabled=*/0}));
+  EXPECT_THAT(
+      stats_plugin(),
+      HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
+                                                   /*failed=*/1,
+                                                   /*filter_disabled=*/0}));
   WaitForAllPendingWork();
 }
 
 FILTER_TEST(ExtAuthzFilterTest,
             DisallowedRequestHeaderMutationFailureModeAllow) {
-  auto stats_plugin =
-      InitWithStatsPlugin(ConfigBuilder()
-                              .SetFailureModeAllow(true)
-                              .SetFailureModeAllowHeaderAdd(true)
-                              .SetHeaderMutationRules(DisallowAllRules(
-                                  /*disallow_is_error=*/true)));
+  Init(ConfigBuilder()
+           .SetFailureModeAllow(true)
+           .SetFailureModeAllowHeaderAdd(true)
+           .SetHeaderMutationRules(MakeDisallowAllRules(
+               /*disallow_is_error=*/true)),
+       AddStatsPlugin(ChannelArgs().Set(GRPC_ARG_SERVER_URI, kServerUri)));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   AddHeader(response.mutable_ok_response()->add_headers(), kCustomHeaderKey,
             kCustomHeaderValue);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_THAT(FinishPullClientInitialMetadata(pull),
               IsOkAndHolds(Pointee(
                   AllOf(HasMetadataKeyValue(kFailureModeAllowedHeaderKey,
@@ -1106,34 +1088,33 @@ FILTER_TEST(ExtAuthzFilterTest,
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
-  EXPECT_THAT(stats_plugin,
-              HasClientMetrics(ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
-                                               /*failed=*/1,
-                                               /*filter_disabled=*/0}));
+  EXPECT_THAT(
+      stats_plugin(),
+      HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
+                                                   /*failed=*/1,
+                                                   /*filter_disabled=*/0}));
   WaitForAllPendingWork();
 }
 
 FILTER_TEST(ExtAuthzFilterTest, DisallowedRequestHeaderRemovalFailureModeDeny) {
   Init(ConfigBuilder()
-           .SetStatusOnError(kStatusOnError)
+           .SetStatusOnError(absl::StatusCode::kUnavailable)
            .SetHeaderMutationRules(
-               DisallowAllRules(/*disallow_is_error=*/true)));
+               MakeDisallowAllRules(/*disallow_is_error=*/true)));
   CallInitiator client = StartCall(
       NewClientMetadata({{kCustomHeaderKey, kCustomHeaderValue}}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   response.mutable_ok_response()->add_headers_to_remove(kCustomHeaderKey);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
-            absl::UnavailableError(absl::StrCat(
-                "INTERNAL: ", kForbiddenHeaderRemovalErrorMessage)));
+            absl::UnavailableError(
+                "INTERNAL: Forbidden header removal: x-custom-header"));
   WaitForAllPendingWork();
 }
 
@@ -1143,19 +1124,17 @@ FILTER_TEST(ExtAuthzFilterTest,
            .SetFailureModeAllow(true)
            .SetFailureModeAllowHeaderAdd(true)
            .SetHeaderMutationRules(
-               DisallowAllRules(/*disallow_is_error=*/true)));
+               MakeDisallowAllRules(/*disallow_is_error=*/true)));
   CallInitiator client = StartCall(
       NewClientMetadata({{kCustomHeaderKey, kCustomHeaderValue}}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   response.mutable_ok_response()->add_headers_to_remove(kCustomHeaderKey);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_THAT(FinishPullClientInitialMetadata(pull),
               IsOkAndHolds(Pointee(AllOf(
                   HasMetadataKeyValue(kFailureModeAllowedHeaderKey,
@@ -1170,21 +1149,19 @@ FILTER_TEST(ExtAuthzFilterTest,
 FILTER_TEST(ExtAuthzFilterTest,
             DisallowedResponseHeaderMutationFailureModeDeny) {
   Init(ConfigBuilder()
-           .SetStatusOnError(kStatusOnError)
+           .SetStatusOnError(absl::StatusCode::kUnavailable)
            .SetHeaderMutationRules(
-               DisallowAllRules(/*disallow_is_error=*/true)));
+               MakeDisallowAllRules(/*disallow_is_error=*/true)));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   AddHeader(response.mutable_ok_response()->add_response_headers_to_add(),
             kCustomHeaderKey, kCustomHeaderValue);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnavailableError(absl::StrCat(
@@ -1201,19 +1178,17 @@ FILTER_TEST(ExtAuthzFilterTest,
            .SetFailureModeAllow(true)
            .SetFailureModeAllowHeaderAdd(true)
            .SetHeaderMutationRules(
-               DisallowAllRules(/*disallow_is_error=*/true)));
+               MakeDisallowAllRules(/*disallow_is_error=*/true)));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   AddHeader(response.mutable_ok_response()->add_response_headers_to_add(),
             kCustomHeaderKey, kCustomHeaderValue);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_THAT(
       FinishPullClientInitialMetadata(pull),
       IsOkAndHolds(Pointee(HasMetadataKeyValue(
@@ -1230,31 +1205,31 @@ FILTER_TEST(ExtAuthzFilterTest,
 
 FILTER_TEST(ExtAuthzFilterTest,
             DisallowedDeniedResponseHeaderMutationFailureModeDeny) {
-  auto stats_plugin =
-      InitWithStatsPlugin(ConfigBuilder()
-                              .SetStatusOnError(kStatusOnError)
-                              .SetHeaderMutationRules(DisallowAllRules(
-                                  /*disallow_is_error=*/true)));
+  Init(ConfigBuilder()
+           .SetStatusOnError(absl::StatusCode::kUnavailable)
+           .SetHeaderMutationRules(MakeDisallowAllRules(
+               /*disallow_is_error=*/true)),
+       AddStatsPlugin(ChannelArgs().Set(GRPC_ARG_SERVER_URI, kServerUri)));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  CheckResponse response = MakeDeniedCheckResponse();
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  CheckResponse response = MakeDeniedCheckResponse(
+      kDeniedMessage, envoy::type::v3::StatusCode::Unauthorized);
   AddHeader(response.mutable_denied_response()->add_headers(), kCustomHeaderKey,
             kCustomHeaderValue);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnavailableError(absl::StrCat(
                 "INTERNAL: ", kForbiddenHeaderMutationErrorMessage)));
-  EXPECT_THAT(stats_plugin,
-              HasClientMetrics(ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
-                                               /*failed=*/1,
-                                               /*filter_disabled=*/0}));
+  EXPECT_THAT(
+      stats_plugin(),
+      HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
+                                                   /*failed=*/1,
+                                                   /*filter_disabled=*/0}));
   WaitForAllPendingWork();
 }
 
@@ -1262,24 +1237,23 @@ FILTER_TEST(ExtAuthzFilterTest,
 // get a valid decision, so failure_mode_allow allows the call.
 FILTER_TEST(ExtAuthzFilterTest,
             DisallowedDeniedResponseHeaderMutationFailureModeAllow) {
-  auto stats_plugin =
-      InitWithStatsPlugin(ConfigBuilder()
-                              .SetFailureModeAllow(true)
-                              .SetFailureModeAllowHeaderAdd(true)
-                              .SetHeaderMutationRules(DisallowAllRules(
-                                  /*disallow_is_error=*/true)));
+  Init(ConfigBuilder()
+           .SetFailureModeAllow(true)
+           .SetFailureModeAllowHeaderAdd(true)
+           .SetHeaderMutationRules(MakeDisallowAllRules(
+               /*disallow_is_error=*/true)),
+       AddStatsPlugin(ChannelArgs().Set(GRPC_ARG_SERVER_URI, kServerUri)));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  CheckResponse response = MakeDeniedCheckResponse();
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  CheckResponse response = MakeDeniedCheckResponse(
+      kDeniedMessage, envoy::type::v3::StatusCode::Unauthorized);
   AddHeader(response.mutable_denied_response()->add_headers(), kCustomHeaderKey,
             kCustomHeaderValue);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_THAT(
       FinishPullClientInitialMetadata(pull),
       IsOkAndHolds(Pointee(HasMetadataKeyValue(
@@ -1289,10 +1263,11 @@ FILTER_TEST(ExtAuthzFilterTest,
   EXPECT_THAT(PullServerTrailingMetadata(client),
               IsOkAndHolds(Pointee(AllOf(HasMetadataResult(absl::OkStatus()),
                                          LacksMetadataKey(kCustomHeaderKey)))));
-  EXPECT_THAT(stats_plugin,
-              HasClientMetrics(ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
-                                               /*failed=*/1,
-                                               /*filter_disabled=*/0}));
+  EXPECT_THAT(
+      stats_plugin(),
+      HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
+                                                   /*failed=*/1,
+                                                   /*filter_disabled=*/0}));
   WaitForAllPendingWork();
 }
 
@@ -1312,17 +1287,15 @@ FILTER_TEST(ExtAuthzFilterTest,
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   auto* ok = response.mutable_ok_response();
   AddHeader(ok->add_headers(), kCustomHeaderKey, kCustomHeaderValue);
-  ok->add_headers_to_remove(kHostHeaderKey);
+  ok->add_headers_to_remove("host");
   AddHeader(ok->add_response_headers_to_add(), kCustomHeaderKey2,
             kCustomHeaderValue2);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_THAT(FinishPullClientInitialMetadata(pull),
               IsOkAndHolds(Pointee(
                   AllOf(HasMetadataKeyValue(kFailureModeAllowedHeaderKey,
@@ -1346,23 +1319,21 @@ FILTER_TEST(ExtAuthzFilterTest, DisallowedMutationsIgnoredOnOkResponse) {
            .SetFailureModeAllow(true)
            .SetFailureModeAllowHeaderAdd(true)
            .SetHeaderMutationRules(
-               DisallowAllRules(/*disallow_is_error=*/false)));
+               MakeDisallowAllRules(/*disallow_is_error=*/false)));
   CallInitiator client = StartCall(
       NewClientMetadata({{kCustomHeaderKey2, kCustomHeaderValue2}}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   auto* ok = response.mutable_ok_response();
   AddHeader(ok->add_headers(), kCustomHeaderKey, kCustomHeaderValue);
   ok->add_headers_to_remove(kCustomHeaderKey2);
   AddHeader(ok->add_response_headers_to_add(), kCustomHeaderKey,
             kCustomHeaderValue);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_THAT(FinishPullClientInitialMetadata(pull),
               IsOkAndHolds(Pointee(AllOf(
                   LacksMetadataKey(kCustomHeaderKey),
@@ -1382,21 +1353,20 @@ FILTER_TEST(ExtAuthzFilterTest, DisallowedMutationsIgnoredOnOkResponse) {
 // skipped and the deny status is kept.
 FILTER_TEST(ExtAuthzFilterTest, DisallowedMutationsIgnoredOnDeniedResponse) {
   Init(ConfigBuilder()
-           .SetStatusOnError(kStatusOnError)
+           .SetStatusOnError(absl::StatusCode::kUnavailable)
            .SetHeaderMutationRules(
-               DisallowAllRules(/*disallow_is_error=*/false)));
+               MakeDisallowAllRules(/*disallow_is_error=*/false)));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  CheckResponse response = MakeDeniedCheckResponse();
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  CheckResponse response = MakeDeniedCheckResponse(
+      kDeniedMessage, envoy::type::v3::StatusCode::Unauthorized);
   AddHeader(response.mutable_denied_response()->add_headers(), kCustomHeaderKey,
             kCustomHeaderValue);
-  check_call->SendMessageToClient(response.SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  check_call->SendResponse(response);
   EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
   EXPECT_THAT(
       PullServerTrailingMetadata(client),
@@ -1412,41 +1382,73 @@ FILTER_TEST(ExtAuthzFilterTest, DisallowedMutationsIgnoredOnDeniedResponse) {
 
 FILTER_TEST(ExtAuthzFilterTest, CheckRequestHasCallPath) {
   Init(ConfigBuilder());
-  std::optional<CheckRequest> request =
-      CaptureCheckRequest(NewClientMetadata({}, kPath));
-  ASSERT_TRUE(request.has_value());
-  EXPECT_EQ(request->attributes().request().http().path(), kPath);
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  auto pull = StartPullClientInitialMetadata(*backend);
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  const CheckRequest& request = check_call->request();
+  EXPECT_EQ(request.attributes().request().http().path(), kPath);
+  check_call->SendResponse(MakeOkCheckResponse());
+  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
 }
 
 // Only the headers matching allowed_headers are sent to the authorization
 // service.
 FILTER_TEST(ExtAuthzFilterTest, HeaderMapContainsOnlyAllowedHeaders) {
   Init(ConfigBuilder().AddAllowedHeader(kCustomHeaderKey));
-  std::optional<CheckRequest> request = CaptureCheckRequest(
-      NewClientMetadata({{kCustomHeaderKey, kCustomHeaderValue},
-                         {kCustomHeaderKey2, kCustomHeaderValue2}},
-                        kPath));
-  ASSERT_TRUE(request.has_value());
-  EXPECT_THAT(request->attributes().request().http().header_map().headers(),
+  CallInitiator client =
+      StartCall(NewClientMetadata({{kCustomHeaderKey, kCustomHeaderValue},
+                                   {kCustomHeaderKey2, kCustomHeaderValue2}},
+                                  kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  auto pull = StartPullClientInitialMetadata(*backend);
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  const CheckRequest& request = check_call->request();
+  EXPECT_THAT(request.attributes().request().http().header_map().headers(),
               ElementsAre(AllOf(
                   Property(&HeaderValue::key, kCustomHeaderKey),
                   Property(&HeaderValue::raw_value, kCustomHeaderValue))));
+  check_call->SendResponse(MakeOkCheckResponse());
+  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
 }
 
 // Headers matching disallowed_headers are not sent to the authorization
 // service.
 FILTER_TEST(ExtAuthzFilterTest, HeaderMapOmitsDisallowedHeaders) {
   Init(ConfigBuilder().AddDisallowedHeader(kCustomHeaderKey2));
-  std::optional<CheckRequest> request = CaptureCheckRequest(
-      NewClientMetadata({{kCustomHeaderKey, kCustomHeaderValue},
-                         {kCustomHeaderKey2, kCustomHeaderValue2}},
-                        kPath));
-  ASSERT_TRUE(request.has_value());
+  CallInitiator client =
+      StartCall(NewClientMetadata({{kCustomHeaderKey, kCustomHeaderValue},
+                                   {kCustomHeaderKey2, kCustomHeaderValue2}},
+                                  kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  auto pull = StartPullClientInitialMetadata(*backend);
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  const CheckRequest& request = check_call->request();
   const auto& headers =
-      request->attributes().request().http().header_map().headers();
+      request.attributes().request().http().header_map().headers();
   EXPECT_THAT(headers, Contains(Property(&HeaderValue::key, kCustomHeaderKey)));
   EXPECT_THAT(headers,
               Not(Contains(Property(&HeaderValue::key, kCustomHeaderKey2))));
+  check_call->SendResponse(MakeOkCheckResponse());
+  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
 }
 
 // The same connection information is present in the channel args on the
@@ -1456,15 +1458,25 @@ FILTER_TEST(ExtAuthzFilterTest, ClientCallOmitsSourceAndDestination) {
        ChannelArgs()
            .Set(GRPC_ARG_ENDPOINT_PEER_ADDRESS, kPeerAddressUri)
            .Set(GRPC_ARG_ENDPOINT_LOCAL_ADDRESS, kLocalAddressUri)
-           .SetObject(MakeAuthContext()));
-  std::optional<CheckRequest> request =
-      CaptureCheckRequest(NewClientMetadata({}, kPath));
-  ASSERT_TRUE(request.has_value());
-  EXPECT_TRUE(request->has_attributes());
-  const auto& attr = request->attributes();
+           .SetObject(MakeAuthContext(kUriSan, kLocalPrincipal)));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  auto pull = StartPullClientInitialMetadata(*backend);
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  const CheckRequest& request = check_call->request();
+  EXPECT_TRUE(request.has_attributes());
+  const auto& attr = request.attributes();
   EXPECT_TRUE(attr.has_request());
   EXPECT_FALSE(attr.has_source());
   EXPECT_FALSE(attr.has_destination());
+  check_call->SendResponse(MakeOkCheckResponse());
+  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
 }
 
 //
@@ -1476,87 +1488,121 @@ FILTER_TEST(ExtAuthzFilterTest, ClientCallOmitsSourceAndDestination) {
 //
 
 FILTER_TEST(ExtAuthzFilterTest, ServerSideMetrics) {
-  auto stats_plugin = InitWithStatsPlugin(
-      ConfigBuilder(),
-      ChannelArgs().Set(GRPC_ARG_IS_SERVER_FILTER_STACK, true));
+  Init(ConfigBuilder(), AddStatsPlugin(ChannelArgs().Set(
+                            GRPC_ARG_IS_SERVER_FILTER_STACK, true)));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
   auto pull = StartPullClientInitialMetadata(*backend);
-  auto check_call = WaitForCheckCall();
-  ASSERT_NE(check_call, nullptr);
-  EXPECT_TRUE(GetCheckRequest(*check_call).has_value());
-  check_call->SendMessageToClient(MakeOkCheckResponse().SerializeAsString());
-  check_call->MaybeSendStatusToClient(absl::OkStatus());
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  check_call->SendResponse(MakeOkCheckResponse());
   EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
   // The server metrics have no labels. Only allowed_rpcs was incremented.
-  EXPECT_THAT(stats_plugin,
+  EXPECT_THAT(stats_plugin(),
               HasServerMetrics(ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
                                                /*failed=*/0,
                                                /*filter_disabled=*/0}));
-  EXPECT_EQ(stats_plugin->GetUInt64MetricValueByName(
+  EXPECT_EQ(stats_plugin()->GetUInt64MetricValueByName(
                 "grpc.client_ext_authz.allowed_rpcs", {kServerUri}),
             std::nullopt);
   WaitForAllPendingWork();
 }
 
 FILTER_TEST(ExtAuthzFilterTest, ServerSidePopulatesSourceAndDestination) {
-  Init(ConfigBuilder(), ServerArgs(MakeAuthContext()));
-  std::optional<CheckRequest> request =
-      CaptureCheckRequest(NewClientMetadata({}, kPath));
-  ASSERT_TRUE(request.has_value());
-  const auto& attr = request->attributes();
-  EXPECT_THAT(attr.source().principal(), StrEq(kUriSan));
+  Init(ConfigBuilder(), ServerArgs(kPeerAddressUri, kLocalAddressUri,
+                                   MakeAuthContext(kUriSan, kLocalPrincipal)));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  auto pull = StartPullClientInitialMetadata(*backend);
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  const CheckRequest& request = check_call->request();
+  const auto& attr = request.attributes();
+  EXPECT_EQ(attr.source().principal(), kUriSan);
   EXPECT_EQ(attr.source().address().socket_address().address(),
             kPeerAddressHost);
-  EXPECT_EQ(attr.source().address().socket_address().port_value(),
-            kPeerAddressPort);
+  EXPECT_EQ(attr.source().address().socket_address().port_value(), 1234);
   // The destination principal comes from this endpoint's own certificate.
-  EXPECT_THAT(attr.destination().principal(), StrEq(kLocalPrincipal));
+  EXPECT_EQ(attr.destination().principal(), kLocalPrincipal);
   EXPECT_EQ(attr.destination().address().socket_address().address(),
             kLocalAddressHost);
-  EXPECT_EQ(attr.destination().address().socket_address().port_value(),
-            kLocalAddressPort);
+  EXPECT_EQ(attr.destination().address().socket_address().port_value(), 5678);
+  check_call->SendResponse(MakeOkCheckResponse());
+  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
 }
 
 FILTER_TEST(ExtAuthzFilterTest,
             ServerSideIncludesPeerCertificateWhenConfigured) {
-  auto auth_context = MakeAuthContext();
+  auto auth_context = MakeAuthContext(kUriSan, kLocalPrincipal);
   auth_context->add_cstring_property(GRPC_X509_PEM_CERT_PROPERTY_NAME,
                                      kPemCert);
   Init(ConfigBuilder().SetIncludePeerCertificate(true),
-       ServerArgs(std::move(auth_context)));
-  std::optional<CheckRequest> request =
-      CaptureCheckRequest(NewClientMetadata({}, kPath));
-  ASSERT_TRUE(request.has_value());
-  EXPECT_EQ(request->attributes().source().certificate(), kEncodedCert);
+       ServerArgs(kPeerAddressUri, kLocalAddressUri, std::move(auth_context)));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  auto pull = StartPullClientInitialMetadata(*backend);
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  const CheckRequest& request = check_call->request();
+  EXPECT_EQ(request.attributes().source().certificate(),
+            "-----BEGIN%20CERTIFICATE-----%0A"
+            "abc%3D%0A"
+            "-----END%20CERTIFICATE-----%0A");
+  check_call->SendResponse(MakeOkCheckResponse());
+  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
 }
 
 // The peer certificate is sent only when the config asks for it, even if the
 // connection has one.
 FILTER_TEST(ExtAuthzFilterTest, ServerSideOmitsPeerCertificateByDefault) {
-  auto auth_context = MakeAuthContext();
+  auto auth_context = MakeAuthContext(kUriSan, kLocalPrincipal);
   auth_context->add_cstring_property(GRPC_X509_PEM_CERT_PROPERTY_NAME,
                                      kPemCert);
-  Init(ConfigBuilder(), ServerArgs(std::move(auth_context)));
-  std::optional<CheckRequest> request =
-      CaptureCheckRequest(NewClientMetadata({}, kPath));
-  ASSERT_TRUE(request.has_value());
-  EXPECT_TRUE(request->attributes().has_source());
-  EXPECT_THAT(request->attributes().source().certificate(), IsEmpty());
+  Init(ConfigBuilder(),
+       ServerArgs(kPeerAddressUri, kLocalAddressUri, std::move(auth_context)));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  auto pull = StartPullClientInitialMetadata(*backend);
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  const CheckRequest& request = check_call->request();
+  EXPECT_TRUE(request.attributes().has_source());
+  EXPECT_THAT(request.attributes().source().certificate(), IsEmpty());
+  check_call->SendResponse(MakeOkCheckResponse());
+  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
 }
 
 // A connection need not have an auth context; addresses are still reported.
 FILTER_TEST(ExtAuthzFilterTest, ServerSideWithoutAuthContext) {
   Init(ConfigBuilder().SetIncludePeerCertificate(true),
-       ServerArgs(/*auth_context=*/nullptr));
-  std::optional<CheckRequest> request =
-      CaptureCheckRequest(NewClientMetadata({}, kPath));
-  ASSERT_TRUE(request.has_value());
-  const auto& attr = request->attributes();
+       ServerArgs(kPeerAddressUri, kLocalAddressUri, /*auth_context=*/nullptr));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  auto pull = StartPullClientInitialMetadata(*backend);
+  auto check_call = WaitForExtAuthzRequest();
+  ASSERT_TRUE(check_call.has_value());
+  const CheckRequest& request = check_call->request();
+  const auto& attr = request.attributes();
   EXPECT_THAT(attr.source().principal(), IsEmpty());
   EXPECT_THAT(attr.source().certificate(), IsEmpty());
   EXPECT_THAT(attr.destination().principal(), IsEmpty());
@@ -1564,6 +1610,12 @@ FILTER_TEST(ExtAuthzFilterTest, ServerSideWithoutAuthContext) {
             kPeerAddressHost);
   EXPECT_EQ(attr.destination().address().socket_address().address(),
             kLocalAddressHost);
+  check_call->SendResponse(MakeOkCheckResponse());
+  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
 }
 
 }  // namespace

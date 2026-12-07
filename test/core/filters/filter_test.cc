@@ -33,6 +33,7 @@
 #include "src/core/lib/promise/seq.h"
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/slice/slice.h"
+#include "src/core/lib/surface/call.h"
 #include "src/core/service_config/service_config_call_data.h"
 #include "src/core/service_config/service_config_impl.h"
 #include "src/core/util/crash.h"
@@ -44,6 +45,58 @@
 #include "absl/strings/str_format.h"
 
 namespace grpc_core {
+
+namespace {
+
+// Stands in for the surface call (ClientCall, ServerCall, FilterStackCall)
+// that owns every call in production. Constructing it installs it as the
+// call's Call arena context, so that filters see the same call context that
+// they do in production (e.g., Call::start_time()). The surface API is never
+// exercised by the filter tests, so it is left unimplemented.
+class TestCall final : public Call {
+ public:
+  TestCall(bool is_client, Timestamp send_deadline, RefCountedPtr<Arena> arena)
+      : Call(is_client, send_deadline, std::move(arena)) {
+    SourceConstructed();
+  }
+  ~TestCall() override { SourceDestructing(); }
+
+  bool Completed() override { Unimplemented(); }
+  void CancelWithError(grpc_error_handle) override { Unimplemented(); }
+  void SetCompletionQueue(grpc_completion_queue*) override { Unimplemented(); }
+  char* GetPeer() override { Unimplemented(); }
+  char* GetLocalAddress() override { Unimplemented(); }
+  grpc_call_error StartBatch(const grpc_op*, size_t, void*, bool) override {
+    Unimplemented();
+  }
+  void FailBatchImmediately(void*, bool, grpc_error_handle) override {
+    Unimplemented();
+  }
+  bool failed_before_recv_message() const override { Unimplemented(); }
+  bool is_trailers_only() const override { Unimplemented(); }
+  absl::string_view GetServerAuthority() const override { Unimplemented(); }
+  void ExternalRef() override { Unimplemented(); }
+  void ExternalUnref() override { Unimplemented(); }
+  void InternalRef(const char*) override { Unimplemented(); }
+  void InternalUnref(const char*) override { Unimplemented(); }
+  uint32_t test_only_message_flags() override { Unimplemented(); }
+  grpc_call_stack* call_stack() override { return nullptr; }
+  grpc_compression_algorithm incoming_compression_algorithm() override {
+    Unimplemented();
+  }
+
+ private:
+  [[noreturn]] static void Unimplemented() {
+    Crash("not implemented by the FilterTest call");
+  }
+
+  grpc_compression_options compression_options() override { Unimplemented(); }
+  void SetIncomingCompressionAlgorithm(grpc_compression_algorithm) override {
+    Unimplemented();
+  }
+};
+
+}  // namespace
 
 ///////////////////////////////////////////////////////////////////////////////
 // FilterTest::TestCallDestination
@@ -101,7 +154,16 @@ CallInitiator FilterTest::StartCall(
     ClientMetadataHandle client_initial_metadata) {
   GRPC_CHECK(chain_ != nullptr)
       << "CreateFilterChain() must be called before StartCall()";
+  const Timestamp deadline = client_initial_metadata->get(GrpcTimeoutMetadata())
+                                 .value_or(Timestamp::InfFuture());
   CallInitiatorAndHandler call = MakeCall(std::move(client_initial_metadata));
+  // The TestCall holds a ref to the arena, so it can't be owned by the arena.
+  // Instead, it is destroyed when the call is done: when the server trailing
+  // metadata is pulled, or at the latest when the call spine is destroyed.
+  auto test_call = std::make_unique<TestCall>(is_client_, deadline,
+                                              call.handler.arena()->Ref());
+  GRPC_CHECK(call.initiator.OnDone(
+      [test_call = std::move(test_call)](bool) mutable { test_call.reset(); }));
   InitAfterCallArena(call.handler.arena());
   SpawnTestSeq(call.initiator, "start-call",
                [chain = chain_, handler = std::move(call.handler)]() mutable {

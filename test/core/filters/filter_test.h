@@ -92,6 +92,7 @@ class FilterTest : public YodelTest {
   absl::Status CreateFilterChain(
       const ChannelArgs& args = ChannelArgs(),
       RefCountedPtr<const FilterConfig> config = nullptr) {
+    is_client_ = !args.GetBool(GRPC_ARG_IS_SERVER_FILTER_STACK).value_or(false);
     InterceptionChainBuilder builder(WithTestChannelArgs(args));
     builder.Add<Filter>(std::move(config));
     return FinishInitChannel(builder);
@@ -264,6 +265,9 @@ class FilterTest : public YodelTest {
   RefCountedPtr<TestCallDestination> destination_ =
       MakeRefCounted<TestCallDestination>();
   RefCountedPtr<UnstartedCallDestination> chain_;
+  // Whether the stack under test is a client stack, per
+  // GRPC_ARG_IS_SERVER_FILTER_STACK.
+  bool is_client_ = true;
   std::optional<CallInitiator> initiator_;
   std::optional<CallHandler> handler_;
 

@@ -19,7 +19,6 @@
 
 #include <grpc/grpc_security.h>
 
-#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -103,6 +102,11 @@ struct ExtAuthzResponse {
 // message within envoy.service.auth.v3.CheckRequest according to gRFC A92
 // specifications.
 struct ExtAuthzCheckRequestParams {
+  // \a metadata and \a channel_args are used to construct args (see below).
+  ExtAuthzCheckRequestParams(grpc_metadata_batch* metadata,
+                             const EvaluateArgs::PerChannelArgs* channel_args)
+      : args(metadata, channel_args) {}
+
   // True if the call is made on the gRPC client side.
   // When true, source and destination peers are omitted from AttributeContext.
   bool is_client_call = false;
@@ -119,11 +123,11 @@ struct ExtAuthzCheckRequestParams {
   absl::Span<const StringMatcher> allowed_headers;
   absl::Span<const StringMatcher> disallowed_headers;
 
-  // The data plane RPC's request headers and connection information. Must not
-  // be null, and must have been constructed with a non-null metadata batch.
-  // The caller must keep it (and the metadata batch and PerChannelArgs that it
-  // was constructed with) alive for the duration of the CreateExtAuthzRequest()
-  // call. Used on both sides to populate:
+  // The data plane RPC's request headers and connection information, built
+  // from the metadata batch (which must not be null) and the PerChannelArgs
+  // (null on the client side) passed to the constructor. The caller must keep
+  // both of those alive for the duration of the CreateExtAuthzRequest() call.
+  // Used on both sides to populate:
   // - AttributeContext.HttpRequest.path: the :path header
   //   (EvaluateArgs::GetPath()).
   // - AttributeContext.HttpRequest.header_map: the request headers
@@ -148,12 +152,10 @@ struct ExtAuthzCheckRequestParams {
   // Addresses that EvaluateArgs cannot resolve (e.g., unix domain sockets) are
   // omitted.
   // Note: AttributeContext.{service,labels} are not set.
-  const EvaluateArgs* args = nullptr;
+  EvaluateArgs args;
 
   // RPC start time (AttributeContext.Request.time).
-  // If not recorded, current time when ext_authz sees the request headers is
-  // used.
-  std::optional<Timestamp> start_time;
+  Timestamp start_time;
 
   // Value for AttributeContext.source.certificate, as returned by
   // GetUrlEncodedPemPeerCertificate(). Must be left empty unless the ext_authz

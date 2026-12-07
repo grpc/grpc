@@ -271,43 +271,105 @@ class XdsExtAuthzTest : public XdsEnd2endTest {
         config);
   }
 
-  // Publishes a Listener with the ext_authz config, and \a route_config.
-  void SetExtAuthzListener(const ExtAuthz& ext_authz_config,
-                           const RouteConfiguration& route_config,
-                           bool use_tls = false) {
-    Listener listener =
-        BuildListenerWithExtAuthzFilter(ext_authz_config, use_tls);
+  // Returns the bootstrap config to pass to InitClient().
+  // \a trusted_xds_server is whether the xDS server is trusted (gRFC A102).
+  // If not, the ext_authz service is added to allowed_grpc_services.
+  XdsBootstrapBuilder MakeExtAuthzBootstrapBuilder(
+      bool trusted_xds_server = true) {
+    XdsBootstrapBuilder builder = MakeBootstrapBuilder();
+    if (trusted_xds_server) {
+      builder.SetTrustedXdsServer();
+    } else {
+      builder.AddAllowedGrpcService(
+          grpc_core::LocalIpUri(ext_authz_server_->port()));
+    }
+    std::vector<std::string> fields;
+    fields.push_back(absl::StrFormat("        \"certificate_file\": \"%s\"",
+                                     kSpiffeServerCertPath));
+    fields.push_back(absl::StrFormat("        \"private_key_file\": \"%s\"",
+                                     kSpiffeServerKeyPath));
+    fields.push_back(absl::StrFormat("        \"ca_certificate_file\": \"%s\"",
+                                     kSpiffeCaCertPath));
+    builder.AddCertificateProviderPlugin("file_plugin", "file_watcher",
+                                         absl::StrJoin(fields, ",\n"));
+    return builder;
+  }
+
+  // Returns the default client or server Listener, depending on where the
+  // filter is, with the ext_authz filter added.  \a filter_disabled is the
+  // filter's disabled field in the HttpConnectionManager.
+  Listener BuildListenerWithExtAuthzConfig(const ExtAuthz& ext_authz_config,
+                                           bool filter_disabled = false) const {
+    Listener listener;
+    std::unique_ptr<HcmAccessor> hcm_accessor;
+    if (GetParam().filter_on_server()) {
+      listener = default_server_listener_;
+      hcm_accessor = std::make_unique<ServerHcmAccessor>();
+    } else {
+      listener = default_listener_;
+      hcm_accessor = std::make_unique<ClientHcmAccessor>();
+    }
+    HttpConnectionManager hcm = hcm_accessor->Unpack(listener);
+    HttpFilter* filter0 = hcm.mutable_http_filters(0);
+    *hcm.add_http_filters() = *filter0;
+    filter0->set_name(kFilterInstanceName);
+    filter0->set_disabled(filter_disabled);
+    (void)filter0->mutable_typed_config()->PackFrom(ext_authz_config);
+    hcm_accessor->Pack(hcm, &listener);
+    return listener;
+  }
+
+  // Makes the server Listener require mTLS, using the certificates from the
+  // bootstrap's certificate provider.
+  static void SetMtlsOnServerListener(Listener* listener) {
+    auto* filter_chain = listener->mutable_default_filter_chain();
+    auto* transport_socket = filter_chain->mutable_transport_socket();
+    transport_socket->set_name("envoy.transport_sockets.tls");
+    DownstreamTlsContext downstream_tls_context;
+    downstream_tls_context.mutable_common_tls_context()
+        ->mutable_tls_certificate_provider_instance()
+        ->set_instance_name("file_plugin");
+    downstream_tls_context.mutable_common_tls_context()
+        ->mutable_validation_context()
+        ->mutable_ca_certificate_provider_instance()
+        ->set_instance_name("file_plugin");
+    downstream_tls_context.mutable_require_client_certificate()->set_value(
+        true);
+    (void)transport_socket->mutable_typed_config()->PackFrom(
+        downstream_tls_context);
+  }
+
+  // Sets the Listener and RouteConfiguration for the client or server,
+  // depending on where the filter is.
+  void SetListenerAndRouteConfiguration(
+      BalancerServerThread* balancer, const Listener& listener,
+      const RouteConfiguration& route_config) {
     if (GetParam().filter_on_server()) {
       SetServerListenerNameAndRouteConfiguration(
-          balancer_.get(), std::move(listener), backends_[0]->port(),
-          route_config);
+          balancer, listener, backends_[0]->port(), route_config);
     } else {
-      SetListenerAndRouteConfiguration(balancer_.get(), std::move(listener),
-                                       route_config);
+      XdsEnd2endTest::SetListenerAndRouteConfiguration(balancer, listener,
+                                                       route_config);
     }
   }
 
-  // Publishes the ext_authz config, initializes the client, and starts the
-  // backend.  The ordering matters on the server path: the backend is an
-  // xDS-enabled server, so it can only pick up the bootstrap config that
-  // InitClient() publishes if it is started afterwards, and it reports a
-  // serving status once it has received its Listener.
-  void SetExtAuthzListenerAndStart(const ExtAuthz& ext_authz_config,
-                                   const RouteConfiguration& route_config,
-                                   bool use_tls = false) {
-    SetExtAuthzListener(ext_authz_config, route_config, use_tls);
-    InitClient(MakeExtAuthzBootstrapBuilder());
+  // Sets the ext_authz filter's config, with the default RouteConfiguration.
+  void SetFilterConfig(const ExtAuthz& ext_authz_config) {
+    SetListenerAndRouteConfiguration(
+        balancer_.get(), BuildListenerWithExtAuthzConfig(ext_authz_config),
+        DefaultRouteConfig());
+  }
+
+  // Starts the backend.  On the server path, the backend is an xDS-enabled
+  // server, so this must be called after InitClient(), which publishes the
+  // bootstrap config, and after the Listener is set, since this waits for the
+  // server to start serving.
+  void StartBackendServer() {
     StartBackend(0);
     if (GetParam().filter_on_server()) {
       EXPECT_THAT(backends_[0]->GetNextStatus(),
                   ::testing::Optional(absl::OkStatus()));
     }
-  }
-
-  void SetExtAuthzListenerAndStart(const ExtAuthz& ext_authz_config,
-                                   bool use_tls = false) {
-    SetExtAuthzListenerAndStart(ext_authz_config, DefaultRouteConfig(),
-                                use_tls);
   }
 
   FakeExtAuthzService& ext_authz_service() {
@@ -394,12 +456,6 @@ class XdsExtAuthzTest : public XdsEnd2endTest {
                                args);
   }
 
-  // Whether the ext_authz filter is disabled in the HttpConnectionManager.
-  bool hcm_filter_disabled_ = false;
-  // Whether the xDS server is trusted (gRFC A102).  If not, the ext_authz
-  // service is added to the bootstrap's allowed_grpc_services.
-  bool trusted_xds_server_ = true;
-
  private:
   class ExtAuthzServerThread : public ServerThread {
    public:
@@ -423,10 +479,7 @@ class XdsExtAuthzTest : public XdsEnd2endTest {
   void SetUp() override {
     ext_authz_server_ = std::make_unique<ExtAuthzServerThread>(this);
     ext_authz_server_->Start();
-    // The backend is not started here: on the server path it is an
-    // xDS-enabled server, which must not start until InitClient() has
-    // published the bootstrap config and the Listener resource is available.
-    // See SetExtAuthzListenerAndStart().
+    // The backend is not started until StartBackendServer() is called.
     CreateBackends(1, /*xds_enabled=*/GetParam().filter_on_server(),
                    GetParam().filter_on_server()
                        ? XdsServerCredentials(CreateFakeServerCredentials())
@@ -444,64 +497,6 @@ class XdsExtAuthzTest : public XdsEnd2endTest {
     XdsEnd2endTest::TearDown();
     grpc_core::GlobalStatsPluginRegistryTestPeer::
         ResetGlobalStatsPluginRegistry();
-  }
-
-  Listener BuildListenerWithExtAuthzFilter(const ExtAuthz& ext_authz_config,
-                                           bool use_tls) const {
-    Listener listener;
-    std::unique_ptr<HcmAccessor> hcm_accessor;
-    if (GetParam().filter_on_server()) {
-      listener = default_server_listener_;
-      hcm_accessor = std::make_unique<ServerHcmAccessor>();
-    } else {
-      listener = default_listener_;
-      hcm_accessor = std::make_unique<ClientHcmAccessor>();
-    }
-    HttpConnectionManager hcm = hcm_accessor->Unpack(listener);
-    HttpFilter* filter0 = hcm.mutable_http_filters(0);
-    *hcm.add_http_filters() = *filter0;
-    filter0->set_name(kFilterInstanceName);
-    filter0->set_disabled(hcm_filter_disabled_);
-    (void)filter0->mutable_typed_config()->PackFrom(ext_authz_config);
-    hcm_accessor->Pack(hcm, &listener);
-    if (use_tls && GetParam().filter_on_server()) {
-      auto* filter_chain = listener.mutable_default_filter_chain();
-      auto* transport_socket = filter_chain->mutable_transport_socket();
-      transport_socket->set_name("envoy.transport_sockets.tls");
-      DownstreamTlsContext downstream_tls_context;
-      downstream_tls_context.mutable_common_tls_context()
-          ->mutable_tls_certificate_provider_instance()
-          ->set_instance_name("file_plugin");
-      downstream_tls_context.mutable_common_tls_context()
-          ->mutable_validation_context()
-          ->mutable_ca_certificate_provider_instance()
-          ->set_instance_name("file_plugin");
-      downstream_tls_context.mutable_require_client_certificate()->set_value(
-          true);
-      (void)transport_socket->mutable_typed_config()->PackFrom(
-          downstream_tls_context);
-    }
-    return listener;
-  }
-
-  XdsBootstrapBuilder MakeExtAuthzBootstrapBuilder() {
-    XdsBootstrapBuilder builder = MakeBootstrapBuilder();
-    if (trusted_xds_server_) {
-      builder.SetTrustedXdsServer();
-    } else {
-      builder.AddAllowedGrpcService(
-          grpc_core::LocalIpUri(ext_authz_server_->port()));
-    }
-    std::vector<std::string> fields;
-    fields.push_back(absl::StrFormat("        \"certificate_file\": \"%s\"",
-                                     kSpiffeServerCertPath));
-    fields.push_back(absl::StrFormat("        \"private_key_file\": \"%s\"",
-                                     kSpiffeServerKeyPath));
-    fields.push_back(absl::StrFormat("        \"ca_certificate_file\": \"%s\"",
-                                     kSpiffeCaCertPath));
-    builder.AddCertificateProviderPlugin("file_plugin", "file_watcher",
-                                         absl::StrJoin(fields, ",\n"));
-    return builder;
   }
 
   // Returns the value of the ext_authz counter \a name (e.g.,
@@ -546,7 +541,9 @@ TEST_P(XdsExtAuthzTest, SuccessBasic) {
   auto stats_plugin = grpc_core::FakeStatsPluginBuilder()
                           .UseDisabledByDefaultMetrics(true)
                           .BuildAndRegister();
-  SetExtAuthzListenerAndStart(BuildExtAuthzConfig());
+  InitClient(MakeExtAuthzBootstrapBuilder());
+  SetFilterConfig(BuildExtAuthzConfig());
+  StartBackendServer();
   const ExtAuthzCounters before = GetExtAuthzCounters(*stats_plugin);
   const gpr_timespec time_before = gpr_now(GPR_CLOCK_REALTIME);
   CheckRpcSendOk(DEBUG_LOCATION);
@@ -589,7 +586,12 @@ TEST_P(XdsExtAuthzTest, MtlsSourceAndDestination) {
   }
   auto config = BuildExtAuthzConfig();
   config.set_include_peer_certificate(true);
-  SetExtAuthzListenerAndStart(config, /*use_tls=*/true);
+  InitClient(MakeExtAuthzBootstrapBuilder());
+  Listener listener = BuildListenerWithExtAuthzConfig(config);
+  SetMtlsOnServerListener(&listener);
+  SetListenerAndRouteConfiguration(balancer_.get(), listener,
+                                   DefaultRouteConfig());
+  StartBackendServer();
   auto channel = CreateMtlsClientChannel(kSpiffeCaCertPath, kClientCertPath,
                                          kClientKeyPath);
   auto stub = grpc::testing::EchoTestService::NewStub(channel);
@@ -631,7 +633,9 @@ TEST_P(XdsExtAuthzTest, SuccessWithHeaderMutations) {
     resp_hdr->mutable_header()->set_value(kResponseHeaderValue);
     return grpc::Status::OK;
   });
-  SetExtAuthzListenerAndStart(BuildExtAuthzConfig());
+  InitClient(MakeExtAuthzBootstrapBuilder());
+  SetFilterConfig(BuildExtAuthzConfig());
+  StartBackendServer();
   // The backend echoes the client's initial metadata back to us in its own
   // initial metadata, so the mutations to the client's initial metadata and
   // the mutations to the server's initial metadata both show up there.
@@ -671,8 +675,10 @@ TEST_P(XdsExtAuthzTest, SuccessFailureModeAllow) {
     return grpc::Status(grpc::StatusCode::UNAVAILABLE,
                         std::string(kUnavailableMessage));
   });
-  SetExtAuthzListenerAndStart(BuildExtAuthzConfig(
+  InitClient(MakeExtAuthzBootstrapBuilder());
+  SetFilterConfig(BuildExtAuthzConfig(
       /*failure_mode_allow=*/true, /*failure_mode_allow_header_add=*/true));
+  StartBackendServer();
   const ExtAuthzCounters before = GetExtAuthzCounters(*stats_plugin);
   std::multimap<std::string, std::string> server_initial_metadata;
   Status status = SendRpc(RpcOptions().set_echo_metadata_initially(true),
@@ -705,7 +711,9 @@ TEST_P(XdsExtAuthzTest, ErrorStatusUsesStatusOnError) {
   // HTTP 401 maps to UNAUTHENTICATED.
   ext_authz_config.mutable_status_on_error()->set_code(
       envoy::type::v3::Unauthorized);
-  SetExtAuthzListenerAndStart(ext_authz_config);
+  InitClient(MakeExtAuthzBootstrapBuilder());
+  SetFilterConfig(ext_authz_config);
+  StartBackendServer();
   const ExtAuthzCounters before = GetExtAuthzCounters(*stats_plugin);
   // The message includes the ext_authz call's original status.
   CheckRpcSendFailure(DEBUG_LOCATION, StatusCode::UNAUTHENTICATED,
@@ -734,7 +742,9 @@ TEST_P(XdsExtAuthzTest, CheckTimeoutUsesStatusOnError) {
   auto ext_authz_config = BuildExtAuthzConfig();
   SetProtoDuration(grpc_core::Duration::Milliseconds(500),
                    ext_authz_config.mutable_grpc_service()->mutable_timeout());
-  SetExtAuthzListenerAndStart(ext_authz_config);
+  InitClient(MakeExtAuthzBootstrapBuilder());
+  SetFilterConfig(ext_authz_config);
+  StartBackendServer();
   // The default status_on_error is HTTP 403, i.e., PERMISSION_DENIED.
   CheckRpcSendFailure(DEBUG_LOCATION, StatusCode::PERMISSION_DENIED,
                       "DEADLINE_EXCEEDED: Deadline Exceeded");
@@ -762,7 +772,9 @@ TEST_P(XdsExtAuthzTest, DeniedWithStatusAndHeaders) {
     header2->mutable_header()->set_value(kDeniedTrailerValue2);
     return grpc::Status::OK;
   });
-  SetExtAuthzListenerAndStart(BuildExtAuthzConfig());
+  InitClient(MakeExtAuthzBootstrapBuilder());
+  SetFilterConfig(BuildExtAuthzConfig());
+  StartBackendServer();
   const ExtAuthzCounters before = GetExtAuthzCounters(*stats_plugin);
   AsyncRpc rpc;
   rpc.StartRpc(stub_.get());
@@ -823,7 +835,11 @@ TEST_P(XdsExtAuthzTest, FilterDisabledPerRoute) {
   (void)echo2_overrides[std::string(kFilterInstanceName)].PackFrom(per_route);
   // Echo: no override.
   *vhost->add_routes() = default_route;
-  SetExtAuthzListenerAndStart(BuildExtAuthzConfig(), route_config);
+  InitClient(MakeExtAuthzBootstrapBuilder());
+  SetListenerAndRouteConfiguration(
+      balancer_.get(), BuildListenerWithExtAuthzConfig(BuildExtAuthzConfig()),
+      route_config);
+  StartBackendServer();
   CheckRpcSendOk(DEBUG_LOCATION, /*times=*/1,
                  RpcOptions().set_rpc_method(METHOD_ECHO1));
   EXPECT_THAT(ext_authz_service().requests(), IsEmpty());
@@ -842,7 +858,6 @@ TEST_P(XdsExtAuthzTest, FilterDisabledPerRoute) {
 // route that has a non-disabled override, since the most specific config
 // wins (gRFC A92).
 TEST_P(XdsExtAuthzTest, HcmDisabledFilterEnabledByRouteOverride) {
-  hcm_filter_disabled_ = true;
   RouteConfiguration route_config = DefaultRouteConfig();
   auto* vhost = route_config.mutable_virtual_hosts(0);
   const envoy::config::route::v3::Route default_route = vhost->routes(0);
@@ -855,7 +870,13 @@ TEST_P(XdsExtAuthzTest, HcmDisabledFilterEnabledByRouteOverride) {
                       ExtAuthzPerRoute());
   // Echo: no override, so the filter stays disabled.
   *vhost->add_routes() = default_route;
-  SetExtAuthzListenerAndStart(BuildExtAuthzConfig(), route_config);
+  InitClient(MakeExtAuthzBootstrapBuilder());
+  SetListenerAndRouteConfiguration(
+      balancer_.get(),
+      BuildListenerWithExtAuthzConfig(BuildExtAuthzConfig(),
+                                      /*filter_disabled=*/true),
+      route_config);
+  StartBackendServer();
   CheckRpcSendOk(DEBUG_LOCATION);
   EXPECT_THAT(ext_authz_service().requests(), IsEmpty());
   CheckRpcSendOk(DEBUG_LOCATION, /*times=*/1,
@@ -873,7 +894,9 @@ TEST_P(XdsExtAuthzTest, TrustedXdsServerSendsInitialMetadata) {
       ext_authz_config.mutable_grpc_service()->add_initial_metadata();
   header->set_key(kInitialMetadataKey);
   header->set_value(kInitialMetadataValue);
-  SetExtAuthzListenerAndStart(ext_authz_config);
+  InitClient(MakeExtAuthzBootstrapBuilder(/*trusted_xds_server=*/true));
+  SetFilterConfig(ext_authz_config);
+  StartBackendServer();
   CheckRpcSendOk(DEBUG_LOCATION);
   auto calls = ext_authz_service().calls();
   ASSERT_THAT(calls, SizeIs(1));
@@ -885,7 +908,6 @@ TEST_P(XdsExtAuthzTest, TrustedXdsServerSendsInitialMetadata) {
 // bootstrap's allowed_grpc_services, whose credentials are used, and the
 // initial_metadata in the GrpcService is ignored (gRFC A102).
 TEST_P(XdsExtAuthzTest, UntrustedXdsServerUsesAllowedGrpcServices) {
-  trusted_xds_server_ = false;
   auto ext_authz_config = BuildExtAuthzConfig();
   // TLS credentials, which would fail against the plaintext ext_authz
   // server, so the RPC would be denied if they were used instead of the
@@ -903,7 +925,9 @@ TEST_P(XdsExtAuthzTest, UntrustedXdsServerUsesAllowedGrpcServices) {
       ext_authz_config.mutable_grpc_service()->add_initial_metadata();
   header->set_key(kInitialMetadataKey);
   header->set_value(kInitialMetadataValue);
-  SetExtAuthzListenerAndStart(ext_authz_config);
+  InitClient(MakeExtAuthzBootstrapBuilder(/*trusted_xds_server=*/false));
+  SetFilterConfig(ext_authz_config);
+  StartBackendServer();
   CheckRpcSendOk(DEBUG_LOCATION);
   auto calls = ext_authz_service().calls();
   ASSERT_THAT(calls, SizeIs(1));
@@ -920,12 +944,14 @@ TEST_P(XdsExtAuthzTest, LdsUpdateKeepsSideChannel) {
       ext_authz_config.mutable_grpc_service()->add_initial_metadata();
   header->set_key(kInitialMetadataKey);
   header->set_value("v1");
-  SetExtAuthzListenerAndStart(ext_authz_config);
+  InitClient(MakeExtAuthzBootstrapBuilder());
+  SetFilterConfig(ext_authz_config);
+  StartBackendServer();
   CheckRpcSendOk(DEBUG_LOCATION);
   header->set_value("v2");
   SetProtoDuration(grpc_core::Duration::Seconds(20),
                    ext_authz_config.mutable_grpc_service()->mutable_timeout());
-  SetExtAuthzListener(ext_authz_config, DefaultRouteConfig());
+  SetFilterConfig(ext_authz_config);
   // Send RPCs until one is checked with the new config.  The status of the
   // RPCs is ignored, since on the server path the update may drain the
   // data plane connection.
