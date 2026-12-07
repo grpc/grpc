@@ -1113,9 +1113,14 @@ TEST_F(GrpclbEnd2endTest, OversizedServerlistRejected) {
   EXPECT_EQ(0U, backends_[1]->service().request_count());
   // Now send a serverlist with exactly the maximum number of servers.
   // The client should honor it.
+  // Use sequential dummy ports instead of grpc_pick_unused_port_or_die():
+  // picking 1023 real ports one by one can exhaust the ephemeral range
+  // and make the test flaky. These ports are never dialed -- the RPCs
+  // below only ever reach backend 1 -- so they only need to be distinct
+  // valid port numbers.
   std::vector<int> max_backend_ports;
   for (size_t i = 0; i < 1023; ++i) {
-    max_backend_ports.push_back(grpc_pick_unused_port_or_die());
+    max_backend_ports.push_back(10000 + static_cast<int>(i));
   }
   max_backend_ports.push_back(backends_[1]->port());
   SendBalancerResponse(BuildResponseForBackends(max_backend_ports, {}));

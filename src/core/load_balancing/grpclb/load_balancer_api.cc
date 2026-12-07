@@ -128,7 +128,12 @@ bool ParseServerList(const grpc_lb_v1_LoadBalanceResponse& response,
       grpc_lb_v1_ServerList_servers(server_list_msg, &server_count);
   // Reject serverlists with too many servers to bound endpoint/subchannel
   // fan-out from a malicious or compromised balancer.
-  if (server_count > kMaxGrpclbServers) return false;
+  if (server_count > kMaxGrpclbServers) {
+    LOG(ERROR) << "grpc_lb_v1_LoadBalanceResponse has too many servers ("
+               << server_count << " > " << kMaxGrpclbServers
+               << "); rejecting serverlist";
+    return false;
+  }
   // Populate servers.
   if (server_count > 0) {
     server_list->reserve(server_count);
