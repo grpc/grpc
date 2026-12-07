@@ -553,6 +553,8 @@ cdef class Channel:
 
   def target(self):
     cdef char *c_target
+    if self._state.c_channel == NULL:
+      raise ValueError("cannot get target: the channel is closed")
     with self._state.condition:
       c_target = grpc_channel_get_target(self._state.c_channel)
       target = <bytes>c_target

@@ -175,6 +175,8 @@ cdef class Server:
 
   def add_http2_port(self, bytes address,
                      ServerCredentials server_credentials=None):
+    if self.c_server == NULL:
+      raise ValueError("the server has been destroyed")
     address = str_to_bytes(address)
     self.references.append(address)
     cdef int result
