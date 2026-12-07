@@ -195,6 +195,30 @@ std::unique_ptr<XdsMatcher> ParseMatcher(
                          /*allow_keep_matching=*/false, errors);
 }
 
+// Tracks composite-filter nesting depth across the recursive
+// ParseTopLevelConfig() re-entries. Each nested ExecuteFilterAction
+// level is a fresh ExtensionWithMatcher_parse with a fresh upb depth
+// budget, so the matcher-tree depth cap (16) cannot bound it. A
+// composite filter nested inside another composite filter crashes the
+// client when the filter chain is built: the inner filter is added to
+// the chain as an interceptor, and the chain builder's walk
+// reinterpret-casts its V2-bridge destination to an Interceptor* and
+// calls through a null function pointer (SIGSEGV, RIP=0). A composite
+// filter wrapping a concrete filter is the legitimate use;
+// composite-in-composite serves no documented purpose, so nesting is
+// rejected at parse time (the resource is NACKed) instead of crashing
+// at build time. The parse runs on a single thread, so a thread-local
+// counter measures exactly the nesting depth; sequential (non-nested)
+// filters see it back at 0.
+thread_local int g_composite_filter_parse_depth = 0;
+
+class CompositeFilterParseDepthGuard {
+ public:
+  CompositeFilterParseDepthGuard() { ++g_composite_filter_parse_depth; }
+  ~CompositeFilterParseDepthGuard() { --g_composite_filter_parse_depth; }
+  int depth() const { return g_composite_filter_parse_depth; }
+};
+
 }  // namespace
 
 RefCountedPtr<const FilterConfig>
@@ -202,6 +226,14 @@ XdsHttpCompositeFilterFactory::ParseTopLevelConfig(
     absl::string_view /*instance_name*/,
     const XdsResourceType::DecodeContext& context,
     const XdsExtension& extension, ValidationErrors* errors) const {
+  // Reject nested composite filters: a composite filter inside another
+  // composite filter segfaults the client when the filter chain is
+  // built (see above), so the config is NACKed instead of crashing.
+  CompositeFilterParseDepthGuard depth_guard;
+  if (depth_guard.depth() > 1) {
+    errors->AddError("composite filters cannot be nested");
+    return nullptr;
+  }
   const absl::string_view* serialized_filter_config =
       std::get_if<absl::string_view>(&extension.value);
   if (serialized_filter_config == nullptr) {
