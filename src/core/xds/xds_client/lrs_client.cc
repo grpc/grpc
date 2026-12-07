@@ -1265,17 +1265,18 @@ absl::Status LrsClient::ParseLrsResponse(absl::string_view encoded_response,
       cluster_names->emplace(UpbStringToStdString(clusters[i]));
     }
   }
-  // Get the load report interval.
-  const google_protobuf_Duration* load_reporting_interval_duration =
-      envoy_service_load_stats_v3_LoadStatsResponse_load_reporting_interval(
-          decoded_response);
+  // Get the load report interval. load_reporting_interval is optional
+  // in the LRS API: when the server omits it, use the conventional 10s
+  // default (as in gRPC Java/Go) instead of rejecting the whole response
+  // -- the interval only controls how often load is reported, so there
+  // is no reason for its absence to discard the cluster list.
   if (load_reporting_interval_duration == nullptr) {
-    return absl::UnavailableError(
-        "LoadStatsResponse missing load_reporting_interval.");
+    *load_reporting_interval = Duration::Seconds(10);
+  } else {
+    *load_reporting_interval = Duration::FromSecondsAndNanoseconds(
+        google_protobuf_Duration_seconds(load_reporting_interval_duration),
+        google_protobuf_Duration_nanos(load_reporting_interval_duration));
   }
-  *load_reporting_interval = Duration::FromSecondsAndNanoseconds(
-      google_protobuf_Duration_seconds(load_reporting_interval_duration),
-      google_protobuf_Duration_nanos(load_reporting_interval_duration));
   return absl::OkStatus();
 }
 

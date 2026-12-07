@@ -360,6 +360,7 @@ grpc_cc_library(
     deps = [
         "//:gpr",
         "//:xds_client",
+        "//src/core:sync",
     ],
 )
 

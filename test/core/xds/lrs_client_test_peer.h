@@ -22,6 +22,7 @@
 #include <set>
 #include <string>
 
+#include "src/core/util/sync.h"
 #include "src/core/xds/xds_client/lrs_client.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"

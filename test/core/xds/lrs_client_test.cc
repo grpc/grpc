@@ -38,7 +38,7 @@ const char kResponseWithoutInterval[] = "\x20\x01";
 // (field 2, length-delimited, Duration{seconds: 5}).
 const char kResponseWithInterval[] = "\x20\x01\x12\x02\x08\x05";
 
-TEST(LrsClientTest, ParseLrsResponseMissingIntervalReturnsError) {
+TEST(LrsClientTest, ParseLrsResponseMissingIntervalDefaultsToTenSeconds) {
   // ParseLrsResponse only uses the client's def pool and mutex, so the
   // client can be constructed with null dependencies for this test.
   auto lrs_client = MakeRefCounted<LrsClient>(nullptr, "", "", nullptr,
@@ -51,10 +51,14 @@ TEST(LrsClientTest, ParseLrsResponseMissingIntervalReturnsError) {
       absl::string_view(kResponseWithoutInterval,
                         sizeof(kResponseWithoutInterval) - 1),
       &send_all_clusters, &cluster_names, &load_reporting_interval);
-  // Before the fix, this dereferenced the NULL interval pointer and
-  // crashed the process (SIGSEGV).
-  EXPECT_FALSE(status.ok());
+  // load_reporting_interval is optional in the LRS API: a missing
+  // interval defaults to 10s (as in gRPC Java/Go) instead of rejecting
+  // the response. Before the fix, this dereferenced the NULL interval
+  // pointer and crashed the process (SIGSEGV); the PR then made it an
+  // error, which still discarded the whole response.
+  EXPECT_TRUE(status.ok());
   EXPECT_TRUE(send_all_clusters);
+  EXPECT_EQ(load_reporting_interval, Duration::Seconds(10));
 }
 
 TEST(LrsClientTest, ParseLrsResponseWithIntervalReturnsOk) {
