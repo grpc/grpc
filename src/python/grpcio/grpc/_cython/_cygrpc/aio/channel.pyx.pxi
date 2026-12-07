@@ -106,7 +106,17 @@ cdef class AioChannel:
 
     def close(self):
         self._status = AIO_CHANNEL_STATUS_DESTROYED
-        grpc_channel_destroy(self.channel)
+        # Null the pointer after destroying it: a second close() (or any
+        # later use of the channel) must not touch freed memory. Before
+        # this, close() left self.channel dangling, and a stale
+        # registered-handle _AioCall built after close dereferenced the
+        # freed channel and segfaulted (L978-C1). The NULL also makes the
+        # guard in _AioCall._create_grpc_call meaningful: core would
+        # dereference a dangling pointer, but a NULL channel is refused
+        # with UsageError before core is reached.
+        if self.channel != NULL:
+            grpc_channel_destroy(self.channel)
+            self.channel = NULL
 
     def closed(self):
         return self._status in (AIO_CHANNEL_STATUS_CLOSING, AIO_CHANNEL_STATUS_DESTROYED)
@@ -125,6 +135,13 @@ cdef class AioChannel:
         Returns:
           The registered call handle pointer as a Python Long.
         """
+        # The only post-close accessor without a closed() guard:
+        # check_connectivity_state, watch_connectivity_state and call()
+        # all refuse a closed channel, but this one minted handles from
+        # the (dangling, now NULL) raw channel pointer. A handle minted
+        # after close is what a stale _AioCall dereferences (L978-C1).
+        if self.closed():
+            raise UsageError('Channel is closed.')
         if method not in self._registered_call_handles:
             self._registered_call_handles[method] = CallHandle(
                 cpython.PyLong_FromVoidPtr(self.channel), method)
