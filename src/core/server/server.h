@@ -30,6 +30,7 @@
 #include <atomic>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -768,23 +769,13 @@ class Server : public ServerInterface,
    private:
     class ConnectivityWatcher;
 
-    Connection(RefCountedPtr<ListenerState> listener_state,
-               bool hold_connection_quota)
-        : listener_state_(std::move(listener_state)),
-          hold_connection_quota_(hold_connection_quota) {}
+    explicit Connection(RefCountedPtr<ListenerState> listener_state)
+        : listener_state_(std::move(listener_state)) {}
 
     const RefCountedPtr<ListenerState> listener_state_;
-    const bool hold_connection_quota_;
+    bool hold_connection_quota_ = false;
     OrphanablePtr<ServerTransport> transport_;
     std::atomic<bool> disconnected_{false};
-  };
-
-  // A set of connections that are currently draining (i.e., a GOAWAY
-  // has been sent but the connection has not yet been closed).
-  struct DrainingConnections {
-    absl::flat_hash_set<OrphanablePtr<Connection>> connections;
-    // The timestamp at which the connections will be closed.
-    grpc_core::Timestamp timestamp;
   };
 
   void RemoveDrainingConnectionLocked(Connection* connection)
@@ -801,7 +792,7 @@ class Server : public ServerInterface,
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 
   void OnDrainGraceTimer();
-  void MaybeStartNewGraceTimerLocked()
+  void RescheduleDrainGraceTimerLocked()
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 
   void DisconnectAllDrainingConnectionsLocked()
@@ -963,18 +954,19 @@ class Server : public ServerInterface,
   // A connection starts draining when we send a GOAWAY.  Then, some
   // period of time later, we will terminate the connections.
   //
-  // There can be multiple sets of draining connections in progress at
-  // the same time, each with a different disconnection time.  This list
-  // is ordered by the timestamps of the draining connections.  Whenever
-  // the list is non-empty, there will be a timer pending for the time
-  // of the first entry.  When the timer fires, we terminate the connections
-  // in the first entry, remove the first entry from the list, and, if the
-  // list is non-empty, schedule a timer for the next timestamp.
-  std::deque<DrainingConnections> draining_connections_list_
-      ABSL_GUARDED_BY(mu_global_);
-  grpc_event_engine::experimental::EventEngine::TaskHandle
-      drain_grace_timer_handle_ ABSL_GUARDED_BY(mu_global_) =
-          grpc_event_engine::experimental::EventEngine::TaskHandle::kInvalid;
+  // Map from disconnection timestamp to the set of connections to terminate
+  // at that timestamp.  At most one OnDrainGraceTimer() callback is scheduled
+  // or in-flight at any time:
+  // - std::nullopt: no timer is scheduled or in-flight.
+  // - TaskHandle::kInvalid: a callback is already queued or running and cannot
+  //   be cancelled (either Cancel() returned false or RunAfter() returned
+  //   kInvalid for an immediate timer); OnDrainGraceTimer() will reschedule
+  //   once it acquires mu_global_.
+  // - Any other TaskHandle: timer is scheduled and cancellable.
+  std::map<Timestamp, absl::flat_hash_set<OrphanablePtr<Connection>>>
+      draining_connections_ ABSL_GUARDED_BY(mu_global_);
+  std::optional<grpc_event_engine::experimental::EventEngine::TaskHandle>
+      drain_grace_timer_handle_ ABSL_GUARDED_BY(mu_global_);
 
   std::list<RefCountedPtr<ListenerState>> listener_states_;
   size_t listeners_destroyed_ = 0;
