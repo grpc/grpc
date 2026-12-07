@@ -90,6 +90,10 @@ void LoadDuration::LoadInto(const std::string& value, void* dst,
   // https://developers.google.com/protocol-buffers/docs/reference/google.protobuf#google.protobuf.Duration
   if (seconds < 0 || seconds > 315576000000) {
     errors->AddError("seconds must be in the range [0, 315576000000]");
+    // Do not call FromSecondsAndNanoseconds() here: an out-of-range
+    // seconds value (up to INT64_MAX) would overflow seconds * 1e9
+    // (signed overflow, UB). Store Zero() on validation failure.
+    *static_cast<Duration*>(dst) = Duration::Zero();
   } else if (Duration::FromSecondsAndNanoseconds(seconds, nanos) <
              Duration::Zero()) {
     // A duration written with negative nanoseconds and zero seconds
@@ -99,9 +103,11 @@ void LoadDuration::LoadInto(const std::string& value, void* dst,
     // negatives (e.g. "0.-001s") truncate to zero and are left for the
     // field's own validation.
     errors->AddError("duration must not be negative");
+    *static_cast<Duration*>(dst) = Duration::Zero();
+  } else {
+    *static_cast<Duration*>(dst) =
+        Duration::FromSecondsAndNanoseconds(seconds, nanos);
   }
-  *static_cast<Duration*>(dst) =
-      Duration::FromSecondsAndNanoseconds(seconds, nanos);
 }
 
 bool LoadNumber::IsNumber() const { return true; }
