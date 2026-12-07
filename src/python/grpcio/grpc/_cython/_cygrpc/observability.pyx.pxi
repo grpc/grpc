@@ -48,7 +48,21 @@ def maybe_save_server_trace_context(RequestCallEvent event) -> None:
     plugin.save_trace_context(trace_id, span_id, is_sampled)
 
 
-cdef void _set_call_tracer(grpc_call* call, void* capsule_ptr):
+cdef void _set_call_tracer(grpc_call* call, void* capsule_ptr) except *:
+  if capsule_ptr == NULL:
+    # A capsule wrapping a NULL pointer carries no tracer object at all.
+    # Core would silently install no tracer for it (WrapClientCallTracer
+    # returns nullptr), so fail loudly here instead: a plugin returning a
+    # NULL-pointer capsule is broken, and diagnosing that at call-creation
+    # time beats silently losing all tracing for the call. This is the
+    # only pointer-value check this layer can perform: a non-NULL pointer
+    # cannot be validated (see the trust-boundary note in
+    # grpc/_observability.py) — the capsule name is the only provenance
+    # cygrpc can check, and PyCapsule_GetPointer already enforces it.
+    raise ValueError(
+        "client_call_tracer capsule wraps a NULL pointer; "
+        "the observability plugin must return a capsule created by the "
+        "grpc_observability factory wrapping a live ClientCallTracer")
   cdef ClientCallTracerInterface* call_tracer = <ClientCallTracerInterface*>capsule_ptr
   grpc_call_tracer_set_and_manage(call, call_tracer)
 
