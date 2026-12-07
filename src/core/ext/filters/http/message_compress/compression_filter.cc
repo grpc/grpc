@@ -194,9 +194,16 @@ absl::StatusOr<MessageHandle> ChannelCompression::DecompressMessage(
                      "Compression algorithm not supported: ", algo_name_view));
   }
   // Try to decompress the payload.
-  std::optional<uint32_t> max_output_size = IsMessageSizeRefactoringEnabled()
-                                                ? args.max_recv_message_length
-                                                : std::nullopt;
+  // Always cap the decompressed output at the configured receive limit.
+  // Without the cap, a peer can force full inflation of an arbitrarily
+  // large message (e.g. a 256 MiB gzip bomb delivered in a 261 KiB wire
+  // payload) before any size check runs: the post-decompression check in
+  // the message-size filter only fires after the whole bomb is already
+  // materialized, and the inflated buffer is then retained for the
+  // server's lifetime (C-L1563-1). The message_size_refactoring
+  // experiment previously gated this cap; the cap is the safe behaviour
+  // in both modes, so apply it unconditionally.
+  std::optional<uint32_t> max_output_size = args.max_recv_message_length;
   absl::StatusOr<SliceBuffer> decompressed_slices =
       MessageDecompress(args.algorithm, *message->payload(), max_output_size);
   if (!decompressed_slices.ok()) {

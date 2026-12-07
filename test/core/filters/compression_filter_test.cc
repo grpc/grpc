@@ -243,6 +243,39 @@ FILTER_TEST(CompressionFilterTest, ServerFilterRejectsOversizeMessage) {
   WaitForAllPendingWork();
 }
 
+// Regression test for C-L1563-1: a gzip bomb whose compressed form fits
+// under max_recv_message_length but whose decompressed form exceeds it must
+// be rejected during decompression, never fully inflated and delivered.
+// With message_size_refactoring enabled the incremental cap already fires;
+// this test distinguishes the fix when the experiment is DISABLED
+// (GRPC_EXPERIMENTS=-message_size_refactoring): without the fix the bomb
+// inflates in full (256 MiB from a 261 KiB wire payload in the live repro)
+// and the message is delivered to the next filter instead of failing here.
+// Run this test both with the experiment enabled and disabled.
+FILTER_TEST(CompressionFilterTest, ServerFilterCapsDecompressedBombSize) {
+  ASSERT_TRUE(CreateFilterChain<ServerCompressionFilter>(
+                  GzipArgs().Set(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH, 100))
+                  .ok());
+  const std::string request = CompressiblePayload();  // 1000 bytes.
+  StartCallForFilter(NewClientMetadata(
+      {{"grpc-encoding", "gzip"}, {"grpc-accept-encoding", "identity,gzip"}}));
+
+  // Compressed form is ~29 bytes (< 100), decompressed form is 1000 bytes.
+  PushClientMessage(GzipCompressedMessage(request));
+  PushClientHalfClose();
+
+  ASSERT_TRUE(PullClientInitialMetadata().ok());
+  // The decompressed payload exceeds the 100-byte limit, so the message
+  // must be rejected during decompression.
+  EXPECT_FALSE(PullClientMessage().ok());
+  absl::Status status = PullServerTrailingStatus();
+  EXPECT_EQ(status.code(), absl::StatusCode::kResourceExhausted);
+  EXPECT_THAT(status.message(),
+              ::testing::HasSubstr("Decompressed message larger than max"));
+
+  WaitForAllPendingWork();
+}
+
 // The client filter enforces the receive message size limit set via channel
 // args on the post-decompression payload.
 FILTER_TEST(CompressionFilterTest, ClientFilterRejectsOversizeResponse) {
