@@ -81,9 +81,15 @@ constexpr double kMinRatio = 0.01;
 // honest weights.
 double MedianOfNonZeroWeights(absl::Span<const float> weights) {
   std::vector<float> non_zero_weights;
+  non_zero_weights.reserve(weights.size());
   for (const float weight : weights) {
     if (weight != 0) non_zero_weights.push_back(weight);
   }
+  // Defensive: (size() - 1) underflows to SIZE_MAX when there are no
+  // non-zero weights, so guard before indexing. The caller
+  // (StaticStrideScheduler::Make) currently guarantees at least one
+  // non-zero weight, but the function must not be UB if that changes.
+  if (non_zero_weights.empty()) return 0.0;
   const size_t mid = (non_zero_weights.size() - 1) / 2;
   std::nth_element(non_zero_weights.begin(),
                     non_zero_weights.begin() + mid, non_zero_weights.end());
