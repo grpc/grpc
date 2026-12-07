@@ -26,6 +26,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/package-url/packageurl-go"
 )
@@ -157,6 +159,7 @@ type sbomDep struct {
 	Urls            []string
 	Purl            string
 	Type            string
+	Hash            []string // usually one hash, but several e.g. for pip deps
 	Properties      []sbomProperty
 }
 
@@ -183,16 +186,16 @@ type dictItem struct {
 	Value string `json:"value"`
 }
 
-type purlGetFunction = func(depKey string) packageurl.PackageURL
-
-// the setup here is meant to make it easier to add handling for further kinds
-// of extensions
+// The setup here is meant to make it easier to add handling for further kinds
+// of extensions.
 var extensionPrefixes = map[string]string{
 	"pip": "pypi",
 }
 
-var extensionPurlGetters = map[string]purlGetFunction{
-	"pypi": pypiGetPurl,
+type extensionHandlerFunction = func(dep *sbomDep) error
+
+var extensionHandlers = map[string]extensionHandlerFunction{
+	"pypi": handlePypiDep,
 }
 
 // orchestrator for application logic
@@ -204,7 +207,7 @@ func genSupplyChain() {
 
 	depMap := map[string]sbomDep{}
 	// TODO: confirm that current sbomDep struct actually includes the
-	// information that an sbom.json needs (does it need dependencies?)
+	// information that an sbom.json needs (does it need to track edges?)
 	addBazelGraph(depMap, runCommand)
 	if pyReqFile, err := findPyReqFile(workingDir); err == nil {
 		addPipDeps(depMap, pyReqFile)
@@ -292,8 +295,7 @@ func validateExitError(commandErr error, stdoutBytes []byte, stderrBytes []byte,
 	return nil
 }
 
-// This works with the Unmarshalled output from
-// `bazel mod graph --output=json`
+// This works with the Unmarshalled output from `bazel mod graph --output=json`
 func dfsBazelGraph(root bazelDep, depMap map[string]sbomDep) {
 	if _, exists := depMap[root.Key]; !exists && root.Key != "<root>" {
 		curSbomDep := sbomDep{
@@ -314,6 +316,8 @@ func dfsBazelGraph(root bazelDep, depMap map[string]sbomDep) {
 	}
 }
 
+// Return value gives hub repo names from the root module imports so that
+// handling dependencies from hubs downstream has necessary metadata
 func addBazelGraph(depMap map[string]sbomDep, command commandRunner) {
 	// including extension_info=repos let's us include any repos imported with
 	// use_repo under extensionUsages on nodes
@@ -415,18 +419,21 @@ func hashToVersion(sha string, repoUrl string, command commandRunner, modKey str
 	return inferredVersion, nil
 }
 
-// extension dispatch
-
-func pypiGetPurl(depKey string) packageurl.PackageURL {
-	name, version, found := strings.Cut(strings.TrimPrefix(depKey, "pypi:"), "@")
-	if !found {
-		panic("invalid string passed to pypiGetPurl")
-	}
-	urlObject := packageurl.NewPackageURL(packageurl.TypePyPi, "", name, version, nil, "")
-	return *urlObject
-}
+// extension repos managed by extension hub
 
 // pip / pypi
+
+// this needs to be passed the wheel data as well
+func handlePypiDep(dep *sbomDep) error {
+	name, version, found := strings.Cut(strings.TrimPrefix(dep.Key, "pypi:"), "@")
+	if !found {
+		return errors.New("ERROR: invalid string passed to pypiGetPurl")
+	}
+	urlObject := packageurl.NewPackageURL(packageurl.TypePyPi, "", name, version, nil, "")
+	dep.Purl = urlObject.ToString()
+
+	return nil
+}
 
 func findPyReqFile(dir string) (string, error) {
 	workspace := findWorkspace(dir)
@@ -446,33 +453,66 @@ func findPyReqFile(dir string) (string, error) {
 
 // NOTE: for now, ignore hashes from lock file
 
-func processPipDep(depMap map[string]sbomDep, depLine string) {
-	components := strings.Fields(depLine)
-	name, version, found := strings.Cut(components[0], "==")
-	if !found {
-		panic("ERROR: fatal error parsing pip package name and version")
-	}
-	var properties []sbomProperty
-	var propBuffer []string
-	if len(components) > 1 {
-		if components[1] == ";" {
-			// pip-compile should never write ";" immediately followed by "--"
-			for _, prop := range components[2:] {
-				if strings.HasPrefix(prop, "--") {
-					break
-				}
-				propBuffer = append(propBuffer, prop)
-			}
-			properties = []sbomProperty{{propBuffer[0], strings.Join(propBuffer[1:], " ")}}
+func processPipDep(depMap map[string]sbomDep, lineBuffer []string) {
+	whiteSpaceIdx := strings.IndexFunc(lineBuffer[0], unicode.IsSpace)
+	var packageString string
+	var pipMarker string
+	if whiteSpaceIdx == -1 {
+		packageString = strings.TrimSuffix(lineBuffer[0], " \\")
+	} else {
+		packageString = string(lineBuffer[0][:whiteSpaceIdx])
+		if _, environmentMarkers, found := strings.Cut(lineBuffer[0], ";"); found {
+			pipMarker = strings.TrimSpace(strings.TrimSuffix(environmentMarkers, " \\"))
 		}
 	}
+	name, version, found := strings.Cut(packageString, "==")
+	if !found {
+		panic(fmt.Sprintf("ERROR: fatal error parsing pip package name and version for package data %v", lineBuffer))
+	}
+	var properties []sbomProperty
+	if len(pipMarker) > 0 {
+		properties = append(properties, sbomProperty{"pip:marker", pipMarker})
+	}
 	moduleKey := fmt.Sprintf("%s:%s@%s", extensionPrefixes["pip"], name, version)
-	depMap[name] = sbomDep{Key: moduleKey, Name: name, Version: version, Properties: properties}
+
+	var hashes []string
+	if len(lineBuffer) > 1 {
+		for _, line := range lineBuffer[1:] {
+			line = strings.TrimSuffix(strings.TrimSpace(line), " \\")
+			if strings.HasPrefix(line, "--hash") {
+				_, hashVal, found := strings.Cut(line, "=")
+				if !found {
+					panic(fmt.Sprintf("ERROR: fatal error parsing pip package hashes for lock data %v", lineBuffer))
+				}
+				algorithm, hash, found := strings.Cut(hashVal, ":")
+				if !found {
+					panic(fmt.Sprintf("ERROR: fatal error parsing pip package hashes for lock data %v", lineBuffer))
+				}
+				hashes = append(hashes, algorithm+"-"+hash)
+			}
+
+		}
+	}
+	depMap[name] = sbomDep{Key: moduleKey, Name: name, Version: version, Hash: hashes, Properties: properties}
 }
 
 // NOTE: we ignore `# via ...` lines for now, but those could be useful for
 // determining via graph edges whether a Python dependency is effectively a dev
 // dependency (which would add significant complexity)
+
+// TODO: get hashes from pip deps and other relevant metadat
+// we can use the output from
+// `bazel mod graph --output=json --extension_info=repos [--ignore_dev_dependency]`
+// to get the hub name from the root's extensionUsages entry for ...pip.bzl%pip.
+// This could be hardcoded, but better to get it dynamically.
+// Then, do a batched call to
+// `bazel mod show_repo --output=streamed_jsonproto [--ignore_dev_dependency] <every module key> @<each http_archive repo> @grpc_python_dependencies`
+// this gives @name for pparentName and @@name for canonicalName.
+// Then, do one batched
+// ` bazel mod show_repo --output=streamed_jsonproto [--ignore_dev_dependency] @@rules_python++pip+grpc_python_dependencies_310_absl_py_py3_none_any_526a04ea …`
+// the prefix is the hub's canonicalName with the hub name removed.
+//Each whl_library result gives requirement, filename, sha256
+//and urls, identified by canonicalName.
 
 // Extension-generated packages aren't in bazel mod graph.
 func addPipDeps(depMap map[string]sbomDep, pyReqPath string) {
@@ -483,23 +523,29 @@ func addPipDeps(depMap map[string]sbomDep, pyReqPath string) {
 		panic(err)
 	}
 
-	var byteBuffer []byte
+	var lineBuffer []string
 	lines := strings.Split(string(fileBytes), "\n")
 	for _, line := range lines {
-		line = strings.TrimSpace(line)
+		// relevant lines starting with # should have indentation
 		if len(line) == 0 {
 			continue
 		}
-		if string(line[0]) == "#" {
+		if line[0] == byte('#') {
 			continue
 		}
-		if string(line[len(line)-1]) == "\\" {
-			byteBuffer = append(byteBuffer, line[:len(line)-1]...)
+		firstRune, _ := utf8.DecodeRuneInString(line)
+		if unicode.IsSpace(firstRune) {
+			lineBuffer = append(lineBuffer, line)
 			continue
 		}
-		depLine := string(byteBuffer) + line
-		processPipDep(depMap, depLine)
-		byteBuffer = byteBuffer[:0]
+		if len(lineBuffer) > 0 {
+			processPipDep(depMap, lineBuffer)
+		}
+		lineBuffer = lineBuffer[:0]
+		lineBuffer = append(lineBuffer, line)
+	}
+	if len(lineBuffer) > 0 {
+		processPipDep(depMap, lineBuffer)
 	}
 }
 
@@ -551,7 +597,7 @@ func processUrls(urls []string) (string, error) {
 	return "", fmt.Errorf("unable to resolve PURL from %v", urls)
 }
 
-func getPurl(rule repoRule) (purl string, urls []string, props []sbomProperty) {
+func getPurl(rule repoRule) (purl string, urls []string, hash []string, props []sbomProperty) {
 	if rule.RepoRuleName == "local_repository" {
 		panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s points to a local repository, and may not have an upstream URL", rule.CanonicalName, rule.ModuleKey))
 	}
@@ -559,10 +605,18 @@ func getPurl(rule repoRule) (purl string, urls []string, props []sbomProperty) {
 		if attrib.Name == "url" {
 			urls = append(urls, attrib.StringValue)
 		}
-		// the attribute with name = "url" always comes before "urls"
 		if attrib.Name == "urls" {
 			urls = append(urls, attrib.StringListValue...)
-			break
+		}
+		if attrib.Name == "integrity" {
+			hash = append(hash, attrib.StringValue)
+			if hash[0] == "" {
+				if len(attrib.StringListValue) > 0 {
+					hash = attrib.StringListValue
+				} else {
+					panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s hash no hash value", rule.CanonicalName, rule.ModuleKey))
+				}
+			}
 		}
 
 	}
@@ -572,10 +626,10 @@ func getPurl(rule repoRule) (purl string, urls []string, props []sbomProperty) {
 	purl, err := processUrls(urls)
 	// This should never trigger but is included in case I've misunderstood things
 	if err != nil {
-		panic(fmt.Errorf("ERROR: not able to construct PURL for module with canonicalName %s and moduleKey %s\n%w", rule, rule.CanonicalName, rule.ModuleKey, err))
+		panic(fmt.Errorf("ERROR: not able to construct PURL for module with canonicalName %s and moduleKey %s\n%w", rule.CanonicalName, rule.ModuleKey, err))
 	}
 	props = []sbomProperty{{"grpc:bazel:repo_rule", rule.RepoRuleName}}
-	return purl, urls, props
+	return purl, urls, hash, props
 }
 
 func getRepoUrl(urlObject packageurl.PackageURL) (string, error) {
@@ -694,13 +748,6 @@ func isExtensionDep(moduleKey string) bool {
 // errors propagated to completeDepMetadata are handled via panic
 // non-fatal errors are instead logged to stderr by functions called by completeDepMetadata
 func completeDepMetadata(dep *sbomDep, command commandRunner) {
-	// The following fields need to be added to the sbomDep struct:
-	// BomRef       string
-	// Cpe          string
-	// Licenses     []string
-	// Purl         string
-	// Type         string
-
 	if !isExtensionDep(dep.Key) {
 		args := []string{"mod", "show_repo", "--output=streamed_jsonproto"}
 		if !includeDevDependencies {
@@ -710,20 +757,23 @@ func completeDepMetadata(dep *sbomDep, command commandRunner) {
 
 		stdoutBytes, stderrBytes, err := command(workingDir, "bazel", args...)
 		if errMsg, ok := validateBazelErrors(stderrBytes); !ok {
-			panic(fmt.Sprintf("Encountered fatal error running `bazel mod show_repo %s:\n%s`", dep.Key, errMsg))
+			panic(fmt.Sprintf("ERROR: encountered fatal error running `bazel mod show_repo %s:\n%s`", dep.Key, errMsg))
 		}
 		commandString := "bazel " + strings.Join(args, " ")
 		validateExitError(err, stdoutBytes, stderrBytes, commandString)
 
 		rule := repoRule{}
 		json.Unmarshal(stdoutBytes, &rule)
-		dep.Purl, dep.Urls, dep.Properties = getPurl(rule)
+		dep.Purl, dep.Urls, dep.Hash, dep.Properties = getPurl(rule)
 	} else {
 		extensionType, _, found := strings.Cut(dep.Key, ":")
 		if !found {
-			panic("invalid module key encountered trying to process extension dependencies")
+			panic("ERROR: invalid module key encountered trying to process extension dependencies")
 		}
-		dep.Purl = extensionPurlGetters[extensionType](dep.Key).String()
+		err := extensionHandlers[extensionType](dep)
+		if err != nil {
+			panic(err)
+		}
 	}
 
 	urlObject, err := packageurl.FromString(dep.Purl)
