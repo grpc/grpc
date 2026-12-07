@@ -556,8 +556,7 @@ TEST(HandshakingConnectionTest, OrphanBeforeStartReleasesQuota) {
       MakeOrphanable<NewChttp2ServerListener::HandshakingConnection>(
           listener_state->Ref(), /*tcp_server=*/nullptr,
           /*accepting_pollset=*/nullptr, /*acceptor=*/nullptr, args);
-  auto connection_ref =
-      HandshakingConnectionTestPeer(connection.get()).Ref();
+  auto connection_ref = HandshakingConnectionTestPeer(connection.get()).Ref();
   std::optional<ChannelArgs> new_args =
       listener_state->AddHandshakingConnection(std::move(connection), args,
                                                /*endpoint=*/nullptr);
@@ -577,8 +576,9 @@ TEST(HandshakingConnectionTest, OrphanBeforeStartReleasesQuota) {
 
   absl::Time test_deadline =
       absl::Now() + absl::Seconds(10) * grpc_test_slowdown_factor();
-  while (listener_state->connection_quota()
-             ->TestOnlyActiveIncomingConnections() != 0) {
+  while (
+      listener_state->connection_quota()->TestOnlyActiveIncomingConnections() !=
+      0) {
     ASSERT_LE(absl::Now(), test_deadline);
     std::this_thread::yield();
   }
