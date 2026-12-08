@@ -180,7 +180,6 @@ _py_proto_library = rule(
         "imports": attr.string_list(),
     },
     implementation = _generate_py_impl,
-    provides = [PyInfo],
 )
 
 def py_proto_library(name, deps, use_protobuf = True, **kwargs):
