@@ -100,7 +100,12 @@ var (
 	// The pattern here could also be
 	// `^v?\d+(?:\.\d+)*(?:[-.]?(rc|alpha|beta)(?:\.?\d+)?)?$|^\d{4}-\d{2}-\d{2}$`
 	// which would allow something like beta2.2.3, but it is rather unlikely
-	// that a form like this would be in the NVD
+	// that a form like this would be in the NVD.
+	// NOTE: right now, we completely reject bcr versions from the bazel
+	// central registry. This is safe, but rejects some perfectly valid
+	// cases where the BCR version matches the upstream version. Ideally,
+	// we would accept bcr versions initially, and then validate that the
+	// bcr release tag specifies a specific version.
 	cpeVersionPattern = regexp.MustCompile(`^v?\d+(?:\.\d+)*(?:[-.]?(rc|alpha|beta)(?:\.?\d+)?)?$|^\d{4}-\d{2}-\d{2}$`)
 )
 
@@ -167,6 +172,7 @@ type sbomDep struct {
 	Version         string
 	InferredVersion string // preferred over Version for CPE
 	ApparentName    string
+	DependsOn       []string
 	BomRef          string
 	Cpe             string
 	FakeCpe         string
@@ -217,12 +223,8 @@ var extensionHandlers = map[string]extensionHandlerFunction{
 // orchestrator for application logic
 
 func genSupplyChain() {
-	if err := os.MkdirAll(filepath.Join(workingDir, "BUILD"), 0644); err != nil {
-		panic(err)
-	}
-
 	depMap := map[string]sbomDep{}
-	addBazelGraph(depMap, runCommand)
+	root := addBazelGraph(depMap, runCommand)
 	if pyReqFile, err := findPyReqFile(workingDir); err == nil {
 		addPipDeps(depMap, pyReqFile)
 	}
@@ -232,6 +234,8 @@ func genSupplyChain() {
 		completeDepMetadata(&dep, runCommand)
 		depMap[k] = dep
 	}
+	// Delete later
+	depMap["root"] = root
 	jsonBytes, err := json.Marshal(depMap)
 	if err != nil {
 		panic(err)
@@ -309,16 +313,28 @@ func validateExitError(commandErr error, stdoutBytes []byte, stderrBytes []byte,
 	return nil
 }
 
-// This works with the Unmarshalled output from `bazel mod graph --output=json`
+// This works with the Unmarshalled output from `bazel mod graph --output=json`.
 func dfsBazelGraph(root bazelDep, depMap map[string]sbomDep) {
+	// Note that dependencies will only be listed for one node for a given dependency.
+	var dependsOn []string
+	for _, dep := range root.Dependencies {
+		dependsOn = append(dependsOn, dep.Key)
+	}
+	// Probably better to check if root == true
 	if _, exists := depMap[root.Key]; !exists && root.Key != "<root>" {
+		// Not the optimal solution, but fine for intended scale
 		curSbomDep := sbomDep{
 			Key:          root.Key,
 			Name:         root.Name,
 			Version:      root.Version,
 			ApparentName: root.ApparentName,
+			DependsOn:    dependsOn,
 		}
 		depMap[root.Key] = curSbomDep
+	} else if len(dependsOn) > 0 && root.Key != "<root>" {
+		sbomDepWithDependsOn := depMap[root.Key]
+		sbomDepWithDependsOn.DependsOn = dependsOn
+		depMap[root.Key] = sbomDepWithDependsOn
 	}
 	for _, dep := range root.Dependencies {
 		dfsBazelGraph(dep, depMap)
@@ -330,11 +346,165 @@ func dfsBazelGraph(root bazelDep, depMap map[string]sbomDep) {
 	}
 }
 
+type repoType string
+
+const (
+	githubRepo    repoType = "github"
+	gitlabRepo    repoType = "gitlab"
+	bitbucketRepo repoType = "bitbucket"
+	codebergRepo  repoType = "codeberg"
+	localRepo     repoType = "local"
+)
+
+func getRepoType(command commandRunner) (repoT repoType, err error) {
+	args := []string{"remote"}
+	stdoutBytes, _, err := command(workingDir, "git", args...)
+	if err != nil {
+		// "local" also serves as first value for error returns
+		return "local", err
+	}
+
+	remotes := strings.Split(string(stdoutBytes), "\n")
+	remotes = slices.DeleteFunc(remotes, func(s string) bool { return len(s) == 0 })
+
+	if len(remotes) == 0 {
+		return "local", nil
+	}
+
+	// prioritize "origin" remote, then "upstream"
+	if len(remotes) > 1 {
+		for i, remote := range remotes {
+			if remote == "origin" {
+				copy(remotes[1:i+1], remotes[0:i])
+				remotes[0] = "origin"
+			} else if remote == "upstream" {
+				if remotes[0] == "origin" {
+					if i == 1 {
+						continue
+					}
+					copy(remotes[2:i+1], remotes[1:i])
+					remotes[1] = "upstream"
+				} else {
+					copy(remotes[1:i+1], remotes[0:i])
+					remotes[0] = "upstream"
+				}
+			}
+		}
+	}
+
+	var errMsgs []string
+
+	var isExpectedRepoType = func(typeString string) bool {
+		switch repoType(typeString) {
+		case githubRepo, gitlabRepo, bitbucketRepo, codebergRepo:
+			return true
+		default:
+			errMsgs = append(errMsgs, fmt.Sprintf("encountered unexpected repo type: %s", typeString))
+			return false
+		}
+	}
+
+	var getRemoteUrl = func(remote string) (string, error) {
+		args := []string{"remote", "get-url", remote}
+		stdoutBytes, stderrBytes, err := command(workingDir, "git", args...)
+		if err != nil {
+			return "", fmt.Errorf("ERROR: while trying to access remote URL with git for remote %s, encountered stderr %s and error %w", remote, string(stderrBytes), err)
+		}
+		return strings.TrimSpace(string(stdoutBytes)), nil
+	}
+
+	for _, remote := range strings.Split(string(stdoutBytes), "\n") {
+		remoteUrl, err := getRemoteUrl(remote)
+		if err != nil {
+			errMsgs = append(errMsgs, err.Error())
+			continue
+		}
+		urlScheme, urlRem, found := strings.Cut(remoteUrl, "://")
+		if !found {
+			if strings.HasPrefix(remoteUrl, "git@") {
+				// to force SCP-like syntax into SSH URL format
+				urlScheme = "ssh"
+				urlRem = remoteUrl
+			} else {
+				errMsgs = append(errMsgs, fmt.Sprintf("encountered invalid git remote %s and remote URL: %s", remote, remoteUrl))
+				continue
+			}
+		}
+		if urlScheme == "https" {
+			typeString, _, _ := strings.Cut(urlRem, ".")
+			if isExpectedRepoType(typeString) {
+				return repoType(typeString), nil
+			}
+		} else if urlScheme == "ssh" {
+			if !strings.HasPrefix(urlRem, "git@") {
+				errMsgs = append(errMsgs, fmt.Sprintf("for remote repo %s, git remote URL not recognizable as git URL: %s", remote, remoteUrl))
+				continue
+			}
+			typeString, _, _ := strings.Cut(strings.TrimPrefix(urlRem, "git@"), ".")
+			if isExpectedRepoType(typeString) {
+				return repoType(typeString), nil
+			}
+
+		} else {
+			errMsgs = append(errMsgs, fmt.Sprintf("encountered invalid git remote %s with URL: %s", remote, remoteUrl))
+		}
+
+	}
+
+	// "local" is just to satisfy return type here
+	return "local", fmt.Errorf("ERROR: unable to get remote repo type.\n%s", strings.Join(errMsgs, "\n"))
+}
+
+// This is a bit of placeholder for actually using git to get all the data.
+func getRootPurl(root bazelDep, command commandRunner) (purl string, err error) {
+	// figure out git repository type
+	repoType, err := getRepoType(command)
+	if err != nil {
+		return "", err
+	}
+	args := []string{"rev-parse", "HEAD"}
+	stdoutBytes, stderrBytes, err := command(workingDir, "git", args...)
+	commitHash := strings.TrimSpace(string(stdoutBytes))
+	if err != nil {
+		return "", fmt.Errorf("ERROR: encountered %w with STDERR \n%s", err, string(stderrBytes))
+	}
+	return "pkg:" + string(repoType) + "/" + root.Name + "/" + root.Name + "@" + commitHash, nil
+}
+
+// TODO: unit test
+func getRoot(root bazelDep, command commandRunner) (rootDep sbomDep, err error) {
+	// TODO: dependsOn is missing http_archives and direct extension hub pins
+	var dependsOn []string
+	for _, dep := range root.Dependencies {
+		dependsOn = append(dependsOn, dep.Key)
+	}
+
+	rootKey := root.Name + "@" + root.Version
+	rootPurl, err := getRootPurl(root, command)
+	if err != nil {
+		return sbomDep{}, err
+	}
+
+	// This is a stopgap.
+	rootCpe := fmt.Sprintf("cpe:%s:a:grpc:grpc:%s:*:*:*:*:*:*:*", cpeVersion, root.Version)
+	return sbomDep{
+		Key:          rootKey,
+		Name:         root.Name,
+		ApparentName: root.ApparentName,
+		Version:      root.Version,
+		DependsOn:    dependsOn,
+		BomRef:       rootKey,
+		Purl:         rootPurl,
+		Cpe:          rootCpe,
+		Type:         "library",
+	}, nil
+}
+
 // Return value gives hub repo names from the root module imports so that
-// handling dependencies from hubs downstream has necessary metadata
-func addBazelGraph(depMap map[string]sbomDep, command commandRunner) {
+// handling dependencies from hubs downstream has necessary metadata.
+func addBazelGraph(depMap map[string]sbomDep, command commandRunner) sbomDep {
 	// including extension_info=repos let's us include any repos imported with
-	// use_repo under extensionUsages on nodes
+	// use_repo under extensionUsages on nodes.
 	args := []string{"mod", "graph", "--output", "json", "--extension_info=repos"}
 	if !includeDevDependencies {
 		args = append(args, "--ignore_dev_dependency")
@@ -351,9 +521,15 @@ func addBazelGraph(depMap map[string]sbomDep, command commandRunner) {
 	depGraph := bazelDep{}
 	json.Unmarshal(stdoutBytes, &depGraph)
 	// It's assumed that no dependency will be listed multiple times
-	// with different versions in the `bazel mod graph` output
+	// with different versions in the `bazel mod graph` output.
 	dfsBazelGraph(depGraph, depMap)
 	addRootHttpArchive(depGraph, depMap)
+
+	root, err := getRoot(depGraph, command)
+	if err != nil {
+		panic(err)
+	}
+	return root
 }
 
 func addRootHttpArchive(root bazelDep, depMap map[string]sbomDep) {
@@ -485,7 +661,7 @@ func processPipDep(depMap map[string]sbomDep, lineBuffer []string) {
 	}
 	var properties []sbomProperty
 	if len(pipMarker) > 0 {
-		properties = append(properties, sbomProperty{"pip:marker", pipMarker})
+		properties = append(properties, sbomProperty{"grpc:pip:marker", pipMarker})
 	}
 	moduleKey := fmt.Sprintf("%s:%s@%s", extensionPrefixes["pip"], name, version)
 
@@ -507,7 +683,7 @@ func processPipDep(depMap map[string]sbomDep, lineBuffer []string) {
 
 		}
 	}
-	depMap[name] = sbomDep{Key: moduleKey, Name: name, Version: version, Hash: hashes, Properties: properties}
+	depMap[moduleKey] = sbomDep{Key: moduleKey, Name: name, Version: version, Hash: hashes, Properties: properties}
 }
 
 // NOTE: we ignore `# via ...` lines for now, but those could be useful for
@@ -524,6 +700,7 @@ func processPipDep(depMap map[string]sbomDep, lineBuffer []string) {
 //and urls, identified by canonicalName.
 
 // Extension-generated packages aren't in bazel mod graph.
+// TODO: record edges in pip dependency graph.
 func addPipDeps(depMap map[string]sbomDep, pyReqPath string) {
 	// Contents of the requirements.bazel.lock file (pyReqPath) include all
 	// pip-managed dependencies needed at build time
@@ -805,6 +982,7 @@ func addCpe(dep *sbomDep) error {
 
 func isExtensionDep(moduleKey string) bool {
 	for prefix := range maps.Values(extensionPrefixes) {
+		prefix += ":"
 		if strings.HasPrefix(moduleKey, prefix) {
 			return true
 		}
@@ -827,11 +1005,47 @@ func completeDepMetadata(dep *sbomDep, command commandRunner) {
 			panic(fmt.Sprintf("ERROR: encountered fatal error running `bazel mod show_repo %s:\n%s`", dep.Key, errMsg))
 		}
 		commandString := "bazel " + strings.Join(args, " ")
-		validateExitError(err, stdoutBytes, stderrBytes, commandString)
+		if err := validateExitError(err, stdoutBytes, stderrBytes, commandString); err != nil {
+			panic(err)
+		}
 
 		rule := repoRule{}
-		json.Unmarshal(stdoutBytes, &rule)
+		if err := json.Unmarshal(stdoutBytes, &rule); err != nil {
+			panic(err)
+		}
 		dep.Purl, dep.Urls, dep.Hash, dep.Properties = getPurl(rule)
+		urlObject, err := packageurl.FromString(dep.Purl)
+		if err != nil {
+			dep.InferredVersion = "*"
+		}
+		purlVersion := urlObject.Version
+
+		// check if dep.Version isn't set, but purlVersion also isn't a hash
+		// and infer the version from purlVersion
+		// note that purlVersion is assumed to be a valid CPE version if it isn't a hash
+		bazelVersionMatch := cpeVersionPattern.MatchString(dep.Version)
+		purlVersionMatch := cpeVersionPattern.MatchString(purlVersion)
+		if bazelVersionMatch || purlVersionMatch {
+			if !bazelVersionMatch && purlVersionMatch {
+				dep.InferredVersion = purlVersion
+			}
+		} else if match := hashPattern.MatchString(purlVersion); match {
+			// Note that if git isn't able to find a version based on the hash,
+			// dep.InferredVersion gets `*` and this is used for the CPE version
+			repoUrl, err := getRepoUrl(urlObject)
+			if err != nil {
+				dep.InferredVersion = "*"
+			} else {
+				versionFromHash, err := hashToVersion(purlVersion, repoUrl, command, dep.Key)
+				if err != nil {
+					dep.InferredVersion = "*"
+				} else {
+					dep.InferredVersion = versionFromHash
+				}
+			}
+		} else {
+			dep.InferredVersion = "*"
+		}
 	} else {
 		extensionType, _, found := strings.Cut(dep.Key, ":")
 		if !found {
@@ -843,42 +1057,10 @@ func completeDepMetadata(dep *sbomDep, command commandRunner) {
 		}
 	}
 
-	urlObject, err := packageurl.FromString(dep.Purl)
-	if err != nil {
-		dep.InferredVersion = "*"
-	}
-	purlVersion := urlObject.Version
-
-	// check if dep.Version isn't set, but purlVersion also isn't a hash
-	// and infer the version from purlVersion
-	// note that purlVersion is assumed to be a valid CPE version if it isn't a hash
-	bazelVersionMatch := cpeVersionPattern.MatchString(dep.Version)
-	purlVersionMatch := cpeVersionPattern.MatchString(purlVersion)
-	if bazelVersionMatch || purlVersionMatch {
-		if !bazelVersionMatch && purlVersionMatch {
-			dep.InferredVersion = purlVersion
-		}
-	} else if match := hashPattern.MatchString(purlVersion); match {
-		// Note that if git isn't able to find a version based on the hash,
-		// dep.InferredVersion gets `*` and this is used for the CPE version
-		repoUrl, err := getRepoUrl(urlObject)
-		if err != nil {
-			dep.InferredVersion = "*"
-		} else {
-			versionFromHash, err := hashToVersion(purlVersion, repoUrl, command, dep.Key)
-			if err != nil {
-				dep.InferredVersion = "*"
-			} else {
-				dep.InferredVersion = versionFromHash
-			}
-		}
-	} else {
-		dep.InferredVersion = "*"
-	}
-
 	if err := addCpe(dep); err != nil {
 		panic(fmt.Errorf("ERROR: failure handling CPE for %s with error: %w", dep.Key, err))
 	}
-	dep.BomRef = dep.Purl
+	// dep.Key is guaranteed to be unique, unlike PURLs
+	dep.BomRef = dep.Key
 	dep.Type = "library"
 }
