@@ -563,6 +563,84 @@ TEST_F(GrpcXdsServerTargetTest, DifferentTimeoutAreNotEqual) {
   EXPECT_NE(target1.Key(), target2.Key());
 }
 
+TEST_F(GrpcXdsServerTargetTest, KeyFormatsNullCallCreds) {
+  ASSERT_EQ(call_creds_.size(), 1u);
+  GrpcXdsServerTarget with_null("localhost:1234", insecure_creds_,
+                                {call_creds_[0], nullptr}, {},
+                                Duration::Seconds(10));
+  EXPECT_EQ(with_null.Key(),
+            absl::StrCat("{server_uri=localhost:1234, "
+                         "channel_creds={type=insecure, config={}}, "
+                         "call_creds={type=jwt_token_file, "
+                         "config={path=\"/foo\"}}, "
+                         "call_creds=null, timeout=",
+                         Duration::Seconds(10).ToString(), "}"));
+  GrpcXdsServerTarget without_null("localhost:1234", insecure_creds_,
+                                   {call_creds_[0]}, {},
+                                   Duration::Seconds(10));
+  EXPECT_NE(with_null.Key(), without_null.Key());
+}
+
+TEST_F(GrpcXdsServerTargetTest, EqualsHandlesNullChannelCreds) {
+  GrpcXdsServerTarget null1("localhost:1234", /*channel_creds_config=*/nullptr,
+                            {}, {}, Duration::Seconds(10));
+  GrpcXdsServerTarget null2("localhost:1234", /*channel_creds_config=*/nullptr,
+                            {}, {}, Duration::Seconds(10));
+  GrpcXdsServerTarget non_null("localhost:1234", insecure_creds_, {}, {},
+                               Duration::Seconds(10));
+  EXPECT_TRUE(null1.Equals(null2));
+  EXPECT_FALSE(null1.Equals(non_null));
+  EXPECT_FALSE(non_null.Equals(null1));
+  EXPECT_TRUE(non_null.Equals(GrpcXdsServerTarget(
+      "localhost:1234", insecure_creds_, {}, {}, Duration::Seconds(10))));
+}
+
+TEST_F(GrpcXdsServerTargetTest, EqualsHandlesNullCallCreds) {
+  ASSERT_EQ(call_creds_.size(), 1u);
+  auto json_other = JsonParse(
+      "{\"call_creds\": [{\"type\": \"jwt_token_file\", \"config\": "
+      "{\"jwt_token_file\": \"/bar\"}}]}");
+  ASSERT_TRUE(json_other.ok()) << json_other.status().ToString();
+  ValidationErrors errors;
+  auto other_call_creds =
+      ParseXdsBootstrapCallCreds(*json_other, JsonArgs(), &errors);
+  ASSERT_TRUE(errors.ok());
+  ASSERT_EQ(other_call_creds.size(), 1u);
+
+  GrpcXdsServerTarget target("localhost:1234", insecure_creds_,
+                             {call_creds_[0], nullptr}, {},
+                             Duration::Seconds(10));
+  GrpcXdsServerTarget same("localhost:1234", insecure_creds_,
+                           {call_creds_[0], nullptr}, {},
+                           Duration::Seconds(10));
+  GrpcXdsServerTarget non_null_at_idx("localhost:1234", insecure_creds_,
+                                      {call_creds_[0], other_call_creds[0]}, {},
+                                      Duration::Seconds(10));
+  GrpcXdsServerTarget null_first("localhost:1234", insecure_creds_,
+                                 {nullptr, call_creds_[0]}, {},
+                                 Duration::Seconds(10));
+  GrpcXdsServerTarget diff_token("localhost:1234", insecure_creds_,
+                                 {other_call_creds[0], nullptr}, {},
+                                 Duration::Seconds(10));
+  GrpcXdsServerTarget two_nulls("localhost:1234", insecure_creds_,
+                                {nullptr, nullptr}, {}, Duration::Seconds(10));
+  GrpcXdsServerTarget one_null("localhost:1234", insecure_creds_, {nullptr}, {},
+                               Duration::Seconds(10));
+  EXPECT_TRUE(target.Equals(same));
+  EXPECT_TRUE(same.Equals(target));
+  EXPECT_FALSE(target.Equals(non_null_at_idx));
+  EXPECT_FALSE(non_null_at_idx.Equals(target));
+  EXPECT_FALSE(target.Equals(null_first));
+  EXPECT_FALSE(null_first.Equals(target));
+  EXPECT_FALSE(target.Equals(diff_token));
+  EXPECT_FALSE(diff_token.Equals(target));
+  EXPECT_FALSE(two_nulls.Equals(one_null));
+  EXPECT_FALSE(one_null.Equals(two_nulls));
+  EXPECT_TRUE(two_nulls.Equals(GrpcXdsServerTarget(
+      "localhost:1234", insecure_creds_, {nullptr, nullptr}, {},
+      Duration::Seconds(10))));
+}
+
 TEST_F(GrpcXdsTransportTest, ParentCensusContextIsSetOnCall) {
   // Must be registered before the transport creates its channel.
   auto stats_plugin =
@@ -590,6 +668,39 @@ TEST_F(GrpcXdsTransportTest, ParentCensusContextIsSetOnCall) {
   ASSERT_TRUE(stats_plugin->saw_call());
   EXPECT_EQ(stats_plugin->parent_census_context(), parent_context);
   call.reset();
+}
+
+TEST_F(GrpcXdsTransportTest, GetTransportSkipsNullCallCredsConfig) {
+  ExecCtx exec_ctx;
+  ASSERT_EQ(call_creds_configs_.size(), 1u);
+  // Null entry after a valid entry exercises the composite-creds path where
+  // CreateCallCreds() returns nullptr.
+  GrpcXdsServerTarget target_trailing_null(
+      server_uri_, channel_creds_config_, {call_creds_configs_[0], nullptr},
+      /*initial_metadata=*/{}, Duration::Seconds(10));
+  absl::Status status1;
+  auto transport1 = factory_->GetTransport(target_trailing_null, &status1);
+  ASSERT_TRUE(status1.ok()) << status1.ToString();
+  EXPECT_NE(transport1, nullptr);
+
+  // Leading null followed by valid entry.
+  GrpcXdsServerTarget target_leading_null(
+      server_uri_, channel_creds_config_, {nullptr, call_creds_configs_[0]},
+      /*initial_metadata=*/{}, Duration::Seconds(10));
+  absl::Status status2;
+  auto transport2 = factory_->GetTransport(target_leading_null, &status2);
+  ASSERT_TRUE(status2.ok()) << status2.ToString();
+  EXPECT_NE(transport2, nullptr);
+
+  // Two valid entries still compose normally.
+  GrpcXdsServerTarget target_composite(
+      server_uri_, channel_creds_config_,
+      {call_creds_configs_[0], call_creds_configs_[0]},
+      /*initial_metadata=*/{}, Duration::Seconds(10));
+  absl::Status status3;
+  auto transport3 = factory_->GetTransport(target_composite, &status3);
+  ASSERT_TRUE(status3.ok()) << status3.ToString();
+  EXPECT_NE(transport3, nullptr);
 }
 
 }  // namespace

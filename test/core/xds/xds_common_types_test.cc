@@ -1272,6 +1272,16 @@ class ParseXdsGrpcServiceTest : public XdsCommonTypesTest {
     }
     return target;
   }
+
+  GrpcXdsServerTarget ParseRaw(const GrpcService& proto,
+                               ValidationErrors* errors) {
+    std::string serialized_proto;
+    EXPECT_TRUE(proto.SerializeToString(&serialized_proto));
+    const auto* upb_proto = envoy_config_core_v3_GrpcService_parse(
+        serialized_proto.data(), serialized_proto.size(), upb_arena_.ptr());
+    EXPECT_NE(upb_proto, nullptr);
+    return ParseXdsGrpcService(MakeDecodeContext(), upb_proto, errors);
+  }
 };
 
 TEST_F(ParseXdsGrpcServiceTest,
@@ -1509,6 +1519,88 @@ TEST_F(ParseXdsGrpcServiceTest, InvalidTargetUri) {
             absl::InvalidArgumentError(
                 "validation failed: ["
                 "field:google_grpc.target_uri error:invalid target URI]"));
+}
+
+TEST_F(ParseXdsGrpcServiceTest, TrustedXdsServerWithUnparseableCallCreds) {
+  xds_client_ = MakeXdsClient("", /*trusted_xds_server=*/true);
+  GrpcService grpc_service;
+  auto* google_grpc = grpc_service.mutable_google_grpc();
+  google_grpc->set_target_uri("dns:server.example.com");
+  ASSERT_TRUE(google_grpc->add_channel_credentials_plugin()->PackFrom(
+      envoy::extensions::grpc_service::channel_credentials::insecure::v3::
+          InsecureCredentials()));
+  // Supported call creds proto type with truncated/unparseable protobuf bytes
+  // makes CallCredsRegistry::ParseProto() return nullptr.
+  auto* bad_call_creds = google_grpc->add_call_credentials_plugin();
+  bad_call_creds->set_type_url(
+      "type.googleapis.com/envoy.extensions.grpc_service.call_credentials"
+      ".access_token.v3.AccessTokenCredentials");
+  bad_call_creds->set_value("\xff");
+  // A subsequent valid call creds entry must still be parsed and retained.
+  envoy::extensions::grpc_service::call_credentials::access_token::v3::
+      AccessTokenCredentials valid_call_creds;
+  valid_call_creds.set_token("foo");
+  ASSERT_TRUE(
+      google_grpc->add_call_credentials_plugin()->PackFrom(valid_call_creds));
+  ValidationErrors errors;
+  GrpcXdsServerTarget target = ParseRaw(grpc_service, &errors);
+  EXPECT_EQ(errors.status(absl::StatusCode::kInvalidArgument,
+                          "validation failed")
+                .message(),
+            "validation failed: ["
+            "field:google_grpc.call_credentials_plugin[0].value["
+            "envoy.extensions.grpc_service.call_credentials.access_token.v3"
+            ".AccessTokenCredentials] "
+            "error:could not parse call credentials config]");
+  EXPECT_EQ(
+      target.Key(),
+      absl::StrCat("{server_uri=dns:server.example.com, "
+                   "channel_creds={type=insecure, config={}}, "
+                   "call_creds={type=, config={token=\"foo\"}}, timeout=",
+                   Duration::Infinity().ToString(), "}"));
+  EXPECT_TRUE(target.Equals(target));
+  EXPECT_THAT(
+      target.call_creds_configs(),
+      ::testing::ElementsAre(EqCredsConfig(
+          "",
+          "envoy.extensions.grpc_service.call_credentials"
+          ".access_token.v3.AccessTokenCredentials",
+          "{token=\"foo\"}")));
+}
+
+TEST_F(ParseXdsGrpcServiceTest,
+       TrustedXdsServerWithNoSupportedChannelCredsTargetSafeToInspect) {
+  xds_client_ = MakeXdsClient("", /*trusted_xds_server=*/true);
+  GrpcService grpc_service;
+  auto* google_grpc = grpc_service.mutable_google_grpc();
+  google_grpc->set_target_uri("dns:server.example.com");
+  ASSERT_TRUE(
+      google_grpc->add_channel_credentials_plugin()->PackFrom(GrpcService()));
+  ValidationErrors errors;
+  GrpcXdsServerTarget target = ParseRaw(grpc_service, &errors);
+  EXPECT_EQ(errors.status(absl::StatusCode::kInvalidArgument,
+                          "validation failed")
+                .message(),
+            "validation failed: ["
+            "field:google_grpc.channel_credentials_plugin "
+            "error:no supported channel credentials type found]");
+  EXPECT_EQ(target.channel_creds_config(), nullptr);
+  EXPECT_EQ(target.Key(), absl::StrCat("{server_uri=dns:server.example.com, "
+                                       "timeout=",
+                                       Duration::Infinity().ToString(), "}"));
+  EXPECT_TRUE(target.Equals(target));
+  // Comparing against a target with non-null channel creds must be false in
+  // both directions without dereferencing nullptr.
+  GrpcService valid_service;
+  auto* valid_google_grpc = valid_service.mutable_google_grpc();
+  valid_google_grpc->set_target_uri("dns:server.example.com");
+  ASSERT_TRUE(valid_google_grpc->add_channel_credentials_plugin()->PackFrom(
+      envoy::extensions::grpc_service::channel_credentials::insecure::v3::
+          InsecureCredentials()));
+  auto valid_target = Parse(valid_service);
+  ASSERT_TRUE(valid_target.ok()) << valid_target.status();
+  EXPECT_FALSE(target.Equals(*valid_target));
+  EXPECT_FALSE(valid_target->Equals(target));
 }
 
 //
