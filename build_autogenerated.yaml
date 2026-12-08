@@ -16699,6 +16699,17 @@ targets:
   deps:
   - gtest
   - grpc_test_util
+- name: inproc_transport_test
+  gtest: true
+  build: test
+  language: c++
+  headers: []
+  src:
+  - test/core/transport/inproc_transport_test.cc
+  deps:
+  - gtest
+  - grpc
+  uses_polling: false
 - name: insecure_credentials_test
   gtest: true
   build: test

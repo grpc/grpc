@@ -34,6 +34,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "src/core/call/metadata_batch.h"
 #include "src/core/ext/transport/chaotic_good/config.h"
@@ -91,7 +92,9 @@ class ChaoticGoodServerTransport final : public ServerTransport {
   void PerformOp(grpc_transport_op*) override;
   void Orphan() override;
   RefCountedPtr<channelz::SocketNode> GetSocketNode() const override {
-    return frame_transport_->ctx()->socket_node;
+    MutexLock lock(mu_);
+    return frame_transport_ != nullptr ? frame_transport_->ctx()->socket_node
+                                       : nullptr;
   }
   void StartWatch(RefCountedPtr<StateWatcher>) override {
     // TODO(roth): Implement as part of migrating server side to new
@@ -175,12 +178,18 @@ class ChaoticGoodServerTransport final : public ServerTransport {
     RefCountedPtr<Party> party_;
   };
 
+  struct PendingWatcher {
+    grpc_connectivity_state initial_state;
+    OrphanablePtr<ConnectivityStateWatcherInterface> watcher;
+  };
+
   struct ConstructionParameters {
     ConstructionParameters(const ChannelArgs& args,
                            MessageChunker message_chunker)
         : args(args), message_chunker(message_chunker) {}
     ChannelArgs args;
     MessageChunker message_chunker;
+    std::vector<PendingWatcher> pending_watchers;
   };
 
   // Read different parts of the server frame from control/data endpoints
@@ -188,12 +197,16 @@ class ChaoticGoodServerTransport final : public ServerTransport {
   // Resolves to a StatusOr<tuple<SliceBuffer, SliceBuffer>>
   auto ReadFrameBody(Slice read_buffer);
   void SendCancel(uint32_t stream_id, absl::Status why);
+  void CloseTransport(absl::Status status);
 
-  struct Orphaned {};
+  struct Orphaned {
+    absl::Status status;
+  };
   using State = std::variant<std::unique_ptr<ConstructionParameters>,
                              RefCountedPtr<StreamDispatch>, Orphaned>;
-  State state_;
-  OrphanablePtr<FrameTransport> frame_transport_;
+  mutable Mutex mu_;
+  State state_ ABSL_GUARDED_BY(mu_);
+  OrphanablePtr<FrameTransport> frame_transport_ ABSL_GUARDED_BY(mu_);
 };
 
 }  // namespace chaotic_good

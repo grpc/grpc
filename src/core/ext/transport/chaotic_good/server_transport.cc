@@ -317,20 +317,52 @@ void ChaoticGoodServerTransport::StreamDispatch::AddData(
 
 void ChaoticGoodServerTransport::SetCallDestination(
     RefCountedPtr<UnstartedCallDestination> call_destination) {
-  auto construction_parameters =
-      std::move(std::get<std::unique_ptr<ConstructionParameters>>(state_));
-  state_ = MakeRefCounted<StreamDispatch>(
+  MutexLock lock(mu_);
+  auto* params = std::get_if<std::unique_ptr<ConstructionParameters>>(&state_);
+  if (params == nullptr) return;
+  auto construction_parameters = std::move(*params);
+  auto dispatch = MakeRefCounted<StreamDispatch>(
       construction_parameters->args, frame_transport_.get(),
       construction_parameters->message_chunker, std::move(call_destination));
+  for (auto& pending : construction_parameters->pending_watchers) {
+    dispatch->StartConnectivityWatch(pending.initial_state,
+                                     std::move(pending.watcher));
+  }
+  state_ = std::move(dispatch);
+}
+
+void ChaoticGoodServerTransport::CloseTransport(absl::Status status) {
+  OrphanablePtr<FrameTransport> frame_transport;
+  RefCountedPtr<StreamDispatch> dispatch;
+  std::unique_ptr<ConstructionParameters> construction_parameters;
+  {
+    MutexLock lock(mu_);
+    if (std::holds_alternative<Orphaned>(state_)) return;
+    if (auto* p = std::get_if<RefCountedPtr<StreamDispatch>>(&state_);
+        p != nullptr) {
+      dispatch = std::move(*p);
+    } else if (auto* p = std::get_if<std::unique_ptr<ConstructionParameters>>(
+                   &state_);
+               p != nullptr) {
+      construction_parameters = std::move(*p);
+    }
+    state_ = Orphaned{status};
+    frame_transport = std::move(frame_transport_);
+  }
+  if (dispatch != nullptr) {
+    dispatch->OnFrameTransportClosed(status);
+  }
+  if (construction_parameters != nullptr) {
+    for (auto& pending : construction_parameters->pending_watchers) {
+      if (pending.initial_state != GRPC_CHANNEL_SHUTDOWN) {
+        pending.watcher->Notify(GRPC_CHANNEL_SHUTDOWN, status);
+      }
+    }
+  }
 }
 
 void ChaoticGoodServerTransport::Orphan() {
-  if (auto* p = std::get_if<RefCountedPtr<StreamDispatch>>(&state_);
-      p != nullptr) {
-    (*p)->OnFrameTransportClosed(absl::UnavailableError("Transport closed"));
-  }
-  frame_transport_.reset();
-  state_ = Orphaned{};
+  CloseTransport(absl::UnavailableError("Transport closed"));
   Unref();
 }
 
@@ -440,37 +472,111 @@ void ChaoticGoodServerTransport::StreamDispatch::StopConnectivityWatch(
 }
 
 void ChaoticGoodServerTransport::PerformOp(grpc_transport_op* op) {
-  RefCountedPtr<Party> cancelled_party;
   bool did_stuff = false;
-  auto stream_dispatch = [this]() {
-    return std::get<RefCountedPtr<StreamDispatch>>(state_);
-  };
-  if (op->start_connectivity_watch != nullptr) {
-    stream_dispatch()->StartConnectivityWatch(
-        op->start_connectivity_watch_state,
-        std::move(op->start_connectivity_watch));
-    did_stuff = true;
-  }
-  if (op->stop_connectivity_watch != nullptr) {
-    stream_dispatch()->StopConnectivityWatch(op->stop_connectivity_watch);
-    did_stuff = true;
-  }
-  if (op->set_accept_stream) {
-    if (op->set_accept_stream_fn != nullptr) {
-      Crash(absl::StrCat(
-          "set_accept_stream not supported on chaotic good transports: ",
-          grpc_transport_op_string(op)));
+  const bool should_close =
+      !op->goaway_error.ok() || !op->disconnect_with_error.ok();
+  const absl::Status close_status = absl::UnavailableError("transport closed");
+  OrphanablePtr<FrameTransport> frame_transport;
+  RefCountedPtr<StreamDispatch> dispatch;
+  std::unique_ptr<ConstructionParameters> construction_parameters;
+  std::optional<PendingWatcher> start_watch_for_dispatch;
+  ConnectivityStateWatcherInterface* stop_watch_for_dispatch = nullptr;
+  std::optional<PendingWatcher> immediate_shutdown_watcher;
+  absl::Status shutdown_notify_status;
+  {
+    MutexLock lock(mu_);
+    if (op->start_connectivity_watch != nullptr) {
+      did_stuff = true;
+      if (auto* p = std::get_if<RefCountedPtr<StreamDispatch>>(&state_);
+          p != nullptr) {
+        dispatch = *p;
+        start_watch_for_dispatch = PendingWatcher{
+            op->start_connectivity_watch_state,
+            std::move(op->start_connectivity_watch),
+        };
+      } else if (auto* p = std::get_if<std::unique_ptr<ConstructionParameters>>(
+                     &state_);
+                 p != nullptr) {
+        (*p)->pending_watchers.push_back(PendingWatcher{
+            op->start_connectivity_watch_state,
+            std::move(op->start_connectivity_watch),
+        });
+      } else if (auto* p = std::get_if<Orphaned>(&state_); p != nullptr) {
+        immediate_shutdown_watcher = PendingWatcher{
+            op->start_connectivity_watch_state,
+            std::move(op->start_connectivity_watch),
+        };
+        shutdown_notify_status = p->status;
+      }
     }
-    did_stuff = true;
+    if (op->stop_connectivity_watch != nullptr) {
+      did_stuff = true;
+      if (auto* p = std::get_if<RefCountedPtr<StreamDispatch>>(&state_);
+          p != nullptr) {
+        dispatch = *p;
+        stop_watch_for_dispatch = op->stop_connectivity_watch;
+      } else if (auto* p = std::get_if<std::unique_ptr<ConstructionParameters>>(
+                     &state_);
+                 p != nullptr) {
+        auto& watchers = (*p)->pending_watchers;
+        for (auto it = watchers.begin(); it != watchers.end(); ++it) {
+          if (it->watcher.get() == op->stop_connectivity_watch) {
+            watchers.erase(it);
+            break;
+          }
+        }
+      }
+    }
+    if (op->set_accept_stream) {
+      if (op->set_accept_stream_fn != nullptr) {
+        Crash(absl::StrCat(
+            "set_accept_stream not supported on chaotic good transports: ",
+            grpc_transport_op_string(op)));
+      }
+      did_stuff = true;
+    }
+    if (should_close) {
+      did_stuff = true;
+      if (auto* p = std::get_if<RefCountedPtr<StreamDispatch>>(&state_);
+          p != nullptr) {
+        dispatch = *p;
+      } else if (auto* p = std::get_if<std::unique_ptr<ConstructionParameters>>(
+                     &state_);
+                 p != nullptr) {
+        construction_parameters = std::move(*p);
+        state_ = Orphaned{close_status};
+        frame_transport = std::move(frame_transport_);
+      }
+    }
+    if (!did_stuff) {
+      Crash(absl::StrCat("unimplemented transport perform op: ",
+                         grpc_transport_op_string(op)));
+    }
   }
-  if (!op->goaway_error.ok() || !op->disconnect_with_error.ok()) {
-    stream_dispatch()->OnFrameTransportClosed(
-        absl::UnavailableError("transport closed"));
-    did_stuff = true;
+  if (dispatch != nullptr) {
+    if (start_watch_for_dispatch.has_value()) {
+      dispatch->StartConnectivityWatch(
+          start_watch_for_dispatch->initial_state,
+          std::move(start_watch_for_dispatch->watcher));
+    }
+    if (stop_watch_for_dispatch != nullptr) {
+      dispatch->StopConnectivityWatch(stop_watch_for_dispatch);
+    }
+    if (should_close) {
+      dispatch->OnFrameTransportClosed(close_status);
+    }
   }
-  if (!did_stuff) {
-    Crash(absl::StrCat("unimplemented transport perform op: ",
-                       grpc_transport_op_string(op)));
+  if (immediate_shutdown_watcher.has_value() &&
+      immediate_shutdown_watcher->initial_state != GRPC_CHANNEL_SHUTDOWN) {
+    immediate_shutdown_watcher->watcher->Notify(GRPC_CHANNEL_SHUTDOWN,
+                                                shutdown_notify_status);
+  }
+  if (construction_parameters != nullptr) {
+    for (auto& pending : construction_parameters->pending_watchers) {
+      if (pending.initial_state != GRPC_CHANNEL_SHUTDOWN) {
+        pending.watcher->Notify(GRPC_CHANNEL_SHUTDOWN, close_status);
+      }
+    }
   }
   ExecCtx::Run(DEBUG_LOCATION, op->on_consumed, absl::OkStatus());
 }

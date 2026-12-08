@@ -55,12 +55,15 @@ class InprocServerTransport final : public ServerTransport {
 
   void SetCallDestination(
       RefCountedPtr<UnstartedCallDestination> unstarted_call_handler) override {
-    unstarted_call_handler_ = unstarted_call_handler;
-    ConnectionState expect = ConnectionState::kInitial;
-    state_.compare_exchange_strong(expect, ConnectionState::kReady,
-                                   std::memory_order_acq_rel,
-                                   std::memory_order_acquire);
-    connected_state()->SetReady();
+    RefCountedPtr<ConnectedState> state;
+    {
+      MutexLock lock(connected_state_mu_);
+      state = connected_state_;
+      if (state == nullptr) return;
+      unstarted_call_handler_ = std::move(unstarted_call_handler);
+      state_.store(ConnectionState::kReady, std::memory_order_release);
+    }
+    state->SetReady();
   }
 
   void Orphan() override {
@@ -81,12 +84,31 @@ class InprocServerTransport final : public ServerTransport {
   void PerformOp(grpc_transport_op* op) override {
     GRPC_TRACE_LOG(inproc, INFO)
         << "inproc server op: " << grpc_transport_op_string(op);
+    if (!op->disconnect_with_error.ok()) {
+      Disconnect(op->disconnect_with_error);
+    }
     if (op->start_connectivity_watch != nullptr) {
-      connected_state()->AddWatcher(op->start_connectivity_watch_state,
-                                    std::move(op->start_connectivity_watch));
+      auto watcher = std::move(op->start_connectivity_watch);
+      RefCountedPtr<ConnectedState> state;
+      absl::Status disconnect_error;
+      {
+        MutexLock lock(connected_state_mu_);
+        state = connected_state_;
+        if (state == nullptr) {
+          disconnect_error = disconnect_error_;
+        }
+      }
+      if (state != nullptr) {
+        state->AddWatcher(op->start_connectivity_watch_state,
+                          std::move(watcher));
+      } else if (op->start_connectivity_watch_state != GRPC_CHANNEL_SHUTDOWN) {
+        watcher->Notify(GRPC_CHANNEL_SHUTDOWN, disconnect_error);
+      }
     }
     if (op->stop_connectivity_watch != nullptr) {
-      connected_state()->RemoveWatcher(op->stop_connectivity_watch);
+      if (auto state = connected_state(); state != nullptr) {
+        state->RemoveWatcher(op->stop_connectivity_watch);
+      }
     }
     if (op->set_accept_stream) {
       Crash("set_accept_stream not supported on inproc transport");
@@ -102,10 +124,11 @@ class InprocServerTransport final : public ServerTransport {
     {
       MutexLock lock(connected_state_mu_);
       connected_state = std::move(connected_state_);
+      if (connected_state == nullptr) return;
+      disconnect_error_ = error;
+      state_.store(ConnectionState::kDisconnected, std::memory_order_release);
     }
-    if (connected_state == nullptr) return;
     connected_state->Disconnect(std::move(error));
-    state_.store(ConnectionState::kDisconnected, std::memory_order_relaxed);
   }
 
   absl::StatusOr<CallInitiator> AcceptCall(ClientMetadataHandle md) {
@@ -176,6 +199,7 @@ class InprocServerTransport final : public ServerTransport {
   Mutex connected_state_mu_;
   RefCountedPtr<ConnectedState> connected_state_
       ABSL_GUARDED_BY(connected_state_mu_) = MakeRefCounted<ConnectedState>();
+  absl::Status disconnect_error_ ABSL_GUARDED_BY(connected_state_mu_);
   const std::shared_ptr<grpc_event_engine::experimental::EventEngine>
       event_engine_;
   const RefCountedPtr<CallArenaAllocator> call_arena_allocator_;
