@@ -97,8 +97,12 @@ class TypeSmokeTest(unittest.TestCase):
         """
         with self.assertRaisesRegex(ValueError, "999"):
             cygrpc.compression_algorithm_name(999)
-        with self.assertRaisesRegex(ValueError, "2147483648"):
-            cygrpc.compression_algorithm_name(2**31)
+        # Negative input instead of 2**31: 2**31 overflows the C enum
+        # conversion on some platforms/Cython versions (OverflowError
+        # before core is reached), while -1 always reaches core and
+        # is rejected there.
+        with self.assertRaisesRegex(ValueError, "-1"):
+            cygrpc.compression_algorithm_name(-1)
         self.assertEqual(
             b"identity", cygrpc.compression_algorithm_name(0)
         )
