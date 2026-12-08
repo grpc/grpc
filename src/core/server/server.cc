@@ -486,6 +486,7 @@ bool Server::ListenerState::OnHandshakeDone(Orphanable* handshaking_connection,
       << ", transport=" << transport.get() << ")";
   // Step 1: Prepare connection and call linkage without starting reading.
   std::shared_ptr<Connection> connection;
+  OwningConnectionPtr owned_connection;
   absl::StatusOr<PreparedTransport> prepared =
       absl::UnavailableError("handshake failed");
   if (transport != nullptr) {
@@ -493,30 +494,17 @@ bool Server::ListenerState::OnHandshakeDone(Orphanable* handshaking_connection,
         std::make_shared<Connection>(Ref(), /*hold_connection_quota=*/true);
     prepared = server_->PrepareCallLinkageForTransport(
         connection.get(), std::move(transport), accepting_pollset, args);
-    if (!prepared.ok()) {
+    if (prepared.ok()) {
+      owned_connection = OwningConnectionPtr(connection);
+    } else {
       GRPC_TRACE_LOG(server, INFO)
           << "failed to create connection: " << prepared.status();
       connection.reset();
     }
   }
-  if (!prepared.ok()) {
-    OrphanablePtr<Orphanable> handshaking_connection_to_orphan;
-    {
-      MutexLock lock(server_->mu_global_);
-      auto nh = handshaking_connections_.extract(handshaking_connection);
-      if (!nh.empty()) {
-        GRPC_TRACE_LOG(server, INFO) << "cleaning up handshaking connection";
-        handshaking_connection_to_orphan = std::move(nh.value());
-      } else {
-        GRPC_TRACE_LOG(server, INFO) << "did NOT find handshaking connection";
-      }
-    }
-    connection_quota_->ReleaseConnections(1);
-    return false;
-  }
-  // Step 2: Register the connection before starting the transport so early
-  // calls cannot race ahead of registration.
-  OwningConnectionPtr owned_connection(connection);
+  // Step 2: Remove the handshaking connection and (if prepared) register the
+  // new connection before starting the transport so early calls cannot race
+  // ahead of registration.
   OrphanablePtr<Orphanable> handshaking_connection_to_orphan;
   {
     MutexLock lock(server_->mu_global_);
@@ -526,8 +514,10 @@ bool Server::ListenerState::OnHandshakeDone(Orphanable* handshaking_connection,
       GRPC_TRACE_LOG(server, INFO) << "cleaning up handshaking connection";
       // Found the handshaking connection.  We'll orphan it.
       handshaking_connection_to_orphan = std::move(nh.value());
-      GRPC_TRACE_LOG(server, INFO) << "tracking new active connection";
-      active_connections_.insert(std::move(owned_connection));
+      if (owned_connection != nullptr) {
+        GRPC_TRACE_LOG(server, INFO) << "tracking new active connection";
+        active_connections_.insert(std::move(owned_connection));
+      }
     } else {
       GRPC_TRACE_LOG(server, INFO) << "did NOT find handshaking connection";
       // If the connection succeeded but we didn't find the handshaking
@@ -539,7 +529,7 @@ bool Server::ListenerState::OnHandshakeDone(Orphanable* handshaking_connection,
       // Note that if the server has already committed to shutting down,
       // then we can't hold on to the connection.  In that case, close and
       // discard the connection outside mu_global_ without starting it.
-      if (!server_->shutdown_published_) {
+      if (owned_connection != nullptr && !server_->shutdown_published_) {
         GRPC_TRACE_LOG(server, INFO) << "immediately draining new connection";
         server_->StartDrainingConnectionLocked(
             std::move(owned_connection), "server closing connection",
@@ -549,8 +539,13 @@ bool Server::ListenerState::OnHandshakeDone(Orphanable* handshaking_connection,
       }
     }
   }
+  if (!prepared.ok()) {
+    connection_quota_->ReleaseConnections(1);
+    return false;
+  }
   if (owned_connection != nullptr) {
-    owned_connection.reset();
+    // Server had already published shutdown; ~OwningConnectionPtr() runs
+    // Close() outside mu_global_, releasing quota without starting.
     return false;
   }
   // Step 3: Start call linkage and connectivity watch.  If the connection was
