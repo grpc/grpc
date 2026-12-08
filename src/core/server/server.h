@@ -816,6 +816,37 @@ class Server : public ServerInterface,
 
   class TransportConnectivityWatcher;
 
+  // Represents an established incoming connection on a server listener, owning
+  // its ServerTransport (and, if acquired on accept, its connection quota).
+  // Managed via std::shared_ptr<Connection>; the server holds ownership through
+  // OwningConnectionPtr, which invokes Close() when server ownership ends to
+  // eagerly release transport_, listener_state_, and connection quota so
+  // external shared_ptr holders cannot pin server resources.
+  //
+  // Initialization happens in three steps so the connection is registered with
+  // the server before it can begin delivering RPCs:
+  //   1. Prepare (outside mu_global_): construct std::shared_ptr<Connection>
+  //      and call Server::PrepareCallLinkageForTransport(), which performs the
+  //      fallible call-linkage setup without starting reading/call acceptance,
+  //      installs the transport via SetTransport(), and returns the v3
+  //      UnstartedCallDestination (or nullptr for v1, where reading does not
+  //      begin until the caller starts the transport).  If preparation fails,
+  //      Close() is never called and the caller remains responsible for
+  //      releasing connection quota.
+  //   2. Register (under mu_global_): wrap in OwningConnectionPtr and insert
+  //      into ListenerState::active_connections_ (or start draining via
+  //      Server::StartDrainingConnectionLocked() if the listener/handshaking
+  //      connection is already closing).  If shutdown has already been
+  //      published, the OwningConnectionPtr is discarded outside mu_global_
+  //      (running Close()) and step 3 is skipped.
+  //   3. Start (outside mu_global_): call Start().  If the connection was
+  //      already disconnected/closed between steps 2 and 3 (transport_ ==
+  //      nullptr), Start() removes any remaining server tracking under
+  //      mu_global_ and returns false without starting the transport.
+  //      Otherwise, it calls SetCallDestination() (v3, outside Connection::mu_,
+  //      relying on the ServerTransport concurrency contract against async
+  //      SendGoaway()/DisconnectImmediately()/Orphan()), increments
+  //      stream_quota_, and starts the connectivity watch.
   class Connection final {
    public:
     Connection(RefCountedPtr<ListenerState> listener_state,
