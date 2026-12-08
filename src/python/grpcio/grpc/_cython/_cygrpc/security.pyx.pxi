@@ -41,7 +41,8 @@ def peer_identities(Call call):
   # A fresh Call() has c_call == NULL, and grpc_call_auth_context(NULL)
   # dereferences the call before it can return NULL, segfaulting the
   # process. Return the same "no auth context" value as below instead.
-  if call.c_call == NULL:
+  # (The typed Call argument may itself be None; check that first.)
+  if call is None or call.c_call == NULL:
     return None
   auth_context = grpc_call_auth_context(call.c_call)
   if auth_context == NULL:
@@ -61,7 +62,7 @@ def peer_identity_key(Call call):
   cdef grpc_auth_context* auth_context
   cdef const char* c_key
   # See peer_identities: grpc_call_auth_context(NULL) segfaults.
-  if call.c_call == NULL:
+  if call is None or call.c_call == NULL:
     return None
   auth_context = grpc_call_auth_context(call.c_call)
   if auth_context == NULL:
@@ -80,7 +81,7 @@ def auth_context(Call call):
   cdef const grpc_auth_property* property
 
   # See peer_identities: grpc_call_auth_context(NULL) segfaults.
-  if call.c_call == NULL:
+  if call is None or call.c_call == NULL:
     return {}
   auth_context = grpc_call_auth_context(call.c_call)
   if auth_context == NULL:
