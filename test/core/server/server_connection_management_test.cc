@@ -967,7 +967,6 @@ TEST_F(ServerConnectionManagementTest,
   }
   EXPECT_EQ(transport_ref->set_call_destination_count(), 1);
   EXPECT_EQ(active_during_set_call_destination, 1);
-  event_engine_->DrainRunQueue();
   EXPECT_EQ(transport_ref->watch_count(), 1);
 }
 
@@ -996,9 +995,9 @@ TEST_F(ServerConnectionManagementTest,
   }
   EXPECT_EQ(transport_ref->set_call_destination_count(), 1);
   EXPECT_EQ(draining_during_set_call_destination, 1);
+  EXPECT_EQ(transport_ref->watch_count(), 1);
   event_engine_->DrainRunQueue();
   EXPECT_EQ(transport_ref->goaway_count(), 1);
-  EXPECT_EQ(transport_ref->watch_count(), 1);
 }
 
 TEST_F(ServerConnectionManagementTest,

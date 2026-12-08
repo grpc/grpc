@@ -859,11 +859,6 @@ class Server : public ServerInterface,
    private:
     class ConnectivityWatcher;
 
-    static void StartConnectivityWatch(
-        std::weak_ptr<Connection> connection,
-        RefCountedPtr<ListenerState> listener_state,
-        RefCountedPtr<ServerTransport> transport);
-
     Mutex mu_ ABSL_ACQUIRED_AFTER(&Server::mu_global_);
     RefCountedPtr<ListenerState> listener_state_ ABSL_GUARDED_BY(mu_);
     OrphanablePtr<ServerTransport> transport_ ABSL_GUARDED_BY(mu_);

@@ -838,27 +838,9 @@ bool Server::Connection::Start(const std::shared_ptr<Connection>& self,
     transport_ref->SetCallDestination(std::move(v3->destination));
   }
   listener_state->server_->stream_quota_->IncrementOpenChannels();
-  StartConnectivityWatch(self, std::move(listener_state),
-                         std::move(transport_ref));
+  transport_ref->StartConnectivityWatch(
+      MakeOrphanable<ConnectivityWatcher>(self, std::move(listener_state)));
   return true;
-}
-
-void Server::Connection::StartConnectivityWatch(
-    std::weak_ptr<Connection> connection,
-    RefCountedPtr<ListenerState> listener_state,
-    RefCountedPtr<ServerTransport> transport) {
-  GRPC_TRACE_LOG(server, INFO)
-      << "[server " << listener_state->server_.get() << " listener_state "
-      << listener_state.get() << " connection " << connection.lock().get()
-      << "] StartConnectivityWatch()";
-  auto* event_engine = listener_state->server_->event_engine_;
-  event_engine->Run([watcher = MakeOrphanable<ConnectivityWatcher>(
-                         std::move(connection), std::move(listener_state)),
-                     transport = std::move(transport)]() mutable {
-    ExecCtx exec_ctx;
-    transport->StartConnectivityWatch(std::move(watcher));
-    transport.reset();  // While ExecCtx is in scope.
-  });
 }
 
 void Server::Connection::Close() {
