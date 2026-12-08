@@ -68,7 +68,7 @@ class ListenerStateTestPeer {
       : listener_state_(listener_state) {}
 
   template <typename Conn>
-  OrphanablePtr<Conn> ExtractActiveConnectionLocked(Conn* connection)
+  auto ExtractActiveConnectionLocked(Conn* connection)
       ABSL_NO_THREAD_SAFETY_ANALYSIS {
     return listener_state_->ExtractActiveConnectionLocked(connection);
   }
@@ -76,7 +76,7 @@ class ListenerStateTestPeer {
   template <typename Fn>
   void ForEachActiveConnectionLocked(Fn fn) ABSL_NO_THREAD_SAFETY_ANALYSIS {
     for (const auto& conn : listener_state_->active_connections_) {
-      fn(conn.get());
+      fn(conn);
     }
   }
 
@@ -120,7 +120,7 @@ class ServerTestPeer {
 
   void StartDrainingEmpty(absl::string_view reason, Duration grace_period) {
     MutexLock lock(server_->mu_global_);
-    absl::flat_hash_set<OrphanablePtr<Server::Connection>> empty;
+    Server::ConnectionSet empty;
     server_->StartDrainingConnectionsLocked(std::move(empty), reason,
                                             grace_period);
   }
@@ -147,8 +147,49 @@ class ServerTestPeer {
     std::vector<Connection*> result;
     ListenerStateTestPeer(listener_state)
         .ForEachActiveConnectionLocked(
-            [&result](Connection* conn) { result.push_back(conn); });
+            [&result](const Server::OwningConnectionPtr& conn) {
+              result.push_back(conn.get());
+            });
     return result;
+  }
+
+  std::shared_ptr<Connection> ShareActiveConnection(
+      Server::ListenerState* listener_state, Connection* target) {
+    MutexLock lock(server_->mu_global_);
+    std::shared_ptr<Connection> result;
+    ListenerStateTestPeer(listener_state)
+        .ForEachActiveConnectionLocked(
+            [&result, target](const Server::OwningConnectionPtr& conn) {
+              if (conn.get() == target) result = conn.conn_;
+            });
+    return result;
+  }
+
+  bool RunDisconnectBetweenRegisterAndStart(
+      Server::ListenerState* listener_state, OrphanablePtr<Transport> transport,
+      const ChannelArgs& args, bool hold_connection_quota) {
+    auto connection = std::make_shared<Server::Connection>(
+        listener_state->Ref(), hold_connection_quota);
+    auto prepared = server_->PrepareCallLinkageForTransport(
+        connection.get(), std::move(transport), nullptr, args);
+    EXPECT_TRUE(prepared.ok()) << prepared.status();
+    if (!prepared.ok()) return false;
+    {
+      MutexLock lock(server_->mu_global_);
+      server_->StartDrainingConnectionLocked(
+          Server::OwningConnectionPtr(connection), "Server shutdown",
+          Duration::Infinity());
+    }
+    // Simulate CancelAllCalls() calling DisconnectImmediately() without
+    // removing the connection from draining_connections_.
+    server_->CancelAllCalls();
+    return connection->Start(connection, listener_state->Ref(),
+                             std::move(*prepared));
+  }
+
+  bool IsShutdownPublished() {
+    MutexLock lock(server_->mu_global_);
+    return server_->shutdown_published_;
   }
 
   void ClearHandshakingConnections(Server::ListenerState* listener_state) {
@@ -360,6 +401,7 @@ class FakeServerTransport final : public ServerTransport {
     {
       MutexLock lock(mu_);
       if (op->start_connectivity_watch != nullptr) {
+        ++watch_count_;
         state_tracker_.AddWatcher(op->start_connectivity_watch_state,
                                   std::move(op->start_connectivity_watch));
       }
@@ -383,7 +425,19 @@ class FakeServerTransport final : public ServerTransport {
   void SetPollset(grpc_stream*, grpc_pollset*) override {}
   void SetPollsetSet(grpc_stream*, grpc_pollset_set*) override {}
   void SetCallDestination(
-      RefCountedPtr<UnstartedCallDestination> /*destination*/) override {}
+      RefCountedPtr<UnstartedCallDestination> /*destination*/) override {
+    absl::AnyInvocable<void()> cb;
+    {
+      MutexLock lock(mu_);
+      ++set_call_destination_count_;
+      cb = std::move(on_set_call_destination_);
+    }
+    if (cb != nullptr) cb();
+  }
+  void SetOnSetCallDestination(absl::AnyInvocable<void()> cb) {
+    MutexLock lock(mu_);
+    on_set_call_destination_ = std::move(cb);
+  }
   void StartWatch(RefCountedPtr<StateWatcher> /*watcher*/) override {}
   void StopWatch(RefCountedPtr<StateWatcher> /*watcher*/) override {}
   RefCountedPtr<channelz::SocketNode> GetSocketNode() const override {
@@ -400,13 +454,31 @@ class FakeServerTransport final : public ServerTransport {
     return disconnect_count_;
   }
 
+  size_t watch_count() {
+    MutexLock lock(mu_);
+    return watch_count_;
+  }
+
+  size_t set_call_destination_count() {
+    MutexLock lock(mu_);
+    return set_call_destination_count_;
+  }
+
+  bool orphaned() {
+    MutexLock lock(mu_);
+    return orphaned_;
+  }
+
  private:
   Mutex mu_;
   ConnectivityStateTracker state_tracker_{"fake_server_transport",
                                           GRPC_CHANNEL_READY};
   size_t goaway_count_ = 0;
   size_t disconnect_count_ = 0;
+  size_t watch_count_ = 0;
+  size_t set_call_destination_count_ = 0;
   bool orphaned_ = false;
+  absl::AnyInvocable<void()> on_set_call_destination_;
 };
 
 class ServerConnectionManagementTest : public ::testing::Test {
@@ -533,7 +605,9 @@ TEST_F(ServerConnectionManagementTest, OutOfOrderDrainGracePeriods) {
   event_engine_->FireTimer(timer_b);
   event_engine_->DrainRunQueue();
   EXPECT_EQ(conn_b.transport->disconnect_count(), 1);
+  EXPECT_TRUE(conn_b.transport->orphaned());
   EXPECT_EQ(conn_a.transport->disconnect_count(), 0);
+  EXPECT_FALSE(conn_a.transport->orphaned());
   EXPECT_EQ(peer.DrainingBucketCount(), 1);
   EXPECT_EQ(peer.NumDrainingConnections(), 1);
   ASSERT_EQ(event_engine_->RunAfterCount(), 3);
@@ -546,6 +620,7 @@ TEST_F(ServerConnectionManagementTest, OutOfOrderDrainGracePeriods) {
   event_engine_->FireTimer(timer_a2);
   event_engine_->DrainRunQueue();
   EXPECT_EQ(conn_a.transport->disconnect_count(), 1);
+  EXPECT_TRUE(conn_a.transport->orphaned());
   EXPECT_EQ(peer.DrainingBucketCount(), 0);
   EXPECT_EQ(peer.NumDrainingConnections(), 0);
   EXPECT_EQ(event_engine_->ActiveTimerCount(), 0);
@@ -831,6 +906,171 @@ TEST_F(ServerConnectionManagementTest, QuotaReleasedOnActiveConnectionClose) {
   EXPECT_EQ(
       listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
       0);
+}
+
+TEST_F(ServerConnectionManagementTest,
+       HeldSharedPtrDoesNotPinTransportOrQuotaAfterClose) {
+  ServerTestPeer peer(server_.get());
+  auto conn = AddActiveConnection();
+  std::shared_ptr<ServerTestPeer::Connection> external_handle =
+      peer.ShareActiveConnection(listener_state_, conn.connection);
+  ASSERT_NE(external_handle, nullptr);
+  std::weak_ptr<ServerTestPeer::Connection> weak_handle = external_handle;
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      1);
+
+  {
+    ExecCtx exec_ctx;
+    conn.transport->DisconnectWithError(
+        absl::UnavailableError("client closed"));
+  }
+  event_engine_->DrainRunQueue();
+
+  // Even while an external shared_ptr keeps the hollowed-out Connection alive,
+  // quota is released, the transport is orphaned, and the server has no open
+  // connections.
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      0);
+  EXPECT_TRUE(conn.transport->orphaned());
+  EXPECT_FALSE(peer.HasOpenConnections());
+  EXPECT_FALSE(weak_handle.expired());
+
+  // Dropping the external shared_ptr without an ExecCtx destroys Connection.
+  external_handle.reset();
+  EXPECT_TRUE(weak_handle.expired());
+}
+
+TEST_F(ServerConnectionManagementTest,
+       SetCallDestinationRunsAfterActiveRegistration) {
+  ServerTestPeer peer(server_.get());
+  ASSERT_TRUE(listener_state_->connection_quota()->AllowIncomingConnection(
+      listener_state_->memory_quota(), "peer"));
+  auto handshaking = MakeOrphanable<FakeHandshakingConnection>();
+  auto* handshaking_ptr = handshaking.get();
+  auto handshake_args = listener_state_->AddHandshakingConnection(
+      std::move(handshaking), args_, nullptr);
+  ASSERT_TRUE(handshake_args.has_value());
+
+  auto transport = MakeOrphanable<FakeServerTransport>();
+  auto transport_ref = transport->RefAsSubclass<FakeServerTransport>();
+  size_t active_during_set_call_destination = 0;
+  transport->SetOnSetCallDestination([&]() {
+    active_during_set_call_destination =
+        peer.ActiveConnections(listener_state_).size();
+  });
+  {
+    ExecCtx exec_ctx;
+    EXPECT_TRUE(listener_state_->OnHandshakeDone(
+        handshaking_ptr, std::move(transport), nullptr, *handshake_args));
+  }
+  EXPECT_EQ(transport_ref->set_call_destination_count(), 1);
+  EXPECT_EQ(active_during_set_call_destination, 1);
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(transport_ref->watch_count(), 1);
+}
+
+TEST_F(ServerConnectionManagementTest,
+       SetCallDestinationRunsAfterDrainingRegistration) {
+  ServerTestPeer peer(server_.get());
+  ASSERT_TRUE(listener_state_->connection_quota()->AllowIncomingConnection(
+      listener_state_->memory_quota(), "peer"));
+  auto handshaking = MakeOrphanable<FakeHandshakingConnection>();
+  auto* handshaking_ptr = handshaking.get();
+  auto handshake_args = listener_state_->AddHandshakingConnection(
+      std::move(handshaking), args_, nullptr);
+  ASSERT_TRUE(handshake_args.has_value());
+  peer.ClearHandshakingConnections(listener_state_);
+
+  auto transport = MakeOrphanable<FakeServerTransport>();
+  auto transport_ref = transport->RefAsSubclass<FakeServerTransport>();
+  size_t draining_during_set_call_destination = 0;
+  transport->SetOnSetCallDestination([&]() {
+    draining_during_set_call_destination = peer.NumDrainingConnections();
+  });
+  {
+    ExecCtx exec_ctx;
+    EXPECT_TRUE(listener_state_->OnHandshakeDone(
+        handshaking_ptr, std::move(transport), nullptr, *handshake_args));
+  }
+  EXPECT_EQ(transport_ref->set_call_destination_count(), 1);
+  EXPECT_EQ(draining_during_set_call_destination, 1);
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(transport_ref->goaway_count(), 1);
+  EXPECT_EQ(transport_ref->watch_count(), 1);
+}
+
+TEST_F(ServerConnectionManagementTest,
+       DisconnectBetweenRegisterAndStartCleansUpWithoutQuotaDoubleRelease) {
+  ServerTestPeer peer(server_.get());
+  ASSERT_TRUE(listener_state_->connection_quota()->AllowIncomingConnection(
+      listener_state_->memory_quota(), "peer"));
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      1);
+
+  auto transport = MakeOrphanable<FakeServerTransport>();
+  auto transport_ref = transport->RefAsSubclass<FakeServerTransport>();
+  {
+    ExecCtx exec_ctx;
+    EXPECT_FALSE(peer.RunDisconnectBetweenRegisterAndStart(
+        listener_state_, std::move(transport), args_,
+        /*hold_connection_quota=*/true));
+  }
+  EXPECT_EQ(transport_ref->set_call_destination_count(), 0);
+  EXPECT_EQ(transport_ref->watch_count(), 0);
+  EXPECT_EQ(peer.NumDrainingConnections(), 0);
+  EXPECT_FALSE(peer.HasOpenConnections());
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      0);
+
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(transport_ref->disconnect_count(), 1);
+  EXPECT_TRUE(transport_ref->orphaned());
+}
+
+TEST_F(ServerConnectionManagementTest,
+       OnHandshakeDoneAfterShutdownPublishedDiscardsWithoutStarting) {
+  ServerTestPeer peer(server_.get());
+  ASSERT_TRUE(listener_state_->connection_quota()->AllowIncomingConnection(
+      listener_state_->memory_quota(), "peer"));
+  auto handshaking = MakeOrphanable<FakeHandshakingConnection>();
+  auto* handshaking_ptr = handshaking.get();
+  auto handshake_args = listener_state_->AddHandshakingConnection(
+      std::move(handshaking), args_, nullptr);
+  ASSERT_TRUE(handshake_args.has_value());
+
+  {
+    ExecCtx exec_ctx;
+    server_->ShutdownAndNotify(cq_, reinterpret_cast<void*>(2));
+  }
+  event_engine_->DrainRunQueue();
+  grpc_event ev = grpc_completion_queue_next(
+      cq_, gpr_inf_past(GPR_CLOCK_MONOTONIC), nullptr);
+  ASSERT_EQ(ev.type, GRPC_OP_COMPLETE);
+  EXPECT_EQ(ev.tag, reinterpret_cast<void*>(2));
+  EXPECT_TRUE(ev.success);
+  ASSERT_TRUE(peer.IsShutdownPublished());
+
+  auto transport = MakeOrphanable<FakeServerTransport>();
+  auto transport_ref = transport->RefAsSubclass<FakeServerTransport>();
+  {
+    ExecCtx exec_ctx;
+    EXPECT_FALSE(listener_state_->OnHandshakeDone(
+        handshaking_ptr, std::move(transport), nullptr, *handshake_args));
+  }
+  EXPECT_EQ(transport_ref->set_call_destination_count(), 0);
+  EXPECT_EQ(transport_ref->watch_count(), 0);
+  EXPECT_FALSE(peer.HasOpenConnections());
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      0);
+
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(transport_ref->disconnect_count(), 1);
+  EXPECT_TRUE(transport_ref->orphaned());
 }
 
 }  // namespace

@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <list>
 #include <map>
@@ -35,6 +36,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "src/core/call/metadata_batch.h"
@@ -131,6 +133,74 @@ class Server : public ServerInterface,
                public CppImplOf<Server, grpc_server> {
  private:
   class Connection;
+
+  // Move-only RAII wrapper around std::shared_ptr<Connection> that enforces
+  // calling Connection::Close() when server ownership ends, mirroring
+  // OrphanablePtr<>.  Using std::shared_ptr<Connection> prepares for exposing
+  // a public ServerConnection handle in a follow-up PR without changing
+  // internal lifetime semantics later.
+  class OwningConnectionPtr {
+   public:
+    OwningConnectionPtr() = default;
+    OwningConnectionPtr(std::nullptr_t) {}  // NOLINT(runtime/explicit)
+    explicit OwningConnectionPtr(std::shared_ptr<Connection> conn)
+        : conn_(std::move(conn)) {}
+    ~OwningConnectionPtr() { reset(); }
+
+    OwningConnectionPtr(const OwningConnectionPtr&) = delete;
+    OwningConnectionPtr& operator=(const OwningConnectionPtr&) = delete;
+
+    OwningConnectionPtr(OwningConnectionPtr&& other) noexcept
+        : conn_(std::move(other.conn_)) {}
+    OwningConnectionPtr& operator=(OwningConnectionPtr&& other) noexcept {
+      if (this != &other) {
+        reset();
+        conn_ = std::move(other.conn_);
+      }
+      return *this;
+    }
+
+    void reset();
+
+    Connection* get() const { return conn_.get(); }
+    Connection* operator->() const { return conn_.get(); }
+    explicit operator bool() const { return conn_ != nullptr; }
+
+    bool operator==(std::nullptr_t) const { return conn_ == nullptr; }
+    bool operator!=(std::nullptr_t) const { return conn_ != nullptr; }
+
+   private:
+    friend class grpc_core::testing::ServerTestPeer;
+
+    std::shared_ptr<Connection> conn_;
+  };
+
+  struct ConnectionPtrHash {
+    using is_transparent = void;
+    size_t operator()(const OwningConnectionPtr& p) const {
+      return absl::Hash<Connection*>()(p.get());
+    }
+    size_t operator()(Connection* p) const {
+      return absl::Hash<Connection*>()(p);
+    }
+  };
+
+  struct ConnectionPtrEq {
+    using is_transparent = void;
+    bool operator()(const OwningConnectionPtr& a,
+                    const OwningConnectionPtr& b) const {
+      return a.get() == b.get();
+    }
+    bool operator()(const OwningConnectionPtr& a, Connection* b) const {
+      return a.get() == b;
+    }
+    bool operator()(Connection* a, const OwningConnectionPtr& b) const {
+      return a == b.get();
+    }
+  };
+
+  using ConnectionSet = absl::flat_hash_set<OwningConnectionPtr,
+                                            ConnectionPtrHash, ConnectionPtrEq>;
 
  public:
   // Filter vtable.
@@ -409,8 +479,7 @@ class Server : public ServerInterface,
     void DrainConnectionsOnConfigUpdateLocked()
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(&Server::mu_global_);
 
-    OrphanablePtr<Connection> ExtractActiveConnectionLocked(
-        Connection* connection)
+    OwningConnectionPtr ExtractActiveConnectionLocked(Connection* connection)
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(&Server::mu_global_);
 
     void RemoveConnectionLocked(Connection* connection)
@@ -440,8 +509,7 @@ class Server : public ServerInterface,
     State state_ ABSL_GUARDED_BY(&Server::mu_global_) = State::kInit;
     absl::flat_hash_set<OrphanablePtr<Orphanable>> handshaking_connections_
         ABSL_GUARDED_BY(&Server::mu_global_);
-    absl::flat_hash_set<OrphanablePtr<Connection>> active_connections_
-        ABSL_GUARDED_BY(&Server::mu_global_);
+    ConnectionSet active_connections_ ABSL_GUARDED_BY(&Server::mu_global_);
 
     // TODO(roth): Remove these fields as part of removing the
     // server_connection_management experiment.
@@ -749,22 +817,41 @@ class Server : public ServerInterface,
 
   class TransportConnectivityWatcher;
 
-  class Connection final : public InternallyRefCounted<Connection> {
+  struct PreparedTransport {
+    struct V3 {
+      RefCountedPtr<UnstartedCallDestination> destination;
+    };
+    struct V1 {
+      ChannelData* chand;
+      RefCountedPtr<Channel> channel;
+      size_t cq_idx;
+      Transport* raw_transport;
+      RefCountedPtr<Arena> parent_arena;
+    };
+    std::variant<V3, V1> linkage;
+  };
+
+  class Connection final {
    public:
-    static absl::StatusOr<OrphanablePtr<Connection>> Create(
-        RefCountedPtr<ListenerState> listener_state,
-        OrphanablePtr<Transport> transport, grpc_pollset* accepting_pollset,
-        const ChannelArgs& args, bool hold_connection_quota);
+    Connection(RefCountedPtr<ListenerState> listener_state,
+               bool hold_connection_quota);
+    ~Connection() = default;
 
-    ~Connection() override;
+    Connection(const Connection&) = delete;
+    Connection& operator=(const Connection&) = delete;
 
-    void StartConnectivityWatch();
+    // Installs the transport during prepare (step 1), before registering the
+    // connection in ListenerState / Server.
+    void SetTransport(OrphanablePtr<ServerTransport> transport);
 
-    void Orphan() override;
+    // Starts call linkage and the connectivity watch after registration
+    // (step 3).  Returns false if the connection was already disconnected or
+    // closed before starting (in which case the transport is not started).
+    bool Start(const std::shared_ptr<Connection>& self,
+               RefCountedPtr<ListenerState> listener_state,
+               PreparedTransport prepared);
 
-    void Shutdown(absl::string_view reason, Duration grace_period);
-
-    absl::string_view peer_address() const;
+    void Close();
 
     void SendGoaway(absl::string_view reason);
     void DisconnectImmediately(absl::Status status);
@@ -772,26 +859,29 @@ class Server : public ServerInterface,
    private:
     class ConnectivityWatcher;
 
-    explicit Connection(RefCountedPtr<ListenerState> listener_state)
-        : listener_state_(std::move(listener_state)) {}
+    static void StartConnectivityWatch(
+        std::weak_ptr<Connection> connection,
+        RefCountedPtr<ListenerState> listener_state,
+        RefCountedPtr<ServerTransport> transport);
 
-    const RefCountedPtr<ListenerState> listener_state_;
-    bool hold_connection_quota_ = false;
-    OrphanablePtr<ServerTransport> transport_;
-    std::atomic<bool> disconnected_{false};
+    // Lock ordering: Server::mu_global_ -> Connection::mu_.
+    Mutex mu_;
+    RefCountedPtr<ListenerState> listener_state_ ABSL_GUARDED_BY(mu_);
+    OrphanablePtr<ServerTransport> transport_ ABSL_GUARDED_BY(mu_);
+    const bool hold_connection_quota_;
   };
 
   void RemoveDrainingConnectionLocked(Connection* connection)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 
-  void StartDrainingConnectionLocked(OrphanablePtr<Connection> connections,
+  void StartDrainingConnectionLocked(OwningConnectionPtr connection,
                                      absl::string_view reason,
                                      Duration grace_period)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 
-  void StartDrainingConnectionsLocked(
-      absl::flat_hash_set<OrphanablePtr<Connection>> connections,
-      absl::string_view reason, Duration grace_period)
+  void StartDrainingConnectionsLocked(ConnectionSet connections,
+                                      absl::string_view reason,
+                                      Duration grace_period)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 
   void OnDrainGraceTimer();
@@ -804,10 +894,11 @@ class Server : public ServerInterface,
   void StartDrainingAllConnectionsLocked()
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 
-  // TODO(roth): After the v3 migration, the caller should already have
-  // an OrphanablePtr<ServerTransport>, so this can take the parameter as
-  // ServerTransport& and just return absl::Status.
-  absl::StatusOr<OrphanablePtr<ServerTransport>> SetupCallLinkageForTransport(
+  // Performs the fallible part of setting up call linkage for `transport`
+  // without starting call acceptance/reading, installs the owned
+  // ServerTransport on `connection`, and returns the deferred start state to
+  // be passed to Connection::Start() after registration.
+  absl::StatusOr<PreparedTransport> PrepareCallLinkageForTransport(
       Connection* connection, OrphanablePtr<Transport> transport,
       grpc_pollset* accepting_pollset, const ChannelArgs& args);
 
@@ -966,8 +1057,8 @@ class Server : public ServerInterface,
   //   kInvalid for an immediate timer); OnDrainGraceTimer() will reschedule
   //   once it acquires mu_global_.
   // - Any other TaskHandle: timer is scheduled and cancellable.
-  std::map<Timestamp, absl::flat_hash_set<OrphanablePtr<Connection>>>
-      draining_connections_ ABSL_GUARDED_BY(mu_global_);
+  std::map<Timestamp, ConnectionSet> draining_connections_
+      ABSL_GUARDED_BY(mu_global_);
   std::optional<grpc_event_engine::experimental::EventEngine::TaskHandle>
       drain_grace_timer_handle_ ABSL_GUARDED_BY(mu_global_);
 
