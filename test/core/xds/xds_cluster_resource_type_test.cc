@@ -2061,11 +2061,8 @@ TEST_F(OutlierDetectionTest, InvalidValues) {
 }
 
 TEST_F(OutlierDetectionTest, FailurePercentageThresholdAbove100IsRejected) {
-  // Regression test for the wrong-variable check in the cluster parser:
-  // failure_percentage_threshold=101 must be rejected even when
-  // enforcing_failure_percentage is a valid 100 (previously the parser
-  // checked enforcing_failure_percentage here, so threshold=101 was
-  // silently accepted whenever enforcing_failure_percentage <= 100).
+  // failure_percentage_threshold above 100 is rejected even when
+  // enforcing_failure_percentage is valid.
   Cluster cluster;
   cluster.set_name("foo");
   cluster.set_type(cluster.EDS);
@@ -2107,6 +2104,7 @@ TEST_F(OutlierDetectionTest, FailurePercentageThresholdAt100IsAccepted) {
   ASSERT_TRUE(decode_result.resource.ok()) << decode_result.resource.status();
   auto& resource =
       static_cast<const XdsClusterResource&>(**decode_result.resource);
+  ASSERT_TRUE(resource.outlier_detection.has_value());
   ASSERT_TRUE(
       resource.outlier_detection->failure_percentage_ejection.has_value());
   EXPECT_EQ(resource.outlier_detection->failure_percentage_ejection->threshold,
