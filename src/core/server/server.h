@@ -864,8 +864,7 @@ class Server : public ServerInterface,
         RefCountedPtr<ListenerState> listener_state,
         RefCountedPtr<ServerTransport> transport);
 
-    // Lock ordering: Server::mu_global_ -> Connection::mu_.
-    Mutex mu_;
+    Mutex mu_ ABSL_ACQUIRED_AFTER(&Server::mu_global_);
     RefCountedPtr<ListenerState> listener_state_ ABSL_GUARDED_BY(mu_);
     OrphanablePtr<ServerTransport> transport_ ABSL_GUARDED_BY(mu_);
     const bool hold_connection_quota_;
