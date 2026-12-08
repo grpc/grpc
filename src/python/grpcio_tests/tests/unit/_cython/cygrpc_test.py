@@ -641,7 +641,9 @@ class ServerClientMixin:
         )
 
         # Clean up the still-pending client call before tearDown.
-        client_call.cancel()
+        # IntegratedCall.cancel() takes (code, details); a bare
+        # cancel() raises TypeError and errors this test.
+        client_call.cancel(cygrpc.StatusCode.cancelled, "Test done")
 
 
 class InsecureServerInsecureClient(unittest.TestCase, ServerClientMixin):
