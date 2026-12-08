@@ -531,6 +531,49 @@ TEST(ChannelInitServerV3FilterTest, BeforeAllBecomesTheLast) {
       std::vector<std::string>({"B", "C", "A"}));
 }
 
+TEST(ChannelInitServerV3FilterTest, Foo) {
+  auto get_registration_order =
+      [](bool fix_v3_filter_stack_server_side_ordering) {
+        ChannelInit::Builder b{fix_v3_filter_stack_server_side_ordering};
+
+        // Mimic client code behavior.
+        b.RegisterFilter<V3FilterB>(
+            GRPC_SERVER_CHANNEL);
+        b.RegisterFilter<V3FilterC>(
+            GRPC_SERVER_CHANNEL);
+
+        ChannelInit::FilterRegistration&
+              census_server_filter_registration = 
+                b.RegisterFilter<V3FilterA>(
+                         GRPC_SERVER_CHANNEL);
+          if (fix_v3_filter_stack_server_side_ordering) {
+            census_server_filter_registration
+                .After<V3FilterB>()
+                .After<V3FilterC>();
+          } else {
+            census_server_filter_registration
+                .Before<V3FilterB>()
+                .Before<V3FilterC>();
+          }
+        ChannelInit init = b.Build();
+
+        std::vector<std::string> order;
+        ChannelArgs args = ChannelArgs().Set(
+            "ordering_tracker", ChannelArgs::UnownedPointer(&order));
+        InterceptionChainBuilder chain_builder{args};
+        init.AddToInterceptionChainBuilder(GRPC_SERVER_CHANNEL, chain_builder);
+        return order;
+      };
+
+  EXPECT_EQ(get_registration_order(
+                /*fix_v3_filter_stack_server_side_ordering=*/false),
+            std::vector<std::string>({"A", "B", "C"}));
+
+  EXPECT_EQ(
+      get_registration_order(/*fix_v3_filter_stack_server_side_ordering=*/true),
+      std::vector<std::string>({"B", "C", "A"}));
+}
+
 TEST(ChannelInitServerV3FilterTest, BeforeBecomesAfter) {
   auto get_registration_order =
       [](bool fix_v3_filter_stack_server_side_ordering) {
