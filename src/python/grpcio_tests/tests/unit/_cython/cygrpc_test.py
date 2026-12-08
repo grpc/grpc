@@ -144,6 +144,30 @@ class TypeSmokeTest(unittest.TestCase):
         )
         channel.close(cygrpc.StatusCode.cancelled, "Test method anyway!")
 
+    def test_call_handle_with_closed_aio_channel(self):
+        """CallHandle() with a closed AioChannel raises, not crashes.
+
+        AioChannel.close() destroys the C channel without NULLing
+        self.channel, so the NULL check in CallHandle.__cinit__ alone
+        would not catch a closed AioChannel: the dangling pointer
+        would reach grpc_channel_register_call() (use-after-free).
+        With the closed() check, ValueError is raised instead. A
+        regression here crashes the test runner rather than failing
+        this test.
+        """
+        import asyncio
+
+        loop = asyncio.new_event_loop()
+        try:
+            aio_channel = cygrpc.AioChannel(b"127.0.0.1:1", (), None, loop)
+            aio_channel.close()
+            with self.assertRaisesRegex(
+                ValueError, "the channel is closed"
+            ):
+                cygrpc.CallHandle(aio_channel, b"/test/Method")
+        finally:
+            loop.close()
+
     def test_metadata_plugin_call_credentials_up_down(self):
         cygrpc.MetadataPluginCallCredentials(
             _metadata_plugin, b"test plugin name!"

@@ -120,6 +120,12 @@ cdef class CallHandle:
     if isinstance(channel, Channel):
       c_channel = (<Channel>channel)._state.c_channel
     elif isinstance(channel, AioChannel):
+      # AioChannel.close() destroys the C channel without NULLing
+      # self.channel, so a closed AioChannel still carries a dangling
+      # (non-NULL) pointer and the NULL check below would not catch
+      # it. Refuse closed AioChannels explicitly, same ValueError.
+      if (<AioChannel>channel).closed():
+        raise ValueError("cannot register call: the channel is closed")
       c_channel = (<AioChannel>channel).channel
     else:
       raise TypeError("channel must be a Channel or AioChannel")
