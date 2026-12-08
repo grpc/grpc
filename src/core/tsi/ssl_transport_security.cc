@@ -108,11 +108,15 @@
 const size_t kMaxChainLength = 100;
 const char kDefaultBoringSSLKeyExchangeGroups[] =
     "X25519MLKEM768:X25519:P-256:P-384:P-521";
-// Matches the BoringSSL default verify signature algorithms list:
+// Matches the BoringSSL default verify signature algorithms list (plus ML-DSA
+// when supported by BoringSSL or OpenSSL >= 3.5):
 // https://github.com/google/boringssl/blob/fbb876dcee91c83a78d930dc9fab79db0c12053e/ssl/extensions.cc#L286-L302
 // Uses standard TLS 1.3 IANA signature scheme names accepted by
 // SSL_CTX_set1_sigalgs_list in both BoringSSL and OpenSSL >= 1.1.1.
 [[maybe_unused]] const char kDefaultSignatureAlgorithms[] =
+#if defined(OPENSSL_IS_BORINGSSL) || OPENSSL_VERSION_NUMBER >= 0x30500000L
+    "mldsa87:mldsa65:mldsa44:"
+#endif
     "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:"
     "ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:"
     "rsa_pss_rsae_sha512:rsa_pkcs1_sha512:"
