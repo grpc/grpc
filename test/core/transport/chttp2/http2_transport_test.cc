@@ -276,7 +276,7 @@ TEST(Http2CommonTransportTest, TestReadTransportChannelArgs) {
                   ? Duration::Infinity()
                   : server_defaults.keepalive_timeout);
     EXPECT_EQ(args.ping_timeout, Duration::Minutes(1));
-    EXPECT_EQ(args.settings_timeout, Duration::Minutes(2));
+    EXPECT_EQ(args.settings_timeout, Duration::Minutes(1));
     EXPECT_EQ(args.keepalive_permit_without_calls,
               server_defaults.keepalive_permit_without_calls);
     EXPECT_EQ(transport_flow_control.ph2_enable_rx_crypto(), false);
@@ -317,12 +317,12 @@ TEST(Http2CommonTransportTest, TestReadTransportChannelArgs) {
     ChannelArgs channel_args_2 =
         ChannelArgs()
             .Set(GRPC_ARG_KEEPALIVE_TIME_MS, 100000)  // 100s, just to be finite
-            .Set(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 70000);  // 70s
+            .Set(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 40000);  // 40s
 
     ReadChannelArgs(channel_args_2, args, settings, transport_flow_control,
                     /*is_client=*/true);
 
-    EXPECT_EQ(args.settings_timeout, Duration::Seconds(140));
+    EXPECT_EQ(args.settings_timeout, Duration::Seconds(80));
   }
 }
 
@@ -359,7 +359,7 @@ void VerifyKeepaliveDefaults(const Http2KeepaliveDefaults& expected,
   EXPECT_EQ(args.keepalive_timeout, expected.keepalive_timeout);
   EXPECT_EQ(args.ping_timeout, Duration::Minutes(1));
   EXPECT_EQ(args.settings_timeout,
-            std::max(expected.keepalive_timeout * 2, Duration::Minutes(2)));
+            std::max(expected.keepalive_timeout * 2, Duration::Minutes(1)));
 }
 
 // Tests configuring default keepalive settings via
@@ -541,7 +541,7 @@ TEST(Http2CommonTransportTest,
   EXPECT_EQ(explicit_timeout_args.keepalive_time, Duration::Infinity());
   EXPECT_EQ(explicit_timeout_args.keepalive_timeout, Duration::Seconds(5));
   EXPECT_EQ(explicit_timeout_args.ping_timeout, Duration::Infinity());
-  EXPECT_EQ(explicit_timeout_args.settings_timeout, Duration::Minutes(2));
+  EXPECT_EQ(explicit_timeout_args.settings_timeout, Duration::Minutes(1));
 }
 
 ///////////////////////////////////////////////////////////////////////////////

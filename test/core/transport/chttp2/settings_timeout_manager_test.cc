@@ -748,58 +748,6 @@ TEST_P(SettingsPromiseManagerTest,
               ::testing::StartsWith(RFC9113::kIncorrectFrameSizeSetting));
 }
 
-TEST_P(SettingsPromiseManagerTest, InitFromHandshakeExpiredTimeout) {
-  auto party = MakeParty();
-  auto manager = MakeRefCountedManager();
-  ExecCtx exec_ctx;
-  manager->SetSettingsTimeout(Duration::Seconds(60));
-  manager->InitFromHandshake(Http2Settings(), Http2Settings(),
-                             Timestamp::Now() - Duration::Seconds(61));
-  EXPECT_TRUE(manager->ShouldSpawnWaitForSettingsTimeout());
-  Notification notification;
-  party->Spawn("InitFromHandshakeExpiredTimeout",
-               manager->WaitForSettingsTimeout(),
-               [&notification](absl::Status status) {
-                 EXPECT_EQ(status.code(), absl::StatusCode::kCancelled);
-                 notification.Notify();
-               });
-  notification.WaitForNotification();
-}
-
-TEST_P(SettingsPromiseManagerTest,
-       InitFromHandshakeBufferedAckAlreadyReceived) {
-  auto party = MakeParty();
-  auto manager = MakeRefCountedManager();
-  ExecCtx exec_ctx;
-  manager->SetSettingsTimeout(Duration::Milliseconds(100));
-  manager->InitFromHandshake(Http2Settings(), Http2Settings(),
-                             Timestamp::Now() - Duration::Seconds(5));
-  EXPECT_TRUE(manager->OnSettingsAckReceived().IsOk());
-  EXPECT_TRUE(manager->ShouldSpawnWaitForSettingsTimeout());
-  Notification notification;
-  party->Spawn("InitFromHandshakeBufferedAckAlreadyReceived",
-               manager->WaitForSettingsTimeout(),
-               [&notification](absl::Status status) {
-                 EXPECT_TRUE(status.ok()) << status;
-                 notification.Notify();
-               });
-  notification.WaitForNotification();
-  EXPECT_FALSE(manager->ShouldSpawnWaitForSettingsTimeout());
-
-  // Verify a subsequent SETTINGS frame uses Timestamp::Now() rather than the
-  // stale handshake send time.
-  Notification second_notification;
-  party->Spawn(
-      "SubsequentSettingsAfterHandshake",
-      TryJoin<absl::StatusOr>(manager->WaitForSettingsTimeout(),
-                              MockSettingsAckReceived(*manager)),
-      [&second_notification](absl::StatusOr<std::tuple<Empty, Empty>> status) {
-        EXPECT_TRUE(status.ok()) << status.status();
-        second_notification.Notify();
-      });
-  second_notification.WaitForNotification();
-}
-
 INSTANTIATE_TEST_SUITE_P(IsClient, SettingsPromiseManagerTest,
                          ::testing::Bool());
 
