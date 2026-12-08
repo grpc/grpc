@@ -714,6 +714,19 @@ class ServerTransport : public Transport {
  public:
   using Transport::Transport;
   // Called once slightly after transport setup to register the accept function.
+  //
+  // Concurrency and lifecycle contract:
+  // - PerformOp() (with goaway_error, disconnect_with_error, or
+  //   start_connectivity_watch / stop_connectivity_watch) and Orphan() may be
+  //   called before or concurrently with SetCallDestination().  If the
+  //   transport has already been disconnected or orphaned when
+  //   SetCallDestination() runs, SetCallDestination() must be a safe no-op.
+  // - Transports that do not support graceful GOAWAY may treat goaway_error as
+  //   a no-op or as an immediate disconnect.
+  // - Calling PerformOp() with start_connectivity_watch after the transport has
+  //   already been disconnected or orphaned must still deliver
+  //   GRPC_CHANNEL_SHUTDOWN via watcher->Notify(...) when initial_state !=
+  //   GRPC_CHANNEL_SHUTDOWN (matching ConnectivityStateTracker::AddWatcher()).
   virtual void SetCallDestination(
       RefCountedPtr<UnstartedCallDestination> unstarted_call_handler) = 0;
 
