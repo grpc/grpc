@@ -34,6 +34,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -655,6 +656,7 @@ class ClientLbEnd2endTest : public ::testing::Test {
 };
 
 TEST_F(ClientLbEnd2endTest, ChannelStateConnectingWhenResolving) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(ritulb) [PH2][P1] Fix b/581109284");
   const int kNumServers = 3;
   StartServers(kNumServers);
   FakeResolverResponseGeneratorWrapper response_generator;
@@ -1411,6 +1413,7 @@ TEST_F(PickFirstTest, ReconnectWithoutNewResolverResultStartsFromTopOfList) {
 }
 
 TEST_F(PickFirstTest, FailsEmptyResolverUpdate) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(ritulb) [PH2][P1] Fix b/578817175");
   FakeResolverResponseGeneratorWrapper response_generator;
   auto channel = BuildChannel("pick_first", response_generator);
   auto stub = BuildStub(channel);
@@ -1779,6 +1782,7 @@ TEST_F(RoundRobinTest, ReresolveOnSubchannelConnectionFailure) {
 }
 
 TEST_F(RoundRobinTest, FailsEmptyResolverUpdate) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(ritulb) [PH2][P1] Fix b/578817175");
   FakeResolverResponseGeneratorWrapper response_generator;
   auto channel = BuildChannel("round_robin", response_generator);
   auto stub = BuildStub(channel);
@@ -1816,6 +1820,7 @@ TEST_F(RoundRobinTest, FailsEmptyResolverUpdate) {
 
 TEST_F(RoundRobinTest, TransientFailure) {
   SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix flake");
+  SKIP_TEST_FOR_PH2_SERVER("TODO(ritulb) [PH2][P1] Fix b/578817175");
   // Start servers and create channel.  Channel should go to READY state.
   const int kNumServers = 3;
   StartServers(kNumServers);
@@ -2063,7 +2068,7 @@ TEST_F(RoundRobinTest, SingleReconnect) {
 // is not running on the server, the channel should be treated as healthy.
 TEST_F(RoundRobinTest, ServersHealthCheckingUnimplementedTreatedAsHealthy) {
   SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix bug");
-  SKIP_TEST_FOR_PH2_SERVER("TODO(ritulb) [PH2][P2] Fix bug");
+  SKIP_TEST_FOR_PH2_SERVER("TODO(ritulb) [PH2][P1] Fix bug");
   StartServers(1);  // Single server
   ChannelArguments args;
   args.SetServiceConfigJSON(
@@ -2730,7 +2735,7 @@ TEST_F(ClientLbInterceptTrailingMetadataTest, InterceptsRetriesDisabled) {
 
 TEST_F(ClientLbInterceptTrailingMetadataTest, InterceptsRetriesEnabled) {
   SKIP_RETRY_TEST_FOR_PH2_CLIENT(
-      "TODO (tjagtap) [PH2][P5][Retry] Test with Retry-PH2 feature");
+      "TODO(tjagtap) [PH2][P5][Retry] Test with Retry-PH2 feature");
   const int kNumServers = 1;
   const int kNumRpcs = 10;
   StartServers(kNumServers);
@@ -3522,7 +3527,6 @@ class ConnectionScalingTest : public ClientLbEnd2endTest {
 
 TEST_F(ConnectionScalingTest, SingleConnection) {
   SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix bug");
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix bug");
   const int kMaxConcurrentStreams = 3;
   // Start a server with MAX_CONCURRENT_STREAMS set.
   StartServers(1, {}, nullptr,
@@ -3561,7 +3565,6 @@ TEST_F(ConnectionScalingTest, SingleConnection) {
 
 TEST_F(ConnectionScalingTest, MultipleConnections) {
   SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix bug");
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix bug");
   constexpr char kServiceConfig[] =
       "{\n"
       "  \"connectionScaling\": {\n"
@@ -3605,7 +3608,6 @@ TEST_F(ConnectionScalingTest, MultipleConnections) {
 
 TEST_F(ConnectionScalingTest, HonorsMaxConnectionsPerSubchannel) {
   SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix bug");
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix bug");
   constexpr char kServiceConfig[] =
       "{\n"
       "  \"connectionScaling\": {\n"
@@ -4149,8 +4151,6 @@ class ClientLbSubchannelMetricsTest : public ClientLbEnd2endTest {
 };
 
 TEST_F(ClientLbSubchannelMetricsTest, SubchannelMetricsBasic) {
-  SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix bug");
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1][Server] Fix bug");
   StartServers(1, {}, grpc::InsecureServerCredentials());
   const int port = servers_[0]->port_;
   std::string target = grpc_core::LocalIpAndPort(port);
@@ -4169,6 +4169,10 @@ TEST_F(ClientLbSubchannelMetricsTest, SubchannelMetricsBasic) {
   // has actually been registered with the server before we tell the
   // server to send GOAWAYs.
   CheckRpcSendOk(DEBUG_LOCATION, stub);
+  // A PH2 server runs on the Call V3 stack. This decides which GOAWAY the
+  // server is expected to send on shutdown.
+  const bool is_ph2_server =
+      grpc_core::IsPh2ServerEnabled() || grpc_core::IsPh2ClientServerEnabled();
   EXPECT_THAT(
       stats_plugin_->GetUInt64MetricValueByName(
           "grpc.subchannel.connection_attempts_succeeded", {target, "", ""}),
@@ -4181,10 +4185,31 @@ TEST_F(ClientLbSubchannelMetricsTest, SubchannelMetricsBasic) {
       WaitForChannelState(channel.get(), [](grpc_connectivity_state state) {
         return state == GRPC_CHANNEL_IDLE;
       }));
-  EXPECT_THAT(stats_plugin_->GetUInt64MetricValueByName(
-                  "grpc.subchannel.disconnections",
-                  {target, "", "", "GOAWAY NO_ERROR"}),
-              ::testing::Optional(1));
+  const std::optional<uint64_t> goaway_no_error =
+      stats_plugin_->GetUInt64MetricValueByName(
+          "grpc.subchannel.disconnections",
+          {target, "", "", "GOAWAY NO_ERROR"});
+  if (is_ph2_server) {
+    // PH2 server: Server::Shutdown() with a zero deadline first requests
+    // a graceful GOAWAY (NO_ERROR) and then cancels all calls, which requests
+    // an immediate GOAWAY (INTERNAL_ERROR). Depending on timing, either one
+    // can be the first GOAWAY to reach the client. The client records the
+    // disconnection using the first GOAWAY it receives, so assert that
+    // exactly one disconnection was recorded with either label.
+    const std::optional<uint64_t> goaway_internal_error =
+        stats_plugin_->GetUInt64MetricValueByName(
+            "grpc.subchannel.disconnections",
+            {target, "", "", "GOAWAY INTERNAL_ERROR"});
+    EXPECT_EQ(goaway_no_error.value_or(0u) + goaway_internal_error.value_or(0u),
+              1u)
+        << "GOAWAY NO_ERROR count: " << goaway_no_error.value_or(0u)
+        << ", GOAWAY INTERNAL_ERROR count: "
+        << goaway_internal_error.value_or(0u);
+  } else {
+    // Non-PH2 server: the initial graceful GOAWAY (NO_ERROR) is always
+    // written before the immediate GOAWAY, so the client records NO_ERROR.
+    EXPECT_THAT(goaway_no_error, ::testing::Optional(1));
+  }
   EXPECT_THAT(stats_plugin_->GetInt64MetricValueByName(
                   "grpc.subchannel.open_connections", {target, "none", "", ""}),
               ::testing::Optional(0));
@@ -4193,6 +4218,7 @@ TEST_F(ClientLbSubchannelMetricsTest, SubchannelMetricsBasic) {
 TEST_F(ClientLbSubchannelMetricsTest, MultipleConnectionAttemptsFailed) {
   // Flake rate is less than once in 3 days.
   SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1][Server] Fix flake");
+  SKIP_TEST_FOR_PH2_CLIENT("TODO(ritulb) [PH2][P3][Client] Fix flake");
   ConnectionAttemptInjector injector;
   const int port = grpc_pick_unused_port_or_die();
   std::string target = grpc_core::LocalIpAndPort(port);

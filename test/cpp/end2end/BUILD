@@ -133,20 +133,40 @@ grpc_cc_library(
 )
 
 grpc_cc_library(
+    name = "autosharding_test_server",
+    testonly = True,
+    srcs = ["autosharding_test_server.cc"],
+    hdrs = ["autosharding_test_server.h"],
+    external_deps = [
+        "absl/base:core_headers",
+        "absl/log",
+        "absl/strings",
+    ],
+    deps = [
+        ":counted_service",
+        "//:autosharding_cc_grpc",
+        "//:autosharding_cc_proto",
+        "//:gpr",
+        "//:grpc++",
+        "//src/core:grpc_check",
+        "//src/core:sync",
+        "//test/core/test_util:grpc_test_util",
+        "//test/core/test_util:grpc_test_util_base",
+    ],
+)
+
+grpc_cc_library(
     name = "end2end_test_utils",
     testonly = True,
     hdrs = ["end2end_test_utils.h"],
     external_deps = [
         "absl/log",
         "absl/log:globals",
-        "absl/synchronization",
     ],
     deps = [
-        "//:generic_stub_session_hdrs",
         "//:grpc",
         "//:grpc++",
         "//src/core:experiments",
-        "//src/core:grpc_check",
     ],
 )
 
@@ -169,7 +189,6 @@ grpc_cc_test(
     ],
     deps = [
         ":end2end_test_utils",
-        ":test_service_impl",
         "//:config_vars",
         "//:debug_location",
         "//:gpr",
@@ -189,36 +208,6 @@ grpc_cc_test(
         "//test/core/test_util:build",
         "//test/core/test_util:grpc_test_util",
         "//test/cpp/util:test_util",
-    ],
-)
-
-grpc_cc_test(
-    name = "session_end2end_test",
-    srcs = ["session_end2end_test.cc"],
-    external_deps = [
-        "absl/strings",
-        "absl/synchronization",
-        "absl/time",
-        "gtest",
-    ],
-    deps = [
-        ":end2end_test_utils",
-        "//:config",
-        "//:generic_stub_session_hdrs",
-        "//:grpc",
-        "//:grpc++_public_hdrs",
-        "//:grpc_base",
-        "//:grpc_public_hdrs",
-        "//src/core:call_filters",
-        "//src/core:channel_args",
-        "//src/core:channel_fwd",
-        "//src/core:channel_init",
-        "//src/core:channel_stack_type",
-        "//src/core:experiments",
-        "//src/proto/grpc/testing:echo_cc_grpc",
-        "//src/proto/grpc/testing:echo_cc_proto",
-        "//test/core/test_util:build",
-        "//test/core/test_util:grpc_test_util",
     ],
 )
 
@@ -264,6 +253,9 @@ grpc_cc_test(
     external_deps = [
         "absl/log:check",
         "gtest",
+    ],
+    tags = [
+        "cpp_end2end_test",
     ],
     deps = [
         "//:gpr",
@@ -381,7 +373,6 @@ grpc_cc_test(
         ":end2end_test_utils",
         ":interceptors_util",
         ":test_service_impl",
-        "//:generic_stub_session_hdrs",
         "//:gpr",
         "//:grpc",
         "//:grpc++",
@@ -477,7 +468,6 @@ grpc_cc_library(
         ":interceptors_util",
         ":test_service_impl",
         "//:config_vars",
-        "//:generic_stub_session_hdrs",
         "//:gpr",
         "//:grpc",
         "//:grpc++",
@@ -915,6 +905,48 @@ grpc_cc_test(
 )
 
 grpc_cc_test(
+    name = "autosharding_end2end_test",
+    srcs = ["autosharding_end2end_test.cc"],
+    external_deps = [
+        "absl/status",
+        "absl/strings",
+        "absl/strings:str_format",
+        "absl/time",
+        "gtest",
+    ],
+    tags = [
+        "cpp_end2end_test",
+        "cpp_lb_end2end_test",
+        "no_test_ios",
+    ],
+    deps = [
+        ":autosharding_test_server",
+        ":counted_service",
+        ":test_service_impl",
+        "//:endpoint_addresses",
+        "//:exec_ctx",
+        "//:gpr",
+        "//:grpc",
+        "//:grpc++",
+        "//:grpc++_public_hdrs",
+        "//:grpc_core_credentials_header",
+        "//:grpc_public_hdrs",
+        "//:grpc_resolver_fake",
+        "//:grpc_service_config_impl",
+        "//:parse_address",
+        "//:ref_counted_ptr",
+        "//:uri",
+        "//src/core:channel_args",
+        "//src/core:channel_factory",
+        "//src/core:grpc_check",
+        "//src/proto/grpc/testing:echo_cc_grpc",
+        "//test/core/test_util:grpc_test_util",
+        "//test/core/test_util:grpc_test_util_base",
+        "//test/core/test_util:scoped_env_var",
+    ],
+)
+
+grpc_cc_test(
     name = "rls_end2end_test",
     srcs = ["rls_end2end_test.cc"],
     external_deps = [
@@ -922,6 +954,7 @@ grpc_cc_test(
         "absl/log:check",
         "absl/strings",
         "absl/strings:str_format",
+        "absl/types:span",
         "gtest",
     ],
     flaky = True,
@@ -935,6 +968,7 @@ grpc_cc_test(
         ":rls_server",
         ":test_service_impl",
         "//:config_vars",
+        "//:endpoint_addresses",
         "//:gpr",
         "//:grpc",
         "//:grpc++",
@@ -1604,11 +1638,17 @@ grpc_cc_test(
         "absl/strings",
         "absl/time",
     ],
+    tags = [
+        "cpp_end2end_test",
+    ],
     deps = [
+        ":end2end_test_utils",
         "//:gpr",
         "//:grpc",
         "//:grpc++",
         "//:grpc++_base",
+        "//:grpc++_public_hdrs",
+        "//:grpc_public_hdrs",
         "//src/core:event_engine_tcp_socket_utils",
         "//src/core:experiments",
         "//src/core:grpc_fake_credentials",
@@ -1635,7 +1675,10 @@ grpc_cc_test(
         "absl/log",
         "absl/synchronization",
     ],
-    tags = ["ssl_credentials_test"],
+    tags = [
+        "cpp_end2end_test",
+        "ssl_credentials_test",
+    ],
     deps = [
         ":test_service_impl",
         "//:gpr",
@@ -1661,6 +1704,25 @@ grpc_cc_test(
         "//src/core/tsi/test_creds:client.pem",
         "//src/core/tsi/test_creds:server1.key",
         "//src/core/tsi/test_creds:server1.pem",
+        "//test/core/tsi/test_creds/mldsa:ca_mldsa44.pem",
+        "//test/core/tsi/test_creds/mldsa:ca_mldsa65.pem",
+        "//test/core/tsi/test_creds/mldsa:ca_mldsa87.pem",
+        "//test/core/tsi/test_creds/mldsa:client_chain_mldsa87.key",
+        "//test/core/tsi/test_creds/mldsa:client_chain_mldsa87.pem",
+        "//test/core/tsi/test_creds/mldsa:client_mldsa44.key",
+        "//test/core/tsi/test_creds/mldsa:client_mldsa44.pem",
+        "//test/core/tsi/test_creds/mldsa:client_mldsa65.key",
+        "//test/core/tsi/test_creds/mldsa:client_mldsa65.pem",
+        "//test/core/tsi/test_creds/mldsa:client_mldsa87.key",
+        "//test/core/tsi/test_creds/mldsa:client_mldsa87.pem",
+        "//test/core/tsi/test_creds/mldsa:server_chain_mldsa87.key",
+        "//test/core/tsi/test_creds/mldsa:server_chain_mldsa87.pem",
+        "//test/core/tsi/test_creds/mldsa:server_mldsa44.key",
+        "//test/core/tsi/test_creds/mldsa:server_mldsa44.pem",
+        "//test/core/tsi/test_creds/mldsa:server_mldsa65.key",
+        "//test/core/tsi/test_creds/mldsa:server_mldsa65.pem",
+        "//test/core/tsi/test_creds/mldsa:server_mldsa87.key",
+        "//test/core/tsi/test_creds/mldsa:server_mldsa87.pem",
     ],
     external_deps = [
         "gtest",
@@ -1668,7 +1730,10 @@ grpc_cc_test(
         "absl/strings:string_view",
         "absl/synchronization",
     ],
-    tags = ["tls_credentials_test"],
+    tags = [
+        "cpp_end2end_test",
+        "tls_credentials_test",
+    ],
     deps = [
         ":test_service_impl",
         "//:gpr",
@@ -1703,7 +1768,10 @@ grpc_cc_test(
         "absl/synchronization",
         "gtest",
     ],
-    tags = ["crl_provider_test"],
+    tags = [
+        "cpp_end2end_test",
+        "crl_provider_test",
+    ],
     deps = [
         ":test_service_impl",
         "//:gpr",
@@ -1746,8 +1814,12 @@ grpc_cc_test(
         "absl/synchronization",
         "gtest",
     ],
-    tags = ["crl_provider_test"],
+    tags = [
+        "cpp_end2end_test",
+        "crl_provider_test",
+    ],
     deps = [
+        ":end2end_test_utils",
         ":test_service_impl",
         "//:gpr",
         "//:grpc",
@@ -1813,8 +1885,12 @@ grpc_cc_test(
         "libcrypto",
         "libssl",
     ],
-    tags = ["tls_private_key_signer_test"],
+    tags = [
+        "cpp_end2end_test",
+        "tls_private_key_signer_test",
+    ],
     deps = [
+        ":end2end_test_utils",
         ":test_service_impl",
         ":tls_test_private_key_signer",
         "//:channel_arg_names",
@@ -1880,7 +1956,10 @@ grpc_cc_test(
         "libcrypto",
         "libssl",
     ],
-    tags = ["tls_cert_selection_offload_end2end_test"],
+    tags = [
+        "cpp_end2end_test",
+        "tls_cert_selection_offload_end2end_test",
+    ],
     deps = [
         ":test_service_impl",
         ":tls_test_certificate_selector",

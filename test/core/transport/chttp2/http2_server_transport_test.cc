@@ -24,6 +24,7 @@
 #include <grpc/impl/channel_arg_names.h>
 #include <grpc/slice.h>
 
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -42,11 +43,13 @@
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
+#include "src/core/ext/transport/chttp2/transport/http2_transport.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/promise/loop.h"
 #include "src/core/lib/promise/map.h"
+#include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/promise/try_seq.h"
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/resource_quota/resource_quota.h"
@@ -56,6 +59,7 @@
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/ref_counted_ptr.h"
+#include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h"
 #include "test/core/transport/chttp2/http2_common_test_inputs.h"
 #include "test/core/transport/chttp2/http2_frame_test_helper.h"
 #include "test/core/transport/util/transport_test.h"
@@ -72,6 +76,8 @@ namespace testing {
 
 using EventEngineSlice = grpc_event_engine::experimental::Slice;
 using ::testing::MockFunction;
+using ::testing::Pointee;
+using ::testing::Property;
 using ::testing::StrictMock;
 using util::testing::EventSequenceEndpoint;
 
@@ -90,7 +96,7 @@ const std::vector<uint8_t> kGrpcStatusCancelledOnly = {
 class Http2ServerTransportTest : public Http2TransportTest {
  public:
   Http2ServerTransportTest() = default;
-  // Http2TransportTest is not copyable or movable.
+
   Http2ServerTransportTest(const Http2ServerTransportTest&) = delete;
   Http2ServerTransportTest& operator=(const Http2ServerTransportTest&) = delete;
   Http2ServerTransportTest(Http2ServerTransportTest&&) = delete;
@@ -251,6 +257,12 @@ TEST_F(Http2ServerTransportTest, TestHttp2ServerTransportWriteFromCall) {
           call_handler.PullClientInitialMetadata(),
           [call_handler](ClientMetadataHandle metadata) mutable {
             LOG(INFO) << "Client initial metadata: " << metadata->DebugString();
+            EXPECT_THAT(metadata->get_pointer(PeerString()),
+                        Pointee(Property(&Slice::as_string_view,
+                                         "ipv4:127.0.0.1:12345")));
+            EXPECT_THAT(metadata->get_pointer(LocalAddressString()),
+                        Pointee(Property(&Slice::as_string_view,
+                                         "ipv4:127.0.0.1:6789")));
             return call_handler.PushServerInitialMetadata(
                 ServerMetadataFromStatus(absl::OkStatus()));
           },
@@ -260,8 +272,10 @@ TEST_F(Http2ServerTransportTest, TestHttp2ServerTransportWriteFromCall) {
             return call_handler.PushMessage(std::move(message));
           },
           [call_handler]() mutable {
-            return call_handler.PushServerTrailingMetadata(
-                ServerMetadataFromStatus(absl::CancelledError()));
+            const StatusFlag push_status =
+                call_handler.PushServerTrailingMetadata(
+                    ServerMetadataFromStatus(absl::CancelledError()));
+            EXPECT_TRUE(push_status.ok());
           });
     };
   };
@@ -296,7 +310,7 @@ TEST_F(Http2ServerTransportTest, TestHttp2ServerTransportWriteFromCall) {
 }
 
 TEST_F(Http2ServerTransportTest, ClientInitiatedCancellationTest) {
-  InitTransport(GetChannelArgs().Set(GRPC_ARG_HTTP_ALLOW_TARPIT, false));
+  InitTransport(GetChannelArgs());
   SpawnTransportLoopsAndExchangeSettings();
   StrictMock<MockFunction<void(bool)>> on_done;
   EXPECT_CALL(on_done, Call(true));
@@ -808,6 +822,48 @@ TEST_F(Http2ServerTransportTest, TestServerInitiatedGoAway) {
   step->Wait();
 }
 
+TEST_F(Http2ServerTransportTest,
+       TestCloseBeforeClientPrefaceClosesImmediately) {
+  // Test to validate that closing the transport before receiving the client
+  // preface completes immediately without sending GOAWAY or waiting for
+  // kGoawaySendTimeoutSeconds.
+  ExecCtx ctx;
+  std::shared_ptr<std::optional<absl::Status>> on_receive_settings_status =
+      std::make_shared<std::optional<absl::Status>>();
+
+  // 1. Initialize and start the transport without sending the client preface.
+  InitTransport(GetChannelArgs(),
+                [on_receive_settings_status](absl::StatusOr<uint32_t> status) {
+                  *on_receive_settings_status = status.status();
+                });
+  // Empty step parks the preface read and fails on any write.
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+  server_transport()->SetCallDestination(
+      MakeRefCounted<TestCallDestination>(this));
+  event_engine()->TickUntilIdle();
+  ASSERT_FALSE(on_receive_settings_status->has_value());
+
+  // 2. Disconnect the transport.
+  grpc_transport_op* op = grpc_make_transport_op(/*on_complete=*/nullptr);
+  op->disconnect_with_error = absl::UnavailableError(
+      "Did not receive HTTP/2 settings before handshake timeout");
+  server_transport()->PerformOp(op);
+
+  // 3. Verify the close completes without waiting kGoawaySendTimeoutSeconds.
+  const grpc_event_engine::experimental::FuzzingEventEngine::Time
+      close_start_time = event_engine()->Now();
+  event_engine()->TickUntilIdle();
+  ASSERT_TRUE(on_receive_settings_status->has_value());
+  EXPECT_EQ(on_receive_settings_status->value().code(),
+            absl::StatusCode::kUnavailable);
+  const int64_t close_elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          event_engine()->Now() - close_start_time)
+          .count();
+  EXPECT_LT(close_elapsed_ms,
+            static_cast<int64_t>(kGoawaySendTimeoutSeconds) * 1000);
+}
+
 TEST_F(Http2ServerTransportTest, TestKeepAliveTimeout) {
   // Test to validate that the transport is closed when keepalive ping times
   // out. This test asserts the following:
@@ -848,9 +904,7 @@ TEST_F(Http2ServerTransportTest, TestKeepAliveTimeout) {
 
 TEST_F(Http2ServerTransportTest, TestServerGracefulGoAway) {
   ExecCtx ctx;
-  // Disable tarpitting to ensure RST_STREAM immediately closes streams for
-  // graceful GOAWAY validation without tarpit delays.
-  InitTransport(GetChannelArgs().Set(GRPC_ARG_HTTP_ALLOW_TARPIT, false));
+  InitTransport(GetChannelArgs());
   SpawnTransportLoopsAndExchangeSettings();
 
   // Step 1: Client initiates stream 1.
@@ -999,10 +1053,6 @@ TEST_F(Http2ServerTransportTest, TestServerGracefulGoAway) {
 
 TEST_F(Http2ServerTransportTest, PingOnRstStreamTest) {
   InitTransport(GetChannelArgs()
-                    // Disable tarpitting to ensure RST_STREAM immediately
-                    // closes streams for ping on RST stream validation without
-                    // tarpit delays.
-                    .Set(GRPC_ARG_HTTP_ALLOW_TARPIT, false)
                     .Set("grpc.http2.ping_on_rst_stream_percent", 100)
                     // Disable all sources of pings except for RST streams.
                     .Set(GRPC_ARG_KEEPALIVE_TIME_MS, INT_MAX)
@@ -1156,8 +1206,10 @@ TEST_F(Http2ServerTransportTest, TestBdpPingIsSentWithStreamWithoutAck) {
             return call_handler.PushMessage(std::move(message));
           },
           [call_handler]() mutable {
-            return call_handler.PushServerTrailingMetadata(
-                ServerMetadataFromStatus(absl::CancelledError()));
+            const StatusFlag push_status =
+                call_handler.PushServerTrailingMetadata(
+                    ServerMetadataFromStatus(absl::CancelledError()));
+            EXPECT_TRUE(push_status.ok());
           });
     };
   };
@@ -1264,8 +1316,10 @@ TEST_F(Http2ServerTransportTest, TestBdpProbeEnabledWithAck) {
             return call_handler.PushMessage(std::move(message));
           },
           [call_handler]() mutable {
-            return call_handler.PushServerTrailingMetadata(
-                ServerMetadataFromStatus(absl::CancelledError()));
+            const StatusFlag push_status =
+                call_handler.PushServerTrailingMetadata(
+                    ServerMetadataFromStatus(absl::CancelledError()));
+            EXPECT_TRUE(push_status.ok());
           });
     };
   };
@@ -1499,8 +1553,10 @@ TEST_F(Http2ServerTransportTest, ReadGoawayWithActiveStream) {
             return call_handler.PushMessage(std::move(message));
           },
           [call_handler]() mutable {
-            return call_handler.PushServerTrailingMetadata(
-                ServerMetadataFromStatus(absl::CancelledError()));
+            const StatusFlag push_status =
+                call_handler.PushServerTrailingMetadata(
+                    ServerMetadataFromStatus(absl::CancelledError()));
+            EXPECT_TRUE(push_status.ok());
           });
     };
   };
@@ -1650,7 +1706,9 @@ TEST_F(Http2ServerTransportTest, ServerTrailingMetadataTarpitTest) {
                 Arena::MakePooledForOverwrite<ServerMetadata>();
             trailers->Set(GrpcStatusMetadata(), GRPC_STATUS_CANCELLED);
             trailers->Set(GrpcTarPit(), Empty());
-            return call_handler.PushServerTrailingMetadata(std::move(trailers));
+            const StatusFlag push_status =
+                call_handler.PushServerTrailingMetadata(std::move(trailers));
+            EXPECT_TRUE(push_status.ok());
           });
     };
   };
@@ -1687,15 +1745,19 @@ TEST_F(Http2ServerTransportTest, ServerTrailingMetadataTarpitTest) {
   teardown_step->Wait();
 }
 
-// TODO(tjagtap): [PH2][P2] Re-enable this test once incoming stream validation
-// for MAX_CONCURRENT_STREAMS is implemented on the server.
-// Verifies that tarpit manager delays closing a stream when the client
-// sends a RST_STREAM frame.
+// RST_STREAM received from the client must close the stream immediately, so
+// that the stream no longer counts towards MAX_CONCURRENT_STREAMS.
 TEST_F(Http2ServerTransportTest,
-       DISABLED_TarpitRejectsNewStreamWhenMaxConcurrentStreamsExceeded) {
+       ClientRstStreamWithTarpitEnabledFreesConcurrentStreamCount) {
   ExecCtx ctx;
-  InitTransport(GetChannelArgs().Set(GRPC_ARG_MAX_CONCURRENT_STREAMS, 1));
 
+  // Step 1: Initialize the transport with MAX_CONCURRENT_STREAMS = 1 and
+  // exchange settings, so that the server allows only one open stream.
+  InitTransport(GetChannelArgs()
+                    .Set(GRPC_ARG_HTTP_ALLOW_TARPIT, true)
+                    .Set(GRPC_ARG_MAX_CONCURRENT_STREAMS, 1)
+                    // Disable ping on RST_STREAM to avoid unexpected writes.
+                    .Set("grpc.http2.ping_on_rst_stream_percent", 0));
   const std::vector<Http2SettingsFrame::Setting> server_settings = {
       {Http2Settings::kMaxConcurrentStreamsWireId, 1u},
       {Http2Settings::kInitialWindowSizeWireId, 65535u},
@@ -1706,51 +1768,169 @@ TEST_F(Http2ServerTransportTest,
 
   const auto factory_factory = [](CallHandler call_handler) {
     return [call_handler]() mutable {
-      return TrySeq(call_handler.PullClientInitialMetadata(),
-                    [call_handler](ClientMetadataHandle /*metadata*/) mutable {
-                      return Map(call_handler.WasCancelled(),
-                                 [](const bool /*cancelled*/) -> absl::Status {
-                                   return absl::OkStatus();
-                                 });
-                    });
+      return TrySeq(
+          call_handler.PullClientInitialMetadata(),
+          [call_handler](const ClientMetadataHandle metadata) mutable {
+            const Slice* const path = metadata->get_pointer(HttpPathMetadata());
+            if (path != nullptr &&
+                path->as_string_view() == "/demo.Service/Step3") {
+              call_handler.SpawnPushServerInitialMetadata(
+                  ServerMetadataFromStatus(absl::OkStatus()));
+            }
+            return Map(call_handler.WasCancelled(),
+                       [](const bool /*cancelled*/) -> absl::Status {
+                         return absl::OkStatus();
+                       });
+          });
     };
   };
   AddStream(factory_factory);
 
-  // Client sends HEADERS (Stream 1), RST_STREAM (Stream 1), and HEADERS (Stream
-  // 3) in a single read. With tarpitting enabled, the server transport
-  // intercepts the reset via TarpitManager and delays stream closure. As stream
-  // 1 remains active in stream_list_ for some tarpit duration, the server
-  // rejects the new stream 3.
-  const std::shared_ptr<EventSequenceEndpoint::Step> client_frames_step =
+  const std::shared_ptr<EventSequenceEndpoint::Step> step =
       endpoint()->NewStep();
-  client_frames_step->ThenPerformRead({
+  step->ThenPerformRead({
       helper_.SerializedHeaderFrame(
           std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
-          /*stream_id=*/1,
-          /*end_headers=*/true,
-          /*end_stream=*/false),
+          /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false),
       helper_.SerializedResetStreamFrame(
-          /*stream_id=*/1,
-          /*error_code=*/static_cast<uint32_t>(Http2ErrorCode::kCancel)),
-      helper_.SerializedHeaderFrame(
-          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
-          /*stream_id=*/3,
-          /*end_headers=*/true,
-          /*end_stream=*/false),
-  });
-  client_frames_step->ThenExpectWrite({
-      helper_.SerializedResetStreamFrame(
-          /*stream_id=*/3,
+          /*stream_id=*/1u,
           /*error_code=*/
-          static_cast<uint32_t>(Http2ErrorCode::kRefusedStream)),
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kCancel)),
+      helper_.SerializedHeaderFrame(std::string(kPathDemoServiceStep3.begin(),
+                                                kPathDemoServiceStep3.end()),
+                                    /*stream_id=*/3u, /*end_headers=*/true,
+                                    /*end_stream=*/false),
   });
-  client_frames_step->Wait();
+
+  step->ThenExpectWrite({
+      helper_.SerializedHeaderFrame(
+          std::string(kGrpcStatusOK.begin(), kGrpcStatusOK.end()),
+          /*stream_id=*/3u, /*end_headers=*/true, /*end_stream=*/false),
+  });
+  step->Wait();
 
   // Teardown the transport.
   const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
       endpoint()->NewStep();
-  AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/3);
+  teardown_step->ThenFailRead(absl::UnavailableError(kConnectionClosed));
+  teardown_step->ThenExpectWrite({
+      helper_.SerializedGoawayFrame(
+          /*debug_data=*/kConnectionClosed, /*last_stream_id=*/3u,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kInternalError)),
+      helper_.SerializedResetStreamFrame(
+          /*stream_id=*/3u,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kInternalError)),
+  });
+  teardown_step->Wait();
+}
+
+// RST_STREAM received from the client for a stream that is actively tarpitted
+// must close the stream immediately, so that the stream no longer counts
+// towards MAX_CONCURRENT_STREAMS. The pending tarpit entry must not write
+// anything for the closed stream.
+TEST_F(Http2ServerTransportTest,
+       ClientRstStreamOnTarpittedStreamFreesConcurrentStreamCount) {
+  ExecCtx ctx;
+
+  // Step 1: Initialize the transport with MAX_CONCURRENT_STREAMS = 1 and a
+  // very long tarpit duration, so that the tarpit timer never expires during
+  // the test.
+  InitTransport(GetChannelArgs()
+                    .Set(GRPC_ARG_HTTP_ALLOW_TARPIT, true)
+                    .Set(GRPC_ARG_HTTP_TARPIT_MIN_DURATION_MS,
+                         std::numeric_limits<int>::max())
+                    .Set(GRPC_ARG_HTTP_TARPIT_MAX_DURATION_MS,
+                         std::numeric_limits<int>::max())
+                    .Set(GRPC_ARG_MAX_CONCURRENT_STREAMS, 1));
+  const std::vector<Http2SettingsFrame::Setting> server_settings = {
+      {Http2Settings::kMaxConcurrentStreamsWireId, 1u},
+      {Http2Settings::kInitialWindowSizeWireId, 65535u},
+      {Http2Settings::kMaxHeaderListSizeWireId, DEFAULT_MAX_HEADER_LIST_SIZE},
+      {Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, true},
+  };
+  SpawnTransportLoopsAndExchangeSettings(server_settings);
+
+  // Stream 1 (/demo.Service/Step) pushes tarpitted trailing metadata, which
+  // tarpits the stream. Stream 3 (/demo.Service/Step3) pushes server initial
+  // metadata and waits for cancellation.
+  const auto factory_factory = [](CallHandler call_handler) {
+    return [call_handler]() mutable {
+      return TrySeq(
+          call_handler.PullClientInitialMetadata(),
+          [call_handler](const ClientMetadataHandle metadata) mutable {
+            const Slice* const path = metadata->get_pointer(HttpPathMetadata());
+            if (path != nullptr &&
+                path->as_string_view() == "/demo.Service/Step3") {
+              call_handler.SpawnPushServerInitialMetadata(
+                  ServerMetadataFromStatus(absl::OkStatus()));
+            } else {
+              Arena::PoolPtr<ServerMetadata> trailers =
+                  Arena::MakePooledForOverwrite<ServerMetadata>();
+              trailers->Set(GrpcStatusMetadata(), GRPC_STATUS_CANCELLED);
+              trailers->Set(GrpcTarPit(), Empty());
+              call_handler.SpawnPushServerTrailingMetadata(std::move(trailers));
+            }
+            return Map(call_handler.WasCancelled(),
+                       [](const bool /*cancelled*/) -> absl::Status {
+                         return absl::OkStatus();
+                       });
+          });
+    };
+  };
+  AddStream(factory_factory);
+
+  // Step 2: Client opens stream 1. The server application tarpits it. Nothing
+  // is written because the tarpit timer does not expire.
+  const std::shared_ptr<EventSequenceEndpoint::Step> open_step =
+      endpoint()->NewStep();
+  open_step->ThenPerformRead({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false),
+  });
+  open_step->Wait();
+  // Let the tarpit drain loop mark stream 1 as tarpitted.
+  event_engine()->Tick();
+
+  // Step 3: Client resets stream 1 and opens stream 3 in a single read. Stream
+  // 1 must be closed immediately, so stream 3 must be accepted (server initial
+  // metadata written) instead of refused with RST_STREAM(REFUSED_STREAM).
+  const std::shared_ptr<EventSequenceEndpoint::Step> reset_step =
+      endpoint()->NewStep();
+  reset_step->ThenPerformRead({
+      helper_.SerializedResetStreamFrame(
+          /*stream_id=*/1u,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kCancel)),
+      helper_.SerializedHeaderFrame(std::string(kPathDemoServiceStep3.begin(),
+                                                kPathDemoServiceStep3.end()),
+                                    /*stream_id=*/3u, /*end_headers=*/true,
+                                    /*end_stream=*/false),
+  });
+  reset_step->ThenExpectWrite({
+      helper_.SerializedHeaderFrame(
+          std::string(kGrpcStatusOK.begin(), kGrpcStatusOK.end()),
+          /*stream_id=*/3u, /*end_headers=*/true, /*end_stream=*/false),
+  });
+  reset_step->Wait();
+
+  // Step 4: Teardown the transport. Only stream 3 is reset. No frames are
+  // written for stream 1, as it was already closed by the client.
+  const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  teardown_step->ThenFailRead(absl::UnavailableError(kConnectionClosed));
+  teardown_step->ThenExpectWrite({
+      helper_.SerializedGoawayFrame(
+          /*debug_data=*/kConnectionClosed, /*last_stream_id=*/3u,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kInternalError)),
+      helper_.SerializedResetStreamFrame(
+          /*stream_id=*/3u,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kInternalError)),
+  });
   teardown_step->Wait();
 }
 
@@ -2157,7 +2337,6 @@ TEST_F(Http2ServerTransportTest,
   // the initial settings handshake.
   InitTransport(
       GetChannelArgs()
-          .Set(GRPC_ARG_HTTP_ALLOW_TARPIT, false)
           .Set(GRPC_ARG_MAX_CONCURRENT_STREAMS_OVERLOAD_PROTECTION, false)
           .Set(GRPC_ARG_KEEPALIVE_TIME_MS, std::numeric_limits<int>::max()));
   SpawnTransportLoopsAndExchangeSettings();
@@ -2352,13 +2531,8 @@ TEST_F(Http2ServerTransportTest,
   // to be accepted.
   ExecCtx ctx;
 
-  // Step 1: Initialize transport with MAX_CONCURRENT_STREAMS = 2 and tarpit
-  // disabled so RST_STREAM immediately closes streams.
-  InitTransport(GetChannelArgs()
-                    // Disable tarpitting to ensure RST_STREAM immediately
-                    // closes streams
-                    .Set(GRPC_ARG_HTTP_ALLOW_TARPIT, false)
-                    .Set(GRPC_ARG_MAX_CONCURRENT_STREAMS, 2));
+  // Step 1: Initialize transport with MAX_CONCURRENT_STREAMS = 2.
+  InitTransport(GetChannelArgs().Set(GRPC_ARG_MAX_CONCURRENT_STREAMS, 2));
 
   const std::shared_ptr<EventSequenceEndpoint::Step> handshake_step =
       endpoint()->NewStep();
@@ -2626,11 +2800,8 @@ TEST_F(Http2ServerTransportTest,
   // last_incoming_stream_id (Stream 3).
   ExecCtx ctx;
 
-  // Step 1: Initialize transport with MAX_CONCURRENT_STREAMS = 1 and tarpit
-  // disabled.
-  InitTransport(GetChannelArgs()
-                    .Set(GRPC_ARG_HTTP_ALLOW_TARPIT, false)
-                    .Set(GRPC_ARG_MAX_CONCURRENT_STREAMS, 1));
+  // Step 1: Initialize transport with MAX_CONCURRENT_STREAMS = 1.
+  InitTransport(GetChannelArgs().Set(GRPC_ARG_MAX_CONCURRENT_STREAMS, 1));
 
   const std::vector<Http2SettingsFrame::Setting> server_settings = {
       {Http2Settings::kMaxConcurrentStreamsWireId, 1u},
@@ -2765,9 +2936,7 @@ TEST_F(Http2ServerTransportTest,
   ExecCtx ctx;
 
   // Step 1: Initialize transport with MAX_CONCURRENT_STREAMS = 1.
-  InitTransport(GetChannelArgs()
-                    .Set(GRPC_ARG_HTTP_ALLOW_TARPIT, false)
-                    .Set(GRPC_ARG_MAX_CONCURRENT_STREAMS, 1));
+  InitTransport(GetChannelArgs().Set(GRPC_ARG_MAX_CONCURRENT_STREAMS, 1));
 
   const std::vector<Http2SettingsFrame::Setting> server_settings = {
       {Http2Settings::kMaxConcurrentStreamsWireId, 1u},
@@ -2855,6 +3024,218 @@ TEST_F(Http2ServerTransportTest,
   const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
       endpoint()->NewStep();
   AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/5u);
+  teardown_step->Wait();
+}
+
+TEST_F(Http2ServerTransportTest, TestHttp2ServerTransportRecordsStats) {
+  // Verifies that Http2ServerTransport records all Http2TransportStats metrics
+  // (excluding window update periods):
+  // 1. BeginWrite (http2_writes_begun and http2_write_target_size).
+  // 2. RecordSettingsWrites (non-ACK SETTINGS only).
+  // 3. RecordPingsSent (non-ACK PING only).
+  // 4. RecordSendMessageSize, RecordWriteDataFrameSize, and
+  //    RecordReadDataFrameSize.
+  // 5. MaybeRecordStall (http2_stream_stalls and http2_transport_stalls).
+  // 6. RecordStreamWindowUpdate and RecordTransportWindowUpdate increments.
+  ExecCtx ctx;
+  const Http2GlobalStatsTestHelper stats_helper;
+
+  // Step 1: Initialize the server transport with BDP probe and keepalive
+  // disabled, and exchange initial settings.
+  InitTransport(
+      GetChannelArgs()
+          .Set(GRPC_ARG_KEEPALIVE_TIME_MS, std::numeric_limits<int>::max())
+          .Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
+  SpawnTransportLoopsAndExchangeSettings();
+
+  // Step 2: Client sets INITIAL_WINDOW_SIZE = 0 and MAX_FRAME_SIZE = 65535.
+  const std::shared_ptr<EventSequenceEndpoint::Step> settings_step =
+      endpoint()->NewStep();
+  const std::vector<Http2SettingsFrame::Setting> peer_settings = {
+      {Http2Settings::kInitialWindowSizeWireId, 0u},
+      {Http2Settings::kMaxFrameSizeWireId, 65535u},
+  };
+  settings_step->ThenPerformRead({
+      helper_.SerializedSettingsFrame(peer_settings),
+  });
+  settings_step->ThenExpectWrite({
+      helper_.SerializedSettingsFrameAck(),
+  });
+  settings_step->Wait();
+
+  // Step 3: Server sends an outgoing PING and receives PING ACK.
+  StrictMock<MockFunction<void()>> ping_ack_received;
+  EXPECT_CALL(ping_ack_received, Call());
+  uint64_t opaque_id = 0u;
+  const std::shared_ptr<EventSequenceEndpoint::Step> ping_step =
+      endpoint()->NewStep();
+  ping_step->ThenExpectWrite([this, &opaque_id](SliceBuffer& buffer) {
+    opaque_id = VerifyPingFrameAndReturnOpaqueId(buffer, /*is_ack=*/false);
+  });
+  server_transport()->TestOnlySpawnPromise("PingRequest", [this,
+                                                           &ping_ack_received] {
+    return Map(
+        TrySeq(
+            [this] { return server_transport()->TestOnlyTriggerWriteCycle(); },
+            [this] { return server_transport()->TestOnlySendPing([] {}); }),
+        [&ping_ack_received](const absl::Status status) {
+          EXPECT_TRUE(status.ok());
+          ping_ack_received.Call();
+          return Empty{};
+        });
+  });
+  ping_step->Wait();
+  event_engine()->Tick();
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> ping_ack_step =
+      endpoint()->NewStep();
+  ping_ack_step->ThenPerformRead(
+      {helper_.SerializedPingFrame(/*ack=*/true, /*opaque=*/opaque_id)});
+  ping_ack_step->Wait();
+  event_engine()->Tick();
+
+  // Step 4: Register a server stream handler that pulls client initial metadata
+  // and request message, then pushes server initial metadata, two response
+  // messages, and trailing metadata.
+  const std::string large_server_message_payload(
+      Http2Settings::kDefaultInitialWindowSize - kGrpcHeaderSizeInBytes, 'a');
+
+  AddStream([large_server_message_payload](CallHandler call_handler) {
+    return [call_handler, large_server_message_payload]() mutable {
+      return TrySeq(
+          call_handler.PullClientInitialMetadata(),
+          [call_handler](ClientMetadataHandle /*metadata*/) mutable {
+            return Map(call_handler.PullMessage(),
+                       [](ClientToServerNextMessage next_msg) -> StatusFlag {
+                         EXPECT_TRUE(next_msg.ok());
+                         EXPECT_TRUE(next_msg.has_value());
+                         return Success{};
+                       });
+          },
+          [call_handler]() mutable {
+            return call_handler.PushServerInitialMetadata(
+                ServerMetadataFromStatus(absl::OkStatus()));
+          },
+          [call_handler, large_server_message_payload]() mutable {
+            return call_handler.PushMessage(Arena::MakePooled<Message>(
+                SliceBuffer(
+                    Slice::FromCopiedString(large_server_message_payload)),
+                0u));
+          },
+          [call_handler]() mutable {
+            return call_handler.PushMessage(Arena::MakePooled<Message>(
+                SliceBuffer(Slice::FromCopiedString(kString1)), 0u));
+          },
+          [call_handler]() mutable {
+            const StatusFlag push_status =
+                call_handler.PushServerTrailingMetadata(
+                    ServerMetadataFromStatus(absl::CancelledError()));
+            EXPECT_TRUE(push_status.ok());
+          });
+    };
+  });
+
+  // Step 5: Client sends HEADERS, a request DATA frame, and an empty
+  // end-of-stream DATA frame. Server writes transport WINDOW_UPDATE and initial
+  // metadata HEADERS, recording a stream stall because the client's initial
+  // stream window is 0 while the transport window is 65535.
+  const size_t expected_read_data_frame_size =
+      kString3.size() + kGrpcHeaderSizeInBytes;
+  const std::shared_ptr<EventSequenceEndpoint::Step> headers_step =
+      endpoint()->NewStep();
+  headers_step->ThenPerformRead({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false),
+      helper_.SerializedDataFrame(kString3, /*stream_id=*/1u,
+                                  /*end_stream=*/false),
+      helper_.SerializedEmptyDataFrame(/*stream_id=*/1u, /*end_stream=*/true),
+  });
+  headers_step->ThenExpectWrite({
+      helper_.SerializedWindowUpdateFrame(
+          /*stream_id=*/0u,
+          /*increment=*/static_cast<uint32_t>(expected_read_data_frame_size)),
+      helper_.SerializedHeaderFrame(
+          std::string(kGrpcStatusOK.begin(), kGrpcStatusOK.end()),
+          /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false),
+  });
+  headers_step->Wait();
+
+  // Step 6: Client sends stream WINDOW_UPDATE(stream_id=1, increment=131070).
+  // Sending the first DATA frame consumes the entire 65535 transport window
+  // while the second message is still queued, recording a transport stall.
+  const std::shared_ptr<EventSequenceEndpoint::Step> first_data_step =
+      endpoint()->NewStep();
+  first_data_step->ThenPerformRead({
+      helper_.SerializedWindowUpdateFrame(/*stream_id=*/1u,
+                                          /*increment=*/131070u),
+  });
+  first_data_step->ThenExpectWrite({
+      helper_.SerializedDataFrame(large_server_message_payload,
+                                  /*stream_id=*/1u, /*end_stream=*/false),
+  });
+  first_data_step->Wait();
+
+  // Step 7: Client sends transport WINDOW_UPDATE(stream_id=0, increment=65535).
+  // Server writes the remaining DATA frame, trailing metadata HEADERS, and
+  // RST_STREAM(NO_ERROR).
+  const std::shared_ptr<EventSequenceEndpoint::Step> finish_step =
+      endpoint()->NewStep();
+  finish_step->ThenPerformRead({
+      helper_.SerializedWindowUpdateFrame(/*stream_id=*/0u,
+                                          /*increment=*/65535u),
+  });
+  finish_step->ThenExpectWrite({
+      helper_.SerializedDataFrame(kString1, /*stream_id=*/1u,
+                                  /*end_stream=*/false),
+      helper_.SerializedHeaderFrame(
+          std::string(kGrpcStatusCancelled.begin(), kGrpcStatusCancelled.end()),
+          /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/true),
+      helper_.SerializedResetStreamFrame(
+          /*stream_id=*/1u,
+          /*error_code=*/static_cast<uint32_t>(Http2ErrorCode::kNoError)),
+  });
+  finish_step->Wait();
+
+  // Step 8: Validate all recorded transport stats.
+  constexpr int kInitialWriteTargetSize = 128 * 1024;
+  stats_helper.ExpectWritesBegun(/*expected_count=*/6u);
+  stats_helper.ExpectWriteTargetSize(/*value=*/kInitialWriteTargetSize,
+                                     /*expected_count=*/6u);
+  stats_helper.ExpectSettingsWrites(/*expected_count=*/1u);
+  stats_helper.ExpectPingsSent(/*expected_count=*/1u);
+
+  stats_helper.ExpectSendMessageSize(
+      /*value=*/static_cast<int>(large_server_message_payload.size()),
+      /*expected_count=*/1u);
+  stats_helper.ExpectSendMessageSize(
+      /*value=*/static_cast<int>(kString1.size()),
+      /*expected_count=*/1u);
+
+  stats_helper.ExpectWriteDataFrameSize(
+      /*value=*/static_cast<int>(large_server_message_payload.size() +
+                                 kGrpcHeaderSizeInBytes),
+      /*expected_count=*/1u);
+  stats_helper.ExpectWriteDataFrameSize(
+      /*value=*/static_cast<int>(kString1.size() + kGrpcHeaderSizeInBytes),
+      /*expected_count=*/1u);
+
+  stats_helper.ExpectReadDataFrameSize(
+      /*value=*/static_cast<int>(expected_read_data_frame_size),
+      /*expected_count=*/1u);
+  stats_helper.ExpectReadDataFrameSize(/*value=*/0, /*expected_count=*/1u);
+
+  stats_helper.ExpectStreamStalls(/*expected_count=*/1u);
+  stats_helper.ExpectTransportStalls(/*expected_count=*/1u);
+  stats_helper.ExpectStreamRemoteWindowUpdate(/*value=*/131070,
+                                              /*expected_count=*/1u);
+  stats_helper.ExpectTransportRemoteWindowUpdate(/*value=*/65535,
+                                                 /*expected_count=*/1u);
+
+  // Step 9: Teardown the transport.
+  const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/1u);
   teardown_step->Wait();
 }
 

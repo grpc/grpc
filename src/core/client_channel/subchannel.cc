@@ -16,6 +16,7 @@
 
 #include "src/core/client_channel/subchannel.h"
 
+#include <grpc/channel_factory.h>
 #include <grpc/impl/channel_arg_names.h>
 #include <grpc/slice.h>
 #include <grpc/status.h>
@@ -790,7 +791,8 @@ class Subchannel::NewConnectedSubchannel final : public ConnectedSubchannel {
   }
 
   void Ping(absl::AnyInvocable<void(absl::Status)>) override {
-    // TODO(ctiller): add new transport API for this in v3 stack
+    // TODO(akshitpatel) : [PH2][P2][Client] : add new transport API for this in
+    // v3 stack
     Crash("not implemented");
   }
 
@@ -1539,7 +1541,7 @@ RefCountedPtr<Subchannel::Call> Subchannel::CreateCall(
 }
 
 RefCountedPtr<UnstartedCallDestination> Subchannel::call_destination() {
-  // TODO(roth): Implement connection scaling for v3.
+  // TODO(roth) : [PH2][P2][Client] : Implement connection scaling for v3.
   RefCountedPtr<ConnectedSubchannel> connected_subchannel;
   {
     MutexLock lock(mu_);
@@ -1677,6 +1679,9 @@ ChannelArgs Subchannel::MakeSubchannelArgs(
       .Remove(GRPC_ARG_MAX_CONNECTIONS_PER_SUBCHANNEL)
       .Remove(GRPC_ARG_MAX_CONNECTIONS_PER_SUBCHANNEL_CAP)
       .Remove(GRPC_ARG_CHANNELZ_CHANNEL_NODE)
+      // The channel factory is for side channels (gRFC A119), not for
+      // backend connections.
+      .Remove(GRPC_ARG_CHANNEL_FACTORY)
       // Remove all keys with the no-subchannel prefix.
       .RemoveAllKeysWithPrefix(GRPC_ARG_NO_SUBCHANNEL_PREFIX);
 }
