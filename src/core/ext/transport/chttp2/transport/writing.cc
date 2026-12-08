@@ -778,7 +778,8 @@ void grpc_chttp2_end_write(grpc_chttp2_transport* t, grpc_error_handle error) {
   }
   t->num_messages_in_next_write = 0;
 
-  if (t->ping_callbacks.started_new_ping_without_setting_timeout() &&
+  if (t->closed_with_error.ok() &&
+      t->ping_callbacks.started_new_ping_without_setting_timeout() &&
       t->keepalive_timeout != grpc_core::Duration::Infinity()) {
     // Set ping timeout after finishing write so we don't measure our own send
     // time.

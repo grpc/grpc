@@ -269,6 +269,10 @@ std::variant<size_t, absl::Status> grpc_chttp2_perform_read(
         return absl::OkStatus();
       }
     dts_fh_0:
+      if (!t->closed_with_error.ok() ||
+          !t->close_transport_on_writes_finished.ok()) {
+        return absl::OkStatus();
+      }
       if (requests_started >= t->max_requests_per_read) {
         t->deframe_state = GRPC_DTS_FH_0;
         return static_cast<size_t>(cur - beg);

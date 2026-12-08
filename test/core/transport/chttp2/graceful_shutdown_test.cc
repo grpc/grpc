@@ -33,6 +33,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 
 #include "src/core/channelz/channelz.h"
 #include "src/core/ext/transport/chttp2/transport/chttp2_transport.h"
@@ -49,6 +50,7 @@
 #include "src/core/lib/slice/slice_internal.h"
 #include "src/core/lib/slice/slice_string_helpers.h"
 #include "src/core/lib/surface/completion_queue.h"
+#include "src/core/lib/transport/transport.h"
 #include "src/core/server/server.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/grpc_check.h"
@@ -521,6 +523,602 @@ TEST_F(GracefulShutdownTest, GoawayReceivedOnServerDisconnect) {
   // The shutdown should successfully complete.
   cqv_->Expect(Tag(1), true);
   cqv_->Verify();
+}
+
+// Controllable grpc_endpoint for deterministic stalled-write close tests.
+class StallableEndpointState {
+ public:
+  void SetStallWrites(bool stall) {
+    MutexLock lock(mu_);
+    stall_writes_ = stall;
+  }
+
+  void Read(grpc_slice_buffer* slices, grpc_closure* cb) {
+    {
+      MutexLock lock(mu_);
+      if (!destroyed_) {
+        pending_read_buf_ = slices;
+        pending_read_cb_ = cb;
+        cv_.SignalAll();
+        return;
+      }
+    }
+    ExecCtx::Run(DEBUG_LOCATION, cb,
+                 absl::CancelledError("endpoint destroyed"));
+  }
+
+  void Write(grpc_slice_buffer* slices, grpc_closure* cb) {
+    bool complete_now = false;
+    {
+      MutexLock lock(mu_);
+      if (!destroyed_) {
+        for (size_t i = 0; i < slices->count; ++i) {
+          absl::StrAppend(&written_bytes_,
+                          StringViewFromSlice(slices->slices[i]));
+        }
+        ++write_count_;
+        if (stall_writes_) {
+          pending_write_cb_ = cb;
+        } else {
+          complete_now = true;
+        }
+        cv_.SignalAll();
+        if (!complete_now) return;
+      }
+    }
+    ExecCtx::Run(DEBUG_LOCATION, cb,
+                 complete_now ? absl::OkStatus()
+                              : absl::CancelledError("endpoint destroyed"));
+  }
+
+  void Destroy() {
+    grpc_closure* read_cb = nullptr;
+    grpc_closure* write_cb = nullptr;
+    {
+      MutexLock lock(mu_);
+      destroyed_ = true;
+      read_cb = std::exchange(pending_read_cb_, nullptr);
+      pending_read_buf_ = nullptr;
+      write_cb = std::exchange(pending_write_cb_, nullptr);
+      cv_.SignalAll();
+    }
+    auto err = absl::CancelledError("endpoint destroyed");
+    if (read_cb != nullptr) ExecCtx::Run(DEBUG_LOCATION, read_cb, err);
+    if (write_cb != nullptr) ExecCtx::Run(DEBUG_LOCATION, write_cb, err);
+  }
+
+  bool WaitForPendingRead(absl::Duration timeout = absl::Seconds(10)) {
+    MutexLock lock(mu_);
+    const absl::Time deadline = absl::Now() + timeout;
+    while (pending_read_cb_ == nullptr && !destroyed_ &&
+           !cv_.WaitWithDeadline(&mu_, deadline)) {
+    }
+    return pending_read_cb_ != nullptr;
+  }
+
+  bool WaitForPendingWrite(absl::Duration timeout = absl::Seconds(10)) {
+    MutexLock lock(mu_);
+    const absl::Time deadline = absl::Now() + timeout;
+    while (pending_write_cb_ == nullptr && !destroyed_ &&
+           !cv_.WaitWithDeadline(&mu_, deadline)) {
+    }
+    return pending_write_cb_ != nullptr;
+  }
+
+  bool WaitForWriteCount(int count,
+                         absl::Duration timeout = absl::Seconds(10)) {
+    MutexLock lock(mu_);
+    const absl::Time deadline = absl::Now() + timeout;
+    while (write_count_ < count && !destroyed_ &&
+           !cv_.WaitWithDeadline(&mu_, deadline)) {
+    }
+    return write_count_ >= count;
+  }
+
+  bool WaitForWritten(absl::string_view needle,
+                      absl::Duration timeout = absl::Seconds(10)) {
+    MutexLock lock(mu_);
+    const absl::Time deadline = absl::Now() + timeout;
+    while (written_bytes_.find(needle) == std::string::npos && !destroyed_ &&
+           !cv_.WaitWithDeadline(&mu_, deadline)) {
+    }
+    return written_bytes_.find(needle) != std::string::npos;
+  }
+
+  bool WaitForDestroyed(absl::Duration timeout = absl::Seconds(10)) {
+    MutexLock lock(mu_);
+    const absl::Time deadline = absl::Now() + timeout;
+    while (!destroyed_ && !cv_.WaitWithDeadline(&mu_, deadline)) {
+    }
+    return destroyed_;
+  }
+
+  bool IsDestroyed() {
+    MutexLock lock(mu_);
+    return destroyed_;
+  }
+
+  std::string WrittenBytes() {
+    MutexLock lock(mu_);
+    return written_bytes_;
+  }
+
+  void CompleteRead(absl::string_view bytes, absl::Status status) {
+    grpc_closure* cb = nullptr;
+    {
+      MutexLock lock(mu_);
+      const absl::Time deadline = absl::Now() + absl::Seconds(10);
+      while (pending_read_cb_ == nullptr && !destroyed_ &&
+             !cv_.WaitWithDeadline(&mu_, deadline)) {
+      }
+      ASSERT_NE(pending_read_cb_, nullptr);
+      if (!bytes.empty()) {
+        grpc_slice_buffer_add(pending_read_buf_,
+                              Slice::FromCopiedBuffer(bytes).TakeCSlice());
+      }
+      cb = std::exchange(pending_read_cb_, nullptr);
+      pending_read_buf_ = nullptr;
+    }
+    ExecCtx exec_ctx;
+    ExecCtx::Run(DEBUG_LOCATION, cb, std::move(status));
+  }
+
+  void ReleaseWrite(absl::Status status = absl::OkStatus()) {
+    grpc_closure* cb = nullptr;
+    {
+      MutexLock lock(mu_);
+      const absl::Time deadline = absl::Now() + absl::Seconds(10);
+      while (pending_write_cb_ == nullptr && !destroyed_ &&
+             !cv_.WaitWithDeadline(&mu_, deadline)) {
+      }
+      ASSERT_NE(pending_write_cb_, nullptr);
+      cb = std::exchange(pending_write_cb_, nullptr);
+    }
+    ExecCtx exec_ctx;
+    ExecCtx::Run(DEBUG_LOCATION, cb, std::move(status));
+  }
+
+ private:
+  Mutex mu_;
+  CondVar cv_;
+  bool destroyed_ ABSL_GUARDED_BY(mu_) = false;
+  bool stall_writes_ ABSL_GUARDED_BY(mu_) = false;
+  int write_count_ ABSL_GUARDED_BY(mu_) = 0;
+  std::string written_bytes_ ABSL_GUARDED_BY(mu_);
+  grpc_closure* pending_read_cb_ ABSL_GUARDED_BY(mu_) = nullptr;
+  grpc_slice_buffer* pending_read_buf_ ABSL_GUARDED_BY(mu_) = nullptr;
+  grpc_closure* pending_write_cb_ ABSL_GUARDED_BY(mu_) = nullptr;
+};
+
+struct StallableEndpoint {
+  grpc_endpoint base;
+  std::shared_ptr<StallableEndpointState> state;
+};
+
+const grpc_endpoint_vtable kStallableEndpointVtable = {
+    [](grpc_endpoint* ep, grpc_slice_buffer* slices, grpc_closure* cb, bool,
+       int) {
+      reinterpret_cast<StallableEndpoint*>(ep)->state->Read(slices, cb);
+    },
+    [](grpc_endpoint* ep, grpc_slice_buffer* slices, grpc_closure* cb,
+       grpc_event_engine::experimental::EventEngine::Endpoint::WriteArgs) {
+      reinterpret_cast<StallableEndpoint*>(ep)->state->Write(slices, cb);
+    },
+    [](grpc_endpoint*, grpc_pollset*) {},
+    [](grpc_endpoint*, grpc_pollset_set*) {},
+    [](grpc_endpoint*, grpc_pollset_set*) {},
+    [](grpc_endpoint* ep) {
+      auto* self = reinterpret_cast<StallableEndpoint*>(ep);
+      self->state->Destroy();
+      delete self;
+    },
+    [](grpc_endpoint*) -> absl::string_view { return "ipv4:127.0.0.1:12345"; },
+    [](grpc_endpoint*) -> absl::string_view { return "ipv4:127.0.0.1:23456"; },
+    [](grpc_endpoint*) -> int { return -1; },
+    [](grpc_endpoint*) -> bool { return false; },
+};
+
+OrphanablePtr<grpc_endpoint> MakeStallableEndpoint(
+    std::shared_ptr<StallableEndpointState> state) {
+  auto* ep =
+      new StallableEndpoint{{&kStallableEndpointVtable}, std::move(state)};
+  return OrphanablePtr<grpc_endpoint>(&ep->base);
+}
+
+class TestTransportStateWatcher final : public Transport::StateWatcher {
+ public:
+  void OnDisconnect(absl::Status status, DisconnectInfo) override {
+    MutexLock lock(mu_);
+    status_ = std::move(status);
+    disconnected_.Notify();
+  }
+  void OnPeerMaxConcurrentStreamsUpdate(
+      uint32_t,
+      std::unique_ptr<MaxConcurrentStreamsUpdateDoneHandle>) override {}
+  grpc_pollset_set* interested_parties() const override { return nullptr; }
+
+  bool WaitForDisconnect(absl::Duration timeout = absl::Seconds(10)) {
+    return disconnected_.WaitForNotificationWithTimeout(timeout);
+  }
+  bool HasDisconnected() { return disconnected_.HasBeenNotified(); }
+  absl::Status status() {
+    MutexLock lock(mu_);
+    return status_;
+  }
+
+ private:
+  Mutex mu_;
+  absl::Status status_ ABSL_GUARDED_BY(mu_);
+  Notification disconnected_;
+};
+
+struct PendingClosure {
+  PendingClosure() {
+    GRPC_CLOSURE_INIT(
+        &closure,
+        [](void* arg, grpc_error_handle err) {
+          auto* self = static_cast<PendingClosure*>(arg);
+          self->status = err;
+          self->done.Notify();
+        },
+        this, nullptr);
+  }
+  grpc_closure closure;
+  Notification done;
+  absl::Status status;
+};
+
+void FlushCombiner(Transport* transport) {
+  PendingClosure consumed;
+  {
+    ExecCtx exec_ctx;
+    transport->PerformOp(grpc_make_transport_op(&consumed.closure));
+  }
+  ASSERT_TRUE(consumed.done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+}
+
+std::string MakeGoawayBytes(uint32_t last_stream_id, uint32_t error_code,
+                            absl::string_view message) {
+  Http2ZTraceCollector ztrace;
+  grpc_slice_buffer buf;
+  grpc_slice_buffer_init(&buf);
+  grpc_chttp2_goaway_append(last_stream_id, error_code,
+                            Slice::FromCopiedString(message).TakeCSlice(), &buf,
+                            &ztrace);
+  std::string out;
+  for (size_t i = 0; i < buf.count; ++i) {
+    absl::StrAppend(&out, StringViewFromSlice(buf.slices[i]));
+  }
+  grpc_slice_buffer_destroy(&buf);
+  return out;
+}
+
+uint64_t WaitAndReadServerPingId(StallableEndpointState* state) {
+  const std::string ping_header("\x00\x00\x08\x06\x00\x00\x00\x00\x00", 9);
+  GRPC_CHECK(state->WaitForWritten(ping_header));
+  std::string written = state->WrittenBytes();
+  size_t pos = written.find(ping_header);
+  GRPC_CHECK(pos != std::string::npos && written.size() >= pos + 17);
+  uint64_t ping_id = 0;
+  for (int i = 0; i < 8; ++i) {
+    ping_id = (ping_id << 8) | static_cast<uint8_t>(written[pos + 9 + i]);
+  }
+  return ping_id;
+}
+
+constexpr char kClientPreface[] =
+    "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+constexpr char kStream1Headers[] =
+    "\x00\x00\xbe\x01\x05\x00\x00\x00\x01"
+    "\x10\x05:path\x08/foo/bar\x10\x07:scheme\x04http"
+    "\x10\x07:method\x04POST\x10\x0a:authority\x09localhost"
+    "\x10\x0c"
+    "content-type\x10"
+    "application/grpc"
+    "\x10\x14grpc-accept-encoding\x15identity,deflate,gzip"
+    "\x10\x02te\x08trailers\x10\x0auser-agent\x17grpc-c/0.12.0.0 (linux)";
+
+struct ClientCloseHarness {
+  std::shared_ptr<StallableEndpointState> state =
+      std::make_shared<StallableEndpointState>();
+  RefCountedPtr<TestTransportStateWatcher> watcher =
+      MakeRefCounted<TestTransportStateWatcher>();
+  std::shared_ptr<Notification> on_close = std::make_shared<Notification>();
+  Transport* transport = nullptr;
+
+  explicit ClientCloseHarness(bool stall_writes,
+                              const ChannelArgs& extra = ChannelArgs()) {
+    state->SetStallWrites(stall_writes);
+    grpc_server* tmp = grpc_server_create(nullptr, nullptr);
+    ChannelArgs args = Server::FromC(tmp)
+                           ->channel_args()
+                           .Set(GRPC_ARG_HTTP2_BDP_PROBE, 0)
+                           .Set(GRPC_ARG_KEEPALIVE_TIME_MS, INT_MAX)
+                           .UnionWith(extra);
+    grpc_server_destroy(tmp);
+
+    ExecCtx exec_ctx;
+    transport = grpc_create_chttp2_transport(args, MakeStallableEndpoint(state),
+                                             /*is_client=*/true);
+    transport->StartWatch(watcher);
+    grpc_chttp2_transport_start_reading(
+        transport, nullptr, nullptr, nullptr,
+        [on_close = on_close]() { on_close->Notify(); });
+  }
+
+  void Orphan() {
+    if (transport == nullptr) return;
+    ExecCtx exec_ctx;
+    std::exchange(transport, nullptr)->Orphan();
+  }
+
+  ~ClientCloseHarness() { Orphan(); }
+};
+
+struct ServerCloseHarness {
+  std::shared_ptr<StallableEndpointState> state =
+      std::make_shared<StallableEndpointState>();
+  grpc_completion_queue* cq = grpc_completion_queue_create_for_next(nullptr);
+  CqVerifier cqv{cq};
+  grpc_server* server = nullptr;
+  Transport* transport = nullptr;
+
+  explicit ServerCloseHarness(bool stall_writes) {
+    state->SetStallWrites(stall_writes);
+    grpc_arg server_args[] = {
+        grpc_channel_arg_integer_create(
+            const_cast<char*>(GRPC_ARG_HTTP2_BDP_PROBE), 0),
+        grpc_channel_arg_integer_create(
+            const_cast<char*>(GRPC_ARG_KEEPALIVE_TIME_MS), INT_MAX),
+        grpc_channel_arg_integer_create(
+            const_cast<char*>(GRPC_ARG_PING_TIMEOUT_MS), 5000)};
+    grpc_channel_args args = {GPR_ARRAY_SIZE(server_args), server_args};
+    server = grpc_server_create(&args, nullptr);
+    auto* core_server = Server::FromC(server);
+    grpc_server_register_completion_queue(server, cq, nullptr);
+    grpc_server_start(server);
+
+    ExecCtx exec_ctx;
+    transport = grpc_create_chttp2_transport(core_server->channel_args(),
+                                             MakeStallableEndpoint(state),
+                                             /*is_client=*/false);
+    GRPC_CHECK(core_server->SetupTransport(transport, nullptr,
+                                           core_server->channel_args()) ==
+               absl::OkStatus());
+    grpc_chttp2_transport_start_reading(transport, nullptr, nullptr, nullptr,
+                                        nullptr);
+  }
+
+  ~ServerCloseHarness() {
+    grpc_server_destroy(server);
+    grpc_completion_queue_destroy(cq);
+  }
+};
+
+// Behaviour 1: Read EOF while a write is stalled notifies disconnect, resets
+// the endpoint, and rejects new work immediately.
+TEST(Chttp2CloseTransportTest,
+     ReadEofDuringStalledWriteNotifiesDisconnectAndResetsEndpoint) {
+  ClientCloseHarness h(/*stall_writes=*/true);
+  ASSERT_TRUE(h.state->WaitForPendingWrite());
+  ASSERT_TRUE(h.state->WaitForPendingRead());
+  EXPECT_FALSE(h.watcher->HasDisconnected());
+  EXPECT_FALSE(h.state->IsDestroyed());
+
+  // Deliver TCP EOF while the initial write is still stalled.
+  h.state->CompleteRead("", absl::UnavailableError("Socket closed"));
+
+  // Disconnect, endpoint reset, and close callback must fire without releasing
+  // the stalled write.
+  EXPECT_TRUE(h.watcher->WaitForDisconnect(absl::Seconds(5)));
+  EXPECT_EQ(h.watcher->status().code(), absl::StatusCode::kUnavailable);
+  EXPECT_TRUE(h.state->WaitForDestroyed(absl::Seconds(5)));
+  EXPECT_TRUE(h.on_close->WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  // Subsequent operations on the dead transport must fail immediately.
+  PendingClosure ping_init;
+  {
+    ExecCtx exec_ctx;
+    grpc_transport_op* op = grpc_make_transport_op(nullptr);
+    op->send_ping.on_initiate = &ping_init.closure;
+    h.transport->PerformOp(op);
+  }
+  ASSERT_TRUE(ping_init.done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_FALSE(ping_init.status.ok());
+}
+
+// Behaviour 2 (Catch race 1 + Constraint b): Closing with a queued server
+// GOAWAY while an earlier write is in flight must not destroy the socket before
+// the follow-up GOAWAY write finishes.
+TEST(Chttp2CloseTransportTest,
+     CloseDuringFollowUpGoawayWriteFlushesGoawayBeforeDestroy) {
+  ServerCloseHarness h(/*stall_writes=*/true);
+
+  // Write #1 (initial SETTINGS) is stalled; deliver client preface.
+  ASSERT_TRUE(h.state->WaitForPendingWrite());
+  ASSERT_TRUE(h.state->WaitForPendingRead());
+  h.state->CompleteRead(
+      absl::string_view(kClientPreface, sizeof(kClientPreface) - 1),
+      absl::OkStatus());
+
+  // Queue server disconnect_with_error (GOAWAY) while Write #1 is in flight so
+  // write_state transitions to WRITING_WITH_MORE.
+  grpc_server_shutdown_and_notify(h.server, h.cq, Tag(1));
+  grpc_server_cancel_all_calls(h.server);
+  FlushCombiner(h.transport);
+
+  // Server::ChannelData must not orphan the transport before GOAWAY flushes.
+  EXPECT_FALSE(h.state->IsDestroyed());
+
+  // Finish Write #1: endpoint must stay alive for follow-up Write #2 (GOAWAY).
+  h.state->ReleaseWrite();
+  ASSERT_TRUE(h.state->WaitForWriteCount(2));
+  ASSERT_TRUE(h.state->WaitForPendingWrite());
+  EXPECT_FALSE(h.state->IsDestroyed());
+  EXPECT_NE(
+      h.state->WrittenBytes().find(MakeGoawayBytes(
+          /*last_stream_id=*/0, /*error_code=*/2, "Cancelling all calls")),
+      std::string::npos);
+
+  // Finish Write #2 (the GOAWAY): transport now closes cleanly.
+  h.state->ReleaseWrite();
+  EXPECT_TRUE(h.state->WaitForDestroyed(absl::Seconds(5)));
+  h.cqv.Expect(Tag(1), true);
+  h.cqv.Verify();
+}
+
+// Behaviour 3 (Catch race 2 + Constraint a): A clean read arriving while the
+// last stream's final response is flushing after FINAL_GOAWAY_SENT must not
+// reset the socket early.
+TEST(Chttp2CloseTransportTest,
+     CleanReadDuringLastStreamFinalResponseDoesNotResetSocketEarly) {
+  ServerCloseHarness h(/*stall_writes=*/false);
+
+  // Accept one incoming stream before starting graceful shutdown.
+  grpc_call* call = nullptr;
+  grpc_call_details call_details;
+  grpc_metadata_array request_metadata;
+  grpc_call_details_init(&call_details);
+  grpc_metadata_array_init(&request_metadata);
+  ASSERT_EQ(grpc_server_request_call(h.server, &call, &call_details,
+                                     &request_metadata, h.cq, h.cq, Tag(100)),
+            GRPC_CALL_OK);
+  h.state->CompleteRead(
+      absl::StrCat(
+          absl::string_view(kClientPreface, sizeof(kClientPreface) - 1),
+          absl::string_view(kStream1Headers, sizeof(kStream1Headers) - 1)),
+      absl::OkStatus());
+  h.cqv.Expect(Tag(100), true);
+  h.cqv.Verify();
+
+  // Trigger graceful shutdown, ACK its PING, and wait for FINAL_GOAWAY_SENT.
+  grpc_server_shutdown_and_notify(h.server, h.cq, Tag(1));
+  grpc_slice ping_ack =
+      grpc_chttp2_ping_create(1, WaitAndReadServerPingId(h.state.get()));
+  h.state->CompleteRead(StringViewFromSlice(ping_ack), absl::OkStatus());
+  CSliceUnref(ping_ack);
+  ASSERT_TRUE(
+      h.state->WaitForWritten(MakeGoawayBytes(1, 0, "Server shutdown")));
+  FlushCombiner(h.transport);
+
+  // Stall writes and send the last stream's final response. SentLastFrame()
+  // calls remove_stream() -> close_transport_locked() inside begin_write().
+  h.state->SetStallWrites(true);
+  grpc_op ops[3] = {};
+  ops[0].op = GRPC_OP_SEND_INITIAL_METADATA;
+  ops[1].op = GRPC_OP_SEND_STATUS_FROM_SERVER;
+  ops[1].data.send_status_from_server.status = GRPC_STATUS_UNIMPLEMENTED;
+  grpc_slice status_details = grpc_slice_from_static_string("xyz");
+  ops[1].data.send_status_from_server.status_details = &status_details;
+  ops[2].op = GRPC_OP_RECV_CLOSE_ON_SERVER;
+  int was_cancelled = 2;
+  ops[2].data.recv_close_on_server.cancelled = &was_cancelled;
+  ASSERT_EQ(grpc_call_start_batch(call, ops, 3, Tag(101), nullptr),
+            GRPC_CALL_OK);
+  ASSERT_TRUE(h.state->WaitForPendingWrite());
+  EXPECT_FALSE(h.state->IsDestroyed());
+
+  // Deliver a clean WINDOW_UPDATE read while the final response is in flight.
+  constexpr char kWindowUpdate[] =
+      "\x00\x00\x04\x08\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+  h.state->CompleteRead(
+      absl::string_view(kWindowUpdate, sizeof(kWindowUpdate) - 1),
+      absl::OkStatus());
+  FlushCombiner(h.transport);
+  EXPECT_FALSE(h.state->IsDestroyed());
+
+  // Release the final response write: transport now finishes closing cleanly.
+  h.state->ReleaseWrite();
+  EXPECT_TRUE(h.state->WaitForDestroyed(absl::Seconds(5)));
+  h.cqv.Expect(Tag(101), true);
+  h.cqv.Expect(Tag(1), true);
+  h.cqv.Verify();
+
+  grpc_call_unref(call);
+  grpc_metadata_array_destroy(&request_metadata);
+  grpc_call_details_destroy(&call_details);
+}
+
+// Behaviour 4: Orphan/destroy during a pending write (including
+// WRITING_WITH_MORE and an in-flight ping) resets the endpoint and destroys the
+// transport without arming post-close ping timeout timers.
+TEST(Chttp2CloseTransportTest, OrphanDuringPendingWriteIsSafe) {
+  static Notification* g_destructed = nullptr;
+  Notification destructed;
+  g_destructed = &destructed;
+  TestOnlySetGlobalHttp2TransportDestructCallback([]() {
+    if (g_destructed != nullptr && !g_destructed->HasBeenNotified()) {
+      g_destructed->Notify();
+    }
+  });
+
+  ClientCloseHarness h(
+      /*stall_writes=*/false, ChannelArgs()
+                                  .Set(GRPC_ARG_KEEPALIVE_TIME_MS, 10000)
+                                  .Set(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 5000)
+                                  .Set(GRPC_ARG_PING_TIMEOUT_MS, 5000));
+  ASSERT_TRUE(h.state->WaitForWriteCount(1));
+  ASSERT_TRUE(h.state->WaitForPendingRead());
+  h.state->SetStallWrites(true);
+
+  // First ping stalls the write (setting
+  // started_new_ping_without_setting_timeout); second ping moves write_state to
+  // WRITING_WITH_MORE.
+  PendingClosure ping1_ack;
+  PendingClosure ping2_ack;
+  {
+    ExecCtx exec_ctx;
+    grpc_transport_op* op = grpc_make_transport_op(nullptr);
+    op->send_ping.on_ack = &ping1_ack.closure;
+    h.transport->PerformOp(op);
+  }
+  ASSERT_TRUE(h.state->WaitForPendingWrite());
+  {
+    ExecCtx exec_ctx;
+    grpc_transport_op* op = grpc_make_transport_op(nullptr);
+    op->send_ping.on_ack = &ping2_ack.closure;
+    h.transport->PerformOp(op);
+  }
+  FlushCombiner(h.transport);
+
+  // Orphan while stalled in WRITING_WITH_MORE.
+  h.Orphan();
+  EXPECT_TRUE(h.state->WaitForDestroyed(absl::Seconds(5)));
+  EXPECT_TRUE(ping1_ack.done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_TRUE(ping2_ack.done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_TRUE(destructed.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  TestOnlySetGlobalHttp2TransportDestructCallback(nullptr);
+  g_destructed = nullptr;
+}
+
+// Behaviour 5: A graceful close waiting on a stalled write is bounded by the
+// 5-second timeout and still terminates cleanly.
+TEST(Chttp2CloseTransportTest,
+     StalledGracefulCloseCompletesAfterBoundedTimeout) {
+  ClientCloseHarness h(/*stall_writes=*/true);
+  ASSERT_TRUE(h.state->WaitForPendingWrite());
+  ASSERT_TRUE(h.state->WaitForPendingRead());
+
+  // Initiate a graceful close (disconnect_with_error queues GOAWAY and waits).
+  const absl::Time start = absl::Now();
+  {
+    ExecCtx exec_ctx;
+    grpc_transport_op* op = grpc_make_transport_op(nullptr);
+    op->disconnect_with_error = absl::UnavailableError("graceful disconnect");
+    h.transport->PerformOp(op);
+  }
+  FlushCombiner(h.transport);
+
+  // Must wait initially instead of tearing down immediately.
+  EXPECT_FALSE(h.state->IsDestroyed());
+  EXPECT_FALSE(h.watcher->HasDisconnected());
+
+  // Without releasing the write, the bounded 5s timer must complete the close.
+  EXPECT_TRUE(h.watcher->WaitForDisconnect(absl::Seconds(10)));
+  EXPECT_TRUE(h.state->WaitForDestroyed(absl::Seconds(10)));
+  EXPECT_TRUE(h.on_close->WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_GE(absl::Now() - start, absl::Seconds(4));
 }
 
 }  // namespace
