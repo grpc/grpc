@@ -36,7 +36,6 @@
 #include <optional>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "src/core/call/metadata_batch.h"
@@ -817,20 +816,6 @@ class Server : public ServerInterface,
 
   class TransportConnectivityWatcher;
 
-  struct PreparedTransport {
-    struct V3 {
-      RefCountedPtr<UnstartedCallDestination> destination;
-    };
-    struct V1 {
-      ChannelData* chand;
-      RefCountedPtr<Channel> channel;
-      size_t cq_idx;
-      Transport* raw_transport;
-      RefCountedPtr<Arena> parent_arena;
-    };
-    std::variant<V3, V1> linkage;
-  };
-
   class Connection final {
    public:
     Connection(RefCountedPtr<ListenerState> listener_state,
@@ -844,12 +829,13 @@ class Server : public ServerInterface,
     // connection in ListenerState / Server.
     void SetTransport(OrphanablePtr<ServerTransport> transport);
 
-    // Starts call linkage and the connectivity watch after registration
-    // (step 3).  Returns false if the connection was already disconnected or
-    // closed before starting (in which case the transport is not started).
+    // Starts call acceptance (for v3, via SetCallDestination()) and the
+    // connectivity watch after registration (step 3).  Returns false if the
+    // connection was already disconnected or closed before starting (in which
+    // case the transport is not started).
     bool Start(const std::shared_ptr<Connection>& self,
                RefCountedPtr<ListenerState> listener_state,
-               PreparedTransport prepared);
+               RefCountedPtr<UnstartedCallDestination> call_destination);
 
     void Close();
 
@@ -890,11 +876,14 @@ class Server : public ServerInterface,
 
   // Performs the fallible part of setting up call linkage for `transport`
   // without starting call acceptance/reading, installs the owned
-  // ServerTransport on `connection`, and returns the deferred start state to
-  // be passed to Connection::Start() after registration.
-  absl::StatusOr<PreparedTransport> PrepareCallLinkageForTransport(
-      Connection* connection, OrphanablePtr<Transport> transport,
-      grpc_pollset* accepting_pollset, const ChannelArgs& args);
+  // ServerTransport on `connection`, and returns the UnstartedCallDestination
+  // to pass to Connection::Start() (non-null for v3; null for v1, where
+  // reading does not begin until the caller starts the transport).
+  absl::StatusOr<RefCountedPtr<UnstartedCallDestination>>
+  PrepareCallLinkageForTransport(Connection* connection,
+                                 OrphanablePtr<Transport> transport,
+                                 grpc_pollset* accepting_pollset,
+                                 const ChannelArgs& args);
 
   RegisteredMethod* GetRegisteredMethod(const absl::string_view& host,
                                         const absl::string_view& path);

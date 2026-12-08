@@ -37,7 +37,6 @@
 #include <queue>
 #include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "src/core/call/interception_chain.h"
@@ -487,18 +486,18 @@ bool Server::ListenerState::OnHandshakeDone(Orphanable* handshaking_connection,
   // Step 1: Prepare connection and call linkage without starting reading.
   std::shared_ptr<Connection> connection;
   OwningConnectionPtr owned_connection;
-  absl::StatusOr<PreparedTransport> prepared =
+  absl::StatusOr<RefCountedPtr<UnstartedCallDestination>> call_destination =
       absl::UnavailableError("handshake failed");
   if (transport != nullptr) {
     connection =
         std::make_shared<Connection>(Ref(), /*hold_connection_quota=*/true);
-    prepared = server_->PrepareCallLinkageForTransport(
+    call_destination = server_->PrepareCallLinkageForTransport(
         connection.get(), std::move(transport), accepting_pollset, args);
-    if (prepared.ok()) {
+    if (call_destination.ok()) {
       owned_connection = OwningConnectionPtr(connection);
     } else {
       GRPC_TRACE_LOG(server, INFO)
-          << "failed to create connection: " << prepared.status();
+          << "failed to create connection: " << call_destination.status();
       connection.reset();
     }
   }
@@ -539,7 +538,7 @@ bool Server::ListenerState::OnHandshakeDone(Orphanable* handshaking_connection,
       }
     }
   }
-  if (!prepared.ok()) {
+  if (!call_destination.ok()) {
     connection_quota_->ReleaseConnections(1);
     return false;
   }
@@ -551,7 +550,7 @@ bool Server::ListenerState::OnHandshakeDone(Orphanable* handshaking_connection,
   // Step 3: Start call linkage and connectivity watch.  If the connection was
   // already disconnected/closed between steps 2 and 3, Start() cleans up and
   // returns false (connection quota is released by Connection::Close()).
-  return connection->Start(connection, Ref(), std::move(*prepared));
+  return connection->Start(connection, Ref(), std::move(*call_destination));
 }
 
 absl::Status Server::ListenerState::LegacyAddActiveConnection(
@@ -563,13 +562,13 @@ absl::Status Server::ListenerState::LegacyAddActiveConnection(
   if (transport == nullptr) return absl::UnavailableError("handshake failed");
   auto connection =
       std::make_shared<Connection>(Ref(), /*hold_connection_quota=*/false);
-  absl::StatusOr<PreparedTransport> prepared =
+  absl::StatusOr<RefCountedPtr<UnstartedCallDestination>> call_destination =
       server_->PrepareCallLinkageForTransport(
           connection.get(), std::move(transport), accepting_pollset, args);
-  if (!prepared.ok()) {
+  if (!call_destination.ok()) {
     GRPC_TRACE_LOG(server, INFO)
-        << "failed to create connection: " << prepared.status();
-    return prepared.status();
+        << "failed to create connection: " << call_destination.status();
+    return call_destination.status();
   }
   OwningConnectionPtr owned_connection(connection);
   {
@@ -592,7 +591,7 @@ absl::Status Server::ListenerState::LegacyAddActiveConnection(
     owned_connection.reset();
     return absl::OkStatus();
   }
-  connection->Start(connection, Ref(), std::move(*prepared));
+  connection->Start(connection, Ref(), std::move(*call_destination));
   return absl::OkStatus();
 }
 
@@ -787,9 +786,10 @@ void Server::Connection::SetTransport(
   transport_ = std::move(transport);
 }
 
-bool Server::Connection::Start(const std::shared_ptr<Connection>& self,
-                               RefCountedPtr<ListenerState> listener_state,
-                               PreparedTransport prepared) {
+bool Server::Connection::Start(
+    const std::shared_ptr<Connection>& self,
+    RefCountedPtr<ListenerState> listener_state,
+    RefCountedPtr<UnstartedCallDestination> call_destination) {
   RefCountedPtr<ServerTransport> transport_ref;
   {
     MutexLock lock(mu_);
@@ -798,20 +798,6 @@ bool Server::Connection::Start(const std::shared_ptr<Connection>& self,
           << "[server " << listener_state->server_.get() << " listener_state "
           << listener_state.get() << " connection " << this
           << "] Start(): transport=" << transport_.get();
-      if (auto* v1 = std::get_if<PreparedTransport::V1>(&prepared.linkage);
-          v1 != nullptr) {
-        // v1 InitTransport() must be serialized against
-        // V1ChannelTransport::Orphan() (ChannelData::Destroy()) so Destroy()
-        // cannot observe uninitialized ChannelData state.  It does not start
-        // reading from the endpoint or invoke request matchers.
-        RefCountedPtr<Channel> channel_keep_alive = v1->channel;
-        if (v1->parent_arena != nullptr) {
-          v1->chand->set_parent_arena(std::move(v1->parent_arena));
-        }
-        v1->chand->InitTransport(listener_state->server_->Ref(),
-                                 std::move(v1->channel), v1->cq_idx,
-                                 v1->raw_transport);
-      }
       transport_ref = transport_->RefAsSubclass<ServerTransport>();
     }
   }
@@ -824,13 +810,12 @@ bool Server::Connection::Start(const std::shared_ptr<Connection>& self,
     listener_state->server_->MaybeFinishShutdown();
     return false;
   }
-  if (auto* v3 = std::get_if<PreparedTransport::V3>(&prepared.linkage);
-      v3 != nullptr) {
+  if (call_destination != nullptr) {
     // Call SetCallDestination() outside Connection::mu_ so any inline call
     // startup cannot re-enter Connection::mu_ or acquire Server::mu_global_.
     // Concurrent PerformOp() / Orphan() is guaranteed safe by the
     // ServerTransport contract.
-    transport_ref->SetCallDestination(std::move(v3->destination));
+    transport_ref->SetCallDestination(std::move(call_destination));
   }
   listener_state->server_->stream_quota_->IncrementOpenChannels();
   transport_ref->StartConnectivityWatch(
@@ -1899,7 +1884,7 @@ absl::Status Server::LegacyAddConnection(OrphanablePtr<Transport> transport,
       std::move(transport), accepting_pollset, args);
 }
 
-absl::StatusOr<Server::PreparedTransport>
+absl::StatusOr<RefCountedPtr<UnstartedCallDestination>>
 Server::PrepareCallLinkageForTransport(Connection* connection,
                                        OrphanablePtr<Transport> transport,
                                        grpc_pollset* accepting_pollset,
@@ -1909,7 +1894,7 @@ Server::PrepareCallLinkageForTransport(Connection* connection,
   global_stats().IncrementServerChannelsCreated();
   auto socket_node = transport->GetSocketNode();  // Will be used below
   OrphanablePtr<ServerTransport> owned_transport;
-  PreparedTransport prepared;
+  RefCountedPtr<UnstartedCallDestination> call_destination;
   if (transport->server_transport() != nullptr) {
     // Take ownership.
     owned_transport.reset(transport.release()->server_transport());
@@ -1918,7 +1903,7 @@ Server::PrepareCallLinkageForTransport(Connection* connection,
                                 .SetObject<channelz::BaseNode>(socket_node),
                             GRPC_SERVER_CHANNEL);
     if (!destination.ok()) return destination.status();
-    prepared.linkage = PreparedTransport::V3{std::move(*destination)};
+    call_destination = std::move(*destination);
   } else {
     GRPC_CHECK(transport->filter_stack_transport() != nullptr);
     absl::StatusOr<RefCountedPtr<Channel>> channel =
@@ -1927,8 +1912,6 @@ Server::PrepareCallLinkageForTransport(Connection* connection,
                                   .SetObject<channelz::BaseNode>(socket_node),
                               GRPC_SERVER_CHANNEL);
     if (!channel.ok()) return channel.status();
-    Transport* raw_transport =
-        transport.release();  // Channel has taken ownership.
     GRPC_CHECK(*channel != nullptr);
     auto* channel_stack = (*channel)->channel_stack();
     GRPC_CHECK(channel_stack != nullptr);
@@ -1943,23 +1926,27 @@ Server::PrepareCallLinkageForTransport(Connection* connection,
       // Completion queue not found.  Pick a random one to publish new calls to.
       cq_idx = static_cast<size_t>(rand()) % std::max<size_t>(1, cqs_.size());
     }
+    // Keep a local reference to the channel alive during setup to prevent
+    // premature destruction if the transport fails concurrently.
+    RefCountedPtr<Channel> channel_keep_alive = *channel;
     // Wrap the channel in a transport, just to make it look the same as v3.
     owned_transport = MakeOrphanable<ChannelData::V1ChannelTransport>(*channel);
     // TODO(snohria): Remove this as part of cleaning up the vRPC code.
-    RefCountedPtr<Arena> parent_arena;
-    if (auto* raw_parent_arena =
+    if (auto* parent_arena =
             args.GetPointer<Arena>(GRPC_ARG_SERVER_INTERNAL_PARENT_CALL_ARENA);
-        raw_parent_arena != nullptr) {
-      parent_arena = raw_parent_arena->Ref();
+        parent_arena != nullptr) {
+      chand->set_parent_arena(parent_arena->Ref());
     }
-    prepared.linkage =
-        PreparedTransport::V1{chand, std::move(*channel), cq_idx, raw_transport,
-                              std::move(parent_arena)};
+    // Set up call linkage.  For v1 transports, InitTransport() only registers
+    // accept_stream callbacks and does not start reading, so running it here
+    // cannot deliver RPCs before the connection is registered.
+    chand->InitTransport(Ref(), std::move(*channel), cq_idx, transport.get());
+    (void)transport.release();  // Channel has taken ownership.
   }
   // Setup channelz node.
   if (socket_node != nullptr) socket_node->AddParent(channelz_node_.get());
   connection->SetTransport(std::move(owned_transport));
-  return prepared;
+  return call_destination;
 }
 
 grpc_error_handle Server::SetupTransport(Transport* transport,

@@ -170,10 +170,10 @@ class ServerTestPeer {
       const ChannelArgs& args, bool hold_connection_quota) {
     auto connection = std::make_shared<Server::Connection>(
         listener_state->Ref(), hold_connection_quota);
-    auto prepared = server_->PrepareCallLinkageForTransport(
+    auto call_destination = server_->PrepareCallLinkageForTransport(
         connection.get(), std::move(transport), nullptr, args);
-    EXPECT_TRUE(prepared.ok()) << prepared.status();
-    if (!prepared.ok()) return false;
+    EXPECT_TRUE(call_destination.ok()) << call_destination.status();
+    if (!call_destination.ok()) return false;
     {
       MutexLock lock(server_->mu_global_);
       server_->StartDrainingConnectionLocked(
@@ -184,7 +184,7 @@ class ServerTestPeer {
     // removing the connection from draining_connections_.
     server_->CancelAllCalls();
     return connection->Start(connection, listener_state->Ref(),
-                             std::move(*prepared));
+                             std::move(*call_destination));
   }
 
   bool IsShutdownPublished() {
