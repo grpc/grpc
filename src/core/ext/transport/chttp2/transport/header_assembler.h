@@ -259,12 +259,12 @@ class HeaderAssembler {
 
   // HPACK parser helpers
   struct ParseHeaderArgs {
-    bool is_initial_metadata;
-    bool is_end_headers;
-    bool is_client;
-    uint32_t max_header_list_size_soft_limit;
-    uint32_t max_header_list_size_hard_limit;
-    uint32_t stream_id;
+    bool is_initial_metadata = false;
+    bool is_end_headers = false;
+    bool is_client = false;
+    uint32_t max_header_list_size_soft_limit = 0u;
+    uint32_t max_header_list_size_hard_limit = 0u;
+    uint32_t stream_id = 0u;
 
     std::string DebugString() const {
       return absl::StrCat(

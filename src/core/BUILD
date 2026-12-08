@@ -10108,6 +10108,7 @@ grpc_cc_library(
         "http2_stats_collector",
         "stats_data",
         "time",
+        "useful",
         "//:chttp2_frame",
         "//:gpr_platform",
         "//:grpc_core_credentials_header",

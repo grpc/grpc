@@ -490,7 +490,7 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(
   StateWatcher::DisconnectInfo disconnect_info;
   disconnect_info.reason = Transport::StateWatcher::kGoaway;
   disconnect_info.http2_error_code =
-      static_cast<Http2ErrorCode>(frame.error_code);
+      FrameErrorCodeToHttp2ErrorCode(frame.error_code);
 
   // Throttle keepalive time if the server sends a GOAWAY with error code
   // ENHANCE_YOUR_CALM and debug data equal to "too_many_pings". This will

@@ -99,7 +99,7 @@ class PingManager {
   // Returned by NotifyPingSent() and consumed by TimeoutPromise().
   struct PingTimeoutArgs {
     // Opaque data of the ping frame that was sent.
-    uint64_t opaque_data;
+    uint64_t opaque_data = 0u;
     // Set by the EventEngine timer when the ping timeout fires.
     std::shared_ptr<InterActivityLatch<void>> timeout;
     // Set by AckPing() on the transport party when the ping ack is received.
