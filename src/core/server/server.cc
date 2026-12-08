@@ -112,6 +112,9 @@ class Server::ChannelData::V1ChannelTransport final : public ServerTransport {
   // Under the server_connection_management experiment, ChannelData::Destroy()
   // accesses no state guarded by Server::mu_global_, so Orphan() may be called
   // without holding mu_global_ (e.g., from an EventEngine callback).
+  // TODO(roth): Remove ABSL_NO_THREAD_SAFETY_ANALYSIS here (and
+  // ABSL_EXCLUSIVE_LOCKS_REQUIRED on ChannelData::Destroy()) when removing the
+  // server_connection_management experiment.
   void Orphan() override ABSL_NO_THREAD_SAFETY_ANALYSIS {
     ChannelData* chand = static_cast<ChannelData*>(
         grpc_channel_stack_element(channel_->channel_stack(), 0)->channel_data);
