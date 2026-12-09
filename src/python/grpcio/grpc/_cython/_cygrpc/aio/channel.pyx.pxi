@@ -126,8 +126,7 @@ cdef class AioChannel:
           method: Required, the method name for the RPC.
 
         Returns:
-          The registered call handle pointer as a Python Long, or 0 once the
-          channel is closed.
+          The registered call handle pointer as a Python Long.
 
         Raises:
           UsageError: If the channel is closed.
