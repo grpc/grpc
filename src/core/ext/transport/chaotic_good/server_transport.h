@@ -204,6 +204,24 @@ class ChaoticGoodServerTransport final : public ServerTransport {
   };
   using State = std::variant<std::unique_ptr<ConstructionParameters>,
                              RefCountedPtr<StreamDispatch>, Orphaned>;
+  // Guards state_ and frame_transport_.
+  //
+  // Lock ordering: mu_ -> StreamDispatch::mu_. This nesting only happens in
+  // SetCallDestination(), while queued watchers are handed to a StreamDispatch
+  // that no other thread can see yet. StreamDispatch never calls back into
+  // ChaoticGoodServerTransport, so the reverse order cannot happen and threads
+  // cannot deadlock each other; the only hazard is a thread re-locking mu_.
+  //
+  // NOTE: the following can run while mu_ is held. They must not call
+  // PerformOp(), Orphan(), GetSocketNode() or SetCallDestination() on this
+  // transport synchronously, or the calling thread self-deadlocks:
+  //  - Notify()/Orphan() of watchers registered before SetCallDestination().
+  //    They are added to the StreamDispatch tracker under mu_, and
+  //    ConnectivityStateTracker::AddWatcher() calls Notify() immediately when
+  //    initial_state differs from the current state (READY, or SHUTDOWN if the
+  //    frame transport already failed during Start()).
+  //  - Anything FrameTransport::Start() runs inline from the StreamDispatch
+  //    constructor, including call_destination_->StartCall().
   mutable Mutex mu_;
   State state_ ABSL_GUARDED_BY(mu_);
   OrphanablePtr<FrameTransport> frame_transport_ ABSL_GUARDED_BY(mu_);

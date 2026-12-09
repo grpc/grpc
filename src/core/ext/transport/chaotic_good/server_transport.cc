@@ -473,9 +473,8 @@ void ChaoticGoodServerTransport::StreamDispatch::StopConnectivityWatch(
 
 void ChaoticGoodServerTransport::PerformOp(grpc_transport_op* op) {
   bool did_stuff = false;
-  const bool should_close =
-      !op->goaway_error.ok() || !op->disconnect_with_error.ok();
-  const absl::Status close_status = absl::UnavailableError("transport closed");
+  const absl::Status close_status =
+      !op->goaway_error.ok() ? op->goaway_error : op->disconnect_with_error;
   OrphanablePtr<FrameTransport> frame_transport;
   RefCountedPtr<StreamDispatch> dispatch;
   std::unique_ptr<ConstructionParameters> construction_parameters;
@@ -535,7 +534,7 @@ void ChaoticGoodServerTransport::PerformOp(grpc_transport_op* op) {
       }
       did_stuff = true;
     }
-    if (should_close) {
+    if (!close_status.ok()) {
       did_stuff = true;
       if (auto* p = std::get_if<RefCountedPtr<StreamDispatch>>(&state_);
           p != nullptr) {
@@ -562,7 +561,7 @@ void ChaoticGoodServerTransport::PerformOp(grpc_transport_op* op) {
     if (stop_watch_for_dispatch != nullptr) {
       dispatch->StopConnectivityWatch(stop_watch_for_dispatch);
     }
-    if (should_close) {
+    if (!close_status.ok()) {
       dispatch->OnFrameTransportClosed(close_status);
     }
   }
