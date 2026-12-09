@@ -47,8 +47,10 @@ class _ChannelzClient:
         return self
 
     async def __aexit__(self, *unused_exc_info):
-        await self._channel.close()
-        await self._server.stop(None)
+        try:
+            await self._channel.close()
+        finally:
+                await self._server.stop(None)
 
     async def is_channel_listed(self, target):
         response = await self._stub.GetTopChannels(
