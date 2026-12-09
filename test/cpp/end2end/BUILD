@@ -588,6 +588,30 @@ grpc_cc_test(
 )
 
 grpc_cc_test(
+    name = "server_connection_shutdown_test",
+    srcs = ["server_connection_shutdown_test.cc"],
+    external_deps = [
+        "absl/strings",
+        "absl/time",
+        "gtest",
+    ],
+    tags = [
+        "cpp_end2end_test",
+    ],
+    deps = [
+        ":end2end_test_utils",
+        "//:grpc",
+        "//:grpc++",
+        "//:grpc++_public_hdrs",
+        "//:grpc_public_hdrs",
+        "//src/core:experiments",
+        "//src/proto/grpc/testing:echo_cc_grpc",
+        "//src/proto/grpc/testing:echo_messages_cc_proto",
+        "//test/core/test_util:grpc_test_util",
+    ],
+)
+
+grpc_cc_test(
     name = "server_early_return_test",
     srcs = ["server_early_return_test.cc"],
     external_deps = [

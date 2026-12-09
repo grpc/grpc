@@ -14,6 +14,7 @@
 
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/grpc.h>
+#include <grpc/server_connection.h>
 #include <grpc/support/time.h>
 
 #include <chrono>
@@ -24,23 +25,30 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "src/core/call/call_destination.h"
+#include "src/core/call/call_spine.h"
+#include "src/core/call/metadata.h"
 #include "src/core/channelz/channelz.h"
 #include "src/core/config/core_configuration.h"
+#include "src/core/handshaker/endpoint_info/endpoint_info_handshaker.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/experiments/config.h"
 #include "src/core/lib/iomgr/closure.h"
 #include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/iomgr/resolved_address.h"
+#include "src/core/lib/promise/poll.h"
+#include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/resource_quota/connection_quota.h"
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/transport.h"
 #include "src/core/server/server.h"
 #include "src/core/server/server_config_selector.h"
+#include "src/core/server/server_connection_context.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted_ptr.h"
@@ -55,6 +63,7 @@
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 
 namespace grpc_core {
 namespace testing {
@@ -96,6 +105,15 @@ class ServerTestPeer {
 
   Server::ListenerState* FirstListenerState() {
     return server_->listener_states_.front().get();
+  }
+
+  Server::ListenerState* LastListenerState() {
+    return server_->listener_states_.back().get();
+  }
+
+  absl::StatusOr<RefCountedPtr<UnstartedCallDestination>>
+  MakeCallDestinationWithoutConnection(const ChannelArgs& args) {
+    return server_->MakeCallDestination(args, GRPC_SERVER_CHANNEL);
   }
 
   size_t DrainingBucketCount() {
@@ -169,9 +187,9 @@ class ServerTestPeer {
       Server::ListenerState* listener_state, OrphanablePtr<Transport> transport,
       const ChannelArgs& args, bool hold_connection_quota) {
     auto connection = std::make_shared<Server::Connection>(
-        listener_state->Ref(), hold_connection_quota);
+        listener_state->Ref(), "", hold_connection_quota);
     auto call_destination = server_->PrepareCallLinkageForTransport(
-        connection.get(), std::move(transport), nullptr, args);
+        connection, std::move(transport), nullptr, args);
     EXPECT_TRUE(call_destination.ok()) << call_destination.status();
     if (!call_destination.ok()) return false;
     {
@@ -386,14 +404,17 @@ class FakeServerTransport final : public ServerTransport {
   }
 
   void Orphan() override {
+    RefCountedPtr<UnstartedCallDestination> destination;
     {
       MutexLock lock(mu_);
       orphaned_ = true;
+      destination = std::move(call_destination_);
       if (state_tracker_.state() != GRPC_CHANNEL_SHUTDOWN) {
         state_tracker_.SetState(GRPC_CHANNEL_SHUTDOWN,
                                 absl::UnavailableError("orphaned"), "orphaned");
       }
     }
+    destination.reset();
     Unref();
   }
 
@@ -410,6 +431,7 @@ class FakeServerTransport final : public ServerTransport {
       }
       if (!op->goaway_error.ok()) {
         ++goaway_count_;
+        goaway_reasons_.emplace_back(op->goaway_error.message());
       }
       if (!op->disconnect_with_error.ok()) {
         ++disconnect_count_;
@@ -425,11 +447,14 @@ class FakeServerTransport final : public ServerTransport {
   void SetPollset(grpc_stream*, grpc_pollset*) override {}
   void SetPollsetSet(grpc_stream*, grpc_pollset_set*) override {}
   void SetCallDestination(
-      RefCountedPtr<UnstartedCallDestination> /*destination*/) override {
+      RefCountedPtr<UnstartedCallDestination> destination) override {
     absl::AnyInvocable<void()> cb;
     {
       MutexLock lock(mu_);
       ++set_call_destination_count_;
+      if (!orphaned_) {
+        call_destination_ = std::move(destination);
+      }
       cb = std::move(on_set_call_destination_);
     }
     if (cb != nullptr) cb();
@@ -447,6 +472,16 @@ class FakeServerTransport final : public ServerTransport {
   size_t goaway_count() {
     MutexLock lock(mu_);
     return goaway_count_;
+  }
+
+  std::vector<std::string> goaway_reasons() {
+    MutexLock lock(mu_);
+    return goaway_reasons_;
+  }
+
+  RefCountedPtr<UnstartedCallDestination> call_destination() {
+    MutexLock lock(mu_);
+    return call_destination_;
   }
 
   size_t disconnect_count() {
@@ -478,6 +513,8 @@ class FakeServerTransport final : public ServerTransport {
   size_t watch_count_ = 0;
   size_t set_call_destination_count_ = 0;
   bool orphaned_ = false;
+  std::vector<std::string> goaway_reasons_;
+  RefCountedPtr<UnstartedCallDestination> call_destination_;
   absl::AnyInvocable<void()> on_set_call_destination_;
 };
 
@@ -504,22 +541,24 @@ class ServerConnectionManagementTest : public ::testing::Test {
   }
 
   void TearDown() override {
-    {
-      ExecCtx exec_ctx;
-      server_->ShutdownAndNotify(cq_, reinterpret_cast<void*>(1));
-      server_->CancelAllCalls();
+    if (server_ != nullptr) {
+      {
+        ExecCtx exec_ctx;
+        server_->ShutdownAndNotify(cq_, reinterpret_cast<void*>(1));
+        server_->CancelAllCalls();
+      }
+      event_engine_->DrainRunQueue();
+      grpc_event ev = grpc_completion_queue_next(
+          cq_, gpr_inf_past(GPR_CLOCK_MONOTONIC), nullptr);
+      EXPECT_EQ(ev.type, GRPC_OP_COMPLETE);
+      EXPECT_EQ(ev.tag, reinterpret_cast<void*>(1));
+      EXPECT_TRUE(ev.success);
+      {
+        ExecCtx exec_ctx;
+        server_.reset();
+      }
+      event_engine_->DrainRunQueue();
     }
-    event_engine_->DrainRunQueue();
-    grpc_event ev = grpc_completion_queue_next(
-        cq_, gpr_inf_past(GPR_CLOCK_MONOTONIC), nullptr);
-    EXPECT_EQ(ev.type, GRPC_OP_COMPLETE);
-    EXPECT_EQ(ev.tag, reinterpret_cast<void*>(1));
-    EXPECT_TRUE(ev.success);
-    {
-      ExecCtx exec_ctx;
-      server_.reset();
-    }
-    event_engine_->DrainRunQueue();
     grpc_completion_queue_destroy(cq_);
     time_source_.reset();
   }
@@ -529,13 +568,17 @@ class ServerConnectionManagementTest : public ::testing::Test {
     RefCountedPtr<FakeServerTransport> transport;
   };
 
-  AddedConnection AddActiveConnection() {
+  AddedConnection AddActiveConnection(absl::string_view peer_address = "") {
     EXPECT_TRUE(listener_state_->connection_quota()->AllowIncomingConnection(
         listener_state_->memory_quota(), "peer"));
     auto handshaking = MakeOrphanable<FakeHandshakingConnection>();
     auto* handshaking_ptr = handshaking.get();
+    ChannelArgs conn_args = args_;
+    if (!peer_address.empty()) {
+      conn_args = conn_args.Set(GRPC_ARG_ENDPOINT_PEER_ADDRESS, peer_address);
+    }
     auto handshake_args = listener_state_->AddHandshakingConnection(
-        std::move(handshaking), args_, nullptr);
+        std::move(handshaking), conn_args, nullptr);
     EXPECT_TRUE(handshake_args.has_value());
     auto transport = MakeOrphanable<FakeServerTransport>();
     auto transport_ref = transport->RefAsSubclass<FakeServerTransport>();
@@ -1070,6 +1113,250 @@ TEST_F(ServerConnectionManagementTest,
   event_engine_->DrainRunQueue();
   EXPECT_EQ(transport_ref->disconnect_count(), 1);
   EXPECT_TRUE(transport_ref->orphaned());
+}
+
+TEST_F(ServerConnectionManagementTest,
+       ServerConnectionShutdownGracePeriodAndReason) {
+  ServerTestPeer peer(server_.get());
+  auto conn = AddActiveConnection("ipv4:127.0.0.1:4321");
+  std::shared_ptr<experimental::ServerConnection> handle =
+      peer.ShareActiveConnection(listener_state_, conn.connection);
+  ASSERT_NE(handle, nullptr);
+
+  // Invoke Shutdown() directly without an active ExecCtx (application thread).
+  handle->Shutdown("load shedding", absl::Milliseconds(250));
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn.transport->goaway_count(), 1);
+  EXPECT_THAT(conn.transport->goaway_reasons(),
+              ::testing::ElementsAre("load shedding"));
+  EXPECT_EQ(conn.transport->disconnect_count(), 0);
+  EXPECT_EQ(peer.NumDrainingConnections(), 1);
+  ASSERT_EQ(event_engine_->RunAfterCount(), 1);
+  EXPECT_EQ(event_engine_->LastRunAfterDuration(),
+            std::chrono::milliseconds(250));
+
+  // Repeated Shutdown() on an already-draining connection is a no-op.
+  handle->Shutdown("second call", absl::ZeroDuration());
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn.transport->goaway_count(), 1);
+  EXPECT_EQ(conn.transport->disconnect_count(), 0);
+  EXPECT_EQ(event_engine_->RunAfterCount(), 1);
+
+  // Firing the grace timer disconnects the transport.
+  TaskHandle timer = event_engine_->LastTimerHandle();
+  time_source_->Advance(Duration::Milliseconds(250));
+  event_engine_->FireTimer(timer);
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn.transport->disconnect_count(), 1);
+  EXPECT_TRUE(conn.transport->orphaned());
+  EXPECT_EQ(peer.NumDrainingConnections(), 0);
+}
+
+TEST_F(ServerConnectionManagementTest,
+       ServerConnectionShutdownDurationEdgeCases) {
+  ServerTestPeer peer(server_.get());
+  auto conn_zero = AddActiveConnection();
+  auto conn_neg = AddActiveConnection();
+  auto conn_subms = AddActiveConnection();
+  auto conn_inf = AddActiveConnection();
+
+  std::shared_ptr<experimental::ServerConnection> h_zero =
+      peer.ShareActiveConnection(listener_state_, conn_zero.connection);
+  std::shared_ptr<experimental::ServerConnection> h_neg =
+      peer.ShareActiveConnection(listener_state_, conn_neg.connection);
+  std::shared_ptr<experimental::ServerConnection> h_subms =
+      peer.ShareActiveConnection(listener_state_, conn_subms.connection);
+  std::shared_ptr<experimental::ServerConnection> h_inf =
+      peer.ShareActiveConnection(listener_state_, conn_inf.connection);
+
+  // InfiniteDuration sends GOAWAY with no forced-disconnect timer.
+  h_inf->Shutdown("inf", absl::InfiniteDuration());
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_inf.transport->goaway_count(), 1);
+  EXPECT_EQ(conn_inf.transport->disconnect_count(), 0);
+  EXPECT_EQ(event_engine_->RunAfterCount(), 0);
+
+  // Positive sub-millisecond duration clamps to Duration::Epsilon() (1 ms)
+  // rather than disconnecting immediately.
+  h_subms->Shutdown("subms", absl::Microseconds(100));
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_subms.transport->goaway_count(), 1);
+  EXPECT_EQ(conn_subms.transport->disconnect_count(), 0);
+  ASSERT_EQ(event_engine_->RunAfterCount(), 1);
+  EXPECT_EQ(event_engine_->LastRunAfterDuration(),
+            std::chrono::milliseconds(1));
+
+  // Zero duration disconnects immediately when the run queue drains.
+  h_zero->Shutdown("zero", absl::ZeroDuration());
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_zero.transport->goaway_count(), 1);
+  EXPECT_EQ(conn_zero.transport->disconnect_count(), 1);
+  EXPECT_TRUE(conn_zero.transport->orphaned());
+
+  // Negative duration is clamped to zero and disconnects immediately.
+  h_neg->Shutdown("neg", absl::Seconds(-5));
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_neg.transport->goaway_count(), 1);
+  EXPECT_EQ(conn_neg.transport->disconnect_count(), 1);
+  EXPECT_TRUE(conn_neg.transport->orphaned());
+
+  // Sub-ms connection disconnects once 1 ms elapses (its timer was rescheduled
+  // after the immediate timers drained).
+  EXPECT_EQ(conn_subms.transport->disconnect_count(), 0);
+  TaskHandle subms_timer = event_engine_->LastTimerHandle();
+  time_source_->Advance(Duration::Milliseconds(1));
+  event_engine_->FireTimer(subms_timer);
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_subms.transport->disconnect_count(), 1);
+  EXPECT_TRUE(conn_subms.transport->orphaned());
+
+  // InfiniteDuration connection is still alive until global server shutdown.
+  EXPECT_EQ(conn_inf.transport->disconnect_count(), 0);
+  EXPECT_EQ(peer.NumDrainingConnections(), 1);
+}
+
+TEST_F(ServerConnectionManagementTest,
+       ServerConnectionPeerAddressAndPostDestroySafety) {
+  ServerTestPeer peer(server_.get());
+  auto conn_with_peer = AddActiveConnection("ipv4:127.0.0.1:54321");
+  auto conn_without_peer = AddActiveConnection();
+  std::shared_ptr<experimental::ServerConnection> h_with =
+      peer.ShareActiveConnection(listener_state_, conn_with_peer.connection);
+  std::shared_ptr<experimental::ServerConnection> h_without =
+      peer.ShareActiveConnection(listener_state_, conn_without_peer.connection);
+  ASSERT_NE(h_with, nullptr);
+  ASSERT_NE(h_without, nullptr);
+
+  EXPECT_EQ(h_with->peer_address(), "ipv4:127.0.0.1:54321");
+  EXPECT_EQ(h_without->peer_address(), "");
+
+  // LegacyAddConnection also populates peer_address().
+  auto legacy_transport = MakeOrphanable<FakeServerTransport>();
+  {
+    ExecCtx exec_ctx;
+    EXPECT_TRUE(
+        server_
+            ->LegacyAddConnection(
+                std::move(legacy_transport), nullptr,
+                args_.Set(GRPC_ARG_ENDPOINT_PEER_ADDRESS, "ipv6:[::1]:9999"))
+            .ok());
+  }
+  event_engine_->DrainRunQueue();
+  auto legacy_conns = peer.ActiveConnections(peer.LastListenerState());
+  ASSERT_EQ(legacy_conns.size(), 1);
+  std::shared_ptr<experimental::ServerConnection> h_legacy =
+      peer.ShareActiveConnection(peer.LastListenerState(), legacy_conns[0]);
+  ASSERT_NE(h_legacy, nullptr);
+  EXPECT_EQ(h_legacy->peer_address(), "ipv6:[::1]:9999");
+
+  // Shut down and destroy the server while retaining handles.
+  {
+    ExecCtx exec_ctx;
+    server_->ShutdownAndNotify(cq_, reinterpret_cast<void*>(10));
+    server_->CancelAllCalls();
+  }
+  event_engine_->DrainRunQueue();
+  grpc_event ev = grpc_completion_queue_next(
+      cq_, gpr_inf_past(GPR_CLOCK_MONOTONIC), nullptr);
+  ASSERT_EQ(ev.type, GRPC_OP_COMPLETE);
+  EXPECT_EQ(ev.tag, reinterpret_cast<void*>(10));
+  EXPECT_TRUE(ev.success);
+  {
+    ExecCtx exec_ctx;
+    server_.reset();
+  }
+  event_engine_->DrainRunQueue();
+
+  // Retained handles remain safe to inspect, shut down, and destroy without
+  // an ExecCtx after Server has been destroyed.
+  EXPECT_EQ(h_with->peer_address(), "ipv4:127.0.0.1:54321");
+  EXPECT_EQ(h_legacy->peer_address(), "ipv6:[::1]:9999");
+  h_with->Shutdown("after server destroy", absl::ZeroDuration());
+  h_without->Shutdown("after server destroy", absl::ZeroDuration());
+  h_legacy->Shutdown("after server destroy", absl::ZeroDuration());
+}
+
+TEST_F(ServerConnectionManagementTest,
+       V3CallDestinationSetsServerConnectionContextOnArena) {
+  ServerTestPeer peer(server_.get());
+  auto conn = AddActiveConnection("ipv4:127.0.0.1:2222");
+  std::shared_ptr<experimental::ServerConnection> handle =
+      peer.ShareActiveConnection(listener_state_, conn.connection);
+  ASSERT_NE(handle, nullptr);
+  std::weak_ptr<experimental::ServerConnection> weak_handle = handle;
+
+  RefCountedPtr<UnstartedCallDestination> dest =
+      conn.transport->call_destination();
+  ASSERT_NE(dest, nullptr);
+
+  // Start a call through ConnectionContextCallDestination and verify
+  // ServerConnectionContext is populated on the call arena.
+  {
+    ExecCtx exec_ctx;
+    auto arena = SimpleArenaAllocator()->MakeArena();
+    arena->SetContext<EventEngine>(event_engine_.get());
+    Arena* raw_arena = arena.get();
+    auto call = MakeCallPair(Arena::MakePooledForOverwrite<ClientMetadata>(),
+                             std::move(arena));
+    call.initiator.SpawnInfallible(
+        "start_call", [dest, handler = std::move(call.handler)]() mutable {
+          dest->StartCall(std::move(handler));
+          return Empty{};
+        });
+    event_engine_->DrainRunQueue();
+    auto* ctx = raw_arena->GetContext<ServerConnectionContext>();
+    ASSERT_NE(ctx, nullptr);
+    EXPECT_EQ(ctx->connection, handle);
+    EXPECT_EQ(ctx->connection->peer_address(), "ipv4:127.0.0.1:2222");
+
+    call.initiator.SpawnInfallible("cancel_call", [&call]() {
+      call.initiator.Cancel();
+      return Empty{};
+    });
+    event_engine_->DrainRunQueue();
+  }
+  event_engine_->DrainRunQueue();
+
+  // MakeCallDestination without a connection does not set the context.
+  {
+    ExecCtx exec_ctx;
+    auto dest_no_conn = peer.MakeCallDestinationWithoutConnection(
+        args_.SetObject(conn.transport.get()));
+    ASSERT_TRUE(dest_no_conn.ok()) << dest_no_conn.status();
+    auto arena = SimpleArenaAllocator()->MakeArena();
+    arena->SetContext<EventEngine>(event_engine_.get());
+    Arena* raw_arena = arena.get();
+    auto call = MakeCallPair(Arena::MakePooledForOverwrite<ClientMetadata>(),
+                             std::move(arena));
+    call.initiator.SpawnInfallible(
+        "start_call_no_conn", [dest_no_conn = *dest_no_conn,
+                               handler = std::move(call.handler)]() mutable {
+          dest_no_conn->StartCall(std::move(handler));
+          return Empty{};
+        });
+    event_engine_->DrainRunQueue();
+    EXPECT_EQ(raw_arena->GetContext<ServerConnectionContext>(), nullptr);
+    call.initiator.SpawnInfallible("cancel_call", [&call]() {
+      call.initiator.Cancel();
+      return Empty{};
+    });
+    event_engine_->DrainRunQueue();
+  }
+  event_engine_->DrainRunQueue();
+
+  // Closing the transport orphans ConnectionContextCallDestination and
+  // releases its shared_ptr<ServerConnection>.
+  dest.reset();
+  {
+    ExecCtx exec_ctx;
+    conn.transport->DisconnectWithError(
+        absl::UnavailableError("client closed"));
+  }
+  event_engine_->DrainRunQueue();
+  EXPECT_TRUE(conn.transport->orphaned());
+  EXPECT_FALSE(weak_handle.expired());
+  handle.reset();
+  EXPECT_TRUE(weak_handle.expired());
 }
 
 }  // namespace

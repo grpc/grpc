@@ -3739,6 +3739,18 @@ grpc_cc_library(
 )
 
 grpc_cc_library(
+    name = "server_connection_context",
+    hdrs = [
+        "server/server_connection_context.h",
+    ],
+    deps = [
+        "arena",
+        "//:gpr_platform",
+        "//:grpc_public_hdrs",
+    ],
+)
+
+grpc_cc_library(
     name = "server_interface",
     hdrs = [
         "server/server_interface.h",

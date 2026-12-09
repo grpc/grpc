@@ -20,6 +20,7 @@
 #include <grpc/compression.h>
 #include <grpc/grpc.h>
 #include <grpc/passive_listener.h>
+#include <grpc/server_connection.h>
 #include <grpc/slice.h>
 #include <grpc/support/port_platform.h>
 #include <grpc/support/time.h>
@@ -74,6 +75,7 @@
 #include "absl/random/random.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 
 #define GRPC_ARG_SERVER_INTERNAL_PARENT_CALL_ARENA \
   "grpc.internal.parent_call_arena"
@@ -663,9 +665,10 @@ class Server : public ServerInterface,
     ChannelData() = default;
     ~ChannelData();
 
-    void InitTransport(RefCountedPtr<Server> server,
-                       RefCountedPtr<Channel> channel, size_t cq_idx,
-                       Transport* transport);
+    void InitTransport(
+        RefCountedPtr<Server> server, RefCountedPtr<Channel> channel,
+        size_t cq_idx, Transport* transport,
+        std::shared_ptr<experimental::ServerConnection> connection = nullptr);
 
     RefCountedPtr<Server> server() const { return server_; }
     Channel* channel() const { return channel_.get(); }
@@ -704,6 +707,7 @@ class Server : public ServerInterface,
     grpc_closure finish_destroy_channel_closure_;
 
     RefCountedPtr<Arena> parent_arena_;
+    std::shared_ptr<experimental::ServerConnection> connection_;
   };
 
   class CallData {
@@ -847,14 +851,19 @@ class Server : public ServerInterface,
   //      relying on the ServerTransport concurrency contract against async
   //      SendGoaway()/DisconnectImmediately()/Orphan()), increments
   //      stream_quota_, and starts the connectivity watch.
-  class Connection final {
+  class Connection final : public experimental::ServerConnection {
    public:
     Connection(RefCountedPtr<ListenerState> listener_state,
-               bool hold_connection_quota);
-    ~Connection() = default;
+               std::string peer_address, bool hold_connection_quota);
+    ~Connection() override = default;
 
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
+
+    // experimental::ServerConnection:
+    void Shutdown(absl::string_view reason,
+                  absl::Duration grace_period) override;
+    absl::string_view peer_address() const override { return peer_address_; }
 
     // Installs the transport during prepare (step 1), before registering the
     // connection in ListenerState / Server.
@@ -880,6 +889,7 @@ class Server : public ServerInterface,
     RefCountedPtr<ListenerState> listener_state_ ABSL_GUARDED_BY(mu_);
     OrphanablePtr<ServerTransport> transport_ ABSL_GUARDED_BY(mu_);
     const bool hold_connection_quota_;
+    const std::string peer_address_;
   };
 
   void RemoveDrainingConnectionLocked(Connection* connection)
@@ -911,7 +921,7 @@ class Server : public ServerInterface,
   // to pass to Connection::Start() (non-null for v3; null for v1, where
   // reading does not begin until the caller starts the transport).
   absl::StatusOr<RefCountedPtr<UnstartedCallDestination>>
-  PrepareCallLinkageForTransport(Connection* connection,
+  PrepareCallLinkageForTransport(const std::shared_ptr<Connection>& connection,
                                  OrphanablePtr<Transport> transport,
                                  grpc_pollset* accepting_pollset,
                                  const ChannelArgs& args);
@@ -994,7 +1004,8 @@ class Server : public ServerInterface,
                                             ClientMetadataHandle md);
   auto MatchAndPublishCall(CallHandler call_handler);
   absl::StatusOr<RefCountedPtr<UnstartedCallDestination>> MakeCallDestination(
-      const ChannelArgs& args, grpc_channel_stack_type channel_stack_type);
+      const ChannelArgs& args, grpc_channel_stack_type channel_stack_type,
+      std::shared_ptr<experimental::ServerConnection> connection = nullptr);
 
   ChannelArgs const channel_args_;
   RefCountedPtr<channelz::ServerNode> channelz_node_;
