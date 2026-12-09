@@ -261,12 +261,6 @@ process_dockerfile() {
     if [ -e "${FAILED_DIR}/STOP" ]; then
       break
     fi
-    # Reuse the layers built by the previous attempt so that only the failed
-    # step runs again. Keep --pull: if the base image changed (or the previous
-    # pull failed), stale cached layers are invalidated.
-    if [ -n "${ALWAYS_BUILD}" ]; then
-      cache_flags=(--pull)
-    fi
     backoff_seconds=$((backoff_seconds * 2))
     if [ "${backoff_seconds}" -gt 300 ]; then
       backoff_seconds=300
