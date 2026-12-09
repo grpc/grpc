@@ -128,9 +128,12 @@ cdef class AioChannel:
         Returns:
           The registered call handle pointer as a Python Long, or 0 once the
           channel is closed.
+
+        Raises:
+          UsageError: If the channel is closed.
         """
         if self.closed():
-            return 0
+            raise UsageError('Channel is closed.')
 
         if method not in self._registered_call_handles:
             self._registered_call_handles[method] = CallHandle(
