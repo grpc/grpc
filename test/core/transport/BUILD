@@ -217,7 +217,9 @@ grpc_cc_test(
         "//src/core:call_destination",
         "//src/core:call_spine",
         "//src/core:channel_args",
+        "//src/core:closure",
         "//src/core:connectivity_state",
+        "//src/core:error",
         "//src/core:grpc_transport_inproc",
     ],
 )
