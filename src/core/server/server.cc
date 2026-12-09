@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/call/call_destination.h"
 #include "src/core/call/interception_chain.h"
 #include "src/core/call/server_call.h"
 #include "src/core/channelz/channel_trace.h"
@@ -1656,7 +1657,8 @@ absl::StatusOr<ClientMetadataHandle> CheckClientMetadata(
 }  // namespace
 
 auto Server::MatchRequestAndMaybeReadFirstMessage(CallHandler call_handler,
-                                                  ClientMetadataHandle md) {
+                                                  ClientMetadataHandle md,
+                                                  const size_t cq_idx) {
   auto* registered_method = static_cast<RegisteredMethod*>(
       md->get(GrpcRegisteredMethod()).value_or(nullptr));
   RequestMatcherInterface* rm;
@@ -1684,22 +1686,24 @@ auto Server::MatchRequestAndMaybeReadFirstMessage(CallHandler call_handler,
       },
       []() -> FirstMessageResult { return FirstMessageResult(std::nullopt); });
   return TryJoin<absl::StatusOr>(
-      std::move(maybe_read_first_message), rm->MatchRequest(0),
+      std::move(maybe_read_first_message), rm->MatchRequest(cq_idx),
       [md = std::move(md)]() mutable {
         return ValueOrFailure<ClientMetadataHandle>(std::move(md));
       });
 }
 
-auto Server::MatchAndPublishCall(CallHandler call_handler) {
-  call_handler.SpawnGuarded("request_matcher", [this, call_handler]() mutable {
+auto Server::MatchAndPublishCall(CallHandler call_handler,
+                                 const size_t cq_idx) {
+  call_handler.SpawnGuarded("request_matcher", [this, call_handler,
+                                                cq_idx]() mutable {
     return TrySeq(
         call_handler.UntilCallCompletes(TrySeq(
             // Wait for initial metadata to pass through all filters
             Map(call_handler.PullClientInitialMetadata(), CheckClientMetadata),
             // Match request with requested call
-            [this, call_handler](ClientMetadataHandle md) mutable {
+            [this, call_handler, cq_idx](ClientMetadataHandle md) mutable {
               return MatchRequestAndMaybeReadFirstMessage(
-                  std::move(call_handler), std::move(md));
+                  std::move(call_handler), std::move(md), cq_idx);
             })),
         // Publish call to cq
         [call_handler, this](std::tuple<std::optional<MessageHandle>,
@@ -1730,7 +1734,8 @@ auto Server::MatchAndPublishCall(CallHandler call_handler) {
 
 absl::StatusOr<RefCountedPtr<UnstartedCallDestination>>
 Server::MakeCallDestination(const ChannelArgs& args,
-                            grpc_channel_stack_type channel_stack_type) {
+                            grpc_channel_stack_type channel_stack_type,
+                            const size_t cq_idx) {
   InterceptionChainBuilder builder(args);
   // TODO(ctiller): find a way to avoid adding a server ref per call
   builder.AddOnClientInitialMetadata([self = Ref()](ClientMetadata& md) {
@@ -1738,9 +1743,9 @@ Server::MakeCallDestination(const ChannelArgs& args,
   });
   CoreConfiguration::Get().channel_init().AddToInterceptionChainBuilder(
       channel_stack_type, builder);
-  return builder.Build(
-      MakeCallDestinationFromHandlerFunction([this](CallHandler handler) {
-        return MatchAndPublishCall(std::move(handler));
+  return builder.Build(MakeCallDestinationFromHandlerFunction(
+      [this, cq_idx](CallHandler handler) {
+        return MatchAndPublishCall(std::move(handler), cq_idx);
       }));
 }
 
@@ -1873,6 +1878,18 @@ void Server::Start() {
   starting_cv_.Signal();
 }
 
+size_t Server::PickCqIndexForTransport(grpc_pollset* accepting_pollset) const {
+  size_t cq_idx;
+  for (cq_idx = 0; cq_idx < cqs_.size(); cq_idx++) {
+    if (grpc_cq_pollset(cqs_[cq_idx]) == accepting_pollset) break;
+  }
+  if (cq_idx == cqs_.size()) {
+    // Completion queue not found.  Pick a random one to publish new calls to.
+    cq_idx = static_cast<size_t>(rand()) % std::max<size_t>(1, cqs_.size());
+  }
+  return cq_idx;
+}
+
 absl::Status Server::LegacyAddConnection(OrphanablePtr<Transport> transport,
                                          grpc_pollset* accepting_pollset,
                                          const ChannelArgs& args) {
@@ -1901,7 +1918,8 @@ Server::PrepareCallLinkageForTransport(Connection* connection,
     auto destination =
         MakeCallDestination(args.SetObject(owned_transport.get())
                                 .SetObject<channelz::BaseNode>(socket_node),
-                            GRPC_SERVER_CHANNEL);
+                            GRPC_SERVER_CHANNEL,
+                            PickCqIndexForTransport(accepting_pollset));
     if (!destination.ok()) return destination.status();
     call_destination = std::move(*destination);
   } else {
@@ -1917,15 +1935,6 @@ Server::PrepareCallLinkageForTransport(Connection* connection,
     GRPC_CHECK(channel_stack != nullptr);
     ChannelData* chand = static_cast<ChannelData*>(
         grpc_channel_stack_element(channel_stack, 0)->channel_data);
-    // Set up CQs.
-    size_t cq_idx;
-    for (cq_idx = 0; cq_idx < cqs_.size(); cq_idx++) {
-      if (grpc_cq_pollset(cqs_[cq_idx]) == accepting_pollset) break;
-    }
-    if (cq_idx == cqs_.size()) {
-      // Completion queue not found.  Pick a random one to publish new calls to.
-      cq_idx = static_cast<size_t>(rand()) % std::max<size_t>(1, cqs_.size());
-    }
     // Keep a local reference to the channel alive during setup to prevent
     // premature destruction if the transport fails concurrently.
     RefCountedPtr<Channel> channel_keep_alive = *channel;
@@ -1940,7 +1949,9 @@ Server::PrepareCallLinkageForTransport(Connection* connection,
     // Set up call linkage.  For v1 transports, InitTransport() only registers
     // accept_stream callbacks and does not start reading, so running it here
     // cannot deliver RPCs before the connection is registered.
-    chand->InitTransport(Ref(), std::move(*channel), cq_idx, transport.get());
+    chand->InitTransport(Ref(), std::move(*channel),
+                         PickCqIndexForTransport(accepting_pollset),
+                         transport.get());
     (void)transport.release();  // Channel has taken ownership.
   }
   // Setup channelz node.
@@ -1974,7 +1985,7 @@ grpc_error_handle Server::SetupTransport(
     auto destination = MakeCallDestination(
         args.SetObject(transport).SetObject<channelz::BaseNode>(
             transport->GetSocketNode()),
-        channel_stack_type);
+        channel_stack_type, PickCqIndexForTransport(accepting_pollset));
     if (!destination.ok()) return destination.status();
     t->SetCallDestination(std::move(*destination));
     MutexLock lock(mu_global_);
@@ -2002,22 +2013,14 @@ grpc_error_handle Server::SetupTransport(
     GRPC_CHECK(channel_stack != nullptr);
     ChannelData* chand = static_cast<ChannelData*>(
         grpc_channel_stack_element(channel_stack, 0)->channel_data);
-    // Set up CQs.
-    size_t cq_idx;
-    for (cq_idx = 0; cq_idx < cqs_.size(); cq_idx++) {
-      if (grpc_cq_pollset(cqs_[cq_idx]) == accepting_pollset) break;
-    }
-    if (cq_idx == cqs_.size()) {
-      // Completion queue not found.  Pick a random one to publish new calls to.
-      cq_idx = static_cast<size_t>(rand()) % std::max<size_t>(1, cqs_.size());
-    }
     if (auto socket_node = transport->GetSocketNode(); socket_node != nullptr) {
       socket_node->AddParent(channelz_node_.get());
     }
     // Keep a local reference to the channel alive during setup to prevent
     // premature destruction if the transport fails concurrently.
     RefCountedPtr<Channel> channel_keep_alive = *channel;
-    chand->InitTransport(Ref(), std::move(*channel), cq_idx, transport);
+    chand->InitTransport(Ref(), std::move(*channel),
+                         PickCqIndexForTransport(accepting_pollset), transport);
     auto* parent_arena =
         args.GetPointer<Arena>(GRPC_ARG_SERVER_INTERNAL_PARENT_CALL_ARENA);
     if (parent_arena != nullptr) {

@@ -217,11 +217,16 @@ class SecurityFrameHandler final : public RefCounted<SecurityFrameHandler> {
   // Only run on the Transport Party
   void OnTransportClosed() {
     GRPC_HTTP2_SECURITY_FRAME_DLOG << "SecurityFrameHandler::OnTransportClosed";
-    MutexLock lock(mutex_);
-    transport_closed_ = true;
-    sleep_state_ = SleepState::kTransportClosed;
-    payload_.Clear();
-    waker_.Wakeup();  // To terminate the SecurityFrameLoop
+    {
+      MutexLock lock(mutex_);
+      transport_closed_ = true;
+      sleep_state_ = SleepState::kTransportClosed;
+      payload_.Clear();
+      waker_.Wakeup();  // To terminate the SecurityFrameLoop
+    }
+    if (endpoint_extension_ != nullptr) {
+      endpoint_extension_->SetSendFrameCallback(nullptr);
+    }
   }
 
   SleepState TestOnlySleepState() { return sleep_state_; }

@@ -252,16 +252,28 @@ TEST_P(SecurityFrameHandlerTest, OnTransportClosedPreventsSending) {
               ::testing::HasSubstr("payload_length=0"));
   EXPECT_THAT(transport->security_frame_handler_->TestOnlyDebugString(),
               ::testing::HasSubstr("transport_closed_=false"));
+  // OnTransportClosed unregisters the callback. However, if setting the
+  // callback to null races with calling it, the callback is still a no-op.
+  absl::AnyInvocable<void(SliceBuffer)> in_flight_callback =
+      std::move(transport->mock_extension_->send_frame_callback_);
+  ASSERT_NE(in_flight_callback, nullptr);
   transport->OnTransportClosed();
   SliceBuffer payload;
   payload.Append(Slice::FromCopiedString("hello"));
-  transport->mock_extension_->TriggerSendFrameCallback(std::move(payload));
+  in_flight_callback(std::move(payload));
   // Give event engine time to run
   absl::SleepFor(absl::Seconds(1));
   EXPECT_THAT(transport->security_frame_handler_->TestOnlyDebugString(),
               ::testing::HasSubstr("payload_length=0"));
   EXPECT_THAT(transport->security_frame_handler_->TestOnlyDebugString(),
               ::testing::HasSubstr("transport_closed_=true"));
+}
+
+TEST_P(SecurityFrameHandlerTest, OnTransportClosedUnregistersCallback) {
+  ExecCtx exec_ctx;
+  EXPECT_NE(transport->mock_extension_->send_frame_callback_, nullptr);
+  transport->OnTransportClosed();
+  EXPECT_EQ(transport->mock_extension_->send_frame_callback_, nullptr);
 }
 
 TEST_P(SecurityFrameHandlerTest,
