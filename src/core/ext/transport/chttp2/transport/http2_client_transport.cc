@@ -78,6 +78,7 @@
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/promise_endpoint.h"
 #include "src/core/lib/transport/transport.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/latent_see.h"
@@ -590,12 +591,12 @@ Http2Status Http2ClientTransport::ProcessMetadata(
   GRPC_HTTP2_CLIENT_DLOG << "Http2ClientTransport::ProcessMetadata";
   if (assembler.IsReady()) {
     ValueOrHttp2Status<ServerMetadataHandle> read_result =
-        assembler.ReadMetadata(read_context_.parser(),
-                               !read_context_.HeaderHasEndStream(),
-                               /*max_header_list_size_soft_limit=*/
-                               read_context_.soft_limit(),
-                               /*max_header_list_size_hard_limit=*/
-                               settings_->acked().max_header_list_size());
+        assembler.ReadMetadata(
+            read_context_.parser(), !read_context_.HeaderHasEndStream(),
+            /*max_header_list_size_soft_limit=*/
+            read_context_.soft_limit(),
+            /*max_header_list_size_hard_limit=*/
+            settings_->acked().max_header_list_size(), stream->GetCallTracer());
     if (read_result.IsOk()) {
       ServerMetadataHandle metadata = TakeValue(std::move(read_result));
       if (read_context_.HeaderHasEndStream()) {
@@ -951,6 +952,24 @@ absl::Status Http2ClientTransport::DequeueStreamFrames(
       stream->DequeueFrames(tokens, stream_flow_control_tokens,
                             settings_->peer().max_frame_size(), encoder_,
                             frame_sender);
+  // Record kHeadWritten before consuming outgoing DATA frame flow-control
+  // tokens so flow-control snapshots reflect pre-DATA window state. The tracer
+  // is looked up only when an annotation may be recorded for this dequeue.
+  CallTracer* const call_tracer =
+      (result.IsInitialMetadataDequeued() || result.IsHalfCloseDequeued())
+          ? stream->GetCallTracer()
+          : nullptr;
+  const bool is_sampled_call =
+      (call_tracer != nullptr && call_tracer->IsSampled());
+  if (GPR_UNLIKELY(is_sampled_call && result.IsInitialMetadataDequeued())) {
+    GRPC_HTTP2_CLIENT_DLOG
+        << "Http2ClientTransport::DequeueStreamFrames Recording kHeadWritten "
+           "HttpAnnotation stream_id = "
+        << stream->GetStreamId();
+    RecordHttpAnnotation(*call_tracer, HttpAnnotation::Type::kHeadWritten,
+                         flow_control_, stream->GetStreamFlowControl(),
+                         write_cycle.GetTargetWriteSize());
+  }
   ProcessOutgoingDataFrameFlowControl(stream->GetStreamFlowControl(),
                                       result.flow_control_tokens_consumed);
 
@@ -1002,6 +1021,14 @@ absl::Status Http2ClientTransport::DequeueStreamFrames(
                               "HalfCloseDequeued stream_id = "
                            << stream->GetStreamId();
     HandleStreamStateChange(*stream, stream->OnHalfCloseSent());
+    if (GPR_UNLIKELY(is_sampled_call)) {
+      GRPC_HTTP2_CLIENT_DLOG
+          << "Http2ClientTransport::DequeueStreamFrames Recording kEnd "
+             "HttpAnnotation stream_id = "
+          << stream->GetStreamId();
+      RecordHttpAnnotation(*call_tracer, HttpAnnotation::Type::kEnd,
+                           flow_control_, stream->GetStreamFlowControl());
+    }
   }
   if (result.IsResetStreamDequeued()) {
     GRPC_HTTP2_CLIENT_DLOG
@@ -1070,6 +1097,17 @@ auto Http2ClientTransport::MultiplexerLoop() {
 
               if (stream->GetStreamId() == kInvalidStreamId) {
                 GRPC_DCHECK(stream->IsStreamIdle());
+                CallTracer* const call_tracer = stream->GetCallTracer();
+                if (GPR_UNLIKELY(call_tracer != nullptr &&
+                                 call_tracer->IsSampled())) {
+                  GRPC_HTTP2_CLIENT_DLOG
+                      << "Http2ClientTransport::MultiplexerLoop Recording "
+                         "kStart HttpAnnotation for new stream: "
+                      << stream.get();
+                  RecordHttpAnnotation(
+                      *call_tracer, HttpAnnotation::Type::kStart, flow_control_,
+                      stream->GetStreamFlowControl());
+                }
                 // TODO(akshitpatel) : [PH2][P5] : We will waste a stream id in
                 // the rare scenario where the stream is aborted before it can
                 // be written to. This is a possible area to optimize in future.

@@ -276,6 +276,7 @@ class ReadContext {
         max_header_list_size_soft_limit_,
         /*max_header_list_size_hard_limit=*/max_header_list_size_hard_limit,
         /*stream_id=*/metadata_state_.GetStreamId(),
+        /*call_tracer=*/nullptr,
     };
     GRPC_HTTP2_COMMON_DLOG << "ParseAndDiscardHeaders buffer size: "
                            << buffer.Length() << " args: " << args.DebugString()

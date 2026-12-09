@@ -275,7 +275,8 @@ class StreamDataQueueFuzzTest : public YodelTest {
               /*max_header_list_size_soft_limit=*/
               default_settings_.max_header_list_size(),
               /*max_header_list_size_hard_limit=*/
-              default_settings_.max_header_list_size());
+              default_settings_.max_header_list_size(),
+              /*call_tracer=*/nullptr);
       EXPECT_TRUE(status_or_metadata.IsOk());
       return TakeValue(std::move(status_or_metadata));
     }
