@@ -449,13 +449,25 @@ class ChannelInit {
     std::vector<Filter> terminators;
     std::vector<PostProcessor> post_processors;
     channelz::PropertyTable filter_ordering;
+
+    // TODO(b/579000443): Remove this once
+    // `fix_v3_filter_stack_server_side_ordering` is true by default.
+    //
+    // For compatibility only, if non-empty, this overrides the ordering in
+    // `filters` for v1 registration code.
+    std::vector<std::size_t> v1_filter_indices;
   };
 
   StackConfig stack_configs_[GRPC_NUM_CHANNEL_STACK_TYPES];
   bool fix_v3_filter_stack_server_side_ordering_ = false;
 
-  static std::tuple<std::vector<Filter>, std::vector<Filter>>
-  SortFilterRegistrationsByDependencies(
+  static DependencyTracker BuildDependencyTracker(
+      const std::vector<std::unique_ptr<ChannelInit::FilterRegistration>>&
+          filter_registrations,
+      bool reverse_ordering);
+
+  static void SortFilterRegistrationsByDependencies(
+      StackConfig& stack_config,
       const std::vector<std::unique_ptr<FilterRegistration>>&
           filter_registrations,
       grpc_channel_stack_type type, channelz::PropertyTable& filter_ordering,
@@ -467,7 +479,9 @@ class ChannelInit {
 
   template <bool is_terminal>
   static std::vector<ChannelInit::FilterNode> SelectFiltersByPredicate(
-      const std::vector<Filter>& filters, ChannelStackBuilder* builder);
+      const std::vector<Filter>& filters,
+      const std::vector<std::size_t>& filter_indices,
+      ChannelStackBuilder* builder);
 
   static void MergeFusedFilters(ChannelStackBuilder* builder,
                                 const std::vector<Filter>& fused_filters);
