@@ -677,11 +677,20 @@ class Server : public ServerInterface,
   //     optional<MessageHandle>,
   //     RequestMatcherInterface::MatchResult,
   //     ClientMetadataHandle>
+  // Matching starts at request queue `cq_idx` and continues cyclically.
   auto MatchRequestAndMaybeReadFirstMessage(CallHandler call_handler,
-                                            ClientMetadataHandle md);
-  auto MatchAndPublishCall(CallHandler call_handler);
+                                            ClientMetadataHandle md,
+                                            size_t cq_idx);
+  auto MatchAndPublishCall(CallHandler call_handler, size_t cq_idx);
+  // `cq_idx` is the transport's preferred CQ.
   absl::StatusOr<RefCountedPtr<UnstartedCallDestination>> MakeCallDestination(
-      const ChannelArgs& args, grpc_channel_stack_type channel_stack_type);
+      const ChannelArgs& args, grpc_channel_stack_type channel_stack_type,
+      size_t cq_idx);
+  // Returns the index of the CQ that new calls on a transport are matched
+  // against first: the CQ whose pollset accepted the connection, or a random
+  // CQ if none matches. Shared by the CallV1 and CallV3 transport paths so that
+  // both spread connections across CQs the same way.
+  size_t PickCqIndexForTransport(grpc_pollset* accepting_pollset) const;
 
   ChannelArgs const channel_args_;
   RefCountedPtr<channelz::ServerNode> channelz_node_;
