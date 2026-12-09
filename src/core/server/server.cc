@@ -536,6 +536,7 @@ bool Server::ListenerState::OnHandshakeDone(Orphanable* handshaking_connection,
             // TODO(roth): Tie this in with the normal server shutdown
             // grace period somehow.
             Duration::Seconds(10));
+        owned_connection = nullptr;  // Eliminate use-after-move warnings below.
       }
     }
   }
@@ -582,6 +583,7 @@ absl::Status Server::ListenerState::LegacyAddActiveConnection(
             // TODO(roth): Tie this in with the normal server shutdown
             // grace period somehow.
             Duration::Seconds(10));
+        owned_connection = nullptr;  // Eliminate use-after-move warnings below.
       }
     } else {
       GRPC_TRACE_LOG(server, INFO) << "tracking new active connection";
@@ -1915,11 +1917,10 @@ Server::PrepareCallLinkageForTransport(Connection* connection,
   if (transport->server_transport() != nullptr) {
     // Take ownership.
     owned_transport.reset(transport.release()->server_transport());
-    auto destination =
-        MakeCallDestination(args.SetObject(owned_transport.get())
-                                .SetObject<channelz::BaseNode>(socket_node),
-                            GRPC_SERVER_CHANNEL,
-                            PickCqIndexForTransport(accepting_pollset));
+    auto destination = MakeCallDestination(
+        args.SetObject(owned_transport.get())
+            .SetObject<channelz::BaseNode>(socket_node),
+        GRPC_SERVER_CHANNEL, PickCqIndexForTransport(accepting_pollset));
     if (!destination.ok()) return destination.status();
     call_destination = std::move(*destination);
   } else {
