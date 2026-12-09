@@ -19,10 +19,12 @@ from contextvars import ContextVar
 import itertools
 import logging
 import os
+import sys
 import threading
 import unittest
 
 import grpc
+from grpc import _interceptor
 from grpc.framework.foundation import logging_pool
 
 from tests.unit import test_common
@@ -987,6 +989,63 @@ class InterceptorTest(unittest.TestCase):
                 "handler:handle_unary_unary[context-var-value]",
             ],
         )
+
+    def testInterceptedUnaryOutcomeRepr(self):
+        channel = grpc.intercept_channel(
+            self._channel, _LoggingInterceptor("c1", self._record)
+        )
+        _, call = _unary_unary_multi_callable(channel).with_call(
+            b"\x07\x08",
+            metadata=(("test", "InterceptedUnaryOutcomeRepr"),),
+        )
+        for text in (repr(call), str(call)):
+            self.assertIn("_UnaryOutcome", text)
+            self.assertIn("StatusCode.OK", text)
+            self.assertIn("response_type = bytes", text)
+            self.assertNotIn("object at 0x", text)
+
+    def testDefectiveClientInterceptorOutcomeRepr(self):
+        channel = grpc.intercept_channel(
+            self._channel, _DefectiveClientInterceptor()
+        )
+        call_future = _unary_unary_multi_callable(channel).future(
+            b"\x07\x08",
+            metadata=(("test", "DefectiveOutcomeRepr"),),
+        )
+        for text in (repr(call_future), str(call_future)):
+            self.assertIn("_FailureOutcome", text)
+            self.assertIn("StatusCode.INTERNAL", text)
+            self.assertIn("Defect", text)
+
+    def testFailureOutcomeReprDirect(self):
+        try:
+            raise ValueError("boom")
+        except ValueError as e:
+            outcome = _interceptor._FailureOutcome(e, sys.exc_info()[2])
+        self.assertEqual(str(outcome), repr(outcome))
+        self.assertIn("exception = ValueError('boom')", repr(outcome))
+        self.assertIn("StatusCode.INTERNAL", repr(outcome))
+
+    def testUnaryOutcomeReprFallbackDirect(self):
+        class _RaisingCall:
+            def code(self):
+                raise RuntimeError("bad call")
+
+            def details(self):
+                return None
+
+        class _NoCodeCall:
+            def code(self):
+                return None
+
+            def details(self):
+                return None
+
+        for call in (_RaisingCall(), _NoCodeCall()):
+            self.assertEqual(
+                repr(_interceptor._UnaryOutcome(b"x", call)),
+                "<_UnaryOutcome object>",
+            )
 
 
 if __name__ == "__main__":
