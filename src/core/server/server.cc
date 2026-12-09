@@ -795,7 +795,7 @@ class ConnectionContextCallDestination final : public UnstartedCallDestination {
  public:
   ConnectionContextCallDestination(
       RefCountedPtr<UnstartedCallDestination> wrapped,
-      std::shared_ptr<Connection> connection)
+      std::shared_ptr<experimental::Connection> connection)
       : wrapped_(std::move(wrapped)), connection_(std::move(connection)) {}
 
   void Orphaned() override {
@@ -810,7 +810,7 @@ class ConnectionContextCallDestination final : public UnstartedCallDestination {
 
  private:
   RefCountedPtr<UnstartedCallDestination> wrapped_;
-  std::shared_ptr<Connection> connection_;
+  std::shared_ptr<experimental::Connection> connection_;
 };
 
 }  // namespace
@@ -1799,10 +1799,9 @@ auto Server::MatchAndPublishCall(CallHandler call_handler,
 }
 
 absl::StatusOr<RefCountedPtr<UnstartedCallDestination>>
-Server::MakeCallDestination(const ChannelArgs& args,
-                            grpc_channel_stack_type channel_stack_type,
-                            const size_t cq_idx,
-                            std::shared_ptr<grpc_core::Connection> connection) {
+Server::MakeCallDestination(
+    const ChannelArgs& args, grpc_channel_stack_type channel_stack_type,
+    const size_t cq_idx, std::shared_ptr<experimental::Connection> connection) {
   InterceptionChainBuilder builder(args);
   // TODO(ctiller): find a way to avoid adding a server ref per call
   builder.AddOnClientInitialMetadata([self = Ref()](ClientMetadata& md) {
@@ -2685,7 +2684,8 @@ Server::ChannelData::~ChannelData() {
 
 void Server::ChannelData::InitTransport(
     RefCountedPtr<Server> server, RefCountedPtr<Channel> channel, size_t cq_idx,
-    Transport* transport, std::shared_ptr<grpc_core::Connection> connection) {
+    Transport* transport,
+    std::shared_ptr<experimental::Connection> connection) {
   server_ = std::move(server);
   channel_ = std::move(channel);
   cq_idx_ = cq_idx;

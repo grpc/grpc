@@ -26,10 +26,10 @@
 namespace grpc_core {
 
 struct CallConnectionContext {
-  explicit CallConnectionContext(std::shared_ptr<Connection> conn)
+  explicit CallConnectionContext(std::shared_ptr<experimental::Connection> conn)
       : connection(std::move(conn)) {}
 
-  std::shared_ptr<Connection> connection;
+  std::shared_ptr<experimental::Connection> connection;
 };
 
 template <>
@@ -38,7 +38,7 @@ struct ArenaContextType<CallConnectionContext> {
 };
 
 inline void MaybeSetCallConnectionContext(
-    Arena* arena, const std::shared_ptr<Connection>& connection) {
+    Arena* arena, const std::shared_ptr<experimental::Connection>& connection) {
   if (connection != nullptr) {
     arena->SetContext(arena->New<CallConnectionContext>(connection));
   }

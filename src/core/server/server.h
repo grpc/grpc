@@ -669,7 +669,7 @@ class Server : public ServerInterface,
     void InitTransport(
         RefCountedPtr<Server> server, RefCountedPtr<Channel> channel,
         size_t cq_idx, Transport* transport,
-        std::shared_ptr<grpc_core::Connection> connection = nullptr);
+        std::shared_ptr<experimental::Connection> connection = nullptr);
 
     RefCountedPtr<Server> server() const { return server_; }
     Channel* channel() const { return channel_.get(); }
@@ -708,7 +708,7 @@ class Server : public ServerInterface,
     grpc_closure finish_destroy_channel_closure_;
 
     RefCountedPtr<Arena> parent_arena_;
-    std::shared_ptr<grpc_core::Connection> connection_;
+    std::shared_ptr<experimental::Connection> connection_;
   };
 
   class CallData {
@@ -861,7 +861,7 @@ class Server : public ServerInterface,
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
 
-    // experimental::ServerConnection / grpc_core::Connection:
+    // experimental::ServerConnection / experimental::Connection:
     void Shutdown(absl::string_view reason,
                   absl::Duration grace_period) override;
     absl::string_view peer_address() const override { return peer_address_; }
@@ -1010,7 +1010,7 @@ class Server : public ServerInterface,
   absl::StatusOr<RefCountedPtr<UnstartedCallDestination>> MakeCallDestination(
       const ChannelArgs& args, grpc_channel_stack_type channel_stack_type,
       size_t cq_idx,
-      std::shared_ptr<grpc_core::Connection> connection = nullptr);
+      std::shared_ptr<experimental::Connection> connection = nullptr);
   // Returns the index of the CQ that new calls on a transport are matched
   // against first: the CQ whose pollset accepted the connection, or a random
   // CQ if none matches. Shared by the CallV1 and CallV3 transport paths so that

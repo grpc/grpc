@@ -19,7 +19,9 @@
 #include "absl/time/time.h"
 
 namespace grpc_core {
+namespace experimental {
 
+/// -- EXPERIMENTAL API --
 /// Base class representing an established client or server connection.
 /// Holding a std::shared_ptr<Connection> does NOT keep the underlying
 /// network connection, transport, channel, listener, or server alive.
@@ -34,8 +36,6 @@ class Connection {
   /// Connection object (even after the connection has closed).
   virtual absl::string_view peer_address() const = 0;
 };
-
-namespace experimental {
 
 /// -- EXPERIMENTAL API --
 /// Represents an established incoming connection on a gRPC server.
