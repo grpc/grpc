@@ -517,6 +517,7 @@ bool Server::ListenerState::OnHandshakeDone(Orphanable* handshaking_connection,
       if (owned_connection != nullptr) {
         GRPC_TRACE_LOG(server, INFO) << "tracking new active connection";
         active_connections_.insert(std::move(owned_connection));
+        owned_connection = nullptr;  // Eliminate use-after-move warnings below.
       }
     } else {
       GRPC_TRACE_LOG(server, INFO) << "did NOT find handshaking connection";
@@ -588,6 +589,7 @@ absl::Status Server::ListenerState::LegacyAddActiveConnection(
     } else {
       GRPC_TRACE_LOG(server, INFO) << "tracking new active connection";
       active_connections_.insert(std::move(owned_connection));
+      owned_connection = nullptr;  // Eliminate use-after-move warnings below.
     }
   }
   if (owned_connection != nullptr) {
