@@ -141,7 +141,8 @@ class Server : public ServerInterface,
   class OwningConnectionPtr {
    public:
     OwningConnectionPtr() = default;
-    OwningConnectionPtr(std::nullptr_t) {}  // NOLINT(runtime/explicit)
+    // NOLINTNEXTLINE(google-explicit-constructor)
+    OwningConnectionPtr(std::nullptr_t) {}
     explicit OwningConnectionPtr(std::shared_ptr<Connection> conn)
         : conn_(std::move(conn)) {}
     ~OwningConnectionPtr() { reset(); }
