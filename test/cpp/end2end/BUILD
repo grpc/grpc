@@ -189,6 +189,7 @@ grpc_cc_test(
     ],
     deps = [
         ":end2end_test_utils",
+        "//:channel_arg_names",
         "//:config_vars",
         "//:debug_location",
         "//:gpr",
