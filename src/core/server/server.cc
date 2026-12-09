@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/call/call_connection_context.h"
 #include "src/core/call/call_destination.h"
 #include "src/core/call/interception_chain.h"
 #include "src/core/call/server_call.h"
@@ -74,7 +75,6 @@
 #include "src/core/lib/surface/legacy_channel.h"
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/error_utils.h"
-#include "src/core/server/server_connection_context.h"
 #include "src/core/telemetry/metrics.h"
 #include "src/core/telemetry/stats.h"
 #include "src/core/util/crash.h"
@@ -492,9 +492,8 @@ bool Server::ListenerState::OnHandshakeDone(Orphanable* handshaking_connection,
   absl::StatusOr<RefCountedPtr<UnstartedCallDestination>> call_destination =
       absl::UnavailableError("handshake failed");
   if (transport != nullptr) {
-    connection = std::make_shared<Connection>(
-        Ref(), args.GetOwnedString(GRPC_ARG_ENDPOINT_PEER_ADDRESS).value_or(""),
-        /*hold_connection_quota=*/true);
+    connection = std::make_shared<Connection>(Ref(), args,
+                                              /*hold_connection_quota=*/true);
     call_destination = server_->PrepareCallLinkageForTransport(
         connection, std::move(transport), accepting_pollset, args);
     if (call_destination.ok()) {
@@ -567,8 +566,7 @@ absl::Status Server::ListenerState::LegacyAddActiveConnection(
       << "] LegacyAddActiveConnection(transport=" << transport.get() << ")";
   if (transport == nullptr) return absl::UnavailableError("handshake failed");
   auto connection = std::make_shared<Connection>(
-      Ref(), args.GetOwnedString(GRPC_ARG_ENDPOINT_PEER_ADDRESS).value_or(""),
-      /*hold_connection_quota=*/false);
+      Ref(), args, /*hold_connection_quota=*/false);
   absl::StatusOr<RefCountedPtr<UnstartedCallDestination>> call_destination =
       server_->PrepareCallLinkageForTransport(connection, std::move(transport),
                                               accepting_pollset, args);
@@ -797,7 +795,7 @@ class ConnectionContextCallDestination final : public UnstartedCallDestination {
  public:
   ConnectionContextCallDestination(
       RefCountedPtr<UnstartedCallDestination> wrapped,
-      std::shared_ptr<experimental::ServerConnection> connection)
+      std::shared_ptr<Connection> connection)
       : wrapped_(std::move(wrapped)), connection_(std::move(connection)) {}
 
   void Orphaned() override {
@@ -806,24 +804,24 @@ class ConnectionContextCallDestination final : public UnstartedCallDestination {
   }
 
   void StartCall(UnstartedCallHandler unstarted_call_handler) override {
-    MaybeSetServerConnectionContext(unstarted_call_handler.arena(),
-                                    connection_);
+    MaybeSetCallConnectionContext(unstarted_call_handler.arena(), connection_);
     wrapped_->StartCall(std::move(unstarted_call_handler));
   }
 
  private:
   RefCountedPtr<UnstartedCallDestination> wrapped_;
-  std::shared_ptr<experimental::ServerConnection> connection_;
+  std::shared_ptr<Connection> connection_;
 };
 
 }  // namespace
 
 Server::Connection::Connection(RefCountedPtr<ListenerState> listener_state,
-                               std::string peer_address,
+                               const ChannelArgs& args,
                                bool hold_connection_quota)
     : listener_state_(std::move(listener_state)),
       hold_connection_quota_(hold_connection_quota),
-      peer_address_(std::move(peer_address)) {}
+      peer_address_(
+          args.GetOwnedString(GRPC_ARG_ENDPOINT_PEER_ADDRESS).value_or("")) {}
 
 void Server::Connection::Shutdown(absl::string_view reason,
                                   absl::Duration grace_period) {
@@ -1801,10 +1799,10 @@ auto Server::MatchAndPublishCall(CallHandler call_handler,
 }
 
 absl::StatusOr<RefCountedPtr<UnstartedCallDestination>>
-Server::MakeCallDestination(
-    const ChannelArgs& args, grpc_channel_stack_type channel_stack_type,
-    const size_t cq_idx,
-    std::shared_ptr<experimental::ServerConnection> connection) {
+Server::MakeCallDestination(const ChannelArgs& args,
+                            grpc_channel_stack_type channel_stack_type,
+                            const size_t cq_idx,
+                            std::shared_ptr<grpc_core::Connection> connection) {
   InterceptionChainBuilder builder(args);
   // TODO(ctiller): find a way to avoid adding a server ref per call
   builder.AddOnClientInitialMetadata([self = Ref()](ClientMetadata& md) {
@@ -2022,7 +2020,7 @@ Server::PrepareCallLinkageForTransport(
     // cannot deliver RPCs before the connection is registered.
     chand->InitTransport(Ref(), std::move(*channel),
                          PickCqIndexForTransport(accepting_pollset),
-                         transport.get());
+                         transport.get(), connection);
     (void)transport.release();  // Channel has taken ownership.
   }
   // Setup channelz node.
@@ -2687,8 +2685,7 @@ Server::ChannelData::~ChannelData() {
 
 void Server::ChannelData::InitTransport(
     RefCountedPtr<Server> server, RefCountedPtr<Channel> channel, size_t cq_idx,
-    Transport* transport,
-    std::shared_ptr<experimental::ServerConnection> connection) {
+    Transport* transport, std::shared_ptr<grpc_core::Connection> connection) {
   server_ = std::move(server);
   channel_ = std::move(channel);
   cq_idx_ = cq_idx;
@@ -2771,7 +2768,7 @@ void Server::ChannelData::AcceptStream(void* arg, Transport* /*transport*/,
   args.server_transport_data = transport_server_data;
   args.send_deadline = Timestamp::InfFuture();
   auto arena_init = [chand](Arena* arena) {
-    MaybeSetServerConnectionContext(arena, chand->connection_);
+    MaybeSetCallConnectionContext(arena, chand->connection_);
   };
   args.arena_init_function = arena_init;
   grpc_call* call;

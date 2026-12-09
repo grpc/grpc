@@ -12,13 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef GRPC_SERVER_CONNECTION_H
-#define GRPC_SERVER_CONNECTION_H
+#ifndef GRPC_CONNECTION_H
+#define GRPC_CONNECTION_H
 
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 
 namespace grpc_core {
+
+/// Base class representing an established client or server connection.
+/// Holding a std::shared_ptr<Connection> does NOT keep the underlying
+/// network connection, transport, channel, listener, or server alive.
+/// All methods are thread-safe.
+class Connection {
+ public:
+  virtual ~Connection() = default;
+
+  /// Returns the peer address as a URI string (or empty string if unavailable,
+  /// e.g., for non-endpoint transports such as inproc).
+  /// The returned string_view remains valid for the lifetime of this
+  /// Connection object (even after the connection has closed).
+  virtual absl::string_view peer_address() const = 0;
+};
+
 namespace experimental {
 
 /// -- EXPERIMENTAL API --
@@ -26,10 +42,8 @@ namespace experimental {
 /// Holding a std::shared_ptr<ServerConnection> does NOT keep the underlying
 /// network connection, transport, listener, or server alive.
 /// All methods are thread-safe.
-class ServerConnection {
+class ServerConnection : public Connection {
  public:
-  virtual ~ServerConnection() = default;
-
   /// Initiates graceful shutdown of the connection.
   ///
   /// The server immediately sends GOAWAYs (with `reason` as debug data) to
@@ -43,15 +57,9 @@ class ServerConnection {
   /// or closed is a no-op.
   virtual void Shutdown(absl::string_view reason,
                         absl::Duration grace_period) = 0;
-
-  /// Returns the peer address as a URI string (or empty string if unavailable,
-  /// e.g., for non-endpoint transports such as inproc).
-  /// The returned string_view remains valid for the lifetime of this
-  /// ServerConnection object (even after the connection has closed).
-  virtual absl::string_view peer_address() const = 0;
 };
 
 }  // namespace experimental
 }  // namespace grpc_core
 
-#endif /* GRPC_SERVER_CONNECTION_H */
+#endif /* GRPC_CONNECTION_H */

@@ -15,7 +15,7 @@
 #ifndef GRPCPP_SERVER_CONNECTION_H
 #define GRPCPP_SERVER_CONNECTION_H
 
-#include <grpc/server_connection.h>
+#include <grpc/connection.h>
 #include <grpcpp/server_context.h>
 
 #include <memory>

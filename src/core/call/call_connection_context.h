@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef GRPC_SRC_CORE_SERVER_SERVER_CONNECTION_CONTEXT_H
-#define GRPC_SRC_CORE_SERVER_SERVER_CONNECTION_CONTEXT_H
+#ifndef GRPC_SRC_CORE_CALL_CALL_CONNECTION_CONTEXT_H
+#define GRPC_SRC_CORE_CALL_CALL_CONNECTION_CONTEXT_H
 
-#include <grpc/server_connection.h>
+#include <grpc/connection.h>
 #include <grpc/support/port_platform.h>
 
 #include <memory>
@@ -25,29 +25,25 @@
 
 namespace grpc_core {
 
-struct ServerConnectionContext {
-  explicit ServerConnectionContext(
-      std::shared_ptr<experimental::ServerConnection> conn)
+struct CallConnectionContext {
+  explicit CallConnectionContext(std::shared_ptr<Connection> conn)
       : connection(std::move(conn)) {}
 
-  std::shared_ptr<experimental::ServerConnection> connection;
+  std::shared_ptr<Connection> connection;
 };
 
 template <>
-struct ArenaContextType<ServerConnectionContext> {
-  static void Destroy(ServerConnectionContext* p) {
-    p->~ServerConnectionContext();
-  }
+struct ArenaContextType<CallConnectionContext> {
+  static void Destroy(CallConnectionContext* p) { p->~CallConnectionContext(); }
 };
 
-inline void MaybeSetServerConnectionContext(
-    Arena* arena,
-    const std::shared_ptr<experimental::ServerConnection>& connection) {
+inline void MaybeSetCallConnectionContext(
+    Arena* arena, const std::shared_ptr<Connection>& connection) {
   if (connection != nullptr) {
-    arena->SetContext(arena->New<ServerConnectionContext>(connection));
+    arena->SetContext(arena->New<CallConnectionContext>(connection));
   }
 }
 
 }  // namespace grpc_core
 
-#endif  // GRPC_SRC_CORE_SERVER_SERVER_CONNECTION_CONTEXT_H
+#endif  // GRPC_SRC_CORE_CALL_CALL_CONNECTION_CONTEXT_H

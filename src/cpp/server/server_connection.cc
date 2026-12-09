@@ -17,9 +17,10 @@
 
 #include <memory>
 
+#include "src/core/call/call_connection_context.h"
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/surface/call.h"
-#include "src/core/server/server_connection_context.h"
+#include "src/core/util/grpc_check.h"
 
 namespace grpc {
 namespace experimental {
@@ -28,9 +29,12 @@ std::shared_ptr<ServerConnection> GetConnection(
     const ServerContextBase& context) {
   grpc_call* call = context.c_call();
   if (call == nullptr) return nullptr;
+  GRPC_DCHECK(!grpc_call_is_client(call));
   auto* ctx = grpc_call_get_arena(call)
-                  ->GetContext<grpc_core::ServerConnectionContext>();
-  return ctx != nullptr ? ctx->connection : nullptr;
+                  ->GetContext<grpc_core::CallConnectionContext>();
+  return ctx != nullptr
+             ? std::static_pointer_cast<ServerConnection>(ctx->connection)
+             : nullptr;
 }
 
 }  // namespace experimental

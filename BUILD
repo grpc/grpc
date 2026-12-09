@@ -1955,6 +1955,7 @@ grpc_cc_library(
         "channel_arg_names",
         "channelz",
         "config",
+        "connection_hdrs",
         "cpp_impl_of",
         "debug_location",
         "exec_ctx",
@@ -1968,13 +1969,13 @@ grpc_cc_library(
         "orphanable",
         "promise",
         "ref_counted_ptr",
-        "server_connection_hdrs",
         "sockaddr_utils",
         "stats",
         "transport_auth_context",
         "//src/core:activity",
         "//src/core:arena",
         "//src/core:arena_promise",
+        "//src/core:call_connection_context",
         "//src/core:call_destination",
         "//src/core:call_spine",
         "//src/core:cancel_callback",
@@ -2005,7 +2006,6 @@ grpc_cc_library(
         "//src/core:random_early_detection",
         "//src/core:resolved_address",
         "//src/core:seq",
-        "//src/core:server_connection_context",
         "//src/core:server_interface",
         "//src/core:session_endpoint",
         "//src/core:shared_bit_gen",
@@ -2512,9 +2512,9 @@ grpc_cc_library(
 )
 
 grpc_cc_library(
-    name = "server_connection_hdrs",
+    name = "connection_hdrs",
     hdrs = [
-        "include/grpc/server_connection.h",
+        "include/grpc/connection.h",
     ],
     external_deps = [
         "absl/strings",
@@ -2963,11 +2963,12 @@ grpc_cc_library(
         "//bazel:server_connection",
     ],
     deps = [
+        "connection_hdrs",
         "grpc++_public_hdrs",
         "grpc_base",
-        "server_connection_hdrs",
         "//src/core:arena",
-        "//src/core:server_connection_context",
+        "//src/core:call_connection_context",
+        "//src/core:grpc_check",
     ],
 )
 

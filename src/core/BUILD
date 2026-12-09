@@ -3739,18 +3739,6 @@ grpc_cc_library(
 )
 
 grpc_cc_library(
-    name = "server_connection_context",
-    hdrs = [
-        "server/server_connection_context.h",
-    ],
-    deps = [
-        "arena",
-        "//:gpr_platform",
-        "//:server_connection_hdrs",
-    ],
-)
-
-grpc_cc_library(
     name = "server_interface",
     hdrs = [
         "server/server_interface.h",
@@ -11861,6 +11849,18 @@ grpc_cc_library(
         "ref_counted",
         "//:gpr_platform",
         "//:grpc_trace",
+    ],
+)
+
+grpc_cc_library(
+    name = "call_connection_context",
+    hdrs = [
+        "call/call_connection_context.h",
+    ],
+    deps = [
+        "arena",
+        "//:connection_hdrs",
+        "//:gpr_platform",
     ],
 )
 

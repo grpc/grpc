@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <grpc/connection.h>
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/grpc.h>
-#include <grpc/server_connection.h>
 #include <grpc/support/time.h>
 
 #include <chrono>
@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/call/call_connection_context.h"
 #include "src/core/call/call_destination.h"
 #include "src/core/call/call_spine.h"
 #include "src/core/call/metadata.h"
@@ -48,7 +49,6 @@
 #include "src/core/lib/transport/transport.h"
 #include "src/core/server/server.h"
 #include "src/core/server/server_config_selector.h"
-#include "src/core/server/server_connection_context.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted_ptr.h"
@@ -113,7 +113,8 @@ class ServerTestPeer {
 
   absl::StatusOr<RefCountedPtr<UnstartedCallDestination>>
   MakeCallDestinationWithoutConnection(const ChannelArgs& args) {
-    return server_->MakeCallDestination(args, GRPC_SERVER_CHANNEL);
+    return server_->MakeCallDestination(args, GRPC_SERVER_CHANNEL,
+                                        /*cq_idx=*/0);
   }
 
   size_t DrainingBucketCount() {
@@ -187,7 +188,7 @@ class ServerTestPeer {
       Server::ListenerState* listener_state, OrphanablePtr<Transport> transport,
       const ChannelArgs& args, bool hold_connection_quota) {
     auto connection = std::make_shared<Server::Connection>(
-        listener_state->Ref(), "", hold_connection_quota);
+        listener_state->Ref(), args, hold_connection_quota);
     auto call_destination = server_->PrepareCallLinkageForTransport(
         connection, std::move(transport), nullptr, args);
     EXPECT_TRUE(call_destination.ok()) << call_destination.status();
@@ -1277,7 +1278,7 @@ TEST_F(ServerConnectionManagementTest,
 }
 
 TEST_F(ServerConnectionManagementTest,
-       V3CallDestinationSetsServerConnectionContextOnArena) {
+       V3CallDestinationSetsCallConnectionContextOnArena) {
   ServerTestPeer peer(server_.get());
   auto conn = AddActiveConnection("ipv4:127.0.0.1:2222");
   std::shared_ptr<experimental::ServerConnection> handle =
@@ -1290,7 +1291,7 @@ TEST_F(ServerConnectionManagementTest,
   ASSERT_NE(dest, nullptr);
 
   // Start a call through ConnectionContextCallDestination and verify
-  // ServerConnectionContext is populated on the call arena.
+  // CallConnectionContext is populated on the call arena.
   {
     ExecCtx exec_ctx;
     auto arena = SimpleArenaAllocator()->MakeArena();
@@ -1304,7 +1305,7 @@ TEST_F(ServerConnectionManagementTest,
           return Empty{};
         });
     event_engine_->DrainRunQueue();
-    auto* ctx = raw_arena->GetContext<ServerConnectionContext>();
+    auto* ctx = raw_arena->GetContext<CallConnectionContext>();
     ASSERT_NE(ctx, nullptr);
     EXPECT_EQ(ctx->connection, handle);
     EXPECT_EQ(ctx->connection->peer_address(), "ipv4:127.0.0.1:2222");
@@ -1335,7 +1336,7 @@ TEST_F(ServerConnectionManagementTest,
           return Empty{};
         });
     event_engine_->DrainRunQueue();
-    EXPECT_EQ(raw_arena->GetContext<ServerConnectionContext>(), nullptr);
+    EXPECT_EQ(raw_arena->GetContext<CallConnectionContext>(), nullptr);
     call.initiator.SpawnInfallible("cancel_call", [&call]() {
       call.initiator.Cancel();
       return Empty{};
