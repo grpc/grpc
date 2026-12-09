@@ -46,14 +46,12 @@
 #include <functional>
 #include <limits>
 #include <map>
-#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/surface/call.h"
-#include "src/core/server/server_connection_context.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/no_destruct.h"
@@ -568,14 +566,6 @@ void ServerContextBase::CreateCallMetricRecorder(
 grpc::string_ref ServerContextBase::ExperimentalGetAuthority() const {
   absl::string_view authority = grpc_call_server_authority(call_.call);
   return grpc::string_ref(authority.data(), authority.size());
-}
-
-std::shared_ptr<experimental::ServerConnection>
-ServerContextBase::ExperimentalGetConnection() const {
-  if (call_.call == nullptr) return nullptr;
-  auto* ctx = grpc_call_get_arena(call_.call)
-                  ->GetContext<grpc_core::ServerConnectionContext>();
-  return ctx != nullptr ? ctx->connection : nullptr;
 }
 
 }  // namespace grpc

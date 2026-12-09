@@ -54,4 +54,4 @@ class ServerConnection {
 }  // namespace experimental
 }  // namespace grpc_core
 
-#endif  // GRPC_SERVER_CONNECTION_H
+#endif /* GRPC_SERVER_CONNECTION_H */

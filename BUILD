@@ -346,7 +346,6 @@ GRPC_PUBLIC_HDRS = [
     "include/grpc/grpc_security.h",
     "include/grpc/grpc_security_constants.h",
     "include/grpc/passive_listener.h",
-    "include/grpc/server_connection.h",
     "include/grpc/slice.h",
     "include/grpc/slice_buffer.h",
     "include/grpc/status.h",
@@ -532,7 +531,6 @@ GRPCXX_PUBLIC_HDRS = [
     "include/grpcpp/security/tls_credentials_options.h",
     "include/grpcpp/server.h",
     "include/grpcpp/server_builder.h",
-    "include/grpcpp/server_connection.h",
     "include/grpcpp/server_context.h",
     "include/grpcpp/server_interface.h",
     "include/grpcpp/server_posix.h",
@@ -980,7 +978,6 @@ grpc_cc_library(
     external_deps = [
         "absl/status:statusor",
         "absl/strings",
-        "absl/time",
         "absl/types:span",
         "absl/utility",
         "absl/functional:any_invocable",
@@ -1971,6 +1968,7 @@ grpc_cc_library(
         "orphanable",
         "promise",
         "ref_counted_ptr",
+        "server_connection_hdrs",
         "sockaddr_utils",
         "stats",
         "transport_auth_context",
@@ -2430,7 +2428,6 @@ grpc_cc_library(
         "absl/status",
         "absl/status:statusor",
         "absl/strings",
-        "absl/time",
         "absl/types:span",
     ],
     public_hdrs = GRPC_PUBLIC_HDRS,
@@ -2511,6 +2508,18 @@ grpc_cc_library(
         "grpc_public_hdrs",
         "grpc_trace",
     ],
+)
+
+grpc_cc_library(
+    name = "server_connection_hdrs",
+    hdrs = [
+        "include/grpc/server_connection.h",
+    ],
+    external_deps = [
+        "absl/strings",
+        "absl/time",
+    ],
+    visibility = ["//:__subpackages__"],
 )
 
 grpc_cc_library(
@@ -2760,7 +2769,6 @@ grpc_cc_library(
         "//src/core:no_destruct",
         "//src/core:ref_counted",
         "//src/core:resource_quota",
-        "//src/core:server_connection_context",
         "//src/core:session_endpoint",
         "//src/core:slice",
         "//src/core:slice_buffer",
@@ -2855,7 +2863,6 @@ grpc_cc_library(
         "//src/core:no_destruct",
         "//src/core:ref_counted",
         "//src/core:resource_quota",
-        "//src/core:server_connection_context",
         "//src/core:session_endpoint",
         "//src/core:slice",
         "//src/core:socket_mutator",
@@ -2940,6 +2947,27 @@ grpc_cc_library(
         ":reflection_v1alpha_cc_grpc",
     ],
     alwayslink = 1,
+)
+
+grpc_cc_library(
+    name = "grpcpp_server_connection",
+    srcs = [
+        "src/cpp/server/server_connection.cc",
+    ],
+    public_hdrs = [
+        "include/grpcpp/server_connection.h",
+    ],
+    visibility = [
+        "//:__subpackages__",
+        "//bazel:server_connection",
+    ],
+    deps = [
+        "grpc++_public_hdrs",
+        "grpc_base",
+        "server_connection_hdrs",
+        "//src/core:arena",
+        "//src/core:server_connection_context",
+    ],
 )
 
 grpc_cc_library(

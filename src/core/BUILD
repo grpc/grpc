@@ -3746,7 +3746,7 @@ grpc_cc_library(
     deps = [
         "arena",
         "//:gpr_platform",
-        "//:grpc_public_hdrs",
+        "//:server_connection_hdrs",
     ],
 )
 

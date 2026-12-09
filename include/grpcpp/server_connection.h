@@ -16,11 +16,23 @@
 #define GRPCPP_SERVER_CONNECTION_H
 
 #include <grpc/server_connection.h>
+#include <grpcpp/server_context.h>
+
+#include <memory>
 
 namespace grpc {
 namespace experimental {
 
 using grpc_core::experimental::ServerConnection;
+
+/// -- EXPERIMENTAL API --
+/// Returns the ServerConnection on which this RPC was received, or nullptr if
+/// no call is bound or the server_connection_management experiment is disabled.
+///
+/// For Virtual RPCs, returns the connection representing the outer stream
+/// rather than the underlying TCP connection.
+std::shared_ptr<ServerConnection> GetConnection(
+    const ServerContextBase& context);
 
 }  // namespace experimental
 }  // namespace grpc

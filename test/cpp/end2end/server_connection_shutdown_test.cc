@@ -52,13 +52,15 @@ namespace grpc {
 namespace testing {
 namespace {
 
+using ::grpc::experimental::GetConnection;
 using ::grpc::experimental::ServerConnection;
 
 class ConnectionTrackingService final : public EchoTestService::Service {
  public:
   Status Echo(ServerContext* context, const EchoRequest* request,
               EchoResponse* response) override {
-    auto conn = context->ExperimentalGetConnection();
+    const ServerContext& const_ctx = *context;
+    auto conn = GetConnection(const_ctx);
     std::string peer = context->peer();
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -75,7 +77,7 @@ class ConnectionTrackingService final : public EchoTestService::Service {
   Status BidiStream(
       ServerContext* context,
       ServerReaderWriter<EchoResponse, EchoRequest>* stream) override {
-    auto conn = context->ExperimentalGetConnection();
+    auto conn = GetConnection(*context);
     {
       std::lock_guard<std::mutex> lock(mu_);
       last_connection_ = conn;
@@ -122,7 +124,8 @@ class ConnectionTrackingCallbackService final
   ServerUnaryReactor* Echo(CallbackServerContext* context,
                            const EchoRequest* request,
                            EchoResponse* response) override {
-    auto conn = context->ExperimentalGetConnection();
+    const CallbackServerContext& const_ctx = *context;
+    auto conn = GetConnection(const_ctx);
     {
       std::lock_guard<std::mutex> lock(mu_);
       last_connection_ = std::move(conn);
@@ -218,10 +221,10 @@ class ServerConnectionShutdownTest : public ::testing::Test {
 };
 
 TEST_F(ServerConnectionShutdownTest, UnboundContextReturnsNull) {
-  ServerContext sync_ctx;
-  EXPECT_EQ(sync_ctx.ExperimentalGetConnection(), nullptr);
-  CallbackServerContext callback_ctx;
-  EXPECT_EQ(callback_ctx.ExperimentalGetConnection(), nullptr);
+  const ServerContext sync_ctx;
+  EXPECT_EQ(GetConnection(sync_ctx), nullptr);
+  const CallbackServerContext callback_ctx;
+  EXPECT_EQ(GetConnection(callback_ctx), nullptr);
 }
 
 TEST_F(ServerConnectionShutdownTest, ExperimentDisabledReturnsNull) {
@@ -318,7 +321,7 @@ TEST_F(ServerConnectionShutdownTest,
     ASSERT_TRUE(cq->Next(&tag, &ok));
     ASSERT_TRUE(ok);
     ASSERT_EQ(tag, reinterpret_cast<void*>(1));
-    observed_conn = ctx.ExperimentalGetConnection();
+    observed_conn = GetConnection(ctx);
     EchoResponse resp;
     resp.set_message(req.message());
     responder.Finish(resp, Status::OK, reinterpret_cast<void*>(2));

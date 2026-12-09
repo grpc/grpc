@@ -604,6 +604,7 @@ grpc_cc_test(
         "//:grpc++",
         "//:grpc++_public_hdrs",
         "//:grpc_public_hdrs",
+        "//:grpcpp_server_connection",
         "//src/core:experiments",
         "//src/proto/grpc/testing:echo_cc_grpc",
         "//src/proto/grpc/testing:echo_messages_cc_proto",

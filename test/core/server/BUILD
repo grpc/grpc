@@ -68,6 +68,7 @@ grpc_cc_test(
         "//:orphanable",
         "//:ref_counted_ptr",
         "//:server",
+        "//:server_connection_hdrs",
         "//src/core:arena",
         "//src/core:call_destination",
         "//src/core:call_spine",

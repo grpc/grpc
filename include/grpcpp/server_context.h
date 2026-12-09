@@ -53,12 +53,6 @@ struct grpc_metadata;
 struct grpc_call;
 struct census_context;
 
-namespace grpc_core {
-namespace experimental {
-class ServerConnection;
-}  // namespace experimental
-}  // namespace grpc_core
-
 namespace grpc {
 template <class W, class R>
 class ServerAsyncReader;
@@ -188,7 +182,6 @@ template <typename T>
 std::shared_ptr<T> GetSessionContext(const ServerContextBase* context);
 
 class CallMetricRecorder;
-using grpc_core::experimental::ServerConnection;
 class ServerMetricRecorder;
 namespace internal {
 template <class RequestType>
@@ -370,7 +363,7 @@ class ServerContextBase {
 
   /// Should be used for framework-level extensions only.
   /// Applications never need to call this method.
-  grpc_call* c_call() { return call_.call; }
+  grpc_call* c_call() const { return call_.call; }
 
   /// Get the \a CallMetricRecorder object for the current RPC.
   /// Use it to record metrics during your RPC to send back to the
@@ -388,16 +381,6 @@ class ServerContextBase {
   /// EXPERIMENTAL API
   /// Returns the call's authority.
   grpc::string_ref ExperimentalGetAuthority() const;
-
-  /// EXPERIMENTAL API
-  /// Returns the ServerConnection on which this RPC was received, or nullptr if
-  /// no call is bound or the server_connection_management experiment is
-  /// disabled.
-  ///
-  /// For Virtual RPCs, returns the connection representing the outer stream
-  /// rather than the underlying TCP connection.
-  std::shared_ptr<experimental::ServerConnection> ExperimentalGetConnection()
-      const;
 
  protected:
   /// Async only. Has to be called before the rpc starts.
@@ -737,7 +720,6 @@ class ServerContext : public ServerContextBase {
   using ServerContextBase::compression_level;
   using ServerContextBase::compression_level_set;
   using ServerContextBase::deadline;
-  using ServerContextBase::ExperimentalGetConnection;
   using ServerContextBase::IsCancelled;
   using ServerContextBase::peer;
   using ServerContextBase::raw_deadline;
@@ -781,7 +763,6 @@ class CallbackServerContext : public ServerContextBase {
   using ServerContextBase::compression_level_set;
   using ServerContextBase::context_allocator;
   using ServerContextBase::deadline;
-  using ServerContextBase::ExperimentalGetConnection;
   using ServerContextBase::IsCancelled;
   using ServerContextBase::peer;
   using ServerContextBase::raw_deadline;

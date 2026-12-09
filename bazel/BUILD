@@ -280,6 +280,11 @@ package_group(
 )
 
 package_group(
+    name = "server_connection",
+    packages = [],
+)
+
+package_group(
     name = "virtual_rpcs",
     packages = [],
 )
