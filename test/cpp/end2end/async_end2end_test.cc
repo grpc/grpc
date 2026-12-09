@@ -18,6 +18,7 @@
 
 #include <grpc/grpc.h>
 #include <grpc/health/v1/health.grpc.pb.h>
+#include <grpc/impl/channel_arg_names.h>
 #include <grpc/support/alloc.h>
 #include <grpc/support/time.h>
 #include <grpcpp/channel.h>
@@ -28,10 +29,14 @@
 #include <grpcpp/server_builder.h>
 #include <grpcpp/server_context.h>
 #include <grpcpp/support/channel_arguments.h>
+#include <grpcpp/support/status.h>
 
 #include <cinttypes>
 #include <memory>
+#include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "src/core/client_channel/backup_poller.h"
 #include "src/core/config/config_vars.h"
@@ -46,13 +51,14 @@
 #include "test/core/test_util/port.h"
 #include "test/core/test_util/test_config.h"
 #include "test/cpp/end2end/end2end_test_utils.h"
-#include "test/cpp/end2end/test_service_impl.h"
 #include "test/cpp/util/string_ref_helper.h"
 #include "test/cpp/util/test_credentials_provider.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
 
 #ifdef GRPC_POSIX_SOCKET_EV
 #include "src/core/lib/iomgr/ev_posix.h"
@@ -271,22 +277,17 @@ class ServerBuilderSyncPluginDisabler : public grpc::ServerBuilderOption {
 class TestScenario {
  public:
   TestScenario(bool inproc_stub, const std::string& creds_type, bool hcs,
-               const std::string& content, bool use_virtual_rpcs = false)
+               const std::string& content)
       : inproc(inproc_stub),
         health_check_service(hcs),
         credentials_type(creds_type),
-        message_content(content),
-        use_virtual_rpcs_(use_virtual_rpcs) {}
+        message_content(content) {}
   void Log() const;
-  bool use_virtual_rpcs() const { return use_virtual_rpcs_; }
 
   bool inproc;
   bool health_check_service;
   const std::string credentials_type;
   const std::string message_content;
-
- private:
-  bool use_virtual_rpcs_;
 };
 
 std::ostream& operator<<(std::ostream& out, const TestScenario& scenario) {
@@ -294,9 +295,7 @@ std::ostream& operator<<(std::ostream& out, const TestScenario& scenario) {
              << ", credentials='" << scenario.credentials_type
              << ", health_check_service="
              << (scenario.health_check_service ? "true" : "false")
-             << "', message_size=" << scenario.message_content.size()
-             << ", virtual=" << (scenario.use_virtual_rpcs() ? "true" : "false")
-             << "}";
+             << "', message_size=" << scenario.message_content.size() << "}";
 }
 
 void TestScenario::Log() const {
@@ -320,12 +319,6 @@ class AsyncEnd2endTest : public ::testing::TestWithParam<TestScenario> {
   }
 
   void TearDown() override {
-    if (session_context_) {
-      session_context_->TryCancel();
-      if (session_done_) {
-        session_done_->WaitForNotification();
-      }
-    }
     stub_.reset();
     ServerShutdown();
     grpc_recycle_unused_port(port_);
@@ -348,9 +341,7 @@ class AsyncEnd2endTest : public ::testing::TestWithParam<TestScenario> {
     auto server_creds = GetCredentialsProvider()->GetServerCredentials(
         GetParam().credentials_type);
     builder.AddListeningPort(server_address_.str(), server_creds);
-    service_ = std::make_unique<
-        TestMultipleServiceImpl<grpc::testing::EchoTestService::AsyncService>>(
-        GetParam().use_virtual_rpcs());
+    service_ = std::make_unique<grpc::testing::EchoTestService::AsyncService>();
     builder.RegisterService(service_.get());
     if (GetParam().health_check_service) {
       builder.RegisterService(&health_check_);
@@ -376,19 +367,6 @@ class AsyncEnd2endTest : public ::testing::TestWithParam<TestScenario> {
         !(GetParam().inproc) ? grpc::CreateCustomChannel(server_address_.str(),
                                                          channel_creds, args)
                              : server_->InProcessChannel(args);
-
-    if (GetParam().use_virtual_rpcs()) {
-      session_context_ = std::make_unique<grpc::ClientContext>();
-      session_request_ = std::make_unique<grpc::testing::EchoRequest>();
-      session_request_->set_message("Session request");
-      session_done_ = std::make_unique<absl::Notification>();
-
-      channel = MaybeWrapVirtualChannel<grpc::testing::EchoRequest,
-                                        grpc::testing::EchoResponse>(
-          channel, args, true, session_context_.get(), session_request_.get(),
-          session_done_.get());
-    }
-
     stub_ = grpc::testing::EchoTestService::NewStub(channel);
   }
 
@@ -428,15 +406,10 @@ class AsyncEnd2endTest : public ::testing::TestWithParam<TestScenario> {
   std::unique_ptr<ServerCompletionQueue> cq_;
   std::unique_ptr<grpc::testing::EchoTestService::Stub> stub_;
   std::unique_ptr<Server> server_;
-  std::unique_ptr<
-      TestMultipleServiceImpl<grpc::testing::EchoTestService::AsyncService>>
-      service_;
+  std::unique_ptr<grpc::testing::EchoTestService::AsyncService> service_;
   HealthCheck health_check_;
   std::ostringstream server_address_;
   int port_;
-  std::unique_ptr<grpc::ClientContext> session_context_;
-  std::unique_ptr<grpc::testing::EchoRequest> session_request_;
-  std::unique_ptr<absl::Notification> session_done_;
 };
 
 TEST_P(AsyncEnd2endTest, SimpleRpc) {
@@ -495,8 +468,49 @@ TEST_P(AsyncEnd2endTest, SequentialRpcs) {
   SendRpc(10);
 }
 
+TEST_P(AsyncEnd2endTest, LocalAddress) {
+  ResetStub();
+
+  ClientContext cli_ctx;
+  ServerContext srv_ctx;
+  grpc::ServerAsyncResponseWriter<EchoResponse> response_writer(&srv_ctx);
+
+  // No call is bound to the context yet.
+  EXPECT_EQ(srv_ctx.local_address(), "");
+
+  EchoRequest send_request;
+  send_request.set_message(GetParam().message_content);
+  std::unique_ptr<ClientAsyncResponseReader<EchoResponse>> response_reader(
+      stub_->AsyncEcho(&cli_ctx, send_request, cq_.get()));
+  EchoRequest recv_request;
+  service_->RequestEcho(&srv_ctx, &recv_request, &response_writer, cq_.get(),
+                        cq_.get(), tag(2));
+  EchoResponse recv_response;
+  Status recv_status;
+  response_reader->Finish(&recv_response, &recv_status, tag(4));
+  Verifier().Expect(2, true).Verify(cq_.get());
+
+  const std::string local_address = srv_ctx.local_address();
+  if (GetParam().inproc) {
+    // The inproc transport has no socket addresses.
+    EXPECT_EQ(local_address, "unknown");
+  } else {
+    EXPECT_TRUE(absl::StartsWith(local_address, "ipv4:") ||
+                absl::StartsWith(local_address, "ipv6:"))
+        << local_address;
+    EXPECT_TRUE(absl::EndsWith(local_address, absl::StrCat(":", port_)))
+        << local_address;
+    EXPECT_NE(local_address, srv_ctx.peer());
+  }
+
+  EchoResponse send_response;
+  send_response.set_message(recv_request.message());
+  response_writer.Finish(send_response, Status::OK, tag(3));
+  Verifier().Expect(3, true).Expect(4, true).Verify(cq_.get());
+  EXPECT_TRUE(recv_status.ok());
+}
+
 TEST_P(AsyncEnd2endTest, ReconnectChannel) {
-  SKIP_IF_VIRTUAL();
   // GRPC_CLIENT_CHANNEL_BACKUP_POLL_INTERVAL_MS is set to 100ms in main()
   if (GetParam().inproc) {
     return;
@@ -1344,8 +1358,8 @@ TEST_P(AsyncEnd2endTest, MetadataRpc) {
 
 // Server uses AsyncNotifyWhenDone API to check for cancellation
 TEST_P(AsyncEnd2endTest, ServerCheckCancellation) {
-  // TODO(akshitpatel) [PH2][P3][Client] Fix bug.
-  SKIP_TEST_FOR_PH2_CLIENT("WIP Timeout for PH2");
+  SKIP_TEST_FOR_PH2_CLIENT(
+      "TODO(akshitpatel) [PH2][P3][Client] Fix bug. WIP Timeout for PH2");
   ResetStub();
 
   EchoRequest send_request;
@@ -1946,52 +1960,45 @@ class AsyncEnd2endServerTryCancelTest : public AsyncEnd2endTest {
 };
 
 TEST_P(AsyncEnd2endServerTryCancelTest, ClientStreamingServerTryCancelBefore) {
-  // TODO(akshitpatel) [PH2][P3][Client] Fix bug.
-  SKIP_TEST_FOR_PH2_CLIENT("WIP `Check failed` for PH2");
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
+  SKIP_TEST_FOR_PH2_CLIENT(
+      "TODO(akshitpatel) [PH2][P3][Client] Fix bug. WIP `Check failed` for "
+      "PH2");
   TestClientStreamingServerCancel(CANCEL_BEFORE_PROCESSING);
 }
 
 TEST_P(AsyncEnd2endServerTryCancelTest, ClientStreamingServerTryCancelDuring) {
-  // TODO(akshitpatel) [PH2][P3][Client] Fix bug. Likley same bug as
-  // ClientStreamingServerTryCancelBefore.
-  SKIP_TEST_FOR_PH2_CLIENT("WIP `Check failed` for PH2");
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
+  // Likely the same bug as ClientStreamingServerTryCancelBefore.
+  SKIP_TEST_FOR_PH2_CLIENT(
+      "TODO(akshitpatel) [PH2][P3][Client] Fix bug. WIP `Check failed` for "
+      "PH2");
   TestClientStreamingServerCancel(CANCEL_DURING_PROCESSING);
 }
 
 TEST_P(AsyncEnd2endServerTryCancelTest, ClientStreamingServerTryCancelAfter) {
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   TestClientStreamingServerCancel(CANCEL_AFTER_PROCESSING);
 }
 
 TEST_P(AsyncEnd2endServerTryCancelTest, ServerStreamingServerTryCancelBefore) {
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   TestServerStreamingServerCancel(CANCEL_BEFORE_PROCESSING);
 }
 
 TEST_P(AsyncEnd2endServerTryCancelTest, ServerStreamingServerTryCancelDuring) {
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   TestServerStreamingServerCancel(CANCEL_DURING_PROCESSING);
 }
 
 TEST_P(AsyncEnd2endServerTryCancelTest, ServerStreamingServerTryCancelAfter) {
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   TestServerStreamingServerCancel(CANCEL_AFTER_PROCESSING);
 }
 
 TEST_P(AsyncEnd2endServerTryCancelTest, ServerBidiStreamingTryCancelBefore) {
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   TestBidiStreamingServerCancel(CANCEL_BEFORE_PROCESSING);
 }
 
 TEST_P(AsyncEnd2endServerTryCancelTest, ServerBidiStreamingTryCancelDuring) {
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   TestBidiStreamingServerCancel(CANCEL_DURING_PROCESSING);
 }
 
 TEST_P(AsyncEnd2endServerTryCancelTest, ServerBidiStreamingTryCancelAfter) {
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   TestBidiStreamingServerCancel(CANCEL_AFTER_PROCESSING);
 }
 
@@ -2043,19 +2050,142 @@ std::vector<TestScenario> CreateTestScenarios(bool /*test_secure*/,
     for (auto msg = messages.begin(); msg != messages.end(); msg++) {
       for (auto cred = credentials_types.begin();
            cred != credentials_types.end(); ++cred) {
-        scenarios.emplace_back(false, *cred, health_check_service, *msg, false);
-        if (!IsPh2Test()) {
-          scenarios.emplace_back(false, *cred, health_check_service, *msg,
-                                 true);
-        }
+        scenarios.emplace_back(false, *cred, health_check_service, *msg);
       }
       if (insec_ok()) {
         scenarios.emplace_back(true, kInsecureCredentialsType,
-                               health_check_service, *msg, false);
+                               health_check_service, *msg);
       }
     }
   }
   return scenarios;
+}
+
+TEST(AsyncEnd2endMultiCqTest, CallsFromManyConnectionsUseSeveralCqs) {
+  constexpr int kNumServerCqs = 4;
+  constexpr int kNumChannels = 16;
+  constexpr int kRpcsPerChannel = 4;
+  // Each CQ alone has room for every RPC in the test, so a server that always
+  // starts matching at CQ 0 publishes all of them on CQ 0.
+  constexpr int kRequestedCallsPerCq = kNumChannels * kRpcsPerChannel;
+
+  struct RequestedCall {
+    ServerContext ctx;
+    EchoRequest request;
+    ServerAsyncResponseWriter<EchoResponse> responder{&ctx};
+    bool finishing = false;
+  };
+
+  std::string credentials_type = kInsecureCredentialsType;
+  if (GetCredentialsProvider()->GetChannelCredentials(kInsecureCredentialsType,
+                                                      nullptr) == nullptr) {
+    const std::vector<std::string> secure_types =
+        GetCredentialsProvider()->GetSecureCredentialsTypeList();
+    GRPC_CHECK(!secure_types.empty());
+    credentials_type = secure_types.front();
+  }
+
+  const int port = grpc_pick_unused_port_or_die();
+  const std::string server_address = absl::StrCat("localhost:", port);
+
+  EchoTestService::AsyncService service;
+  ServerBuilder builder;
+  builder.AddListeningPort(
+      server_address,
+      GetCredentialsProvider()->GetServerCredentials(credentials_type));
+  builder.RegisterService(&service);
+  std::vector<std::unique_ptr<ServerCompletionQueue>> cqs;
+  cqs.reserve(kNumServerCqs);
+  for (int cq_idx = 0; cq_idx < kNumServerCqs; ++cq_idx) {
+    cqs.push_back(builder.AddCompletionQueue());
+  }
+  std::unique_ptr<Server> server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+
+  std::vector<std::vector<std::unique_ptr<RequestedCall>>> requested_calls(
+      kNumServerCqs);
+  for (int cq_idx = 0; cq_idx < kNumServerCqs; ++cq_idx) {
+    requested_calls[cq_idx].reserve(kRequestedCallsPerCq);
+    for (int request_idx = 0; request_idx < kRequestedCallsPerCq;
+         ++request_idx) {
+      std::unique_ptr<RequestedCall> call = std::make_unique<RequestedCall>();
+      service.RequestEcho(&call->ctx, &call->request, &call->responder,
+                          cqs[cq_idx].get(), cqs[cq_idx].get(), call.get());
+      requested_calls[cq_idx].push_back(std::move(call));
+    }
+  }
+
+  // Each CQ thread writes only its own entry, read after the threads join.
+  std::vector<int> calls_per_cq(kNumServerCqs, 0);
+  std::vector<std::thread> cq_threads;
+  cq_threads.reserve(kNumServerCqs);
+  for (int cq_idx = 0; cq_idx < kNumServerCqs; ++cq_idx) {
+    cq_threads.emplace_back([&cqs, &calls_per_cq, cq_idx]() {
+      void* tag = nullptr;
+      bool ok = false;
+      while (cqs[cq_idx]->Next(&tag, &ok)) {
+        RequestedCall* const call = static_cast<RequestedCall*>(tag);
+        if (!ok || call->finishing) continue;
+        ++calls_per_cq[cq_idx];
+        call->finishing = true;
+        EchoResponse response;
+        response.set_message(
+            absl::StrCat(cq_idx, ":", call->request.message()));
+        call->responder.Finish(response, Status::OK, call);
+      }
+    });
+  }
+
+  for (int channel_idx = 0; channel_idx < kNumChannels; ++channel_idx) {
+    ChannelArguments args;
+    ApplyCommonChannelArguments(args);
+    // Gives every channel its own connection.
+    args.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
+    const std::shared_ptr<ChannelCredentials> channel_creds =
+        GetCredentialsProvider()->GetChannelCredentials(credentials_type,
+                                                        &args);
+    std::unique_ptr<EchoTestService::Stub> stub = EchoTestService::NewStub(
+        CreateCustomChannel(server_address, channel_creds, args));
+    std::string channel_cq_prefix;
+    for (int rpc_idx = 0; rpc_idx < kRpcsPerChannel; ++rpc_idx) {
+      ClientContext ctx;
+      EchoRequest request;
+      request.set_message(
+          absl::StrCat("channel ", channel_idx, " rpc ", rpc_idx));
+      EchoResponse response;
+      const Status status = stub->Echo(&ctx, request, &response);
+      EXPECT_TRUE(status.ok()) << status.error_message();
+      const std::string expected_suffix = absl::StrCat(":", request.message());
+      EXPECT_TRUE(absl::EndsWith(response.message(), expected_suffix))
+          << response.message();
+      if (!absl::EndsWith(response.message(), expected_suffix)) continue;
+      const std::string cq_prefix = response.message().substr(
+          0, response.message().size() - expected_suffix.size());
+      if (rpc_idx == 0) {
+        channel_cq_prefix = cq_prefix;
+      } else {
+        // Every call on the same connection starts matching at the same CQ.
+        EXPECT_EQ(cq_prefix, channel_cq_prefix) << "channel " << channel_idx;
+      }
+    }
+  }
+
+  server->Shutdown();
+  for (std::unique_ptr<ServerCompletionQueue>& cq : cqs) cq->Shutdown();
+  for (std::thread& thread : cq_threads) thread.join();
+  grpc_recycle_unused_port(port);
+
+  int cqs_with_calls = 0;
+  int total_calls = 0;
+  for (const int count : calls_per_cq) {
+    if (count > 0) ++cqs_with_calls;
+    total_calls += count;
+  }
+  EXPECT_EQ(total_calls, kNumChannels * kRpcsPerChannel);
+  // Each connection picks a CQ for its calls, so calls from 16 connections
+  // must not all land on a single CQ.
+  EXPECT_GT(cqs_with_calls, 1)
+      << "calls per CQ: " << absl::StrJoin(calls_per_cq, ", ");
 }
 
 INSTANTIATE_TEST_SUITE_P(AsyncEnd2end, AsyncEnd2endTest,

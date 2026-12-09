@@ -43,6 +43,23 @@ grpc_cc_library(
 )
 
 grpc_cc_library(
+    name = "ext_proc_test_util",
+    testonly = 1,
+    hdrs = ["ext_proc_test_util.h"],
+    external_deps = [
+        "absl/strings",
+        "gtest",
+    ],
+    visibility = ["//test:__subpackages__"],
+    deps = [
+        "//:grpc_status",
+        "//src/proto/grpc/testing:echo_messages_cc_proto",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+        "@envoy_api//envoy/service/ext_proc/v3:pkg_cc_proto",
+    ],
+)
+
+grpc_cc_library(
     name = "filter_test",
     testonly = 1,
     srcs = ["filter_test.cc"],
@@ -164,6 +181,7 @@ grpc_fuzz_test(
         "//:ref_counted_ptr",
         "//src/core:activity",
         "//src/core:arena_promise",
+        "//src/core:call_spine",
         "//src/core:channel_args",
         "//src/core:channelz_property_list",
         "//src/core:context",
@@ -175,8 +193,13 @@ grpc_fuzz_test(
         "//src/core:metadata_batch",
         "//src/core:pipe",
         "//src/core:poll",
+        "//src/core:race",
+        "//src/core:ref_counted",
         "//src/core:seq",
         "//src/core:slice",
+        "//src/core:status_flag",
+        "//src/core:try_seq",
+        "//src/core:useful",
     ],
 )
 
@@ -377,6 +400,7 @@ grpc_cc_test(
         "//src/core:slice_buffer",
         "//src/core:status_helper",
         "//test/core/test_util:grpc_test_util",
+        "//test/core/test_util:mock_transport_filter",
     ],
 )
 
@@ -395,6 +419,46 @@ grpc_cc_benchmark(
         "//src/core:default_event_engine",
         "//src/core:metadata",
         "//test/core/call:call_spine_benchmarks",
+    ],
+)
+
+grpc_fuzz_test(
+    name = "ext_proc_filter_test",
+    srcs = ["ext_proc_filter_test.cc"],
+    external_deps = [
+        "absl/status",
+        "absl/strings",
+        "fuzztest",
+        "fuzztest_main",
+        "gtest",
+    ],
+    shard_count = 50,
+    deps = [
+        ":ext_proc_test_util",
+        ":filter_matchers",
+        ":filter_test",
+        "//:gpr",
+        "//:grpc",
+        "//:ref_counted_ptr",
+        "//:xds_client",
+        "//src/core:call_spine",
+        "//src/core:channel_args",
+        "//src/core:channel_args_endpoint_config",
+        "//src/core:client_channel_args",
+        "//src/core:endpoint_info_handshaker",
+        "//src/core:ext_proc_messages",
+        "//src/core:filter_args",
+        "//src/core:grpc_ext_proc_filter",
+        "//src/core:message",
+        "//src/core:metadata",
+        "//src/core:metrics",
+        "//src/core:time",
+        "//src/core:xds_server_grpc",
+        "//src/core:xds_side_channel",
+        "//test/core/test_util:fake_stats_plugin",
+        "//test/core/xds:xds_transport_fake",
+        "@com_google_protobuf//:struct_cc_proto",
+        "@envoy_api//envoy/service/ext_proc/v3:pkg_cc_proto",
     ],
 )
 
