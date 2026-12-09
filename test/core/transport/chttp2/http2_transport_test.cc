@@ -21,6 +21,7 @@
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/event_engine/slice.h>
 #include <grpc/grpc.h>
+#include <grpc/support/time.h>
 
 #include <algorithm>
 #include <climits>
@@ -55,6 +56,7 @@
 #include "src/core/lib/promise/sleep.h"
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/promise/try_seq.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/notification.h"
 #include "src/core/util/orphanable.h"
@@ -1684,6 +1686,120 @@ TEST_P(TarpitManagerTest, TarpitManagerChannelzPropertiesTest) {
 
 INSTANTIATE_TEST_SUITE_P(TarpitManagerTest, TarpitManagerTest,
                          ::testing::Bool());
+
+// Tests HttpAnnotation stats and string/key-value output for each type.
+TEST(HttpAnnotationTest, PopulatesStatsAndExportsKeyValues) {
+  const gpr_timespec ts = {1700000000, 123456789, GPR_CLOCK_REALTIME};
+  chttp2::TransportFlowControl transport_flow_control(
+      /*peer_name=*/"test_peer", /*enable_bdp_probe=*/false,
+      /*memory_owner=*/nullptr);
+  chttp2::StreamFlowControl stream_flow_control(&transport_flow_control);
+  const chttp2::TransportFlowControl::Stats expected_transport_stats =
+      transport_flow_control.stats();
+  const chttp2::StreamFlowControl::Stats expected_stream_stats =
+      stream_flow_control.stats();
+
+  // Step 1: Verify kStart without WriteStats omits target_write_size and
+  // preserves exact transport and stream flow-control stat values.
+  const HttpAnnotation start_annotation =
+      HttpAnnotation(HttpAnnotation::Type::kStart, ts)
+          .Add(expected_transport_stats)
+          .Add(expected_stream_stats);
+  EXPECT_EQ(start_annotation.type(),
+            CallTracerAnnotationInterface::AnnotationType::kHttpTransport);
+  EXPECT_EQ(start_annotation.http_type(), HttpAnnotation::Type::kStart);
+  EXPECT_EQ(start_annotation.time().tv_sec, ts.tv_sec);
+  EXPECT_EQ(start_annotation.time().tv_nsec, ts.tv_nsec);
+  ASSERT_TRUE(start_annotation.transport_stats().has_value());
+  EXPECT_EQ(start_annotation.transport_stats()->remote_window,
+            expected_transport_stats.remote_window);
+  EXPECT_EQ(start_annotation.transport_stats()->announced_window,
+            expected_transport_stats.announced_window);
+  EXPECT_EQ(start_annotation.transport_stats()->target_window,
+            expected_transport_stats.target_window);
+  EXPECT_EQ(start_annotation.transport_stats()->ToString(),
+            expected_transport_stats.ToString());
+  ASSERT_TRUE(start_annotation.stream_stats().has_value());
+  EXPECT_EQ(start_annotation.stream_stats()->remote_window_delta,
+            expected_stream_stats.remote_window_delta);
+  EXPECT_EQ(start_annotation.stream_stats()->min_progress_size,
+            expected_stream_stats.min_progress_size);
+  EXPECT_EQ(start_annotation.stream_stats()->ToString(),
+            expected_stream_stats.ToString());
+  EXPECT_FALSE(start_annotation.write_stats().has_value());
+
+  const std::string start_str = start_annotation.ToString();
+  EXPECT_NE(start_str.find("HttpAnnotation type: Start time: "),
+            std::string::npos);
+  EXPECT_NE(start_str.find(absl::StrCat(
+                "transport:[", expected_transport_stats.ToString(), "]")),
+            std::string::npos);
+  EXPECT_NE(start_str.find(absl::StrCat("stream:[",
+                                        expected_stream_stats.ToString(), "]")),
+            std::string::npos);
+
+  std::vector<std::pair<std::string, int64_t>> start_kvs;
+  start_annotation.ForEachKeyValue(
+      [&start_kvs](absl::string_view key,
+                   CallTracerAnnotationInterface::Annotation::ValueType val) {
+        start_kvs.emplace_back(std::string(key), std::get<int64_t>(val));
+      });
+  ASSERT_EQ(start_kvs.size(), 3u);
+  EXPECT_EQ(start_kvs[0u],
+            std::make_pair(std::string("type"),
+                           static_cast<int64_t>(HttpAnnotation::Type::kStart)));
+  EXPECT_EQ(start_kvs[1u],
+            std::make_pair(std::string("time_sec"), int64_t{1700000000}));
+  EXPECT_EQ(start_kvs[2u],
+            std::make_pair(std::string("time_nsec"), int64_t{123456789}));
+
+  // Step 2: Verify kHeadWritten includes WriteStats and target_write_size.
+  const HttpAnnotation::WriteStats write_stats{32768u};
+  const HttpAnnotation head_written_annotation =
+      HttpAnnotation(HttpAnnotation::Type::kHeadWritten, ts)
+          .Add(expected_transport_stats)
+          .Add(expected_stream_stats)
+          .Add(write_stats);
+  EXPECT_EQ(head_written_annotation.http_type(),
+            HttpAnnotation::Type::kHeadWritten);
+  ASSERT_TRUE(head_written_annotation.transport_stats().has_value());
+  EXPECT_EQ(head_written_annotation.transport_stats()->ToString(),
+            expected_transport_stats.ToString());
+  ASSERT_TRUE(head_written_annotation.stream_stats().has_value());
+  EXPECT_EQ(head_written_annotation.stream_stats()->ToString(),
+            expected_stream_stats.ToString());
+  ASSERT_TRUE(head_written_annotation.write_stats().has_value());
+  EXPECT_EQ(head_written_annotation.write_stats()->target_write_size, 32768u);
+  EXPECT_NE(head_written_annotation.ToString().find(
+                "HttpAnnotation type: HeadWritten time: "),
+            std::string::npos);
+
+  std::vector<std::pair<std::string, int64_t>> head_kvs;
+  head_written_annotation.ForEachKeyValue(
+      [&head_kvs](absl::string_view key,
+                  CallTracerAnnotationInterface::Annotation::ValueType val) {
+        head_kvs.emplace_back(std::string(key), std::get<int64_t>(val));
+      });
+  ASSERT_EQ(head_kvs.size(), 4u);
+  EXPECT_EQ(head_kvs[3u],
+            std::make_pair(std::string("target_write_size"), int64_t{32768}));
+
+  // Step 3: Verify kEnd formatting.
+  const HttpAnnotation end_annotation(HttpAnnotation::Type::kEnd, ts);
+  EXPECT_EQ(end_annotation.http_type(), HttpAnnotation::Type::kEnd);
+  EXPECT_FALSE(end_annotation.transport_stats().has_value());
+  EXPECT_FALSE(end_annotation.stream_stats().has_value());
+  EXPECT_FALSE(end_annotation.write_stats().has_value());
+  EXPECT_NE(end_annotation.ToString().find("HttpAnnotation type: End time: "),
+            std::string::npos);
+
+  // Step 4: Verify kUnknown formatting.
+  const HttpAnnotation unknown_annotation(HttpAnnotation::Type::kUnknown, ts);
+  EXPECT_EQ(unknown_annotation.http_type(), HttpAnnotation::Type::kUnknown);
+  EXPECT_NE(
+      unknown_annotation.ToString().find("HttpAnnotation type: Unknown time: "),
+      std::string::npos);
+}
 
 }  // namespace testing
 }  // namespace http2
