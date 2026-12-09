@@ -634,6 +634,78 @@ TEST_P(TlsMldsaCredentialsTest, HandshakeAndRpc) {
   DoRpc(server_addr_, tls_options);
 }
 
+TEST_P(TlsMldsaCredentialsTest, HandshakeAndRpcWithDefaultSignatureAlgorithms) {
+  const MldsaTestParam& param = std::get<0>(GetParam());
+  const bool mutual_tls = std::get<1>(GetParam());
+  server_addr_ = absl::StrCat("localhost:",
+                              std::to_string(grpc_pick_unused_port_or_die()));
+  std::string root_cert;
+  for (absl::string_view path : param.ca_cert_paths) {
+    absl::StrAppend(&root_cert,
+                    grpc_core::testing::GetFileContents(std::string(path)));
+  }
+  absl::Notification notification;
+  server_thread_ = new std::thread([&]() {
+    std::string server_key =
+        grpc_core::testing::GetFileContents(std::string(param.server_key_path));
+    std::string server_cert = grpc_core::testing::GetFileContents(
+        std::string(param.server_cert_path));
+    auto server_certificate_provider =
+        std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
+    ASSERT_EQ(server_certificate_provider->UpdateRoot(root_cert),
+              absl::OkStatus());
+    ASSERT_EQ(server_certificate_provider->UpdateIdentityKeyCertPair(
+                  std::vector<grpc::experimental::IdentityKeyOrSignerCertPair>{
+                      {server_key, server_cert}}),
+              absl::OkStatus());
+    auto server_options_or =
+        grpc::experimental::TlsServerCredentialsOptions::Create(
+            server_certificate_provider);
+    ASSERT_TRUE(server_options_or.ok());
+    grpc::experimental::TlsServerCredentialsOptions server_options =
+        *std::move(server_options_or);
+    if (mutual_tls) {
+      server_options.set_root_certificate_provider(server_certificate_provider);
+      server_options.set_cert_request_type(
+          GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY);
+    }
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort(
+        server_addr_, grpc::experimental::TlsServerCredentials(server_options));
+    builder.RegisterService(&service_);
+    server_ = builder.BuildAndStart();
+    notification.Notify();
+    server_->Wait();
+  });
+  notification.WaitForNotification();
+
+  auto client_certificate_provider =
+      std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
+  ASSERT_EQ(client_certificate_provider->UpdateRoot(root_cert),
+            absl::OkStatus());
+  if (mutual_tls) {
+    std::string client_key =
+        grpc_core::testing::GetFileContents(std::string(param.client_key_path));
+    std::string client_cert = grpc_core::testing::GetFileContents(
+        std::string(param.client_cert_path));
+    ASSERT_EQ(client_certificate_provider->UpdateIdentityKeyCertPair(
+                  std::vector<grpc::experimental::IdentityKeyOrSignerCertPair>{
+                      {client_key, client_cert}}),
+              absl::OkStatus());
+  }
+
+  TlsChannelCredentialsOptions tls_options;
+  tls_options.set_certificate_verifier(
+      ExternalCertificateVerifier::Create<NoOpCertificateVerifier>());
+  tls_options.set_check_call_host(false);
+  tls_options.set_root_certificate_provider(client_certificate_provider);
+  if (mutual_tls) {
+    tls_options.set_identity_certificate_provider(client_certificate_provider);
+  }
+  tls_options.set_sni_override("foo.test.google.fr");
+  DoRpc(server_addr_, tls_options);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     TlsMldsaCredentialsTests, TlsMldsaCredentialsTest,
     ::testing::Combine(
