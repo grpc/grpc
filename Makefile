@@ -1864,6 +1864,7 @@ PUBLIC_HEADERS_C += \
     include/grpc/census.h \
     include/grpc/channel_factory.h \
     include/grpc/compression.h \
+    include/grpc/connection.h \
     include/grpc/context_types.h \
     include/grpc/create_channel_from_endpoint.h \
     include/grpc/credentials.h \

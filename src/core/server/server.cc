@@ -1809,11 +1809,10 @@ Server::MakeCallDestination(
   });
   CoreConfiguration::Get().channel_init().AddToInterceptionChainBuilder(
       channel_stack_type, builder);
-  auto destination = builder.Build(
-      MakeCallDestinationFromHandlerFunction(
-          [this, cq_idx](CallHandler handler) {
-            return MatchAndPublishCall(std::move(handler), cq_idx);
-          }));
+  auto destination = builder.Build(MakeCallDestinationFromHandlerFunction(
+      [this, cq_idx](CallHandler handler) {
+        return MatchAndPublishCall(std::move(handler), cq_idx);
+      }));
   if (!destination.ok() || connection == nullptr) return destination;
   return MakeRefCounted<ConnectionContextCallDestination>(
       std::move(*destination), std::move(connection));

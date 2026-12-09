@@ -123,6 +123,7 @@ Pod::Spec.new do |s|
                       'include/grpc/census.h',
                       'include/grpc/channel_factory.h',
                       'include/grpc/compression.h',
+                      'include/grpc/connection.h',
                       'include/grpc/context_types.h',
                       'include/grpc/create_channel_from_endpoint.h',
                       'include/grpc/credentials.h',
@@ -250,6 +251,7 @@ Pod::Spec.new do |s|
 
     ss.source_files = 'src/core/call/call_arena_allocator.cc',
                       'src/core/call/call_arena_allocator.h',
+                      'src/core/call/call_connection_context.h',
                       'src/core/call/call_destination.h',
                       'src/core/call/call_filters.cc',
                       'src/core/call/call_filters.h',
@@ -2713,6 +2715,7 @@ Pod::Spec.new do |s|
                       'third_party/zlib/zutil.c',
                       'third_party/zlib/zutil.h'
     ss.private_header_files = 'src/core/call/call_arena_allocator.h',
+                              'src/core/call/call_connection_context.h',
                               'src/core/call/call_destination.h',
                               'src/core/call/call_filters.h',
                               'src/core/call/call_finalization.h',

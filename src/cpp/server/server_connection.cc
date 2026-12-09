@@ -30,8 +30,8 @@ std::shared_ptr<ServerConnection> GetConnection(
   grpc_call* call = context.c_call();
   if (call == nullptr) return nullptr;
   GRPC_DCHECK(!grpc_call_is_client(call));
-  auto* ctx = grpc_call_get_arena(call)
-                  ->GetContext<grpc_core::CallConnectionContext>();
+  auto* ctx =
+      grpc_call_get_arena(call)->GetContext<grpc_core::CallConnectionContext>();
   return ctx != nullptr
              ? std::static_pointer_cast<ServerConnection>(ctx->connection)
              : nullptr;

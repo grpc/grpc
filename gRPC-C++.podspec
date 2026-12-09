@@ -283,6 +283,7 @@ Pod::Spec.new do |s|
     ss.dependency 'abseil/utility/utility', abseil_version
 
     ss.source_files = 'src/core/call/call_arena_allocator.h',
+                      'src/core/call/call_connection_context.h',
                       'src/core/call/call_destination.h',
                       'src/core/call/call_filters.h',
                       'src/core/call/call_finalization.h',
@@ -1757,6 +1758,7 @@ Pod::Spec.new do |s|
                       'third_party/zlib/zutil.h'
 
     ss.private_header_files = 'src/core/call/call_arena_allocator.h',
+                              'src/core/call/call_connection_context.h',
                               'src/core/call/call_destination.h',
                               'src/core/call/call_filters.h',
                               'src/core/call/call_finalization.h',
