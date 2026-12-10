@@ -890,14 +890,7 @@ absl::Status Http2ServerTransport::PrepareControlFrames() {
   }
 
   if (apply_settings_result.should_spawn_security_frame_loop) {
-    EventEngine::Endpoint* const endpoint =
-        endpoint_.GetEventEngineEndpoint().get();
-    const SecurityFrameHandler::EndpointExtensionState state =
-        security_frame_handler_->Initialize(endpoint, event_engine_);
-    if (state.is_set) {
-      SpawnInfallibleTransportParty("SecurityFrameLoop",
-                                    UntilTransportClosed(SecurityFrameLoop()));
-    }
+    MaybeInitializeSecurityFrameHandler();
   }
 
   if (!goaway_manager_.IsImmediateGoAway() &&
@@ -2342,12 +2335,30 @@ void Http2ServerTransport::Orphan() {
   GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::Orphan End";
 }
 
+void Http2ServerTransport::MaybeInitializeSecurityFrameHandler() {
+  EventEngine::Endpoint* const endpoint =
+      endpoint_.GetEventEngineEndpoint().get();
+  const SecurityFrameHandler::EndpointExtensionState state =
+      security_frame_handler_->Initialize(endpoint, event_engine_);
+  if (state.is_set) {
+    SpawnInfallibleTransportParty("SecurityFrameLoop",
+                                  UntilTransportClosed(SecurityFrameLoop()));
+  }
+}
+
 void Http2ServerTransport::SpawnTransportLoops() {
   GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::SpawnTransportLoops Begin";
+  if (shutdown_tracker_.IsPartyShutdownInitiated()) {
+    return;
+  }
   MaybeSpawnKeepaliveLoop();
 
   if (!TriggerWriteCycleOrHandleError()) {
     return;
+  }
+  if (!transport_write_context_.IsFirstWrite() &&
+      settings_->IsSecurityFrameExpected()) {
+    MaybeInitializeSecurityFrameHandler();
   }
   // For Client, write happens before read. So MultiplexerLoop is spawned first.
   // ReadLoop is spawned after the first write.
