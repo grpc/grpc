@@ -116,13 +116,15 @@ TEST(StdoutLoggerTest, LoggerFactoryExistenceChecks) {
   EXPECT_TRUE(AuditLoggerRegistry::FactoryExists("stdout_logger"));
 }
 
-TEST(StdoutLoggerTest, StdoutLoggerCreationAndLogInvocation) {
+TEST(StdoutLoggerTest, StdoutLoggerCreationAndLogInvocationEscapesStrings) {
   auto result =
       AuditLoggerRegistry::ParseConfig("stdout_logger", Json::FromObject({}));
   ASSERT_TRUE(result.ok());
   auto logger =
       AuditLoggerRegistry::CreateAuditLogger(std::move(result.value()));
-  AuditContext context("method", "spiffe", "policy", "rule", true);
+  // Characters that JsonDump escapes must round-trip unchanged.
+  AuditContext context("method\"'\r\n\t\\", "spiffe\"'\r\n\t\\",
+                       "policy\"'\r\n\t\\", "rule\"'\r\n\t\\", true);
   ::testing::internal::CaptureStdout();
   absl::Time time_before_log = absl::Now();
   logger->Log(context);
@@ -147,8 +149,56 @@ TEST(StdoutLoggerTest, StdoutLoggerCreationAndLogInvocation) {
   Json::Object json_object = object;
   json_object.erase("timestamp");
   EXPECT_EQ(JsonDump(Json::FromObject(json_object)),
-            "{\"authorized\":true,\"matched_rule\":\"rule\",\"policy_name\":"
-            "\"policy\",\"principal\":\"spiffe\",\"rpc_method\":\"method\"}");
+            "{\"authorized\":true,\"matched_rule\":\"rule\\\"'\\r\\n\\t\\\\\","
+            "\"policy_name\":\"policy\\\"'\\r\\n\\t\\\\\","
+            "\"principal\":\"spiffe\\\"'\\r\\n\\t\\\\\","
+            "\"rpc_method\":\"method\\\"'\\r\\n\\t\\\\\"}");
+}
+
+TEST(StdoutLoggerTest, StdoutLoggerSanitizesUtf8) {
+  auto result =
+      AuditLoggerRegistry::ParseConfig("stdout_logger", Json::FromObject({}));
+  ASSERT_TRUE(result.ok());
+  auto logger =
+      AuditLoggerRegistry::CreateAuditLogger(std::move(result.value()));
+  // Each maximal subpart of an ill-formed UTF-8 sequence is replaced with
+  // U+FFFD ("\xef\xbf\xbd"); valid UTF-8 and ASCII are left unchanged.
+  // rpc_method: lone invalid byte followed by ASCII hex digits.
+  // principal: valid 2-byte sequence followed by a truncated 3-byte sequence.
+  // policy_name: overlong encoding of '/' followed by a valid 4-byte sequence.
+  // matched_rule: UTF-8 encoded surrogate (U+D800).
+  AuditContext context(
+      "/\xff"
+      "admin/Method",
+      "spiffe://\xc3\xa9\xe2\x82", "policy\xc0\xaf\xf0\x9f\x98\x80",
+      "rule\xed\xa0\x80", false);
+  ::testing::internal::CaptureStdout();
+  logger->Log(context);
+  auto log_or = JsonParse(::testing::internal::GetCapturedStdout());
+  ASSERT_TRUE(log_or.ok()) << log_or.status();
+  ASSERT_EQ(log_or->type(), Json::Type::kObject);
+  auto it = log_or->object().find("grpc_audit_log");
+  ASSERT_NE(it, log_or->object().end());
+  ASSERT_EQ(it->second.type(), Json::Type::kObject);
+  const Json::Object& object = it->second.object();
+  auto get_string = [&object](absl::string_view key) -> std::string {
+    auto field = object.find(std::string(key));
+    if (field == object.end() || field->second.type() != Json::Type::kString) {
+      return "<missing>";
+    }
+    return field->second.string();
+  };
+  EXPECT_EQ(get_string("rpc_method"),
+            "/\xef\xbf\xbd"
+            "admin/Method");
+  EXPECT_EQ(get_string("principal"), "spiffe://\xc3\xa9\xef\xbf\xbd");
+  EXPECT_EQ(get_string("policy_name"),
+            "policy\xef\xbf\xbd\xef\xbf\xbd\xf0\x9f\x98\x80");
+  EXPECT_EQ(get_string("matched_rule"),
+            "rule\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd");
+  auto authorized = object.find("authorized");
+  ASSERT_NE(authorized, object.end());
+  EXPECT_EQ(authorized->second, Json::FromBool(false));
 }
 
 }  // namespace testing
