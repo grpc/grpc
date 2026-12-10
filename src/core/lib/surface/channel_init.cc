@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <queue>
 #include <set>
@@ -452,6 +453,11 @@ void ChannelInit::SortFilterRegistrationsByDependencies(
     while (auto* registration = v1_dependencies.Next()) {
       v1_filter_indices.push_back(idx_map.at(registration));
     }
+    if (GRPC_TRACE_FLAG_ENABLED(channel_stack)) {
+      PrintChannelStackTrace("V1 COMPAT ", type, filter_registrations,
+                             v1_dependencies, filters, v1_filter_indices,
+                             terminal_filters);
+    }
   }
 
   for (const auto& filter : filters) {
@@ -468,8 +474,10 @@ void ChannelInit::SortFilterRegistrationsByDependencies(
   }
   // Log out the graph we built if that's been requested.
   if (GRPC_TRACE_FLAG_ENABLED(channel_stack)) {
-    PrintChannelStackTrace(type, filter_registrations, dependencies, filters,
-                           terminal_filters);
+    std::vector<size_t> default_indices(filters.size());
+    std::iota(default_indices.begin(), default_indices.end(), 0);
+    PrintChannelStackTrace("", type, filter_registrations, dependencies,
+                           filters, default_indices, terminal_filters);
   }
   stack_config.filters = std::move(filters);
   stack_config.terminators = std::move(terminal_filters);
@@ -546,10 +554,11 @@ ChannelInit::StackConfig ChannelInit::BuildStackConfig(
 };
 
 void ChannelInit::PrintChannelStackTrace(
-    grpc_channel_stack_type type,
+    absl::string_view label, grpc_channel_stack_type type,
     const std::vector<std::unique_ptr<ChannelInit::FilterRegistration>>&
         registrations,
     const DependencyTracker& dependencies, const std::vector<Filter>& filters,
+    const std::vector<size_t>& filter_indices,
     const std::vector<Filter>& terminal_filters) {
   // It can happen that multiple threads attempt to construct a core config at
   // once.
@@ -561,8 +570,8 @@ void ChannelInit::PrintChannelStackTrace(
   // List the channel stack type (since we'll be repeatedly printing graphs in
   // this loop).
 
-  LOG(INFO) << "ORDERED CHANNEL STACK " << grpc_channel_stack_type_string(type)
-            << ":";
+  LOG(INFO) << "ORDERED " << label << "CHANNEL STACK "
+            << grpc_channel_stack_type_string(type) << ":";
   // First build up a map of filter -> file:line: strings, because it helps
   // the readability of this log to get later fields aligned vertically.
   absl::flat_hash_map<UniqueTypeName, std::string> loc_strs;
@@ -608,7 +617,8 @@ void ChannelInit::PrintChannelStackTrace(
   //  - If A is registered with .After({B}), then A will be 'after' B here.
   //  - If B is registered with .Before({A}), then A will be 'after' B here.
   //  - If B is registered as BeforeAll, then A will be 'after' B here.
-  for (const auto& filter : filters) {
+  for (size_t idx : filter_indices) {
+    const auto& filter = filters[idx];
     auto after = dependencies.DependenciesFor(filter.name);
     std::string after_str;
     if (!after.empty()) {

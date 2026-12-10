@@ -498,10 +498,11 @@ class ChannelInit {
       bool fix_v3_filter_stack_server_side_ordering);
 
   static void PrintChannelStackTrace(
-      grpc_channel_stack_type type,
+      absl::string_view label, grpc_channel_stack_type type,
       const std::vector<std::unique_ptr<ChannelInit::FilterRegistration>>&
           registrations,
       const DependencyTracker& dependencies, const std::vector<Filter>& filters,
+      const std::vector<size_t>& filter_indices,
       const std::vector<Filter>& terminal_filters);
 };
 
