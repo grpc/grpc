@@ -39,7 +39,9 @@ _RESPONSE = b"\x01\x01\x01"
 
 _LARGE_REQUEST = b"\x00" * (1024 * 1024)
 _MAX_LARGE_WRITES = 64
+_MAX_SMALL_WRITES = 1000
 _ROUNDS = 3
+_SMALL_REQUEST_ROUNDS = 100
 _READER_ROUNDS = 40
 
 _ABORT_CODE = grpc.StatusCode.RESOURCE_EXHAUSTED
@@ -136,6 +138,11 @@ async def _large_requests():
         yield _LARGE_REQUEST
 
 
+async def _small_requests():
+    for _ in range(_MAX_SMALL_WRITES):
+        yield _REQUEST
+
+
 def _record_repr_when_done(call):
     reprs = []
     call.add_done_callback(lambda done_call: reprs.append(repr(done_call)))
@@ -224,7 +231,7 @@ class TestAbort(AioTestBase):
         self.assertEqual(_ABORT_CODE, await call.code())
         self.assertEqual(_ABORT_DETAILS, await call.details())
 
-    async def test_stream_unary_abort_during_request_iteration(self):
+    async def test_stream_unary_abort_during_large_request_iteration(self):
         method = self._channel.stream_unary(_STREAM_UNARY_ABORT_AFTER_FIRST_REQ)
         for _ in range(_ROUNDS):
             call = method(_large_requests())
@@ -237,6 +244,37 @@ class TestAbort(AioTestBase):
             self.assertEqual(_ABORT_CODE, rpc_error.code())
             self.assertEqual(_ABORT_DETAILS, rpc_error.details())
             self.assertEqual(_ABORT_CODE, await call.code())
+            self.assertEqual([repr(call)], reprs_when_done)
+
+    async def test_stream_unary_abort_during_small_request_iteration(self):
+        method = self._channel.stream_unary(_STREAM_UNARY_ABORT_AFTER_FIRST_REQ)
+        for _ in range(_SMALL_REQUEST_ROUNDS):
+            call = method(_small_requests())
+            reprs_when_done = _record_repr_when_done(call)
+
+            with self.assertRaises(aio.AioRpcError) as exc_ctx:
+                await call
+
+            rpc_error = exc_ctx.exception
+            self.assertEqual(_ABORT_CODE, rpc_error.code())
+            self.assertEqual(_ABORT_DETAILS, rpc_error.details())
+            self.assertEqual(_ABORT_CODE, await call.code())
+            self.assertEqual([repr(call)], reprs_when_done)
+
+    async def test_stream_unary_abort_during_small_write(self):
+        method = self._channel.stream_unary(_STREAM_UNARY_ABORT_AFTER_FIRST_REQ)
+        for _ in range(_SMALL_REQUEST_ROUNDS):
+            call = method()
+            reprs_when_done = _record_repr_when_done(call)
+
+            with self.assertRaises(
+                (aio.AioRpcError, asyncio.InvalidStateError)
+            ):
+                for _ in range(_MAX_SMALL_WRITES):
+                    await call.write(_REQUEST)
+
+            self.assertEqual(_ABORT_CODE, await call.code())
+            self.assertEqual(_ABORT_DETAILS, await call.details())
             self.assertEqual([repr(call)], reprs_when_done)
 
     async def test_stream_stream_abort_during_write(self):

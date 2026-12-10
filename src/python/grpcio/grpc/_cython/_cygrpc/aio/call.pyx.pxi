@@ -478,6 +478,15 @@ cdef class _AioCall(GrpcCallWrapper):
         propagate the final status exception, then we have to raise it.
         Othersize, it would end normally and raise `StopAsyncIteration()`.
         """
+        # Peer may prematurely end this RPC at any point. We need a coroutine
+        # that watches if the server sends the final status.
+        response_task = self._loop.create_task(
+            self._handle_response_and_status_once_received()
+        )
+
+        if context is not None:
+            set_instrumentation_context_on_call_aio(self, context)
+
         try:
             # Sends out initial_metadata ASAP.
             await _send_initial_metadata(self,
@@ -493,19 +502,23 @@ cdef class _AioCall(GrpcCallWrapper):
             )
         except ExecuteBatchError:
             # Core should explain why this batch failed
-            await self._handle_status_once_received()
+            await response_task
 
             # Allow upper layer to proceed only if the status is set
             metadata_sent_observer()
             return None
 
-        cdef tuple inbound_ops
+        return await response_task
+
+    async def _handle_response_and_status_once_received(self):
+        """Handles the response and the status sent by peer once received.
+
+        Returns:
+          The serialized response or None if the RPC has not ended with OK.
+        """
         cdef ReceiveMessageOperation receive_message_op = ReceiveMessageOperation(_EMPTY_FLAGS)
         cdef ReceiveStatusOnClientOperation receive_status_on_client_op = ReceiveStatusOnClientOperation(_EMPTY_FLAGS)
-
-        if context is not None:
-            set_instrumentation_context_on_call_aio(self, context)
-        inbound_ops = (receive_message_op, receive_status_on_client_op)
+        cdef tuple inbound_ops = (receive_message_op, receive_status_on_client_op)
 
         # Executes all operations in one batch.
         await execute_batch(self,
