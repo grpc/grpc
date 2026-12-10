@@ -10253,6 +10253,7 @@ grpc_cc_library(
         "latch",
         "loop",
         "map",
+        "match",
         "metadata",
         "metadata_info",
         "mpsc",
