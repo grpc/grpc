@@ -427,6 +427,10 @@ inline constexpr uint32_t kMaximumFrameSize = 16777215;
 // Default Initial Window Size as per RFC 9113 Section 6.5.2
 inline constexpr uint32_t kHttp2InitialWindowSize = 65535u;
 
+// Subtract 8 bytes for the fixed GOAWAY payload fields
+// (4-byte Last-Stream-ID and 4-byte Error Code).
+inline constexpr uint32_t kMaxGoawayDebugDataLength = kMaximumFrameSize - 8u;
+
 }  // namespace RFC9113
 
 namespace GrpcErrors {

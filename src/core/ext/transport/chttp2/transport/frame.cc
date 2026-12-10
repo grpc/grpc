@@ -209,6 +209,8 @@ class SerializeExtraBytesRequired {
 };
 
 class SerializeHeaderAndPayload {
+  // TODO(tjagtap) [PH2][P2] : Plumb this with settings.peer().max_frame_size()
+  // to make sure that we never send a bad frame.
  public:
   SerializeHeaderAndPayload(size_t extra_bytes, SliceBuffer& out,
                             SerializeReturn& serialize_return)
@@ -317,13 +319,22 @@ class SerializeHeaderAndPayload {
   }
 
   void operator()(Http2GoawayFrame& frame) {
+    // Cap debug data so the serialized GOAWAY payload fits in 24 bits.
+    if (GPR_UNLIKELY(frame.debug_data.length() >
+                     RFC9113::kMaxGoawayDebugDataLength)) {
+      LOG(ERROR) << "Http2GoawayFrame debug_data length ("
+                 << frame.debug_data.length() << ") exceeds max ("
+                 << RFC9113::kMaxGoawayDebugDataLength << "). Truncating.";
+      frame.debug_data =
+          frame.debug_data.TakeSubSlice(0u, RFC9113::kMaxGoawayDebugDataLength);
+    }
     GRPC_HTTP2_FRAME_DLOG
         << "SerializeHeaderAndPayload Http2GoawayFrame Type:7 { last_stream_id:"
         << frame.last_stream_id << ", error_code:" << frame.error_code
         << ", debug_data:" << frame.debug_data.as_string_view() << "}";
     MutableSlice hdr_and_fixed_payload =
         extra_bytes_.TakeFirst(kFrameHeaderSize + 8);
-    Http2FrameHeader{static_cast<uint32_t>(8 + frame.debug_data.length()),
+    Http2FrameHeader{static_cast<uint32_t>(8u + frame.debug_data.length()),
                      static_cast<uint8_t>(FrameType::kGoaway), 0, 0}
         .Serialize(hdr_and_fixed_payload.begin());
     if (GPR_UNLIKELY(frame.last_stream_id > RFC9113::kMaxStreamId31Bit)) {
