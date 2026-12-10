@@ -183,7 +183,7 @@
   test_tags: []
   allow_in_fuzzing_config: false
 - name: message_size_refactoring
-  owner: vigneshbabu@google.com
+  owner: ritulb@google.com
   description: Refactoring the message size config parsing.
   expiry: 2027/01/16
   test_tags: []
