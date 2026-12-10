@@ -10080,6 +10080,7 @@ grpc_cc_library(
     deps = [
         "grpc_check",
         "grpc_promise_endpoint",
+        "http2_status",
         "transport_common",
         "write_cycle",
         "write_size_policy",

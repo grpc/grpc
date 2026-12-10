@@ -64,6 +64,7 @@ namespace grpc_core {
 // }
 // Reference : https://www.rfc-editor.org/rfc/rfc9113.html#name-frame-format
 constexpr uint8_t kFrameHeaderSize = 9;
+constexpr uint8_t kSecurityFrameType = 200u;
 
 // DATA frame
 struct Http2DataFrame {
@@ -426,6 +427,10 @@ inline constexpr uint32_t kMaximumFrameSize = 16777215;
 // Default Initial Window Size as per RFC 9113 Section 6.5.2
 inline constexpr uint32_t kHttp2InitialWindowSize = 65535u;
 
+// Subtract 8 bytes for the fixed GOAWAY payload fields
+// (4-byte Last-Stream-ID and 4-byte Error Code).
+inline constexpr uint32_t kMaxGoawayDebugDataLength = kMaximumFrameSize - 8u;
+
 }  // namespace RFC9113
 
 namespace GrpcErrors {
@@ -463,6 +468,8 @@ inline constexpr int kMinMaxSecurityFrameSize = 0;
 inline constexpr absl::string_view kSecurityFrameTooLarge =
     "gRPC Transport Error : Security frame is larger than the maximum allowed "
     "size : ";
+inline constexpr absl::string_view kTooManySecurityFrames =
+    "gRPC Transport Error : Received too many security frames";
 
 }  // namespace GrpcErrors
 
