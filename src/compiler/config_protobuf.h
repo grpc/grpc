@@ -49,6 +49,13 @@
   ::google::protobuf::compiler::ParseGeneratorParameter
 #endif
 
+#ifndef GRPC_CUSTOM_CPP_CLASSNAME
+#include <google/protobuf/compiler/cpp/names.h>
+#define GRPC_CUSTOM_CPP_CLASSNAME ::google::protobuf::compiler::cpp::ClassName
+#define GRPC_CUSTOM_CPP_QUALIFIEDCLASSNAME \
+  ::google::protobuf::compiler::cpp::QualifiedClassName
+#endif
+
 #ifndef GRPC_CUSTOM_CSHARP_GETCLASSNAME
 #include <google/protobuf/compiler/csharp/names.h>
 #define GRPC_CUSTOM_CSHARP_GETCLASSNAME \

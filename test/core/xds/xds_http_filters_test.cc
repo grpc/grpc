@@ -76,6 +76,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/strip.h"
 
@@ -1245,6 +1246,77 @@ TEST_P(XdsRbacFilterConfigTest, ParseInvalidHeaderMatchers) {
                    ".rules.policies[policy_name].principals[1].header "
                    "error:invalid header matcher]"))
       << status;
+}
+
+TEST_P(XdsRbacFilterConfigTest, ParseMixedCaseInvalidHeaderMatchers) {
+  RBAC rbac;
+  envoy::config::rbac::v3::RBAC* rules = rbac.mutable_rules();
+  rules->set_action(rules->DENY);
+  envoy::config::rbac::v3::Policy& policy =
+      (*rules->mutable_policies())["policy_name"];
+  envoy::config::route::v3::HeaderMatcher* header =
+      policy.add_permissions()->mutable_header();
+  header->set_name(":Scheme");
+  header->set_exact_match("http");
+  header = policy.add_permissions()->mutable_not_rule()->mutable_header();
+  header->set_name("GRPC-Timeout");
+  header->set_present_match(true);
+  header = policy.add_principals()->mutable_header();
+  header->set_name("Grpc-Status");
+  header->set_exact_match("0");
+  header =
+      policy.add_principals()->mutable_and_ids()->add_ids()->mutable_header();
+  header->set_name(":SCHEME");
+  header->set_present_match(true);
+  RefCountedPtr<const FilterConfig> config = ParseConfig(rbac);
+  absl::Status status = errors_.status(absl::StatusCode::kInvalidArgument,
+                                       "errors validating filter config");
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      status.message(),
+      absl::StrCat(
+          "errors validating filter config: ["
+          "field:",
+          FieldPrefix(),
+          ".rules.policies[policy_name].permissions[0].header.name "
+          "error:':scheme' not allowed in header; "
+          "field:",
+          FieldPrefix(),
+          ".rules.policies[policy_name].permissions[1].not_rule.header.name "
+          "error:'grpc-' prefixes not allowed in header; "
+          "field:",
+          FieldPrefix(),
+          ".rules.policies[policy_name].principals[0].header.name "
+          "error:'grpc-' prefixes not allowed in header; "
+          "field:",
+          FieldPrefix(),
+          ".rules.policies[policy_name].principals[1].and_ids.ids[0].header."
+          "name error:':scheme' not allowed in header]"))
+      << status;
+}
+
+TEST_P(XdsRbacFilterConfigTest, ParseMixedCaseHeaderMatcherNamesLowercased) {
+  RBAC rbac;
+  envoy::config::rbac::v3::RBAC* rules = rbac.mutable_rules();
+  rules->set_action(rules->DENY);
+  envoy::config::rbac::v3::Policy& policy =
+      (*rules->mutable_policies())["policy_name"];
+  envoy::config::route::v3::HeaderMatcher* header =
+      policy.add_permissions()->mutable_header();
+  header->set_name("User-Agent");
+  header->set_present_match(true);
+  header = policy.add_principals()->mutable_header();
+  header->set_name("X-Role");
+  header->set_exact_match("blocked");
+  RefCountedPtr<const FilterConfig> config = ParseConfig(rbac);
+  ASSERT_TRUE(errors_.ok()) << errors_.status(
+      absl::StatusCode::kInvalidArgument, "unexpected errors");
+  ASSERT_NE(config, nullptr);
+  EXPECT_EQ(config->ToString(),
+            "Rbac{name=, action=Deny, audit_condition=None, policies={"
+            "policy_name={permissions={or=[{header=HeaderMatcher{user-agent "
+            "present=true}}]}, principals={or=[{header=HeaderMatcher{x-role "
+            "StringMatcher{exact=blocked}}}]}}}, audit_loggers={}}");
 }
 
 TEST_P(XdsRbacFilterConfigTest, ParseInvalidStringMatchers) {
