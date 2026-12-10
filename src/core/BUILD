@@ -4638,6 +4638,8 @@ grpc_cc_library(
     ],
     deps = [
         "grpc_check",
+        "json",
+        "json_writer",
         "sync",
         "//:gpr",
         "//:grpc_base",
