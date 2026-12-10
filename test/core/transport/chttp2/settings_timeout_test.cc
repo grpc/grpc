@@ -462,6 +462,8 @@ class DisconnectWatcher : public Transport::StateWatcher {
 };
 
 ChannelArgs MakeHandshakeTransportArgs(Timestamp sent_time) {
+  Http2SettingsManager handshake_settings;
+  GRPC_CHECK(handshake_settings.MaybeSendUpdate().has_value());
   return ChannelArgs()
       .SetObject(ResourceQuota::Default())
       .SetObject(grpc_event_engine::experimental::GetDefaultEventEngine())
@@ -469,7 +471,7 @@ ChannelArgs MakeHandshakeTransportArgs(Timestamp sent_time) {
       .Set(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 1000)
       .Set("grpc.http2.settings_timeout", 100)
       .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
-          Http2Settings(), Http2Settings(), sent_time));
+          std::move(handshake_settings), sent_time));
 }
 
 TEST(SettingsTimeout, HandshakeBufferedSettingsAckAfterForceOffload) {
