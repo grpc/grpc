@@ -211,9 +211,45 @@ TEST(InitialSettingsFrameTest, AckWithData) {
 }
 
 TEST(InitialSettingsFrameTest, SettingsFrameWithInvalidFlags) {
-  // settings frame with invalid flags
-  GRPC_RUN_BAD_CLIENT_TEST(verifier, nullptr,
-                           PFX_STR "\x00\x00\x00\x04\x10\x00\x00\x00\x00", 0);
+  if (grpc_core::IsServerConnectionManagementEnabled()) {
+    // Per RFC 9113 §4.1/§6.5, undefined flags on SETTINGS frames must be
+    // ignored.
+    GRPC_RUN_BAD_CLIENT_TEST(verifier, nullptr,
+                             PFX_STR "\x00\x00\x00\x04\x10\x00\x00\x00\x00",
+                             GRPC_BAD_CLIENT_DISCONNECT);
+    // Subsequent SETTINGS frame and SETTINGS ACK with undefined flags must also
+    // be accepted.
+    GRPC_RUN_BAD_CLIENT_TEST(verifier, nullptr,
+                             PFX_STR
+                             "\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+                             "\x00\x00\x00\x04\x10\x00\x00\x00\x00"
+                             "\x00\x00\x00\x04\x11\x00\x00\x00\x00",
+                             GRPC_BAD_CLIENT_DISCONNECT);
+  } else {
+    // Legacy CHTTP2 rejects non-zero undefined flags on SETTINGS frames.
+    GRPC_RUN_BAD_CLIENT_TEST(verifier, nullptr,
+                             PFX_STR "\x00\x00\x00\x04\x10\x00\x00\x00\x00", 0);
+  }
+}
+
+TEST(InitialSettingsFrameTest, DuplicateCustomSettingsInInitialFrame) {
+  // Duplicate GRPC_ALLOW_TRUE_BINARY_METADATA (65027 = 0xfe03) and
+  // GRPC_ALLOW_SECURITY_FRAME (65029 = 0xfe05) entries in the initial SETTINGS
+  // frame should succeed last-wins per RFC 9113 §6.5.
+  GRPC_RUN_BAD_CLIENT_TEST(
+      verifier, nullptr,
+      PFX_STR
+      "\x00\x00\x0c\x04\x00\x00\x00\x00\x00"
+      "\xfe\x03\x00\x00\x00\x00"
+      "\xfe\x03\x00\x00\x00\x01",
+      GRPC_BAD_CLIENT_DISCONNECT);
+  GRPC_RUN_BAD_CLIENT_TEST(
+      verifier, nullptr,
+      PFX_STR
+      "\x00\x00\x0c\x04\x00\x00\x00\x00\x00"
+      "\xfe\x05\x00\x00\x00\x00"
+      "\xfe\x05\x00\x00\x00\x01",
+      GRPC_BAD_CLIENT_DISCONNECT);
 }
 
 TEST(InitialSettingsFrameTest, UnknownSettingsShouldBeIgnored) {

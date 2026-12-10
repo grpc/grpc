@@ -1252,8 +1252,7 @@ Http2ClientTransport::Http2ClientTransport(
   const auto* handshake_result =
       channel_args.GetObject<Http2SettingsHandshakeResult>();
   if (handshake_result != nullptr) {
-    settings_->InitFromHandshake(handshake_result->local_settings_sent(),
-                                 handshake_result->peer_initial_settings(),
+    settings_->InitFromHandshake(handshake_result->settings(),
                                  handshake_result->settings_sent_time());
     flow_control_.FlushedSettings();
     EnforceLatestIncomingSettings();

@@ -778,8 +778,7 @@ grpc_chttp2_transport::grpc_chttp2_transport(
   if (handshake_result != nullptr) {
     deframe_state = GRPC_DTS_FH_0;
     is_first_frame = false;
-    settings.InitFromHandshake(handshake_result->local_settings_sent(),
-                               handshake_result->peer_initial_settings());
+    settings = handshake_result->settings();
     flow_control.FlushedSettings();
     http2_stats->IncrementHttp2SettingsWrites();
     grpc_chttp2_apply_peer_settings_from_handshake(this);

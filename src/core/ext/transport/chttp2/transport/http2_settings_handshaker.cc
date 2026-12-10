@@ -239,7 +239,8 @@ void Http2SettingsHandshaker::OnReadDoneLocked(absl::Status error) {
     uint8_t buf[kFrameHeaderSize];
     read_buffer_.CopyFirstNBytesIntoBuffer(kFrameHeaderSize, buf);
     Http2FrameHeader hdr = Http2FrameHeader::Parse(buf);
-    if (hdr.type != GRPC_CHTTP2_FRAME_SETTINGS || hdr.flags != 0) {
+    if (hdr.type != GRPC_CHTTP2_FRAME_SETTINGS ||
+        (hdr.flags & GRPC_CHTTP2_FLAG_ACK) != 0) {
       read_done_ = true;
       HandshakeFailedLocked(GRPC_ERROR_CREATE(absl::StrFormat(
           "Expected SETTINGS frame as the first frame, got frame type %d, "
@@ -330,7 +331,7 @@ void Http2SettingsHandshaker::MaybeFinishLocked() {
     read_buffer_.Swap(&args_->read_buffer);
     args_->args =
         args_->args.SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
-            settings_.local(), settings_.peer(), settings_sent_time_));
+            settings_, settings_sent_time_));
   }
   InvokeOnHandshakeDone(args_, std::move(on_handshake_done_),
                         std::move(status_));

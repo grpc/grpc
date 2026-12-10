@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "src/core/channelz/property_list.h"
@@ -49,11 +50,6 @@ class Http2SettingsManager {
   const Http2Settings& acked() const { return acked_; }
   const Http2Settings& peer() const { return peer_; }
 
-  // Initializes settings state when the initial SETTINGS frame exchange was
-  // performed during the connection handshake.
-  void InitFromHandshake(const Http2Settings& local_settings_sent,
-                         const Http2Settings& peer_initial_settings);
-
   channelz::PropertyGrid ChannelzProperties() const {
     return channelz::PropertyGrid()
         .SetColumn("local", local_.ChannelzProperties())
@@ -68,19 +64,43 @@ class Http2SettingsManager {
   // This function is not idempotent.
   std::optional<Http2SettingsFrame> MaybeSendUpdate();
 
-  // To be called from a promise based HTTP2 transport only
   http2::Http2ErrorCode ApplyIncomingSettings(
       const std::vector<Http2SettingsFrame::Setting>& settings) {
+    Http2Settings incoming_peer = peer_;
+    bool seen_allow_true_binary_metadata = false;
+    bool seen_allow_security_frame = false;
     for (const auto& setting : settings) {
-      http2::Http2ErrorCode error1 =
-          count_updates_.IsUpdatePermitted(setting.id, setting.value, peer_);
-      if (GPR_UNLIKELY(error1 != http2::Http2ErrorCode::kNoError)) {
-        return error1;
-      }
-      http2::Http2ErrorCode error = peer_.Apply(setting.id, setting.value);
+      http2::Http2ErrorCode error =
+          incoming_peer.Apply(setting.id, setting.value);
       if (GPR_UNLIKELY(error != http2::Http2ErrorCode::kNoError)) {
         return error;
       }
+      if (setting.id == Http2Settings::kGrpcAllowTrueBinaryMetadataWireId) {
+        seen_allow_true_binary_metadata = true;
+      } else if (setting.id == Http2Settings::kGrpcAllowSecurityFrameWireId) {
+        seen_allow_security_frame = true;
+      }
+    }
+    // These gRPC-defined settings must not change value across SETTINGS frames.
+    // Checking after applying all settings in this frame allows duplicate
+    // entries within a single frame to take effect last-wins per RFC 9113 §6.5.
+    if (seen_allow_true_binary_metadata &&
+        count_updates_.allow_true_binary_metadata_update &&
+        peer_.allow_true_binary_metadata() !=
+            incoming_peer.allow_true_binary_metadata()) {
+      return http2::Http2ErrorCode::kConnectError;
+    }
+    if (seen_allow_security_frame &&
+        count_updates_.allow_security_frame_update &&
+        peer_.allow_security_frame() != incoming_peer.allow_security_frame()) {
+      return http2::Http2ErrorCode::kConnectError;
+    }
+    peer_ = incoming_peer;
+    if (seen_allow_true_binary_metadata) {
+      count_updates_.allow_true_binary_metadata_update = true;
+    }
+    if (seen_allow_security_frame) {
+      count_updates_.allow_security_frame_update = true;
     }
     return http2::Http2ErrorCode::kNoError;
   }
@@ -93,33 +113,6 @@ class Http2SettingsManager {
 
  private:
   struct CountUpdates {
-    http2::Http2ErrorCode IsUpdatePermitted(const uint16_t setting_id,
-                                            const uint32_t value,
-                                            const Http2Settings& peer) {
-      switch (setting_id) {
-        case Http2Settings::kGrpcAllowTrueBinaryMetadataWireId:
-          // These settings must not change more than once. This is a gRPC
-          // defined settings.
-          if (allow_true_binary_metadata_update &&
-              peer.allow_true_binary_metadata() != static_cast<bool>(value)) {
-            return http2::Http2ErrorCode::kConnectError;
-          }
-          allow_true_binary_metadata_update = true;
-          break;
-        case Http2Settings::kGrpcAllowSecurityFrameWireId:
-          // These settings must not change more than once. This is a gRPC
-          // defined settings.
-          if (allow_security_frame_update &&
-              peer.allow_security_frame() != static_cast<bool>(value)) {
-            return http2::Http2ErrorCode::kConnectError;
-          }
-          allow_security_frame_update = true;
-          break;
-        default:
-          break;
-      }
-      return http2::Http2ErrorCode::kNoError;
-    }
     bool allow_true_binary_metadata_update = false;
     bool allow_security_frame_update = false;
   };
@@ -148,16 +141,14 @@ class Http2SettingsManager {
   Http2Settings acked_;
 };
 
-// Channel arg object carrying the initial HTTP/2 SETTINGS frames exchanged
+// Channel arg object carrying the initial HTTP/2 SETTINGS state exchanged
 // during the handshake to the HTTP/2 transport.
 class Http2SettingsHandshakeResult final
     : public RefCounted<Http2SettingsHandshakeResult> {
  public:
-  Http2SettingsHandshakeResult(const Http2Settings& local_settings_sent,
-                               const Http2Settings& peer_initial_settings,
+  Http2SettingsHandshakeResult(Http2SettingsManager settings,
                                Timestamp settings_sent_time)
-      : local_settings_sent_(local_settings_sent),
-        peer_initial_settings_(peer_initial_settings),
+      : settings_(std::move(settings)),
         settings_sent_time_(settings_sent_time) {}
 
   static absl::string_view ChannelArgName() {
@@ -168,17 +159,11 @@ class Http2SettingsHandshakeResult final
     return QsortCompare(a, b);
   }
 
-  const Http2Settings& local_settings_sent() const {
-    return local_settings_sent_;
-  }
-  const Http2Settings& peer_initial_settings() const {
-    return peer_initial_settings_;
-  }
+  const Http2SettingsManager& settings() const { return settings_; }
   Timestamp settings_sent_time() const { return settings_sent_time_; }
 
  private:
-  Http2Settings local_settings_sent_;
-  Http2Settings peer_initial_settings_;
+  Http2SettingsManager settings_;
   Timestamp settings_sent_time_;
 };
 

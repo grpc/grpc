@@ -111,11 +111,11 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
     return state_ == SettingsState::kReady;
   }
 
-  void InitFromHandshake(const Http2Settings& local_settings_sent,
-                         const Http2Settings& peer_initial_settings,
+  void InitFromHandshake(const Http2SettingsManager& settings,
                          Timestamp settings_sent_time) {
+    GRPC_DCHECK(settings.IsAwaitingAck());
     GRPC_DCHECK_NE(settings_sent_time, Timestamp::InfFuture());
-    settings_.InitFromHandshake(local_settings_sent, peer_initial_settings);
+    settings_ = settings;
     state_ = SettingsState::kReady;
     should_spawn_security_frame_loop_ = true;
     ++num_acks_to_send_;
