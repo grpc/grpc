@@ -4072,6 +4072,25 @@ grpc_cc_library(
 )
 
 grpc_cc_library(
+    name = "client_channel_utils",
+    srcs = [
+        "client_channel/client_channel_utils.cc",
+    ],
+    hdrs = [
+        "client_channel/client_channel_utils.h",
+    ],
+    external_deps = [
+        "absl/strings",
+    ],
+    deps = [
+        "channel_args",
+        "channel_args_endpoint_config",
+        "metrics",
+        "//:config",
+    ],
+)
+
+grpc_cc_library(
     name = "client_channel_args",
     hdrs = [
         "client_channel/client_channel_args.h",
@@ -11987,7 +12006,9 @@ grpc_cc_library(
         "absl/status:statusor",
     ],
     deps = [
+        "client_channel_utils",
         "event_engine_context",
+        "metrics",
         "//:channel",
         "//:grpc_base",
     ],

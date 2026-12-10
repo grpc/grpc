@@ -4153,6 +4153,7 @@ grpc_cc_library(
         "//src/core:client_channel_backup_poller",
         "//src/core:client_channel_internal_header",
         "//src/core:client_channel_service_config",
+        "//src/core:client_channel_utils",
         "//src/core:closure",
         "//src/core:config_selector",
         "//src/core:connectivity_state",

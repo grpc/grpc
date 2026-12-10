@@ -42,6 +42,7 @@
 #include "src/core/call/status_util.h"
 #include "src/core/client_channel/client_channel_internal.h"
 #include "src/core/client_channel/client_channel_service_config.h"
+#include "src/core/client_channel/client_channel_utils.h"
 #include "src/core/client_channel/config_selector.h"
 #include "src/core/client_channel/dynamic_filters.h"
 #include "src/core/client_channel/global_subchannel_pool.h"
@@ -604,33 +605,6 @@ absl::StatusOr<RefCountedPtr<Channel>> ClientChannel::Create(
       call_destination_factory);
 }
 
-namespace {
-
-std::string GetDefaultAuthorityFromChannelArgs(const ChannelArgs& channel_args,
-                                               absl::string_view target) {
-  std::optional<std::string> default_authority =
-      channel_args.GetOwnedString(GRPC_ARG_DEFAULT_AUTHORITY);
-  if (!default_authority.has_value()) {
-    return CoreConfiguration::Get().resolver_registry().GetDefaultAuthority(
-        target);
-  } else {
-    return std::move(*default_authority);
-  }
-}
-
-std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
-GetStatsPluginGroupFromChannelArgs(const ChannelArgs& channel_args,
-                                   absl::string_view target,
-                                   absl::string_view default_authority) {
-  grpc_event_engine::experimental::ChannelArgsEndpointConfig endpoint_config(
-      channel_args);
-  experimental::StatsPluginChannelScope scope(target, default_authority,
-                                              endpoint_config);
-  return GlobalStatsPluginRegistry::GetStatsPluginsForChannel(scope);
-}
-
-}  // namespace
-
 ClientChannel::ClientChannel(
     std::string target, ChannelArgs channel_args, std::string uri_to_resolve,
     RefCountedPtr<ServiceConfig> default_service_config,
@@ -876,7 +850,7 @@ grpc_call* ClientChannel::CreateCall(
     grpc_call* parent_call, uint32_t propagation_mask,
     grpc_completion_queue* cq, grpc_pollset_set* /*pollset_set_alternative*/,
     Slice path, std::optional<Slice> authority, Timestamp deadline,
-    bool /*registered_method*/,
+    bool registered_method,
     std::optional<absl::FunctionRef<void(Arena*)>> arena_init_function) {
   RefCountedPtr<Arena> arena = call_arena_allocator()->MakeArena();
   arena->SetContext<grpc_event_engine::experimental::EventEngine>(
@@ -885,7 +859,7 @@ grpc_call* ClientChannel::CreateCall(
     (*arena_init_function)(arena.get());
   }
   return MakeClientCall(parent_call, propagation_mask, cq, std::move(path),
-                        std::move(authority), false, deadline,
+                        std::move(authority), registered_method, deadline,
                         compression_options(), std::move(arena), Ref(),
                         stats_plugin_group_.get());
 }
