@@ -467,6 +467,10 @@ cdef class _AioCall(GrpcCallWrapper):
         except ExecuteBatchError:
             # Core should explain why this batch failed
             await status_task
+        except Exception:
+            # The RPC was not started, so Core could never complete the task
+            status_task.cancel()
+            raise
 
     async def stream_unary(self,
                            tuple outbound_initial_metadata,
@@ -507,6 +511,10 @@ cdef class _AioCall(GrpcCallWrapper):
             # Allow upper layer to proceed only if the status is set
             metadata_sent_observer()
             return None
+        except Exception:
+            # The RPC was not started, so Core could never complete the task
+            response_task.cancel()
+            raise
 
         return await response_task
 
@@ -576,3 +584,7 @@ cdef class _AioCall(GrpcCallWrapper):
 
             # Allow upper layer to proceed only if the status is set
             metadata_sent_observer()
+        except Exception:
+            # The RPC was not started, so Core could never complete the task
+            status_task.cancel()
+            raise
