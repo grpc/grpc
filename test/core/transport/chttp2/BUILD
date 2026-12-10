@@ -1170,6 +1170,7 @@ grpc_cc_test(
         "//src/core:grpc_check",
         "//src/core:http2_security_frame",
         "//src/core:http2_settings",
+        "//src/core:http2_status",
         "//src/core:http2_transport_stats",
         "//src/core:inter_activity_latch",
         "//src/core:loop",
