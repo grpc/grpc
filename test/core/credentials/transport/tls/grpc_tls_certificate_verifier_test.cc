@@ -23,6 +23,7 @@
 #include <list>
 
 #include "src/core/credentials/transport/tls/tls_security_connector.h"
+#include "src/core/credentials/transport/tls/tls_utils.h"
 #include "src/core/lib/slice/slice_internal.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/tmpfile.h"
@@ -297,6 +298,18 @@ TEST_F(GrpcTlsCertificateVerifierTest, ExternalCertificateVerifierFailure) {
   ExternalCertificateVerifier external_verifier_2(&verifier_2);
   EXPECT_NE(external_verifier_1.Compare(&external_verifier_2), 0);
   EXPECT_NE(external_verifier_2.Compare(&external_verifier_1), 0);
+}
+
+TEST_F(GrpcTlsCertificateVerifierTest,
+       VerifySubjectAlternativeNameRejectsEmbeddedNull) {
+  constexpr char kSanWithNull[] = "foo.com\0.example.test";
+  const std::string san_with_null(kSanWithNull, sizeof(kSanWithNull) - 1);
+  EXPECT_FALSE(VerifySubjectAlternativeName(san_with_null, "foo.com"));
+  EXPECT_FALSE(VerifySubjectAlternativeName("foo.com", san_with_null));
+  constexpr char kWildcardWithNull[] = "*.com\0.example.test";
+  const std::string wildcard_with_null(kWildcardWithNull,
+                                       sizeof(kWildcardWithNull) - 1);
+  EXPECT_FALSE(VerifySubjectAlternativeName(wildcard_with_null, "foo.com"));
 }
 
 }  // namespace testing

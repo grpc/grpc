@@ -23,6 +23,9 @@
 #include <grpc/support/sync.h>
 #include <openssl/x509v3.h>
 
+#include <string>
+#include <vector>
+
 #include "src/core/tsi/transport_security_interface.h"
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h"
 
@@ -240,11 +243,14 @@ struct SelfSignedCertificateOptions {
   std::string common_name;
   std::string organization;
   std::string organizational_unit;
+  std::vector<std::string> dns_sans;
 };
 
-// Returns a PEM-encoded self-signed certificate.
+// Returns a PEM-encoded self-signed certificate. If `private_key_pem` is
+// non-null, also writes the PEM-encoded private key to `*private_key_pem`.
 std::string GenerateSelfSignedCertificate(
-    const SelfSignedCertificateOptions& options);
+    const SelfSignedCertificateOptions& options,
+    std::string* private_key_pem = nullptr);
 
 // Returns the OpenSSL representation of a PEM cert.
 X509* ReadPemCert(absl::string_view pem_cert);
