@@ -779,7 +779,7 @@ grpc_chttp2_transport::grpc_chttp2_transport(
     deframe_state = GRPC_DTS_FH_0;
     is_first_frame = false;
     settings = handshake_result->settings();
-    flow_control.FlushedSettings();
+    flow_control.InitFromHandshake(settings.local());
     http2_stats->IncrementHttp2SettingsWrites();
     grpc_chttp2_apply_peer_settings_from_handshake(this);
   }
@@ -800,8 +800,10 @@ grpc_chttp2_transport::grpc_chttp2_transport(
   // TODO(tjagtap) : [PH2][P0] : Do this for PH2.
   if (flow_control.bdp_probe()) {
     bdp_ping_blocked = true;
-    grpc_chttp2_act_on_flowctl_action(flow_control.PeriodicUpdate(), this,
-                                      nullptr);
+    if (handshake_result == nullptr) {
+      grpc_chttp2_act_on_flowctl_action(flow_control.PeriodicUpdate(), this,
+                                        nullptr);
+    }
   }
 
   grpc_chttp2_initiate_write(this, GRPC_CHTTP2_INITIATE_WRITE_INITIAL_WRITE);

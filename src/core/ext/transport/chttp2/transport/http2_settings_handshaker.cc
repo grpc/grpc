@@ -33,6 +33,7 @@
 #include <variant>
 
 #include "src/core/ext/transport/chttp2/transport/chttp2_transport.h"
+#include "src/core/ext/transport/chttp2/transport/flow_control.h"
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
@@ -119,10 +120,12 @@ void Http2SettingsHandshaker::DoHandshake(
   MutexLock lock(mu_);
   args_ = args;
   on_handshake_done_ = std::move(on_handshake_done);
-  // Initialize local settings from channel args.
+  // Initialize local settings from channel args and initial flow control.
   InitLocalSettings(settings_.mutable_local(), is_client_);
   ReadSettingsFromChannelArgs(args_->args, settings_.mutable_local(),
                               is_client_);
+  chttp2::ApplyInitialFlowControlSettings(args_->args,
+                                          settings_.mutable_local());
   // Prepare outgoing connection preface (client only) and initial SETTINGS
   // frame.
   if (is_client_) {

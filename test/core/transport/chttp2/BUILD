@@ -402,10 +402,12 @@ grpc_cc_test(
     uses_event_engine = False,
     uses_polling = False,
     deps = [
+        "//:channel_arg_names",
         "//:exec_ctx",
         "//:gpr",
         "//:ref_counted_ptr",
         "//src/core:bdp_estimator",
+        "//src/core:channel_args",
         "//src/core:chttp2_flow_control",
         "//src/core:experiments",
         "//src/core:grpc_check",
@@ -848,6 +850,7 @@ grpc_cc_test(
         "gtest",
     ],
     deps = [
+        "//:channel_arg_names",
         "//:chttp2_frame",
         "//:exec_ctx",
         "//:gpr",
@@ -862,6 +865,7 @@ grpc_cc_test(
         "//src/core:http2_settings_handshaker",
         "//src/core:http2_settings_manager",
         "//src/core:notification",
+        "//src/core:resource_quota",
         "//src/core:slice",
         "//src/core:time",
         "//test/core/test_util:grpc_test_util",

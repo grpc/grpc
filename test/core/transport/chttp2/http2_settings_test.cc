@@ -15,6 +15,7 @@
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 
 #include <grpc/grpc.h>
+#include <grpc/impl/channel_arg_names.h>
 
 #include <cstdint>
 #include <optional>
@@ -30,6 +31,7 @@
 #include "src/core/lib/iomgr/closure.h"
 #include "src/core/lib/iomgr/endpoint.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
+#include "src/core/lib/resource_quota/resource_quota.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/util/notification.h"
 #include "src/core/util/orphanable.h"
@@ -831,10 +833,12 @@ struct FakeEndpoint {
 constexpr absl::string_view kClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 absl::Status RunSettingsHandshaker(bool is_client, absl::string_view peer_bytes,
-                                   ChannelArgs* out_args = nullptr) {
+                                   ChannelArgs* out_args = nullptr,
+                                   ChannelArgs in_args = ChannelArgs()) {
   auto handshaker = MakeHttp2SettingsHandshaker(is_client);
   HandshakerArgs args;
   args.endpoint = FakeEndpoint::Create();
+  args.args = std::move(in_args);
   auto event_engine = grpc_event_engine::experimental::GetDefaultEventEngine();
   args.event_engine = event_engine.get();
   args.read_buffer.Append(Slice::FromCopiedString(peer_bytes));
@@ -932,6 +936,54 @@ TEST_P(Http2SettingsHandshakerTest,
                 {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 1},
                  {Http2Settings::kGrpcAllowSecurityFrameWireId, 1}}),
             Http2ErrorCode::kNoError);
+}
+
+TEST_P(Http2SettingsHandshakerTest, AppliesInitialFlowControlSettings) {
+  const std::string incoming = MakeIncoming(
+      absl::string_view("\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9));
+
+  // Under low memory pressure (default), initial SETTINGS advertises 4 MiB
+  // initial window size and max frame size.
+  auto low_pressure_quota = MakeResourceQuota("handshaker_low_pressure");
+  ChannelArgs low_out_args;
+  absl::Status status = RunSettingsHandshaker(
+      GetParam(), incoming, &low_out_args,
+      ChannelArgs().SetObject(low_pressure_quota));
+  ASSERT_TRUE(status.ok()) << status;
+  const auto* low_result =
+      low_out_args.GetObject<Http2SettingsHandshakeResult>();
+  ASSERT_NE(low_result, nullptr);
+  EXPECT_EQ(low_result->settings().local().initial_window_size(),
+            4u * 1024 * 1024);
+  EXPECT_EQ(low_result->settings().local().max_frame_size(), 4u * 1024 * 1024);
+
+  // Under high memory pressure, initial SETTINGS throttles initial window size
+  // to 0 and keeps max frame size at 16 KiB.
+  auto high_pressure_quota = MakeResourceQuota("handshaker_high_pressure");
+  high_pressure_quota->memory_quota()->SetSize(0);
+  ChannelArgs high_out_args;
+  status = RunSettingsHandshaker(GetParam(), incoming, &high_out_args,
+                                 ChannelArgs().SetObject(high_pressure_quota));
+  ASSERT_TRUE(status.ok()) << status;
+  const auto* high_result =
+      high_out_args.GetObject<Http2SettingsHandshakeResult>();
+  ASSERT_NE(high_result, nullptr);
+  EXPECT_EQ(high_result->settings().local().initial_window_size(), 0u);
+  EXPECT_EQ(high_result->settings().local().max_frame_size(), 16384u);
+
+  // With BDP probing disabled, initial SETTINGS keeps static defaults.
+  ChannelArgs no_bdp_out_args;
+  status = RunSettingsHandshaker(
+      GetParam(), incoming, &no_bdp_out_args,
+      ChannelArgs()
+          .SetObject(low_pressure_quota)
+          .Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
+  ASSERT_TRUE(status.ok()) << status;
+  const auto* no_bdp_result =
+      no_bdp_out_args.GetObject<Http2SettingsHandshakeResult>();
+  ASSERT_NE(no_bdp_result, nullptr);
+  EXPECT_EQ(no_bdp_result->settings().local().initial_window_size(), 65535u);
+  EXPECT_EQ(no_bdp_result->settings().local().max_frame_size(), 16384u);
 }
 
 INSTANTIATE_TEST_SUITE_P(IsClient, Http2SettingsHandshakerTest,
