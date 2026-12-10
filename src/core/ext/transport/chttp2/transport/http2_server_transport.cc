@@ -811,8 +811,7 @@ auto Http2ServerTransport::ReadAndProcessOneFrame() {
                                         TakeValue(std::move(payload)));
                   if (GPR_UNLIKELY(!frame.IsOk())) {
                     return HandleError(
-                        LookupStream(
-                            read_context_.GetCurrentFrameHeader().stream_id),
+                        read_context_.GetCurrentFrameHeader().stream_id,
                         ValueOrHttp2Status<Http2Frame>::TakeStatus(
                             std::move(frame)));
                   }
@@ -820,8 +819,7 @@ auto Http2ServerTransport::ReadAndProcessOneFrame() {
                       ProcessOneIncomingFrame(TakeValue(std::move(frame)));
                   if (GPR_UNLIKELY(!status.IsOk())) {
                     return HandleError(
-                        LookupStream(
-                            read_context_.GetCurrentFrameHeader().stream_id),
+                        read_context_.GetCurrentFrameHeader().stream_id,
                         std::move(status));
                   }
                   return absl::OkStatus();
@@ -1617,7 +1615,7 @@ void Http2ServerTransport::BeginCloseStream(
         std::move(trailing_metadata_status));
     if (GPR_UNLIKELY(!tarpit_status.ok())) {
       GRPC_UNUSED const absl::Status unused = HandleError(
-          std::move(stream),
+          /*stream=*/nullptr,
           Http2Status::Http2ConnectionError(Http2ErrorCode::kInternalError,
                                             "Failed to enqueue tarpit entry"),
           whence);

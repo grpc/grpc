@@ -64,6 +64,7 @@ namespace grpc_core {
 // }
 // Reference : https://www.rfc-editor.org/rfc/rfc9113.html#name-frame-format
 constexpr uint8_t kFrameHeaderSize = 9;
+constexpr uint8_t kSecurityFrameType = 200u;
 
 // DATA frame
 struct Http2DataFrame {
@@ -463,6 +464,8 @@ inline constexpr int kMinMaxSecurityFrameSize = 0;
 inline constexpr absl::string_view kSecurityFrameTooLarge =
     "gRPC Transport Error : Security frame is larger than the maximum allowed "
     "size : ";
+inline constexpr absl::string_view kTooManySecurityFrames =
+    "gRPC Transport Error : Received too many security frames";
 
 }  // namespace GrpcErrors
 
