@@ -886,7 +886,7 @@ class PromiseNotification {
 
   auto Wait() {
     return [this]() -> Poll<int> {
-      MutexLock lock(&mu_);
+      MutexLock lock(mu_);
       if (done_) return 42;
       if (!polled_) {
         if (owning_waker_) {
@@ -903,7 +903,7 @@ class PromiseNotification {
   void Notify() {
     Waker waker;
     {
-      MutexLock lock(&mu_);
+      MutexLock lock(mu_);
       done_ = true;
       waker = std::move(waker_);
     }
@@ -911,7 +911,7 @@ class PromiseNotification {
   }
 
   void NotifyUnderLock() {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     done_ = true;
     waker_.WakeupAsync();
   }
@@ -1205,7 +1205,7 @@ TEST_F(PartyTest, ThreadStressTestWithInnerSpawn) {
     // promise_complete notification before the next loop iteration can start.
     EXPECT_STREQ(execution_order[i].c_str(), expected_order[i].c_str());
   }
-  // TODO(tjagtap) [PH2][P5]
+
   // Asserts inside StressTestAsserts are flaking about 20% of time time for
   // ASAN only. For other things it is passing. Either find a better way to
   // check this, by writing a fresh test, OR avoid running this test with asan.
@@ -1322,6 +1322,52 @@ TEST_F(PartyTest, SpawnSerializerSerializes) {
   notification.WaitForNotification();
   EXPECT_EQ(expect_next, 1000000);
   thd.join();
+}
+
+TEST_F(PartyTest, SpawnSerializerSpawnWaitable) {
+  // Asserts that a promise spawned using SpawnSerializer::SpawnWaitable:
+  // 1. Is not started until the promises previously spawned on the same
+  //    SpawnSerializer have resolved.
+  // 2. Returns a promise that resolves to the result of the spawned promise in
+  // 3. Holds back promises spawned after it on the same SpawnSerializer until
+  //    it has resolved.
+  std::string execution_order;
+  auto party1 = MakeParty();
+  auto party2 = MakeParty();
+  Party::SpawnSerializer* serializer = party2->MakeSpawnSerializer();
+  InterActivityLatch<void> latch;
+  Notification test_done;
+  Notification third_promise_done;
+  party1->Spawn(
+      "party1_main",
+      [serializer, &latch, &execution_order, &third_promise_done]() {
+        serializer->Spawn([&execution_order]() {
+          absl::StrAppend(&execution_order, "1");
+          return Empty{};
+        });
+        auto waitable = serializer->SpawnWaitable([&latch, &execution_order]() {
+          return Seq(latch.Wait(), [&execution_order]() {
+            absl::StrAppend(&execution_order, "2");
+            return 42;
+          });
+        });
+        serializer->Spawn([&execution_order, &third_promise_done]() {
+          absl::StrAppend(&execution_order, "3");
+          third_promise_done.Notify();
+          return Empty{};
+        });
+        return waitable;
+      },
+      [&test_done](int result) {
+        EXPECT_EQ(result, 42);
+        test_done.Notify();
+      });
+  EXPECT_FALSE(test_done.HasBeenNotified());
+  EXPECT_FALSE(third_promise_done.HasBeenNotified());
+  latch.Set();
+  test_done.WaitForNotification();
+  third_promise_done.WaitForNotification();
+  EXPECT_EQ(execution_order, "123");
 }
 
 TEST_F(PartyTest, SimpleJson) {

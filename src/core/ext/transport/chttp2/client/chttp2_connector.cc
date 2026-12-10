@@ -44,6 +44,7 @@
 #include "src/core/credentials/transport/security_connector.h"
 #include "src/core/credentials/transport/transport_credentials.h"
 #include "src/core/ext/transport/chttp2/transport/chttp2_transport.h"
+#include "src/core/ext/transport/chttp2/transport/http2_settings_handshaker.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -65,6 +66,7 @@
 #include "src/core/lib/debug/trace.h"
 #include "src/core/lib/event_engine/channel_args_endpoint_config.h"
 #include "src/core/lib/event_engine/endpoint_channel_arg_wrapper.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/endpoint.h"
 #include "src/core/lib/iomgr/event_engine_shims/endpoint.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
@@ -107,10 +109,14 @@ void NullThenSchedClosure(const DebugLocation& location, grpc_closure** closure,
 }
 }  // namespace
 
-void Chttp2Connector::Connect(const Args& args, Result* result,
-                              grpc_closure* notify) {
+//
+// OldChttp2Connector
+//
+
+void OldChttp2Connector::Connect(const Args& args, Result* result,
+                                 grpc_closure* notify) {
   {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     GRPC_CHECK_EQ(notify_, nullptr);
     args_ = args;
     result_ = result;
@@ -148,14 +154,14 @@ void Chttp2Connector::Connect(const Args& args, Result* result,
       handshake_mgr_.get());
   handshake_mgr_->DoHandshake(std::move(endpoint), channel_args, args.deadline,
                               /*acceptor=*/nullptr,
-                              [self = RefAsSubclass<Chttp2Connector>()](
+                              [self = RefAsSubclass<OldChttp2Connector>()](
                                   absl::StatusOr<HandshakerArgs*> result) {
                                 self->OnHandshakeDone(std::move(result));
                               });
 }
 
-void Chttp2Connector::Shutdown(grpc_error_handle error) {
-  MutexLock lock(&mu_);
+void OldChttp2Connector::Shutdown(grpc_error_handle error) {
+  MutexLock lock(mu_);
   shutdown_ = true;
   if (handshake_mgr_ != nullptr) {
     // Handshaker will also shutdown the endpoint if it exists
@@ -163,8 +169,9 @@ void Chttp2Connector::Shutdown(grpc_error_handle error) {
   }
 }
 
-void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
-  MutexLock lock(&mu_);
+void OldChttp2Connector::OnHandshakeDone(
+    absl::StatusOr<HandshakerArgs*> result) {
+  MutexLock lock(mu_);
   if (!result.ok() || shutdown_) {
     if (result.ok()) {
       result = GRPC_ERROR_CREATE("connector shutdown");
@@ -173,29 +180,30 @@ void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
     NullThenSchedClosure(DEBUG_LOCATION, &notify_, result.status());
   } else if ((*result)->endpoint != nullptr) {
     GRPC_HTTP2_CONNECTOR_DLOG
-        << "Chttp2Connector::OnHandshakeDone handshake succeeded with endpoint";
+        << "OldChttp2Connector::OnHandshakeDone handshake succeeded with "
+           "endpoint";
     const bool is_callv1 =
         !((*result)->args.GetBool(GRPC_ARG_USE_V3_STACK).value_or(false));
     if (is_callv1) {
       GRPC_HTTP2_CONNECTOR_DLOG
-          << "Chttp2Connector::OnHandshakeDone creating chttp2 transport";
+          << "OldChttp2Connector::OnHandshakeDone creating chttp2 transport";
       result_->transport = grpc_create_chttp2_transport(
           (*result)->args, std::move((*result)->endpoint), true);
       GRPC_CHECK_NE(result_->transport, nullptr);
       result_->channel_args = std::move((*result)->args);
       grpc_chttp2_transport_start_reading(
           result_->transport, (*result)->read_buffer.c_slice_buffer(),
-          [self = RefAsSubclass<Chttp2Connector>()](
+          [self = RefAsSubclass<OldChttp2Connector>()](
               absl::StatusOr<uint32_t> max_concurrent_streams) {
             self->OnReceiveSettings(max_concurrent_streams);
           },
           args_.interested_parties, nullptr);
       timer_handle_ = event_engine_->RunAfter(
           args_.deadline - Timestamp::Now(),
-          [self = RefAsSubclass<Chttp2Connector>()]() mutable {
+          [self = RefAsSubclass<OldChttp2Connector>()]() mutable {
             ExecCtx exec_ctx;
             self->OnTimeout();
-            // Ensure the Chttp2Connector is deleted under an ExecCtx.
+            // Ensure the OldChttp2Connector is deleted under an ExecCtx.
             self.reset();
           });
 #ifdef GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2
@@ -208,9 +216,9 @@ void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
 #else
     } else {
       GRPC_HTTP2_CONNECTOR_DLOG
-          << "Chttp2Connector::OnHandshakeDone creating PH2 transport";
-      // TODO(tjagtap) : [PH2][P2] : Validate this code block thoroughly once
-      // the ping pong test is in place.
+          << "OldChttp2Connector::OnHandshakeDone creating PH2 transport";
+      // TODO(tjagtap) : [PH2][P2][Client] : Validate this code block thoroughly
+      // once the ping pong test is in place.
       std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
           event_engine_endpoint = grpc_event_engine::experimental::
               grpc_take_wrapped_event_engine_endpoint(
@@ -231,7 +239,7 @@ void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
       http2::Http2ClientTransport* client_transport =
           new http2::Http2ClientTransport(
               std::move(promise_endpoint), (*result)->args, event_engine_ptr,
-              [self = RefAsSubclass<Chttp2Connector>()](
+              [self = RefAsSubclass<OldChttp2Connector>()](
                   absl::StatusOr<uint32_t> max_concurrent_streams) {
                 self->OnReceiveSettings(max_concurrent_streams);
               });
@@ -241,10 +249,10 @@ void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
       client_transport->SpawnTransportLoops();
       timer_handle_ = event_engine_->RunAfter(
           args_.deadline - Timestamp::Now(),
-          [self = RefAsSubclass<Chttp2Connector>()]() mutable {
+          [self = RefAsSubclass<OldChttp2Connector>()]() mutable {
             ExecCtx exec_ctx;
             self->OnTimeout();
-            // Ensure the Chttp2Connector is deleted under an ExecCtx.
+            // Ensure the OldChttp2Connector is deleted under an ExecCtx.
             self.reset();
           });
     }
@@ -259,9 +267,9 @@ void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
   handshake_mgr_.reset();
 }
 
-void Chttp2Connector::OnReceiveSettings(
+void OldChttp2Connector::OnReceiveSettings(
     absl::StatusOr<uint32_t> max_concurrent_streams) {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   if (max_concurrent_streams.ok()) {
     result_->max_concurrent_streams = *max_concurrent_streams;
   }
@@ -286,8 +294,8 @@ void Chttp2Connector::OnReceiveSettings(
   }
 }
 
-void Chttp2Connector::OnTimeout() {
-  MutexLock lock(&mu_);
+void OldChttp2Connector::OnTimeout() {
+  MutexLock lock(mu_);
   timer_handle_.reset();
   if (!notify_error_.has_value()) {
     // The transport did not receive the settings frame in time. Destroy the
@@ -302,7 +310,7 @@ void Chttp2Connector::OnTimeout() {
   }
 }
 
-void Chttp2Connector::MaybeNotify(grpc_error_handle error) {
+void OldChttp2Connector::MaybeNotify(grpc_error_handle error) {
   if (notify_error_.has_value()) {
     NullThenSchedClosure(DEBUG_LOCATION, &notify_, notify_error_.value());
     // Clear state for a new Connect().
@@ -310,6 +318,149 @@ void Chttp2Connector::MaybeNotify(grpc_error_handle error) {
   } else {
     notify_error_ = error;
   }
+}
+
+//
+// Chttp2Connector
+//
+
+void Chttp2Connector::Connect(const Args& args, Result* result,
+                              grpc_closure* notify) {
+  {
+    MutexLock lock(mu_);
+    GRPC_CHECK_EQ(notify_, nullptr);
+    args_ = args;
+    result_ = result;
+    notify_ = notify;
+  }
+  // Check if there is an endpoint in channel args.
+  OrphanablePtr<grpc_endpoint> endpoint;
+  auto endpoint_wrapper = args_.channel_args.GetObject<
+      grpc_event_engine::experimental::EndpointChannelArgWrapper>();
+  if (endpoint_wrapper != nullptr) {
+    auto ee_endpoint = endpoint_wrapper->TakeEndpoint();
+    if (ee_endpoint != nullptr) {
+      endpoint.reset(grpc_event_engine_endpoint_create(std::move(ee_endpoint)));
+    }
+  }
+  // If we weren't given the endpoint, add channel args needed by the
+  // TCP connect handshaker.
+  ChannelArgs channel_args = args_.channel_args;
+  if (endpoint == nullptr) {
+    absl::StatusOr<std::string> address = grpc_sockaddr_to_uri(args.address);
+    if (!address.ok()) {
+      grpc_error_handle error = GRPC_ERROR_CREATE(address.status().ToString());
+      NullThenSchedClosure(DEBUG_LOCATION, &notify_, error);
+      return;
+    }
+    channel_args =
+        channel_args
+            .Set(GRPC_ARG_TCP_HANDSHAKER_RESOLVED_ADDRESS, address.value())
+            .Set(GRPC_ARG_TCP_HANDSHAKER_BIND_ENDPOINT_TO_POLLSET, 1);
+  }
+  handshake_mgr_ = MakeRefCounted<HandshakeManager>();
+  CoreConfiguration::Get().handshaker_registry().AddHandshakers(
+      HANDSHAKER_CLIENT, channel_args, args_.interested_parties,
+      handshake_mgr_.get());
+  handshake_mgr_->Add(MakeHttp2SettingsHandshaker(/*is_client=*/true));
+  handshake_mgr_->DoHandshake(std::move(endpoint), channel_args, args.deadline,
+                              /*acceptor=*/nullptr,
+                              [self = RefAsSubclass<Chttp2Connector>()](
+                                  absl::StatusOr<HandshakerArgs*> result) {
+                                self->OnHandshakeDone(std::move(result));
+                              });
+}
+
+void Chttp2Connector::Shutdown(grpc_error_handle error) {
+  MutexLock lock(mu_);
+  shutdown_ = true;
+  if (handshake_mgr_ != nullptr) {
+    // Handshaker will also shutdown the endpoint if it exists
+    handshake_mgr_->Shutdown(error);
+  }
+}
+
+void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
+  MutexLock lock(mu_);
+  if (!result.ok() || shutdown_) {
+    if (result.ok()) {
+      result = GRPC_ERROR_CREATE("connector shutdown");
+    }
+    result_->Reset();
+  } else if ((*result)->endpoint != nullptr) {
+    GRPC_HTTP2_CONNECTOR_DLOG
+        << "Chttp2Connector::OnHandshakeDone handshake succeeded with endpoint";
+    const auto* settings_handshake_result =
+        (*result)->args.GetObject<Http2SettingsHandshakeResult>();
+    GRPC_CHECK_NE(settings_handshake_result, nullptr);
+    result_->max_concurrent_streams =
+        settings_handshake_result->peer_initial_settings()
+            .max_concurrent_streams();
+    const bool is_callv1 =
+        !((*result)->args.GetBool(GRPC_ARG_USE_V3_STACK).value_or(false));
+    if (is_callv1) {
+      GRPC_HTTP2_CONNECTOR_DLOG
+          << "Chttp2Connector::OnHandshakeDone creating chttp2 transport";
+      result_->transport = grpc_create_chttp2_transport(
+          (*result)->args, std::move((*result)->endpoint), true);
+      GRPC_CHECK_NE(result_->transport, nullptr);
+      result_->channel_args = (*result)->args.Remove(
+          Http2SettingsHandshakeResult::ChannelArgName());
+      grpc_chttp2_transport_start_reading(
+          result_->transport, (*result)->read_buffer.c_slice_buffer(),
+          /*notify_on_receive_settings=*/nullptr,
+          /*interested_parties_until_recv_settings=*/nullptr,
+          /*notify_on_close=*/nullptr,
+          settings_handshake_result->settings_sent_time());
+#ifdef GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2
+      // GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2 is a temporary fix to help
+      // some customers who are having severe memory constraints. This macro
+      // will not always be available and we strongly recommend anyone to avoid
+      // the usage of this MACRO for any other purpose. We expect to delete this
+      // MACRO within 8-15 months.
+    }
+#else
+    } else {
+      GRPC_HTTP2_CONNECTOR_DLOG
+          << "Chttp2Connector::OnHandshakeDone creating PH2 transport";
+      // TODO(tjagtap) : [PH2][P2][Client] : Validate this code block thoroughly
+      // once the ping pong test is in place.
+      std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
+          event_engine_endpoint = grpc_event_engine::experimental::
+              grpc_take_wrapped_event_engine_endpoint(
+                  (*result)->endpoint.release());
+      if (event_engine_endpoint == nullptr) {
+        LOG(ERROR) << "Failed to take endpoint.";
+        result = GRPC_ERROR_CREATE("Failed to take endpoint.");
+      }
+      // Create the PromiseEndpoint
+      PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
+                                       std::move((*result)->read_buffer));
+      std::shared_ptr<grpc_event_engine::experimental::EventEngine>
+          event_engine_ptr =
+              (*result)
+                  ->args
+                  .GetObjectRef<grpc_event_engine::experimental::EventEngine>();
+      // Http2ClientTransport does not take ownership of the channel args.
+      http2::Http2ClientTransport* client_transport =
+          new http2::Http2ClientTransport(std::move(promise_endpoint),
+                                          (*result)->args, event_engine_ptr,
+                                          /*on_receive_settings=*/nullptr);
+      GRPC_DCHECK_NE(client_transport, nullptr);
+      result_->transport = client_transport;
+      result_->channel_args = (*result)->args.Remove(
+          Http2SettingsHandshakeResult::ChannelArgName());
+      client_transport->SpawnTransportLoops();
+    }
+#endif  // GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2
+  } else {
+    // If the handshaking succeeded but there is no endpoint, then the
+    // handshaker may have handed off the connection to some external
+    // code. Just verify that exit_early flag is set.
+    GRPC_DCHECK((*result)->exit_early);
+  }
+  NullThenSchedClosure(DEBUG_LOCATION, &notify_, result.status());
+  handshake_mgr_.reset();
 }
 
 absl::StatusOr<grpc_channel*> CreateHttp2Channel(std::string target,
@@ -324,10 +475,14 @@ absl::StatusOr<grpc_channel*> CreateHttp2Channel(std::string target,
 #else
   const bool is_v3 = grpc_core::http2::ShouldEnablePh2Client();
 #endif  // GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2
+  ClientChannelFactory* factory;
+  if (IsServerConnectionManagementEnabled()) {
+    factory = EndpointTransportClientChannelFactory<Chttp2Connector>();
+  } else {
+    factory = EndpointTransportClientChannelFactory<OldChttp2Connector>();
+  }
   auto r = ChannelCreate(
-      target,
-      args.SetObject(EndpointTransportClientChannelFactory<Chttp2Connector>())
-          .Set(GRPC_ARG_USE_V3_STACK, is_v3),
+      target, args.SetObject(factory).Set(GRPC_ARG_USE_V3_STACK, is_v3),
       GRPC_CLIENT_CHANNEL, nullptr);
   if (r.ok()) {
     return r->release()->c_ptr();

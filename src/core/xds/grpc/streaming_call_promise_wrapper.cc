@@ -33,7 +33,7 @@ namespace grpc_core {
 // into XdsStreamingCallPromiseWrapper. It holds a weak reference to avoid
 // reference cycles between the transport stream and the wrapper.
 class XdsStreamingCallPromiseWrapper::EventHandler final
-    : public XdsTransportFactory::XdsTransport::StreamingCall::EventHandler {
+    : public XdsTransport::StreamingCall::EventHandler {
  public:
   explicit EventHandler(
       WeakRefCountedPtr<XdsStreamingCallPromiseWrapper> promise_wrapper)
@@ -54,17 +54,19 @@ class XdsStreamingCallPromiseWrapper::EventHandler final
 };
 
 XdsStreamingCallPromiseWrapper::XdsStreamingCallPromiseWrapper(
-    XdsTransport& transport, const char* method) {
+    XdsTransport& transport, const char* method,
+    XdsTransport::CallOptions options) {
   auto internal_event_handler = std::make_unique<EventHandler>(
       WeakRefAsSubclass<XdsStreamingCallPromiseWrapper>());
-  call_ =
-      transport.CreateStreamingCall(method, std::move(internal_event_handler));
+  call_ = transport.CreateStreamingCall(
+      method, std::move(internal_event_handler), options);
 }
 
 Poll<StatusFlag> XdsStreamingCallPromiseWrapper::PollPushMessage() {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   // If the send is still in flight on the transport, wait for completion.
   if (send_state_ == SendState::kSendMessageInFlight ||
+      send_state_ == SendState::kSendMessageAndHalfCloseInFlight ||
       send_state_ == SendState::kSendMessageInFlightAndHalfCloseRequested) {
     return Pending{};
   }
@@ -78,20 +80,25 @@ Poll<StatusFlag> XdsStreamingCallPromiseWrapper::PollPushMessage() {
 
 Poll<std::optional<std::string>>
 XdsStreamingCallPromiseWrapper::PollPullMessage() {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   switch (recv_state_) {
     case RecvState::kIdle:
       return std::exchange(recv_message_, std::nullopt);
     case RecvState::kRecvMessageInFlight:
       return Pending{};
     case RecvState::kReceivedStatus:
-      return std::nullopt;
+      // Status may arrive after a message has been received but before it
+      // has been consumed, so return any buffered message before reporting
+      // end of stream.
+      return std::exchange(recv_message_, std::nullopt);
+    default:
+      return Pending{};
   }
 }
 
 Poll<absl::Status>
 XdsStreamingCallPromiseWrapper::PollPullServerTrailingMetadata() {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   if (recv_state_ != RecvState::kReceivedStatus) return Pending{};
   return std::move(status_);
 }
@@ -100,13 +107,15 @@ void XdsStreamingCallPromiseWrapper::OnRequestSent(bool ok) {
   Waker waker;
   bool send_half_close = false;
   {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     if (!ok) {
       send_state_ = SendState::kSendFailed;
     } else {
       if (send_state_ == SendState::kSendMessageInFlightAndHalfCloseRequested) {
         send_state_ = SendState::kHalfCloseInFlight;
         send_half_close = true;
+      } else if (send_state_ == SendState::kSendMessageAndHalfCloseInFlight) {
+        send_state_ = SendState::kHalfCloseInFlight;
       } else if (send_state_ == SendState::kSendMessageInFlight) {
         send_state_ = SendState::kIdle;
       }
@@ -123,7 +132,7 @@ void XdsStreamingCallPromiseWrapper::OnRequestSent(bool ok) {
 void XdsStreamingCallPromiseWrapper::OnRecvMessage(absl::string_view payload) {
   Waker waker;
   {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     recv_message_ = std::string(payload);
     if (recv_state_ == RecvState::kRecvMessageInFlight) {
       recv_state_ = RecvState::kIdle;
@@ -137,7 +146,7 @@ void XdsStreamingCallPromiseWrapper::OnStatusReceived(absl::Status status) {
   Waker recv_message_waker;
   Waker recv_status_waker;
   {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     status_ = std::move(status);
     if (recv_state_ == RecvState::kRecvMessageInFlight) {
       recv_message_waker = std::move(recv_message_waker_);
@@ -152,7 +161,7 @@ void XdsStreamingCallPromiseWrapper::OnStatusReceived(absl::Status status) {
 void XdsStreamingCallPromiseWrapper::SendHalfClose() {
   bool send_half_close = false;
   {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     // If a send is in flight, record that half-close was requested.
     // OnRequestSent will issue the half-close once the message send completes.
     if (send_state_ == SendState::kSendMessageInFlight) {

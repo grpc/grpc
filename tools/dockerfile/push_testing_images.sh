@@ -30,8 +30,14 @@ cd $(dirname $0)/../..
 #  ALWAYS_BUILD: if set, script will build docker images all the time.
 #  KEEP_GOING: if set, script will not stop in case of docker error
 #  MAX_CONCURRENCY: if set, specifies the number of concurrent docker builds (default: 8)
+#  DOCKER_BUILD_ATTEMPTS: if set, specifies the max number of 'docker build' attempts per image, to retry transient failures (default: 1)
 
 MAX_CONCURRENCY=${MAX_CONCURRENCY:-8}
+DOCKER_BUILD_ATTEMPTS=${DOCKER_BUILD_ATTEMPTS:-1}
+if ! [[ "${DOCKER_BUILD_ATTEMPTS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: DOCKER_BUILD_ATTEMPTS must be a positive integer, got '${DOCKER_BUILD_ATTEMPTS}'." >&2
+  exit 1
+fi
 
 # How to configure docker before running this script for the first time:
 # Configure docker:
@@ -73,22 +79,25 @@ ALL_DOCKERFILE_DIRS=(
 # These Docker directories contain obsolete images that cannot be built.
 # They are excluded from build processes, but the Dockerfiles are retained for archival purposes.
 EXCLUDE_DIRS=(
+  tools/dockerfile/distribtest/csharp_debian11_x64
   tools/dockerfile/distribtest/csharp_dotnet31_x64
   tools/dockerfile/distribtest/csharp_dotnet5_x64
   tools/dockerfile/interoptest/grpc_interop_go1.8
   tools/dockerfile/interoptest/grpc_interop_go1.11
+  tools/dockerfile/interoptest/grpc_interop_go1.16 # uses debian bullseye
+  tools/dockerfile/test/csharp_debian11_arm64
+  tools/dockerfile/test/csharp_debian11_x64
 )
 
 # a list of docker directories that are based on ARM64 base images
 ARM_DOCKERFILE_DIRS=(
   tools/dockerfile/distribtest/python_alpine_aarch64
-  tools/dockerfile/distribtest/python_python310_bullseye_aarch64
+  tools/dockerfile/distribtest/python_python310_bookworm_aarch64
   tools/dockerfile/grpc_artifact_python_manylinux2014_aarch64
   tools/dockerfile/grpc_artifact_python_musllinux_1_2_aarch64
   tools/dockerfile/test/bazel_arm64
-  tools/dockerfile/test/csharp_debian11_arm64
   tools/dockerfile/test/php8_debian12_arm64
-  tools/dockerfile/test/python_debian11_default_arm64
+  tools/dockerfile/test/python_debian13_default_arm64
   tools/dockerfile/test/ruby_debian12_arm64
 )
 
@@ -222,12 +231,42 @@ process_dockerfile() {
   # Building a docker image with two tags;
   # - one for image identification based on Dockerfile hash
   # - one to exclude it from the GCP Vulnerability Scanner
-  local docker_exit_code=0
-  docker build \
-    ${ALWAYS_BUILD:+--no-cache --pull} \
-    -t ${ARTIFACT_REGISTRY_PREFIX}/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_TAG} \
-    -t ${ARTIFACT_REGISTRY_PREFIX}/${DOCKER_IMAGE_NAME}:infrastructure-public-image-${DOCKER_IMAGE_TAG} \
-    ${DOCKERFILE_DIR} || docker_exit_code=$?
+  # Failed builds are retried (up to DOCKER_BUILD_ATTEMPTS) with exponential
+  # backoff (30s, 60s, ..., capped at 300s) to ride out transient network
+  # errors (e.g. apt mirror timeouts).
+  local docker_exit_code
+  local backoff_seconds=30
+  local attempt=1
+  local cache_flags=()
+  if [ -n "${ALWAYS_BUILD}" ]; then
+    cache_flags=(--no-cache --pull)
+  fi
+  while true; do
+    docker_exit_code=0
+    docker build \
+      "${cache_flags[@]}" \
+      -t "${ARTIFACT_REGISTRY_PREFIX}/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_TAG}" \
+      -t "${ARTIFACT_REGISTRY_PREFIX}/${DOCKER_IMAGE_NAME}:infrastructure-public-image-${DOCKER_IMAGE_TAG}" \
+      "${DOCKERFILE_DIR}" || docker_exit_code=$?
+    # Don't retry on success, on the last attempt, when interrupted by a signal
+    # (exit code >= 128) or when another build has already stopped the run.
+    if [ "${docker_exit_code}" -eq 0 ] \
+        || [ "${attempt}" -ge "${DOCKER_BUILD_ATTEMPTS}" ] \
+        || [ "${docker_exit_code}" -ge 128 ] \
+        || [ -e "${FAILED_DIR}/STOP" ]; then
+      break
+    fi
+    echo "'docker build' for ${DOCKER_IMAGE_NAME} failed (attempt ${attempt}/${DOCKER_BUILD_ATTEMPTS}, exit code ${docker_exit_code}), retrying in ${backoff_seconds}s..."
+    sleep "${backoff_seconds}"
+    if [ -e "${FAILED_DIR}/STOP" ]; then
+      break
+    fi
+    backoff_seconds=$((backoff_seconds * 2))
+    if [ "${backoff_seconds}" -gt 300 ]; then
+      backoff_seconds=300
+    fi
+    attempt=$((attempt + 1))
+  done
   if [ "${docker_exit_code}" -ne 0 ]; then
     if [ -z "${KEEP_GOING}" ]; then
       touch "${FAILED_DIR}/STOP"

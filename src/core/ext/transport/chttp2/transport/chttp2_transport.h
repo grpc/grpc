@@ -57,16 +57,24 @@ grpc_core::Transport* grpc_create_chttp2_transport(
 /// If non-null, the endpoint will be removed from
 /// interested_parties_until_recv_settings before
 /// notify_on_receive_settings is invoked.
+/// If \a handshake_settings_sent_time is set, the initial SETTINGS ACK timeout
+/// watchdog is armed (after draining \a read_buffer) relative to that send
+/// timestamp rather than when the transport was constructed.
 //
-// TODO(roth): Consider using the new StateWatcher API in the connector
-// code instead of supporting notify_on_receive_settings and
-// notify_on_close here.  This might be easier after pollset_set goes away.
+// TODO(roth): Remove the notify_on_receive_settings and
+// interested_parties_until_recv_settings parameters as part of removing
+// the server_connection_management experiment.
 void grpc_chttp2_transport_start_reading(
     grpc_core::Transport* transport, grpc_slice_buffer* read_buffer,
     absl::AnyInvocable<void(absl::StatusOr<uint32_t>)>
         notify_on_receive_settings,
     grpc_pollset_set* interested_parties_until_recv_settings,
-    grpc_closure* notify_on_close);
+    absl::AnyInvocable<void()> notify_on_close,
+    std::optional<grpc_core::Timestamp> handshake_settings_sent_time =
+        std::nullopt);
+
+grpc_error_handle grpc_chttp2_try_http1_parsing(
+    const grpc_slice_buffer& read_buffer);
 
 namespace grpc_core {
 typedef void (*TestOnlyGlobalHttp2TransportInitCallback)();

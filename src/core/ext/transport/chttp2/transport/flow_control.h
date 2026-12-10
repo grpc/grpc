@@ -58,14 +58,11 @@ static constexpr const uint32_t kMaxInitialWindowSize = (1u << 30);
 static constexpr const int64_t kMaxWindowDelta = (1u << 20);
 static constexpr const int kDefaultPreferredRxCryptoFrameSize = INT_MAX;
 
-// TODO(tjagtap) [PH2][P2][BDP] Remove this static sleep when the BDP code is
-// done. This needs to be dynamic.
-constexpr Duration kFlowControlPeriodicUpdateTimer = Duration::Seconds(8);
-
 class TransportFlowControl;
 class StreamFlowControl;
 
 enum class StallEdge { kNoChange, kStalled, kUnstalled };
+enum class StallType { kNone, kStreamStalled, kTransportStalled };
 
 #define GRPC_HTTP2_FLOW_CONTROL_DLOG \
   DLOG_IF(INFO, GRPC_TRACE_FLAG_ENABLED(http2_ph2_transport))
@@ -320,7 +317,6 @@ class TransportFlowControl final {
   // Call periodically (at a low-ish rate, 100ms - 10s makes sense)
   // to perform more complex flow control calculations and return an action
   // to let the transport change its parameters.
-  // TODO(tjagtap) [PH2][P2][FCV3] Plumb with PH2 flow control.
   FlowControlAction PeriodicUpdate();
 
   int64_t test_only_target_window() const { return target_window(); }
@@ -548,7 +544,8 @@ class TransportFlowControl final {
   // For CHTTP2, this is always true.
   // For PH2, this is set by the transport based on the channel arg
   // GRPC_ARG_EXPERIMENTAL_HTTP2_PREFERRED_CRYPTO_FRAME_SIZE.
-  // TODO(tjagtap) [PH2][CHTTP2] Edit comment when CHTTP2 is getting deleted.
+  // TODO(tjagtap) [PH2][P5][CHTTP2] Edit comment when CHTTP2 is getting
+  // deleted.
   bool ph2_enable_rx_crypto_ = true;
 };
 
@@ -695,23 +692,30 @@ class StreamFlowControl final {
     return stats;
   }
 
-  void ReportIfStalled(const bool is_client, const uint32_t stream_id,
-                       const Http2Settings& peer_settings) const {
-    if (remote_window_delta() + peer_settings.initial_window_size() <= 0 ||
-        tfc_->remote_window_ == 0) {
+  StallType ReportIfStalled(const bool is_client, const uint32_t stream_id,
+                            const Http2Settings& peer_settings) const {
+    const int64_t stream_remote_window =
+        remote_window_delta() + peer_settings.initial_window_size();
+    const int64_t transport_remote_window = tfc_->remote_window();
+    if (transport_remote_window <= 0 || stream_remote_window <= 0) {
       GRPC_HTTP2_FLOW_CONTROL_DLOG
           << "PH2 " << (is_client ? "CLIENT" : "SERVER")
           << " Flow Control Stalled :"
           << " Settings { peer initial window size="
           << peer_settings.initial_window_size()
-          << "}, Transport {remote_window=" << tfc_->remote_window()
+          << "}, Transport {remote_window=" << transport_remote_window
           << ", transport announced_window=" << tfc_->announced_window()
           << "}, Stream {stream_id=" << stream_id
           << ", remote_window_delta=" << remote_window_delta()
           << ", remote_window_delta() + peer_settings.initial_window_size() ="
-          << (remote_window_delta() + peer_settings.initial_window_size())
-          << " }";
+          << stream_remote_window << " }";
+      // Check transport stall before stream stall: if both windows are
+      // exhausted, the stream remains blocked on the transport window even
+      // after receiving a stream-level WINDOW_UPDATE.
+      return transport_remote_window <= 0 ? StallType::kTransportStalled
+                                          : StallType::kStreamStalled;
     }
+    return StallType::kNone;
   }
 
  private:

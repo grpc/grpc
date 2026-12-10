@@ -30,7 +30,9 @@
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings_promises.h"
+#include "src/core/ext/transport/chttp2/transport/http2_transport_stats.h"
 #include "src/core/ext/transport/chttp2/transport/write_cycle.h"
+#include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/promise/party.h"
 #include "src/core/lib/promise/poll.h"
@@ -88,13 +90,15 @@ class SettingsPromiseManagerTest : public ::testing::TestWithParam<bool> {
         /*is_client=*/GetParam(), /*on_receive_settings=*/nullptr);
   }
 
+  Http2TransportStats http2_transport_stats_{ChannelArgs()};
+
  private:
   void MaybeFlushWriteBuffer() {
     if (transport_write_context_.GetWriteCycle().CanSerializeRegularFrames()) {
       bool unused;
       SliceBuffer discard =
           transport_write_context_.GetWriteCycle().SerializeRegularFrames(
-              {unused});
+              {unused, http2_transport_stats_});
     }
   }
 
@@ -121,10 +125,11 @@ auto MockSettingsAckReceived(SettingsPromiseManager& manager) {
 }
 
 auto MockSettingsAckReceivedDelayed(SettingsPromiseManager& manager) {
-  LOG(INFO) << "MockSettingsAckReceived Factory";
+  LOG(INFO) << "MockSettingsAckReceivedDelayed Factory";
   return TrySeq(Sleep(Duration::Milliseconds(kSettingsShortTimeout * 0.4)),
                 [&manager]() -> Poll<absl::Status> {
-                  LOG(INFO) << "MockSettingsAckReceived OnSettingsAckReceived";
+                  LOG(INFO)
+                      << "MockSettingsAckReceivedDelayed OnSettingsAckReceived";
                   manager.TestOnlyRecordReceivedAck();
                   return absl::OkStatus();
                 });
@@ -347,7 +352,8 @@ TEST_P(SettingsPromiseManagerTest, MaybeGetSettingsAndSettingsAckFramesIdle) {
         transport_flow_control, frame_sender);
     if (GetWriteCycle().CanSerializeRegularFrames()) {
       bool should_reset = false;
-      output_buf.Append(GetWriteCycle().SerializeRegularFrames({should_reset}));
+      output_buf.Append(GetWriteCycle().SerializeRegularFrames(
+          {should_reset, http2_transport_stats_}));
     }
   }
   EXPECT_TRUE(timeout_manager->ShouldSpawnWaitForSettingsTimeout());
@@ -362,7 +368,8 @@ TEST_P(SettingsPromiseManagerTest, MaybeGetSettingsAndSettingsAckFramesIdle) {
         transport_flow_control, frame_sender);
     if (GetWriteCycle().CanSerializeRegularFrames()) {
       bool should_reset = false;
-      output_buf.Append(GetWriteCycle().SerializeRegularFrames({should_reset}));
+      output_buf.Append(GetWriteCycle().SerializeRegularFrames(
+          {should_reset, http2_transport_stats_}));
     }
   }
   EXPECT_FALSE(timeout_manager->ShouldSpawnWaitForSettingsTimeout());
@@ -385,7 +392,8 @@ TEST_P(SettingsPromiseManagerTest,
         transport_flow_control, frame_sender);
     if (GetWriteCycle().CanSerializeRegularFrames()) {
       bool should_reset = false;
-      output_buf.Append(GetWriteCycle().SerializeRegularFrames({should_reset}));
+      output_buf.Append(GetWriteCycle().SerializeRegularFrames(
+          {should_reset, http2_transport_stats_}));
     }
   }
   EXPECT_TRUE(timeout_manager->ShouldSpawnWaitForSettingsTimeout());
@@ -404,7 +412,8 @@ TEST_P(SettingsPromiseManagerTest,
         transport_flow_control, frame_sender);
     if (GetWriteCycle().CanSerializeRegularFrames()) {
       bool should_reset = false;
-      output_buf.Append(GetWriteCycle().SerializeRegularFrames({should_reset}));
+      output_buf.Append(GetWriteCycle().SerializeRegularFrames(
+          {should_reset, http2_transport_stats_}));
     }
   }
 
@@ -437,7 +446,8 @@ TEST_P(SettingsPromiseManagerTest,
         transport_flow_control, frame_sender);
     if (GetWriteCycle().CanSerializeRegularFrames()) {
       bool should_reset = false;
-      output_buf.Append(GetWriteCycle().SerializeRegularFrames({should_reset}));
+      output_buf.Append(GetWriteCycle().SerializeRegularFrames(
+          {should_reset, http2_transport_stats_}));
     }
   }
   EXPECT_TRUE(timeout_manager->ShouldSpawnWaitForSettingsTimeout());
@@ -464,7 +474,8 @@ TEST_P(SettingsPromiseManagerTest,
         transport_flow_control, frame_sender);
     if (GetWriteCycle().CanSerializeRegularFrames()) {
       bool should_reset = false;
-      output_buf.Append(GetWriteCycle().SerializeRegularFrames({should_reset}));
+      output_buf.Append(GetWriteCycle().SerializeRegularFrames(
+          {should_reset, http2_transport_stats_}));
     }
   }
   EXPECT_FALSE(timeout_manager->ShouldSpawnWaitForSettingsTimeout());
@@ -486,7 +497,8 @@ TEST_P(SettingsPromiseManagerTest,
         transport_flow_control, frame_sender);
     if (GetWriteCycle().CanSerializeRegularFrames()) {
       bool should_reset = false;
-      output_buf.Append(GetWriteCycle().SerializeRegularFrames({should_reset}));
+      output_buf.Append(GetWriteCycle().SerializeRegularFrames(
+          {should_reset, http2_transport_stats_}));
     }
   }
   EXPECT_TRUE(timeout_manager->ShouldSpawnWaitForSettingsTimeout());
@@ -508,7 +520,8 @@ TEST_P(SettingsPromiseManagerTest,
         transport_flow_control, frame_sender);
     if (GetWriteCycle().CanSerializeRegularFrames()) {
       bool should_reset = false;
-      output_buf.Append(GetWriteCycle().SerializeRegularFrames({should_reset}));
+      output_buf.Append(GetWriteCycle().SerializeRegularFrames(
+          {should_reset, http2_transport_stats_}));
     }
   }
   EXPECT_FALSE(timeout_manager->ShouldSpawnWaitForSettingsTimeout());
@@ -539,7 +552,8 @@ TEST_P(SettingsPromiseManagerTest,
         transport_flow_control, frame_sender);
     if (GetWriteCycle().CanSerializeRegularFrames()) {
       bool should_reset = false;
-      output_buf.Append(GetWriteCycle().SerializeRegularFrames({should_reset}));
+      output_buf.Append(GetWriteCycle().SerializeRegularFrames(
+          {should_reset, http2_transport_stats_}));
     }
   }
   EXPECT_TRUE(timeout_manager->ShouldSpawnWaitForSettingsTimeout());
@@ -732,6 +746,58 @@ TEST_P(SettingsPromiseManagerTest,
   EXPECT_FALSE(absl_status.ok());
   EXPECT_THAT(absl_status.message(),
               ::testing::StartsWith(RFC9113::kIncorrectFrameSizeSetting));
+}
+
+TEST_P(SettingsPromiseManagerTest, InitFromHandshakeExpiredTimeout) {
+  auto party = MakeParty();
+  auto manager = MakeRefCountedManager();
+  ExecCtx exec_ctx;
+  manager->SetSettingsTimeout(Duration::Seconds(60));
+  manager->InitFromHandshake(Http2Settings(), Http2Settings(),
+                             Timestamp::Now() - Duration::Seconds(61));
+  EXPECT_TRUE(manager->ShouldSpawnWaitForSettingsTimeout());
+  Notification notification;
+  party->Spawn("InitFromHandshakeExpiredTimeout",
+               manager->WaitForSettingsTimeout(),
+               [&notification](absl::Status status) {
+                 EXPECT_EQ(status.code(), absl::StatusCode::kCancelled);
+                 notification.Notify();
+               });
+  notification.WaitForNotification();
+}
+
+TEST_P(SettingsPromiseManagerTest,
+       InitFromHandshakeBufferedAckAlreadyReceived) {
+  auto party = MakeParty();
+  auto manager = MakeRefCountedManager();
+  ExecCtx exec_ctx;
+  manager->SetSettingsTimeout(Duration::Milliseconds(100));
+  manager->InitFromHandshake(Http2Settings(), Http2Settings(),
+                             Timestamp::Now() - Duration::Seconds(5));
+  EXPECT_TRUE(manager->OnSettingsAckReceived().IsOk());
+  EXPECT_TRUE(manager->ShouldSpawnWaitForSettingsTimeout());
+  Notification notification;
+  party->Spawn("InitFromHandshakeBufferedAckAlreadyReceived",
+               manager->WaitForSettingsTimeout(),
+               [&notification](absl::Status status) {
+                 EXPECT_TRUE(status.ok()) << status;
+                 notification.Notify();
+               });
+  notification.WaitForNotification();
+  EXPECT_FALSE(manager->ShouldSpawnWaitForSettingsTimeout());
+
+  // Verify a subsequent SETTINGS frame uses Timestamp::Now() rather than the
+  // stale handshake send time.
+  Notification second_notification;
+  party->Spawn(
+      "SubsequentSettingsAfterHandshake",
+      TryJoin<absl::StatusOr>(manager->WaitForSettingsTimeout(),
+                              MockSettingsAckReceived(*manager)),
+      [&second_notification](absl::StatusOr<std::tuple<Empty, Empty>> status) {
+        EXPECT_TRUE(status.ok()) << status.status();
+        second_notification.Notify();
+      });
+  second_notification.WaitForNotification();
 }
 
 INSTANTIATE_TEST_SUITE_P(IsClient, SettingsPromiseManagerTest,

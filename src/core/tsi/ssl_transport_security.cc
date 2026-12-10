@@ -24,6 +24,7 @@
 #include <limits.h>
 #include <string.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -90,10 +91,12 @@
 #include "absl/functional/bind_front.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 
@@ -106,6 +109,19 @@
 const size_t kMaxChainLength = 100;
 const char kDefaultBoringSSLKeyExchangeGroups[] =
     "X25519MLKEM768:X25519:P-256:P-384:P-521";
+// Matches the BoringSSL default verify signature algorithms list (plus ML-DSA
+// when supported by BoringSSL or OpenSSL >= 3.5):
+// https://github.com/google/boringssl/blob/fbb876dcee91c83a78d930dc9fab79db0c12053e/ssl/extensions.cc#L286-L302
+// Uses standard TLS 1.3 IANA signature scheme names accepted by
+// SSL_CTX_set1_sigalgs_list in both BoringSSL and OpenSSL >= 1.1.1.
+[[maybe_unused]] const char kDefaultSignatureAlgorithms[] =
+#if defined(OPENSSL_IS_BORINGSSL) || OPENSSL_VERSION_NUMBER >= 0x30500000L
+    "mldsa87:mldsa65:mldsa44:"
+#endif
+    "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:"
+    "ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:"
+    "rsa_pss_rsae_sha512:rsa_pkcs1_sha512:"
+    "rsa_pkcs1_sha1";
 [[maybe_unused]] const char kDefaultOpenSSL1_1_1KeyExchangeGroups[] =
     "X25519:P-256:P-384:P-521";
 [[maybe_unused]] const char kDefaultOpenSSL1_0_2KeyExchangeGroups[] =
@@ -148,17 +164,57 @@ struct tsi_ssl_handshaker_factory {
 static void tsi_ssl_handshaker_factory_unref(
     tsi_ssl_handshaker_factory* factory);
 
+// State owned by an SSL_CTX via its ex_data (g_ssl_ctx_ex_data_index) rather
+// than by a handshaker factory.
+//
+// This must live on the SSL_CTX rather than the factory (or storing the factory
+// on the SSL_CTX) because an SSL_CTX has a different, potentially longer
+// lifetime than the tsi_ssl_{client,server}_handshaker_factory that created it:
+// every SSL object holds a reference to its SSL_CTX, and once the handshake
+// completes, the SSL moves into tsi_ssl_frame_protector while
+// tsi_ssl_handshaker is destroyed (dropping its reference to the factory). When
+// certificates rotate (e.g., via TlsChannelSecurityConnector or
+// TlsServerSecurityConnector), the old factory is unref'd and freed while
+// existing connections -- and therefore their SSL_CTX -- remain alive.
+//
+// Storing a raw factory pointer in SSL_CTX ex_data causes a use-after-free in
+// callbacks that can run after the handshake (such as the TLS 1.3 client
+// NewSessionTicket callback or OpenSSL's TLS 1.3 KeyUpdate keylog callback),
+// and the SSL_CTX cannot hold a reference back to the factory without creating
+// a reference cycle. Consolidating all SSL_CTX ex_data callback state here uses
+// a single ex_data index whose free callback (ssl_ctx_ex_data_free) destroys
+// this struct when the last reference to the SSL_CTX is released.
+//
+// Note: the SNI, ALPN, and NPN callbacks still receive a raw factory pointer as
+// their `void* arg`; those callbacks only run during the initial handshake
+// (renegotiation is disabled via SSL_OP_NO_RENEGOTIATION), while
+// tsi_ssl_handshaker keeps the factory alive.
+//
+// Populated exclusively during SSL_CTX creation and read-only thereafter.
+struct SslCtxExData {
+  grpc_core::RefCountedPtr<tsi::SslSessionLRUCache> session_cache;
+  grpc_core::RefCountedPtr<TlsSessionKeyLogger> key_logger;
+  std::shared_ptr<grpc_core::experimental::CrlProvider> crl_provider;
+  // Shares ownership of the enclosing tsi::RootCertInfo variant via
+  // std::shared_ptr's aliasing constructor.
+  std::shared_ptr<grpc_core::SpiffeBundleMap> spiffe_bundle_map;
+
+  bool IsEmpty() const {
+    return session_cache == nullptr && key_logger == nullptr &&
+           crl_provider == nullptr && spiffe_bundle_map == nullptr;
+  }
+};
+
 struct tsi_ssl_client_handshaker_factory {
   tsi_ssl_handshaker_factory base;
   SSL_CTX* ssl_context;
   unsigned char* alpn_protocol_list;
   size_t alpn_protocol_list_length;
-  grpc_core::RefCountedPtr<tsi::SslSessionLRUCache> session_cache;
-  grpc_core::RefCountedPtr<TlsSessionKeyLogger> key_logger;
-  std::shared_ptr<tsi::RootCertInfo> root_cert_info;
 #if defined(OPENSSL_IS_BORINGSSL)
   std::shared_ptr<grpc_core::PrivateKeySigner> key_signer;
 #endif
+  std::string exported_keying_material_label;
+  size_t exported_keying_material_length;
 };
 
 // Wrapper of the SSL_CTX for use on the server side. In addition to the
@@ -188,11 +244,12 @@ struct tsi_ssl_server_handshaker_factory {
   std::vector<SslContext> ssl_contexts;
   unsigned char* alpn_protocol_list;
   size_t alpn_protocol_list_length;
-  grpc_core::RefCountedPtr<TlsSessionKeyLogger> key_logger;
-  std::shared_ptr<tsi::RootCertInfo> root_cert_info;
 #if defined(OPENSSL_IS_BORINGSSL)
   std::shared_ptr<grpc_core::CertificateSelector> certificate_selector;
 #endif  // defined(OPENSSL_IS_BORINGSSL)
+  std::vector<grpc_tls_signature_algorithm> signature_algorithms;
+  std::string exported_keying_material_label;
+  size_t exported_keying_material_length;
 };
 
 // Tracks the arguments for a pending call to tsi_handshaker_next().
@@ -210,12 +267,13 @@ struct HandshakerNextArgs {
   tsi_handshaker_result* handshaker_result = nullptr;
 };
 
-struct tsi_ssl_handshaker_result {
-  tsi_handshaker_result base;
-  SSL* ssl;
-  BIO* network_io;
-  unsigned char* unused_bytes;
-  size_t unused_bytes_size;
+struct tsi_ssl_handshaker_result : public tsi_handshaker_result {
+  SSL* ssl = nullptr;
+  BIO* network_io = nullptr;
+  unsigned char* unused_bytes = nullptr;
+  size_t unused_bytes_size = 0;
+  std::string exported_keying_material_label;
+  size_t exported_keying_material_length = 0;
 };
 
 struct SslHandshakeResult {
@@ -231,7 +289,9 @@ struct tsi_ssl_handshaker : public tsi_handshaker,
       tsi_ssl_handshaker_factory* factory_ref,
       grpc_core::RefCountedPtr<grpc_core::CollectionScope> collection_scope,
       bool is_client, std::shared_ptr<grpc_core::PrivateKeySigner> signer,
-      std::string target, std::string locality, std::string backend_service)
+      std::string target, std::string locality, std::string backend_service,
+      std::string exported_keying_material_label,
+      size_t exported_keying_material_length)
       : tsi_handshaker(handshaker_vtable),
         ssl(ssl),
         network_io(network_io),
@@ -245,7 +305,10 @@ struct tsi_ssl_handshaker : public tsi_handshaker,
         is_client(is_client),
         target(std::move(target)),
         locality(std::move(locality)),
-        backend_service(std::move(backend_service)) {
+        backend_service(std::move(backend_service)),
+        exported_keying_material_label(
+            std::move(exported_keying_material_label)),
+        exported_keying_material_length(exported_keying_material_length) {
 #if defined(OPENSSL_IS_BORINGSSL)
     key_signer = std::move(signer);
 #endif
@@ -281,6 +344,8 @@ struct tsi_ssl_handshaker : public tsi_handshaker,
   std::string target;
   std::string locality;
   std::string backend_service;
+  std::string exported_keying_material_label;
+  size_t exported_keying_material_length;
   bool metric_recorded ABSL_GUARDED_BY(mu) = false;
 
   void MaybeRecordTelemetry(const SslHandshakeResult& handshake_result)
@@ -324,7 +389,7 @@ void tsi_ssl_handshaker::MaybeRecordTelemetry(
   SSL* active_ssl = ssl;
   if (active_ssl == nullptr && handshaker_next_args.has_value() &&
       handshaker_next_args->handshaker_result != nullptr) {
-    auto* res = reinterpret_cast<tsi_ssl_handshaker_result*>(
+    auto* res = static_cast<tsi_ssl_handshaker_result*>(
         handshaker_next_args->handshaker_result);
     active_ssl = res->ssl;
   }
@@ -403,6 +468,12 @@ ToSignatureAlgorithmClass(uint16_t algorithm) {
       return grpc_core::PrivateKeySigner::SignatureAlgorithm::kRsaPssRsaeSha384;
     case SSL_SIGN_RSA_PSS_RSAE_SHA512:
       return grpc_core::PrivateKeySigner::SignatureAlgorithm::kRsaPssRsaeSha512;
+    case SSL_SIGN_ML_DSA_44:
+      return grpc_core::PrivateKeySigner::SignatureAlgorithm::kMlDsa44;
+    case SSL_SIGN_ML_DSA_65:
+      return grpc_core::PrivateKeySigner::SignatureAlgorithm::kMlDsa65;
+    case SSL_SIGN_ML_DSA_87:
+      return grpc_core::PrivateKeySigner::SignatureAlgorithm::kMlDsa87;
   }
   return absl::InvalidArgumentError("Unknown signature algorithm.");
 }
@@ -558,15 +629,84 @@ tsi_result SetKeyExchangeGroups(
   }
   return TSI_OK;
 }
+
+// Populates the signature algorithms.
+// Prefers the signature algorithms (input argument) configured by the user,
+// otherwise uses our defaults.
+tsi_result SetSignatureAlgorithms(
+    [[maybe_unused]] SSL_CTX* context,
+    const std::vector<grpc_tls_signature_algorithm>& signature_algorithms) {
+  if (!signature_algorithms.empty()) {
+    std::vector<absl::string_view> algorithm_names;
+    algorithm_names.reserve(signature_algorithms.size());
+    for (const grpc_tls_signature_algorithm algorithm : signature_algorithms) {
+      absl::StatusOr<absl::string_view> algorithm_name =
+          tsi::ConvertSignatureAlgorithmToString(algorithm);
+      if (!algorithm_name.ok()) {
+        LOG(ERROR) << "Could not convert signature algorithm to string: "
+                   << algorithm;
+        return TSI_INVALID_ARGUMENT;
+      }
+      if (std::find(algorithm_names.begin(), algorithm_names.end(),
+                    *algorithm_name) != algorithm_names.end()) {
+        LOG(ERROR) << "Duplicate signature algorithm: " << *algorithm_name;
+        return TSI_INVALID_ARGUMENT;
+      }
+      algorithm_names.push_back(*algorithm_name);
+    }
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+    std::string sigalg_list_str = absl::StrJoin(algorithm_names, ":");
+    if (!SSL_CTX_set1_sigalgs_list(context, sigalg_list_str.c_str())) {
+      LOG(ERROR) << "Could not set signature algorithms: " << sigalg_list_str;
+      return TSI_INVALID_ARGUMENT;
+    }
+#else
+    LOG(ERROR) << "Setting TLS signature algorithms is not supported when "
+                  "building against OpenSSL versions < 1.1.1.";
+    return TSI_FAILED_PRECONDITION;
+#endif  // OPENSSL_VERSION_NUMBER >= 0x10101000
+  } else {
+// Use defaults
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+    if (!SSL_CTX_set1_sigalgs_list(context, kDefaultSignatureAlgorithms)) {
+      LOG(ERROR) << "Could not set default signature algorithms.";
+      return TSI_INTERNAL_ERROR;
+    }
+#endif
+  }
+  return TSI_OK;
+}
 }  // namespace
 
 static gpr_once g_init_openssl_once = GPR_ONCE_INIT;
-static int g_ssl_ctx_ex_factory_index = -1;
-static int g_ssl_ctx_ex_crl_provider_index = -1;
-static int g_ssl_ctx_ex_spiffe_bundle_map_index = -1;
+// Single SSL_CTX ex_data index owning an SslCtxExData instance (see comment on
+// SslCtxExData for why this state is tied to SSL_CTX rather than the factory).
+static int g_ssl_ctx_ex_data_index = -1;
 static const unsigned char kSslSessionIdContext[] = {'g', 'r', 'p', 'c'};
 static int g_ssl_ex_verified_root_cert_index = -1;
 static int g_ssl_ex_handshaker_index = -1;
+
+static const SslCtxExData* GetSslCtxExData(const SSL_CTX* ssl_ctx) {
+  if (ssl_ctx == nullptr) return nullptr;
+  GRPC_CHECK_NE(g_ssl_ctx_ex_data_index, -1);
+  return static_cast<const SslCtxExData*>(
+      SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_ex_data_index));
+}
+
+static tsi_result AttachSslCtxExData(SSL_CTX* ssl_ctx,
+                                     SslCtxExData ctx_ex_data) {
+  GRPC_CHECK_NE(ssl_ctx, nullptr);
+  GRPC_CHECK_NE(g_ssl_ctx_ex_data_index, -1);
+  GRPC_CHECK_EQ(SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_ex_data_index), nullptr);
+  if (ctx_ex_data.IsEmpty()) return TSI_OK;
+  auto* ex_data_ptr = new SslCtxExData(std::move(ctx_ex_data));
+  if (!SSL_CTX_set_ex_data(ssl_ctx, g_ssl_ctx_ex_data_index, ex_data_ptr)) {
+    delete ex_data_ptr;
+    LOG(ERROR) << "Could not attach ex_data to ssl context.";
+    return TSI_INTERNAL_ERROR;
+  }
+  return TSI_OK;
+}
 
 #if defined(OPENSSL_IS_BORINGSSL)
 static tsi_ssl_handshaker* GetHandshaker(const SSL* ssl) {
@@ -584,7 +724,7 @@ void TlsOffloadSignDoneCallback(
   std::optional<HandshakerNextArgs> next_args;
   tsi_result result = TSI_INTERNAL_ERROR;
   {
-    grpc_core::MutexLock lock(&handshaker->mu);
+    grpc_core::MutexLock lock(handshaker->mu);
     if (handshaker->is_shutdown) return;
     handshaker->signed_bytes = std::move(signed_data);
     handshaker->signing_handle.reset();
@@ -679,8 +819,38 @@ const SSL_PRIVATE_KEY_METHOD TlsOffloadPrivateKeyMethod = {
     nullptr,  // decrypt not implemented for this use case
     TlsPrivateKeyOffloadComplete};
 
+absl::StatusOr<std::vector<uint16_t>> GetVerifySignatureAlgorithmIds(
+    const std::vector<grpc_tls_signature_algorithm>& signature_algorithms) {
+  std::vector<absl::string_view> algorithm_names;
+  if (!signature_algorithms.empty()) {
+    algorithm_names.reserve(signature_algorithms.size());
+    for (const grpc_tls_signature_algorithm algorithm : signature_algorithms) {
+      absl::StatusOr<absl::string_view> algorithm_name =
+          tsi::ConvertSignatureAlgorithmToString(algorithm);
+      if (!algorithm_name.ok()) {
+        return algorithm_name.status();
+      }
+      algorithm_names.push_back(*algorithm_name);
+    }
+  } else {
+    algorithm_names = absl::StrSplit(kDefaultSignatureAlgorithms, ':');
+  }
+  std::vector<uint16_t> sigalgs;
+  sigalgs.reserve(algorithm_names.size());
+  for (absl::string_view algorithm_name : algorithm_names) {
+    absl::StatusOr<uint16_t> algorithm_id =
+        tsi::ConvertSignatureAlgorithmNameToBoringSslId(algorithm_name);
+    if (!algorithm_id.ok()) {
+      return algorithm_id.status();
+    }
+    sigalgs.push_back(*algorithm_id);
+  }
+  return sigalgs;
+}
+
 SelectCertificateInfo PrepareSelectCertificateInfo(
-    const SSL_CLIENT_HELLO* client_hello) {
+    const SSL_CLIENT_HELLO* client_hello,
+    const std::vector<grpc_tls_signature_algorithm>& signature_algorithms) {
   SelectCertificateInfo select_cert_info;
   const char* sni =
       SSL_get_servername(client_hello->ssl, TLSEXT_NAMETYPE_host_name);
@@ -704,6 +874,15 @@ SelectCertificateInfo PrepareSelectCertificateInfo(
   select_cert_info.handshake_hints_info.client_hello =
       std::string(reinterpret_cast<const char*>(client_hello->client_hello),
                   client_hello->client_hello_len);
+  absl::StatusOr<std::vector<uint16_t>> verify_algorithms =
+      GetVerifySignatureAlgorithmIds(signature_algorithms);
+  if (verify_algorithms.ok()) {
+    select_cert_info.handshake_hints_info.verify_algorithms =
+        *std::move(verify_algorithms);
+  } else {
+    LOG(ERROR) << "Failed to convert signature algorithms to BoringSSL IDs: "
+               << verify_algorithms.status();
+  }
   return select_cert_info;
 }
 
@@ -798,7 +977,7 @@ void OnSelectCertificateDone(
   tsi_result next_result;
   std::optional<HandshakerNextArgs> next_args;
   {
-    grpc_core::MutexLock lock(&handshaker->mu);
+    grpc_core::MutexLock lock(handshaker->mu);
     if (handshaker->is_shutdown) return;
     if (!result.ok()) {
       VLOG(2) << "SelectCertificate failed " << result.status();
@@ -820,14 +999,21 @@ void OnSelectCertificateDone(
   }
 }
 
-grpc_core::CertificateSelector* GetCertificateSelector(
+tsi_ssl_server_handshaker_factory* GetServerHandshakerFactory(
     tsi_ssl_handshaker* handshaker) {
   if (handshaker->is_client) {
     return nullptr;
   }
   return reinterpret_cast<tsi_ssl_server_handshaker_factory*>(
-             handshaker->factory_ref)
-      ->certificate_selector.get();
+      handshaker->factory_ref);
+}
+
+grpc_core::CertificateSelector* GetCertificateSelector(
+    tsi_ssl_handshaker* handshaker) {
+  tsi_ssl_server_handshaker_factory* server_factory =
+      GetServerHandshakerFactory(handshaker);
+  return server_factory != nullptr ? server_factory->certificate_selector.get()
+                                   : nullptr;
 }
 
 // Invoked by BoringSSL to get the result of cert selection.
@@ -842,8 +1028,11 @@ ssl_select_cert_result_t SelectCertificateCallback(
         "is nullptr; this should never happen.");
     return ssl_select_cert_error;
   }
+  tsi_ssl_server_handshaker_factory* server_factory =
+      GetServerHandshakerFactory(handshaker);
   grpc_core::CertificateSelector* cert_selector =
-      GetCertificateSelector(handshaker);
+      server_factory != nullptr ? server_factory->certificate_selector.get()
+                                : nullptr;
   if (cert_selector == nullptr) {
     handshaker->MaybeSetError(
         "SelectCertificateCallback failed because certificate selector "
@@ -866,7 +1055,8 @@ ssl_select_cert_result_t SelectCertificateCallback(
   std::variant<absl::StatusOr<SelectCertificateResult>,
                std::shared_ptr<AsyncCertificateSelectionHandle>>
       result = cert_selector->SelectCertificate(
-          PrepareSelectCertificateInfo(client_hello),
+          PrepareSelectCertificateInfo(client_hello,
+                                       server_factory->signature_algorithms),
           absl::bind_front(OnSelectCertificateDone, handshaker->Ref()));
   // The outer function guarantees the mutex lock, and we have to disable the
   // absl thread safety analysis because the use of MatchMutable.
@@ -927,6 +1117,12 @@ static void verified_root_cert_free(void* /*parent*/, void* ptr,
   X509_free(static_cast<X509*>(ptr));
 }
 
+static void ssl_ctx_ex_data_free(void* /*parent*/, void* ptr,
+                                 CRYPTO_EX_DATA* /*ad*/, int /*index*/,
+                                 long /*argl*/, void* /*argp*/) {
+  delete static_cast<SslCtxExData*>(ptr);
+}
+
 static void init_openssl(void) {
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L
   OPENSSL_init_ssl(OPENSSL_INIT_NO_ATEXIT, nullptr);
@@ -950,17 +1146,9 @@ static void init_openssl(void) {
     GRPC_TRACE_LOG(tsi, INFO) << "OpenSSL callback has already been set.";
   }
 #endif
-  g_ssl_ctx_ex_factory_index =
-      SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
-  GRPC_CHECK_NE(g_ssl_ctx_ex_factory_index, -1);
-
-  g_ssl_ctx_ex_crl_provider_index =
-      SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
-  GRPC_CHECK_NE(g_ssl_ctx_ex_crl_provider_index, -1);
-
-  g_ssl_ctx_ex_spiffe_bundle_map_index =
-      SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
-  GRPC_CHECK_NE(g_ssl_ctx_ex_spiffe_bundle_map_index, -1);
+  g_ssl_ctx_ex_data_index = SSL_CTX_get_ex_new_index(
+      0, nullptr, nullptr, nullptr, ssl_ctx_ex_data_free);
+  GRPC_CHECK_NE(g_ssl_ctx_ex_data_index, -1);
 
   g_ssl_ex_verified_root_cert_index = SSL_get_ex_new_index(
       0, nullptr, nullptr, nullptr, verified_root_cert_free);
@@ -1082,32 +1270,16 @@ static tsi_result peer_property_from_x509_common_name(
 static tsi_result peer_property_from_x509_subject(X509* cert,
                                                   tsi_peer_property* property,
                                                   bool is_verified_root_cert) {
-  auto* subject_name = X509_get_subject_name(cert);
-  if (subject_name == nullptr) {
-    GRPC_TRACE_LOG(tsi, INFO) << "Could not get subject name from certificate.";
-    return TSI_NOT_FOUND;
-  }
-  BIO* bio = BIO_new(BIO_s_mem());
-  X509_NAME_print_ex(bio, subject_name, 0, XN_FLAG_RFC2253);
-  char* contents;
-  long len = BIO_get_mem_data(bio, &contents);
-  if (len < 0) {
-    LOG(ERROR) << "Could not get subject entry from certificate.";
-    BIO_free(bio);
+  absl::StatusOr<std::string> subject = tsi::X509SubjectRfc2253(cert);
+  if (!subject.ok()) {
+    LOG(ERROR) << "Could not get subject from certificate: "
+               << subject.status();
     return TSI_INTERNAL_ERROR;
   }
-  tsi_result result;
-  if (!is_verified_root_cert) {
-    result = tsi_construct_string_peer_property(
-        TSI_X509_SUBJECT_PEER_PROPERTY, contents, static_cast<size_t>(len),
-        property);
-  } else {
-    result = tsi_construct_string_peer_property(
-        TSI_X509_VERIFIED_ROOT_CERT_SUBECT_PEER_PROPERTY, contents,
-        static_cast<size_t>(len), property);
-  }
-  BIO_free(bio);
-  return result;
+  return tsi_construct_string_peer_property(
+      is_verified_root_cert ? TSI_X509_VERIFIED_ROOT_CERT_SUBECT_PEER_PROPERTY
+                            : TSI_X509_SUBJECT_PEER_PROPERTY,
+      subject->data(), subject->size(), property);
 }
 
 // Gets the X509 cert in PEM format as a tsi_peer_property.
@@ -1543,11 +1715,12 @@ static tsi_result ssl_ctx_load_verification_certs(SSL_CTX* context,
 }
 
 // Populates the SSL context with a private key and a cert chain, and sets the
-// cipher list and the ephemeral ECDH key.
+// cipher list, the ephemeral ECDH key, and the signature algorithms.
 static tsi_result populate_ssl_context(
     SSL_CTX* context, const grpc_core::PemKeyCertPair* key_cert_pair,
     const char* cipher_list,
-    const std::vector<grpc_tls_key_exchange_group>& key_exchange_groups) {
+    const std::vector<grpc_tls_key_exchange_group>& key_exchange_groups,
+    const std::vector<grpc_tls_signature_algorithm>& signature_algorithms) {
   tsi_result result = TSI_OK;
   if (key_cert_pair != nullptr) {
     if (!key_cert_pair->cert_chain().empty()) {
@@ -1592,6 +1765,10 @@ static tsi_result populate_ssl_context(
     return TSI_INVALID_ARGUMENT;
   }
   result = SetKeyExchangeGroups(context, key_exchange_groups);
+  if (result != TSI_OK) {
+    return result;
+  }
+  result = SetSignatureAlgorithms(context, signature_algorithms);
   if (result != TSI_OK) {
     return result;
   }
@@ -1724,10 +1901,8 @@ static grpc_core::experimental::CrlProvider* GetCrlProvider(
         << "error while fetching from CrlProvider. SSL object is null";
     return nullptr;
   }
-  SSL_CTX* ssl_ctx = SSL_get_SSL_CTX(ssl);
-  auto* provider = static_cast<grpc_core::experimental::CrlProvider*>(
-      SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_ex_crl_provider_index));
-  return provider;
+  const SslCtxExData* ex_data = GetSslCtxExData(SSL_get_SSL_CTX(ssl));
+  return ex_data == nullptr ? nullptr : ex_data->crl_provider.get();
 }
 
 // If a CRL is returned, the caller is the owner of the CRL and must make sure
@@ -1895,9 +2070,8 @@ static grpc_core::SpiffeBundleMap* GetSpiffeBundleMap(X509_STORE_CTX* ctx) {
         << "error while fetching SPIFFE Bundle Map. SSL object is null";
     return nullptr;
   }
-  SSL_CTX* ssl_ctx = SSL_get_SSL_CTX(ssl);
-  return static_cast<grpc_core::SpiffeBundleMap*>(
-      SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_ex_spiffe_bundle_map_index));
+  const SslCtxExData* ex_data = GetSslCtxExData(SSL_get_SSL_CTX(ssl));
+  return ex_data == nullptr ? nullptr : ex_data->spiffe_bundle_map.get();
 }
 
 static absl::StatusOr<std::string> GetSpiffeUriFromCert(X509* cert) {
@@ -2272,7 +2446,7 @@ static tsi_result ssl_handshaker_result_extract_peer(
   const unsigned char* alpn_selected = nullptr;
   unsigned int alpn_selected_len;
   const tsi_ssl_handshaker_result* impl =
-      reinterpret_cast<const tsi_ssl_handshaker_result*>(self);
+      static_cast<const tsi_ssl_handshaker_result*>(self);
   X509* peer_cert = SSL_get_peer_certificate(impl->ssl);
   if (peer_cert != nullptr) {
     result = peer_from_x509(peer_cert, 1, peer);
@@ -2292,13 +2466,40 @@ static tsi_result ssl_handshaker_result_extract_peer(
   // the peer's certificate is not present in the stack
   STACK_OF(X509)* peer_chain = SSL_get_peer_cert_chain(impl->ssl);
 
+  const char* server_name =
+      SSL_get_servername(impl->ssl, TLSEXT_NAMETYPE_host_name);
+  const char* tls_version = SSL_get_version(impl->ssl);
   X509* verified_root_cert = static_cast<X509*>(
       SSL_get_ex_data(impl->ssl, g_ssl_ex_verified_root_cert_index));
+  // Only servers report the principal of their own certificate: it backs
+  // AttributeContext.destination.principal in the ext_authz filter, which is
+  // populated only for incoming calls.  SSL_get_certificate() returns the leaf
+  // actually used on this connection, taking SNI and certificate selection
+  // into account; it is owned by the SSL object.
+  std::optional<std::string> local_principal;
+  if (SSL_is_server(impl->ssl)) {
+    X509* local_cert = SSL_get_certificate(impl->ssl);
+    if (local_cert != nullptr) {
+      absl::StatusOr<std::string> principal = tsi::X509Principal(local_cert);
+      if (principal.ok()) {
+        if (!principal->empty()) local_principal = *std::move(principal);
+      } else {
+        // Not fatal: the handshake has already succeeded, and this property
+        // is informational only.
+        LOG(ERROR) << "Could not get principal of local certificate: "
+                   << principal.status();
+      }
+    }
+  }
   // 1 is for session reused property.
   size_t new_property_count = peer->property_count + 3;
   if (alpn_selected != nullptr) new_property_count++;
   if (peer_chain != nullptr) new_property_count++;
   if (verified_root_cert != nullptr) new_property_count++;
+  if (server_name != nullptr) new_property_count++;
+  if (tls_version != nullptr) new_property_count++;
+  if (local_principal.has_value()) new_property_count++;
+  if (!impl->exported_keying_material_label.empty()) new_property_count++;
 #if defined(OPENSSL_IS_BORINGSSL) || OPENSSL_VERSION_NUMBER >= 0x30000000L
   int nid = SSL_get_negotiated_group(impl->ssl);
   const char* negotiated_group_name =
@@ -2341,13 +2542,38 @@ static tsi_result ssl_handshaker_result_extract_peer(
   if (result != TSI_OK) return result;
   peer->property_count++;
 
+  if (server_name != nullptr) {
+    result = tsi_construct_string_peer_property_from_cstring(
+        TSI_SSL_REQUESTED_SERVER_NAME_PEER_PROPERTY, server_name,
+        &peer->properties[peer->property_count]);
+    if (result != TSI_OK) return result;
+    peer->property_count++;
+  }
+  if (tls_version != nullptr) {
+    result = tsi_construct_string_peer_property_from_cstring(
+        TSI_SSL_TLS_VERSION_PEER_PROPERTY, tls_version,
+        &peer->properties[peer->property_count]);
+    if (result != TSI_OK) return result;
+    peer->property_count++;
+  }
   if (verified_root_cert != nullptr) {
     result = peer_property_from_x509_subject(
         verified_root_cert, &peer->properties[peer->property_count], true);
-    if (result != TSI_OK) {
+    if (result == TSI_OK) {
+      peer->property_count++;
+    } else {
+      // Not fatal: the handshake has already succeeded, and this property is
+      // informational only.  Leave the slot unpopulated and carry on.
       VLOG(2) << "Problem extracting subject from verified_root_cert. result: "
               << result;
+      result = TSI_OK;
     }
+  }
+  if (local_principal.has_value()) {
+    result = tsi_construct_string_peer_property(
+        TSI_X509_LOCAL_PRINCIPAL_PEER_PROPERTY, local_principal->data(),
+        local_principal->size(), &peer->properties[peer->property_count]);
+    if (result != TSI_OK) return result;
     peer->property_count++;
   }
 
@@ -2360,6 +2586,33 @@ static tsi_result ssl_handshaker_result_extract_peer(
     peer->property_count++;
   }
 #endif
+
+  if (!impl->exported_keying_material_label.empty()) {
+    size_t ekm_len = impl->exported_keying_material_length;
+    result = tsi_construct_allocated_string_peer_property(
+        TSI_SSL_EXPORTED_KEYING_MATERIAL, ekm_len,
+        &peer->properties[peer->property_count]);
+    if (result != TSI_OK) {
+      tsi_peer_destruct(peer);
+      return result;
+    }
+    // The exporter context is not part of the public API, so the keying
+    // material is derived without one.
+    if (SSL_export_keying_material(
+            impl->ssl,
+            reinterpret_cast<unsigned char*>(
+                peer->properties[peer->property_count].value.data),
+            ekm_len, impl->exported_keying_material_label.data(),
+            impl->exported_keying_material_label.size(), /*context=*/nullptr,
+            /*context_len=*/0, /*use_context=*/0) != 1) {
+      LOG(ERROR) << "Failed to export keying material.";
+      tsi_peer_property_destruct(&peer->properties[peer->property_count]);
+      // Callers don't destruct the peer when extraction fails.
+      tsi_peer_destruct(peer);
+      return TSI_INTERNAL_ERROR;
+    }
+    peer->property_count++;
+  }
 
   return result;
 }
@@ -2376,9 +2629,8 @@ static tsi_result ssl_handshaker_result_create_frame_protector(
     tsi_frame_protector** protector) {
   size_t actual_max_output_protected_frame_size =
       TSI_SSL_MAX_PROTECTED_FRAME_SIZE_UPPER_BOUND;
-  tsi_ssl_handshaker_result* impl =
-      reinterpret_cast<tsi_ssl_handshaker_result*>(
-          const_cast<tsi_handshaker_result*>(self));
+  tsi_ssl_handshaker_result* impl = static_cast<tsi_ssl_handshaker_result*>(
+      const_cast<tsi_handshaker_result*>(self));
   tsi_ssl_frame_protector* protector_impl =
       static_cast<tsi_ssl_frame_protector*>(
           gpr_zalloc(sizeof(*protector_impl)));
@@ -2420,7 +2672,7 @@ static tsi_result ssl_handshaker_result_get_unused_bytes(
     const tsi_handshaker_result* self, const unsigned char** bytes,
     size_t* bytes_size) {
   const tsi_ssl_handshaker_result* impl =
-      reinterpret_cast<const tsi_ssl_handshaker_result*>(self);
+      static_cast<const tsi_ssl_handshaker_result*>(self);
   *bytes_size = impl->unused_bytes_size;
   *bytes = impl->unused_bytes;
   return TSI_OK;
@@ -2428,11 +2680,11 @@ static tsi_result ssl_handshaker_result_get_unused_bytes(
 
 static void ssl_handshaker_result_destroy(tsi_handshaker_result* self) {
   tsi_ssl_handshaker_result* impl =
-      reinterpret_cast<tsi_ssl_handshaker_result*>(self);
+      static_cast<tsi_ssl_handshaker_result*>(self);
   SSL_free(impl->ssl);
   BIO_free(impl->network_io);
   gpr_free(impl->unused_bytes);
-  gpr_free(impl);
+  delete impl;
 }
 
 static const tsi_handshaker_result_vtable handshaker_result_vtable = {
@@ -2453,18 +2705,24 @@ static tsi_result ssl_handshaker_result_create(tsi_ssl_handshaker* handshaker,
     handshaker->MaybeSetError("invalid argument");
     return TSI_INVALID_ARGUMENT;
   }
-  tsi_ssl_handshaker_result* result =
-      grpc_core::Zalloc<tsi_ssl_handshaker_result>();
-  result->base.vtable = &handshaker_result_vtable;
+  auto* result = new tsi_ssl_handshaker_result();
+  result->vtable = &handshaker_result_vtable;
+  result->exported_keying_material_label =
+      handshaker->exported_keying_material_label;
+  result->exported_keying_material_length =
+      handshaker->exported_keying_material_length;
+
   // Transfer ownership of ssl and network_io to the handshaker result.
   result->ssl = handshaker->ssl;
   handshaker->ssl = nullptr;
+  // The SSL may now outlive the handshaker: do not leave it pointing to it.
+  SSL_set_ex_data(result->ssl, g_ssl_ex_handshaker_index, nullptr);
   result->network_io = handshaker->network_io;
   handshaker->network_io = nullptr;
   // Transfer ownership of |unused_bytes| to the handshaker result.
   result->unused_bytes = unused_bytes;
   result->unused_bytes_size = unused_bytes_size;
-  handshaker->handshaker_next_args->handshaker_result = &result->base;
+  handshaker->handshaker_next_args->handshaker_result = result;
   return TSI_OK;
 }
 
@@ -2532,12 +2790,19 @@ static SslHandshakeResult ssl_handshaker_do_handshake(tsi_ssl_handshaker* impl)
         return {TSI_ASYNC, SSL_ERROR_NONE, 0};
 #endif
       default: {
-        char err_str[256];
+        char err_str[512];
         unsigned long err_code = ERR_get_error();
         ERR_error_string_n(err_code, err_str, sizeof(err_str));
         long verify_result = SSL_get_verify_result(impl->ssl);
         std::string verify_result_str;
-        if (verify_result != X509_V_OK) {
+        // X509_V_ERR_INVALID_CALL will be returned by SSL_get_verify_result if
+        // the handshake fails for a reason unrelated to peer certificate
+        // verification. To avoid misleading users in this case, we do not
+        // append the verify result to the error message. In all of the cases
+        // where X509_V_ERR_INVALID_CALL is set during peer certificate
+        // verification, a more precise error will be added to the error queue.
+        if (verify_result != X509_V_OK &&
+            verify_result != X509_V_ERR_INVALID_CALL) {
           const char* verify_err = X509_verify_cert_error_string(verify_result);
           verify_result_str = absl::StrCat(": ", verify_err);
         }
@@ -2743,7 +3008,7 @@ static SslHandshakeResult ssl_handshaker_next_impl(tsi_ssl_handshaker* self)
       // Output Cipher information
       if (GRPC_TRACE_FLAG_ENABLED(tsi)) {
         tsi_ssl_handshaker_result* result =
-            reinterpret_cast<tsi_ssl_handshaker_result*>(
+            static_cast<tsi_ssl_handshaker_result*>(
                 self->handshaker_next_args->handshaker_result);
         auto cipher = SSL_get_current_cipher(result->ssl);
         if (cipher != nullptr) {
@@ -2792,7 +3057,7 @@ static tsi_result ssl_handshaker_next(
     return TSI_INVALID_ARGUMENT;
   }
   tsi_ssl_handshaker* impl = static_cast<tsi_ssl_handshaker*>(self);
-  grpc_core::MutexLock lock(&impl->mu);
+  grpc_core::MutexLock lock(impl->mu);
   if (impl->is_shutdown) {
     if (error != nullptr) *error = "Handshaker shutdown";
     return TSI_HANDSHAKE_SHUTDOWN;
@@ -2831,7 +3096,7 @@ static void ssl_handshaker_shutdown(tsi_handshaker* self, bool peer_closed) {
   std::optional<HandshakerNextArgs> next_args;
 #endif  // defined(OPENSSL_IS_BORINGSSL)
   {
-    grpc_core::MutexLock lock(&impl->mu);
+    grpc_core::MutexLock lock(impl->mu);
     // Should never happen, if so something is very wrong
     if (impl->ssl == nullptr) return;
     impl->is_shutdown = true;
@@ -2917,7 +3182,8 @@ static tsi_result create_tsi_ssl_handshaker(
     tsi_ssl_handshaker_factory* factory,
     grpc_core::RefCountedPtr<grpc_core::CollectionScope> collection_scope,
     std::string target, std::string locality, std::string backend_service,
-    tsi_handshaker** handshaker) {
+    std::string exported_keying_material_label,
+    size_t exported_keying_material_length, tsi_handshaker** handshaker) {
   SSL* ssl = SSL_new(ctx);
   BIO* network_io = nullptr;
   BIO* ssl_io = nullptr;
@@ -2989,11 +3255,9 @@ static tsi_result create_tsi_ssl_handshaker(
         return TSI_INTERNAL_ERROR;
       }
     }
-    tsi_ssl_client_handshaker_factory* client_factory =
-        reinterpret_cast<tsi_ssl_client_handshaker_factory*>(factory);
-    if (client_factory->session_cache != nullptr) {
-      tsi_ssl_handshaker_resume_session(ssl,
-                                        client_factory->session_cache.get());
+    const SslCtxExData* ex_data = GetSslCtxExData(ctx);
+    if (ex_data != nullptr && ex_data->session_cache != nullptr) {
+      tsi_ssl_handshaker_resume_session(ssl, ex_data->session_cache.get());
     }
     ERR_clear_error();
     ssl_result = SSL_do_handshake(ssl);
@@ -3014,7 +3278,8 @@ static tsi_result create_tsi_ssl_handshaker(
       &handshaker_vtable, ssl, network_io,
       tsi_ssl_handshaker_factory_ref(factory), std::move(collection_scope),
       is_client, std::move(key_signer), std::move(target), std::move(locality),
-      std::move(backend_service));
+      std::move(backend_service), std::move(exported_keying_material_label),
+      exported_keying_material_length);
   *handshaker = impl;
 
   if (!SSL_set_ex_data(ssl, g_ssl_ex_handshaker_index, impl)) {
@@ -3073,7 +3338,8 @@ tsi_result tsi_ssl_client_handshaker_factory_create_handshaker(
       network_bio_buf_size, ssl_bio_buf_size, alpn_preferred_protocol_list,
       std::move(key_signer), &factory->base, std::move(collection_scope),
       std::move(target), std::move(locality), std::move(backend_service),
-      handshaker);
+      factory->exported_keying_material_label,
+      factory->exported_keying_material_length, handshaker);
 }
 
 void tsi_ssl_client_handshaker_factory_unref(
@@ -3130,7 +3396,9 @@ tsi_result tsi_ssl_server_handshaker_factory_create_handshaker(
       /*server_name_indication=*/nullptr, network_bio_buf_size,
       ssl_bio_buf_size, std::nullopt, std::move(key_signer), &factory->base,
       std::move(collection_scope), /*target=*/"",
-      /*locality=*/"", /*backend_service=*/"", handshaker);
+      /*locality=*/"", /*backend_service=*/"",
+      factory->exported_keying_material_label,
+      factory->exported_keying_material_length, handshaker);
 }
 
 void tsi_ssl_server_handshaker_factory_unref(
@@ -3240,31 +3508,30 @@ static int server_handshaker_factory_npn_advertised_callback(
 static int server_handshaker_factory_new_session_callback(
     SSL* ssl, SSL_SESSION* session) {
   SSL_CTX* ssl_context = SSL_get_SSL_CTX(ssl);
-  if (ssl_context == nullptr) {
+  const SslCtxExData* ex_data = GetSslCtxExData(ssl_context);
+  if (ex_data == nullptr || ex_data->session_cache == nullptr) {
     return 0;
   }
-  void* arg = SSL_CTX_get_ex_data(ssl_context, g_ssl_ctx_ex_factory_index);
-  tsi_ssl_client_handshaker_factory* factory =
-      static_cast<tsi_ssl_client_handshaker_factory*>(arg);
   const char* server_name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
   if (server_name == nullptr) {
     return 0;
   }
-  factory->session_cache->Put(server_name, tsi::SslSessionPtr(session));
+  ex_data->session_cache->Put(server_name, tsi::SslSessionPtr(session));
   // Return 1 to indicate transferred ownership over the given session.
   return 1;
 }
 
+#if OPENSSL_VERSION_NUMBER >= 0x10101000 && !defined(LIBRESSL_VERSION_NUMBER)
 /// This callback is invoked at client or server when ssl/tls handshakes
 /// complete and keylogging is enabled.
-template <typename T>
 static void ssl_keylogging_callback(const SSL* ssl, const char* info) {
   SSL_CTX* ssl_context = SSL_get_SSL_CTX(ssl);
   GRPC_CHECK_NE(ssl_context, nullptr);
-  void* arg = SSL_CTX_get_ex_data(ssl_context, g_ssl_ctx_ex_factory_index);
-  T* factory = static_cast<T*>(arg);
-  factory->key_logger->LogSessionKeys(ssl_context, info);
+  const SslCtxExData* ex_data = GetSslCtxExData(ssl_context);
+  if (ex_data == nullptr || ex_data->key_logger == nullptr) return;
+  ex_data->key_logger->LogSessionKeys(ssl_context, info);
 }
+#endif
 
 // --- tsi_ssl_handshaker_factory constructors. ---
 
@@ -3289,6 +3556,22 @@ tsi_result tsi_create_ssl_client_handshaker_factory(
                                                                factory);
 }
 
+// Exported keying material is an opt-in feature, so leaving both the label and
+// the length unset is valid. If it's requested, then both values must be valid.
+static bool exported_keying_material_options_are_valid(const std::string& label,
+                                                       size_t length) {
+  if (label.empty() && length == 0) return true;
+  if (label.empty()) {
+    LOG(ERROR) << "Exported keying material label must not be empty.";
+    return false;
+  }
+  if (length == 0) {
+    LOG(ERROR) << "Exported keying material length must be greater than 0.";
+    return false;
+  }
+  return true;
+}
+
 tsi_result tsi_create_ssl_client_handshaker_factory_with_options(
     const tsi_ssl_client_handshaker_options* options,
     tsi_ssl_client_handshaker_factory** factory) {
@@ -3302,6 +3585,11 @@ tsi_result tsi_create_ssl_client_handshaker_factory_with_options(
   *factory = nullptr;
   if (options->root_store == nullptr && options->root_cert_info == nullptr &&
       !options->skip_server_certificate_verification) {
+    return TSI_INVALID_ARGUMENT;
+  }
+  if (!exported_keying_material_options_are_valid(
+          options->exported_keying_material_label,
+          options->exported_keying_material_length)) {
     return TSI_INVALID_ARGUMENT;
   }
 
@@ -3326,40 +3614,33 @@ tsi_result tsi_create_ssl_client_handshaker_factory_with_options(
   impl = new tsi_ssl_client_handshaker_factory();
   tsi_ssl_handshaker_factory_init(&impl->base);
   impl->base.vtable = &client_handshaker_factory_vtable;
+  impl->exported_keying_material_label =
+      options->exported_keying_material_label;
+  impl->exported_keying_material_length =
+      options->exported_keying_material_length;
   impl->ssl_context = ssl_context;
+  SslCtxExData ctx_ex_data;
   if (options->session_cache != nullptr) {
-    // Unref is called manually on factory destruction.
-    impl->session_cache =
-        reinterpret_cast<tsi::SslSessionLRUCache*>(options->session_cache)
-            ->Ref();
+    ctx_ex_data.session_cache =
+        tsi::SslSessionLRUCache::FromC(options->session_cache)->Ref();
     SSL_CTX_sess_set_new_cb(ssl_context,
                             server_handshaker_factory_new_session_callback);
     SSL_CTX_set_session_cache_mode(ssl_context, SSL_SESS_CACHE_CLIENT);
   }
-  if (options->root_cert_info != nullptr) {
-    impl->root_cert_info = options->root_cert_info;
-  }
 
 #if OPENSSL_VERSION_NUMBER >= 0x10101000 && !defined(LIBRESSL_VERSION_NUMBER)
   if (options->key_logger != nullptr) {
-    impl->key_logger = options->key_logger->Ref();
+    ctx_ex_data.key_logger = options->key_logger->Ref();
     // SSL_CTX_set_keylog_callback is set here to register callback
     // when ssl/tls handshakes complete.
-    SSL_CTX_set_keylog_callback(
-        ssl_context,
-        ssl_keylogging_callback<tsi_ssl_client_handshaker_factory>);
+    SSL_CTX_set_keylog_callback(ssl_context, ssl_keylogging_callback);
   }
 #endif
 
-  if (options->session_cache != nullptr || options->key_logger != nullptr) {
-    // Need to set factory at g_ssl_ctx_ex_factory_index
-    SSL_CTX_set_ex_data(ssl_context, g_ssl_ctx_ex_factory_index, impl);
-  }
-
   do {
-    result = populate_ssl_context(ssl_context, options->pem_key_cert_pair,
-                                  options->cipher_suites,
-                                  options->key_exchange_groups);
+    result = populate_ssl_context(
+        ssl_context, options->pem_key_cert_pair, options->cipher_suites,
+        options->key_exchange_groups, options->signature_algorithms);
     if (result != TSI_OK) break;
 
 #if defined(OPENSSL_IS_BORINGSSL)
@@ -3395,10 +3676,12 @@ tsi_result tsi_create_ssl_client_handshaker_factory_with_options(
             X509_STORE* cert_store = SSL_CTX_get_cert_store(ssl_context);
             X509_STORE_set_flags(cert_store, X509_V_FLAG_PARTIAL_CHAIN |
                                                  X509_V_FLAG_TRUSTED_FIRST);
-            const void* p = &spiffe_bundle_map;
-            void* map = const_cast<void*>(p);
-            SSL_CTX_set_ex_data(ssl_context,
-                                g_ssl_ctx_ex_spiffe_bundle_map_index, map);
+            // Shares ownership of root_cert_info, which holds the map.
+            ctx_ex_data.spiffe_bundle_map =
+                std::shared_ptr<grpc_core::SpiffeBundleMap>(
+                    options->root_cert_info,
+                    const_cast<grpc_core::SpiffeBundleMap*>(
+                        &spiffe_bundle_map));
           });
       X509_STORE* cert_store = SSL_CTX_get_cert_store(ssl_context);
 #if OPENSSL_VERSION_NUMBER >= 0x10100000
@@ -3451,8 +3734,7 @@ tsi_result tsi_create_ssl_client_handshaker_factory_with_options(
   }
 #if OPENSSL_VERSION_NUMBER >= 0x10100000 && !defined(LIBRESSL_VERSION_NUMBER)
   if (options->crl_provider != nullptr) {
-    SSL_CTX_set_ex_data(impl->ssl_context, g_ssl_ctx_ex_crl_provider_index,
-                        options->crl_provider.get());
+    ctx_ex_data.crl_provider = options->crl_provider;
   } else if (options->crl_directory != nullptr &&
              strcmp(options->crl_directory, "") != 0) {
     X509_STORE* cert_store = SSL_CTX_get_cert_store(ssl_context);
@@ -3467,6 +3749,12 @@ tsi_result tsi_create_ssl_client_handshaker_factory_with_options(
     }
   }
 #endif
+
+  result = AttachSslCtxExData(ssl_context, std::move(ctx_ex_data));
+  if (result != TSI_OK) {
+    tsi_ssl_handshaker_factory_unref(&impl->base);
+    return result;
+  }
 
   *factory = impl;
   return TSI_OK;
@@ -3529,9 +3817,9 @@ tsi_result tsi_configure_server_ssl_context(
       ssl_context.ssl_ctx, options->min_tls_version, options->max_tls_version);
   if (result != TSI_OK) return result;
 
-  result = populate_ssl_context(ssl_context.ssl_ctx, pem_key_cert_pair,
-                                options->cipher_suites,
-                                options->key_exchange_groups);
+  result = populate_ssl_context(
+      ssl_context.ssl_ctx, pem_key_cert_pair, options->cipher_suites,
+      options->key_exchange_groups, options->signature_algorithms);
 #if defined(OPENSSL_IS_BORINGSSL)
   if (pem_key_cert_pair != nullptr) {
     grpc_core::Match(
@@ -3562,6 +3850,7 @@ tsi_result tsi_configure_server_ssl_context(
       return TSI_INVALID_ARGUMENT;
     }
   }
+  SslCtxExData ctx_ex_data;
   if (options->root_cert_info != nullptr) {
     grpc_core::Match(
         *options->root_cert_info,
@@ -3581,10 +3870,11 @@ tsi_result tsi_configure_server_ssl_context(
           X509_STORE* cert_store = SSL_CTX_get_cert_store(ssl_context.ssl_ctx);
           X509_STORE_set_flags(cert_store, X509_V_FLAG_PARTIAL_CHAIN |
                                                X509_V_FLAG_TRUSTED_FIRST);
-          const void* p = &spiffe_bundle_map;
-          void* map = const_cast<void*>(p);
-          SSL_CTX_set_ex_data(ssl_context.ssl_ctx,
-                              g_ssl_ctx_ex_spiffe_bundle_map_index, map);
+          // Shares ownership of root_cert_info, which holds the map.
+          ctx_ex_data.spiffe_bundle_map =
+              std::shared_ptr<grpc_core::SpiffeBundleMap>(
+                  options->root_cert_info,
+                  const_cast<grpc_core::SpiffeBundleMap*>(&spiffe_bundle_map));
         });
     if (result != TSI_OK) {
       return result;
@@ -3622,8 +3912,7 @@ tsi_result tsi_configure_server_ssl_context(
 
 #if OPENSSL_VERSION_NUMBER >= 0x10100000 && !defined(LIBRESSL_VERSION_NUMBER)
   if (options->crl_provider != nullptr) {
-    SSL_CTX_set_ex_data(ssl_context.ssl_ctx, g_ssl_ctx_ex_crl_provider_index,
-                        options->crl_provider.get());
+    ctx_ex_data.crl_provider = options->crl_provider;
   } else if (options->crl_directory != nullptr &&
              strcmp(options->crl_directory, "") != 0) {
     X509_STORE* cert_store = SSL_CTX_get_cert_store(ssl_context.ssl_ctx);
@@ -3659,19 +3948,15 @@ tsi_result tsi_configure_server_ssl_context(
       impl);
 
 #if OPENSSL_VERSION_NUMBER >= 0x10101000 && !defined(LIBRESSL_VERSION_NUMBER)
-  // Register factory at index
   if (options->key_logger != nullptr) {
-    // Need to set factory at g_ssl_ctx_ex_factory_index
-    SSL_CTX_set_ex_data(ssl_context.ssl_ctx, g_ssl_ctx_ex_factory_index, impl);
+    ctx_ex_data.key_logger = options->key_logger->Ref();
     // SSL_CTX_set_keylog_callback is set here to register callback
     // when ssl/tls handshakes complete.
-    SSL_CTX_set_keylog_callback(
-        ssl_context.ssl_ctx,
-        ssl_keylogging_callback<tsi_ssl_server_handshaker_factory>);
+    SSL_CTX_set_keylog_callback(ssl_context.ssl_ctx, ssl_keylogging_callback);
   }
 #endif
 
-  return result;
+  return AttachSslCtxExData(ssl_context.ssl_ctx, std::move(ctx_ex_data));
 }
 
 tsi_result tsi_create_ssl_server_handshaker_factory_with_options(
@@ -3683,10 +3968,20 @@ tsi_result tsi_create_ssl_server_handshaker_factory_with_options(
 
   if (factory == nullptr) return TSI_INVALID_ARGUMENT;
   *factory = nullptr;
+  if (!exported_keying_material_options_are_valid(
+          options->exported_keying_material_label,
+          options->exported_keying_material_length)) {
+    return TSI_INVALID_ARGUMENT;
+  }
 
   impl = new tsi_ssl_server_handshaker_factory();
   tsi_ssl_handshaker_factory_init(&impl->base);
   impl->base.vtable = &server_handshaker_factory_vtable;
+  impl->exported_keying_material_label =
+      options->exported_keying_material_label;
+  impl->exported_keying_material_length =
+      options->exported_keying_material_length;
+  impl->signature_algorithms = options->signature_algorithms;
 
   tsi_result result = grpc_core::Match(
       options->key_cert_pairs_or_selector,
@@ -3732,10 +4027,6 @@ tsi_result tsi_create_ssl_server_handshaker_factory_with_options(
     return result;
   }
 
-  if (options->root_cert_info != nullptr) {
-    impl->root_cert_info = options->root_cert_info;
-  }
-
   if (options->num_alpn_protocols > 0) {
     result = BuildAlpnProtocolNameList(
         options->alpn_protocols, options->num_alpn_protocols,
@@ -3744,10 +4035,6 @@ tsi_result tsi_create_ssl_server_handshaker_factory_with_options(
       tsi_ssl_handshaker_factory_unref(&impl->base);
       return result;
     }
-  }
-
-  if (options->key_logger != nullptr) {
-    impl->key_logger = options->key_logger->Ref();
   }
 
   *factory = impl;

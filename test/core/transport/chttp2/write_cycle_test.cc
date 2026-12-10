@@ -19,16 +19,22 @@
 #include "src/core/ext/transport/chttp2/transport/write_cycle.h"
 
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include "src/core/ext/transport/chttp2/transport/frame.h"
+#include "src/core/ext/transport/chttp2/transport/http2_transport_stats.h"
+#include "src/core/ext/transport/chttp2/transport/transport_common.h"
 #include "src/core/ext/transport/chttp2/transport/write_size_policy.h"
+#include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
 #include "test/core/test_util/test_config.h"
+#include "test/core/transport/chttp2/http2_common_test_inputs.h"
 #include "gtest/gtest.h"
 #include "absl/strings/string_view.h"
 
@@ -39,6 +45,8 @@ namespace {
 constexpr absl::string_view kData1 = "data1";
 constexpr absl::string_view kData2 = "data2";
 constexpr absl::string_view kData = "data";
+// Size of a serialized RST_STREAM frame: (9-byte header + 4-byte error_code)
+constexpr uint32_t kRstStreamFrameSize = 13u;
 
 // This test verifies the initial state of WriteQuota.
 // Assertions:
@@ -147,7 +155,9 @@ TEST_P(WriteBufferTrackerTest, SerializeRegularFrames) {
   tracker.AddRegularFrame(std::move(frame));
 
   bool reset_ping_clock = false;
-  SliceBuffer result = tracker.SerializeRegularFrames({reset_ping_clock});
+  Http2TransportStats stats{ChannelArgs()};
+  SliceBuffer result =
+      tracker.SerializeRegularFrames({reset_ping_clock, stats});
   EXPECT_GT(result.Length(), 0u);
   EXPECT_EQ(tracker.GetRegularFrameCount(), 0u);
   EXPECT_FALSE(tracker.CanSerializeRegularFrames());
@@ -166,7 +176,8 @@ TEST_P(WriteBufferTrackerTest, SerializeUrgentFrames) {
   tracker.AddUrgentFrame(std::move(frame));
 
   bool reset_ping_clock = false;
-  SliceBuffer result = tracker.SerializeUrgentFrames({reset_ping_clock});
+  Http2TransportStats stats{ChannelArgs()};
+  SliceBuffer result = tracker.SerializeUrgentFrames({reset_ping_clock, stats});
   EXPECT_GT(result.Length(), 0u);
   EXPECT_EQ(tracker.GetUrgentFrameCount(), 0u);
   EXPECT_FALSE(tracker.CanSerializeUrgentFrames());
@@ -178,6 +189,7 @@ TEST_P(WriteBufferTrackerTest, SerializeUrgentFrames) {
 // - is_first_write is true initially.
 // - is_first_write is false after SerializeRegularFrames.
 TEST(WriteBufferTrackerTest, FirstWriteTransition) {
+  Http2TransportStats stats{ChannelArgs()};
   for (bool is_client : {false, true}) {
     {
       bool is_first_write = true;
@@ -187,7 +199,7 @@ TEST(WriteBufferTrackerTest, FirstWriteTransition) {
           1, false, SliceBuffer(Slice::FromCopiedString(kData))});
       bool reset = false;
       // SerializeRegularFrames will set is_first_write to false
-      tracker.SerializeRegularFrames({reset});
+      tracker.SerializeRegularFrames({reset, stats});
       EXPECT_FALSE(is_first_write);
     }
 
@@ -198,7 +210,7 @@ TEST(WriteBufferTrackerTest, FirstWriteTransition) {
       tracker.AddUrgentFrame(Http2PingFrame{/*ack=*/false, 1234});
       bool reset = false;
       // SerializeUrgentFrames will set is_first_write to false
-      tracker.SerializeUrgentFrames({reset});
+      tracker.SerializeUrgentFrames({reset, stats});
       EXPECT_FALSE(is_first_write);
     }
   }
@@ -220,7 +232,8 @@ TEST_P(WriteCycleTest, Delegation) {
   bool is_client = GetParam();
   Chttp2WriteSizePolicy policy;
   bool is_first_write = true;
-  WriteCycle cycle(&policy, is_first_write, is_client);
+  Http2TransportStats stats{ChannelArgs()};
+  WriteCycle cycle(&policy, is_first_write, is_client, /*rst_streams=*/{});
 
   EXPECT_EQ(cycle.GetWriteBytesRemaining(), policy.WriteTargetSize());
 
@@ -239,11 +252,11 @@ TEST_P(WriteCycleTest, Delegation) {
   EXPECT_TRUE(cycle.CanSerializeUrgentFrames());
 
   bool reset = false;
-  SliceBuffer urgent_serialized = cycle.SerializeUrgentFrames({reset});
+  SliceBuffer urgent_serialized = cycle.SerializeUrgentFrames({reset, stats});
   EXPECT_GT(urgent_serialized.Length(), 0u);
   EXPECT_EQ(cycle.GetUrgentFrameCount(), 0u);
 
-  SliceBuffer serialized = cycle.SerializeRegularFrames({reset});
+  SliceBuffer serialized = cycle.SerializeRegularFrames({reset, stats});
   EXPECT_GT(serialized.Length(), 0u);
   EXPECT_EQ(cycle.GetRegularFrameCount(), 0u);
 
@@ -260,7 +273,7 @@ TEST_P(WriteCycleTest, RemainingAPIs) {
   bool is_client = GetParam();
   Chttp2WriteSizePolicy policy;
   bool is_first_write = false;
-  WriteCycle cycle(&policy, is_first_write, is_client);
+  WriteCycle cycle(&policy, is_first_write, is_client, /*rst_streams=*/{});
 
   EXPECT_FALSE(cycle.CanSerializeUrgentFrames());
   EXPECT_EQ(cycle.GetUrgentFrameCount(), 0u);
@@ -286,11 +299,36 @@ TEST_P(WriteCycleTest, SerializationSideEffects) {
   bool is_client = GetParam();
   Chttp2WriteSizePolicy policy;
   bool is_first_write = true;
-  WriteCycle cycle(&policy, is_first_write, is_client);
+  Http2TransportStats stats{ChannelArgs()};
+  WriteCycle cycle(&policy, is_first_write, is_client, /*rst_streams=*/{});
 
   bool reset = false;
-  cycle.SerializeRegularFrames({reset});
+  const SliceBuffer serialized = cycle.SerializeRegularFrames({reset, stats});
   EXPECT_FALSE(is_first_write);
+}
+
+TEST_P(WriteCycleTest, RstStreamAddedAndFlushed) {
+  const bool is_client = GetParam();
+  Chttp2WriteSizePolicy policy;
+  bool is_first_write = true;
+  Http2TransportStats stats{ChannelArgs()};
+
+  std::vector<Http2RstStreamFrame> rst_streams = {
+      Http2RstStreamFrame{/*stream_id=*/1u, /*error_code=*/2u}};
+
+  WriteCycle cycle(&policy, is_first_write, is_client, std::move(rst_streams));
+
+  // Verify that the RST_STREAM is added to the write buffer.
+  EXPECT_EQ(cycle.GetRegularFrameCount(), 1u);
+
+  bool reset = false;
+  const SliceBuffer serialized = cycle.SerializeRegularFrames({reset, stats});
+  EXPECT_EQ(serialized.Length(),
+            is_client
+                ? (GRPC_CHTTP2_CLIENT_CONNECT_STRLEN + kRstStreamFrameSize)
+                : kRstStreamFrameSize);
+  // Verify that the RST_STREAM is flushed after serialization.
+  EXPECT_EQ(cycle.GetRegularFrameCount(), 0u);
 }
 
 INSTANTIATE_TEST_SUITE_P(WriteCycleTest, WriteCycleTest, ::testing::Bool());
@@ -305,12 +343,15 @@ class TransportWriteContextTest : public ::testing::TestWithParam<bool> {
   TransportWriteContext& GetTransportWriteContext() {
     return transport_write_context_;
   }
+  Http2TransportStats& GetStats() { return http2_transport_stats_; }
 
   void StartWriteCycle() { transport_write_context_.StartWriteCycle(); }
+
   void EndWriteCycle() { transport_write_context_.EndWriteCycle(); }
 
  private:
   TransportWriteContext transport_write_context_;
+  Http2TransportStats http2_transport_stats_{ChannelArgs()};
 };
 
 // This test verifies the initial state and DebugString of
@@ -409,6 +450,128 @@ TEST_P(TransportWriteContextTest, WriteContextTest) {
 
   write_cycle2.BeginWrite(100);
   write_cycle2.EndWrite(false);  // Fail
+}
+
+TEST_P(TransportWriteContextTest, QueuesAndSerializesRstStreams) {
+  const bool is_client = GetParam();
+  TransportWriteContext& context = GetTransportWriteContext();
+
+  // Step 1: Queue a single RST_STREAM frame into TransportWriteContext.
+  context.AddRstFrame(/*stream_id=*/1u, /*error_code=*/2u);
+
+  // Step 2: Start the write cycle. This transfers queued RST frames into
+  // WriteCycle.
+  StartWriteCycle();
+  WriteCycle& write_cycle = GetWriteCycle();
+
+  // Step 3: Verify that the RST_STREAM frame is in the regular frame buffer.
+  EXPECT_EQ(write_cycle.GetRegularFrameCount(), 1u);
+
+  // Step 4: Serialize the regular frames and verify byte count.
+  bool reset = false;
+  const SliceBuffer serialized =
+      write_cycle.SerializeRegularFrames({reset, GetStats()});
+  EXPECT_EQ(serialized.Length(),
+            is_client
+                ? (GRPC_CHTTP2_CLIENT_CONNECT_STRLEN + kRstStreamFrameSize)
+                : kRstStreamFrameSize);
+
+  // Step 5: Verify that the frame is flushed after serialization.
+  EXPECT_EQ(write_cycle.GetRegularFrameCount(), 0u);
+
+  // Step 6: End the current write cycle.
+  write_cycle.EndWrite(/*success=*/true);
+  EndWriteCycle();
+
+  // Step 7: Queue multiple RST_STREAM frames for the subsequent write cycle.
+  context.AddRstFrame(/*stream_id=*/5u, /*error_code=*/1u);
+  context.AddRstFrame(/*stream_id=*/7u, /*error_code=*/2u);
+  context.AddRstFrame(/*stream_id=*/9u, /*error_code=*/3u);
+
+  // Step 8: Start the next write cycle and verify all 3 frames are present.
+  StartWriteCycle();
+  WriteCycle& write_cycle2 = GetWriteCycle();
+  EXPECT_EQ(write_cycle2.GetRegularFrameCount(), 3u);
+
+  // Step 9: Serialize regular frames. Since is_first_write is now false,
+  // no client connect string is prepended.
+  const SliceBuffer multiple_serialized =
+      write_cycle2.SerializeRegularFrames({reset, GetStats()});
+  EXPECT_EQ(multiple_serialized.Length(), 3u * kRstStreamFrameSize);
+
+  // Step 10: Verify the buffer is flushed and end the write cycle.
+  EXPECT_EQ(write_cycle2.GetRegularFrameCount(), 0u);
+  write_cycle2.EndWrite(/*success=*/true);
+  EndWriteCycle();
+}
+
+// This test verifies that a full write cycle through TransportWriteContext and
+// WriteCycle accurately records all 5 write-cycle HTTP/2 telemetry stats
+// (writes begun, write target size, write data frame size, settings writes,
+// and pings sent).
+// Assertions:
+// - BeginWrite increments http2_writes_begun by 1 and records
+//   GetTargetWriteSize() in http2_write_target_size (both per-transport and
+//   globally).
+// - SerializeRegularFrames and SerializeUrgentFrames increment
+//   http2_settings_writes and http2_pings_sent only for non-ACK frames, and
+//   record each Http2DataFrame's payload length in http2_write_data_frame_size.
+TEST_P(TransportWriteContextTest, RecordsAllWriteCycleStatsEndToEnd) {
+  Http2TransportStats http2_transport_stats((ChannelArgs()));
+  const testing::Http2GlobalStatsTestHelper stats_helper;
+
+  // Step 1: Start the write cycle with http2_transport_stats, matching
+  // MultiplexerLoop.
+  StartWriteCycle();
+  WriteCycle& write_cycle = GetWriteCycle();
+  const size_t target_write_size = write_cycle.GetTargetWriteSize();
+  http2_transport_stats.BeginWrite(target_write_size);
+
+  // Step 2: Queue DATA, SETTINGS (non-ACK and ACK), and PING (non-ACK and ACK)
+  // frames into the write cycle.
+  FrameSender frame_sender = write_cycle.GetFrameSender();
+  frame_sender.AddRegularFrame(
+      Http2DataFrame{/*stream_id=*/1u, /*end_stream=*/false,
+                     SliceBuffer(Slice::FromCopiedString(kData1))});
+  frame_sender.AddRegularFrame(
+      Http2DataFrame{/*stream_id=*/1u, /*end_stream=*/true, SliceBuffer()});
+  frame_sender.AddRegularFrame(Http2SettingsFrame{/*ack=*/false, {}});
+  frame_sender.AddRegularFrame(Http2SettingsFrame{/*ack=*/true, {}});
+  frame_sender.AddRegularFrame(Http2PingFrame{/*ack=*/false, 1111u});
+  frame_sender.AddRegularFrame(Http2PingFrame{/*ack=*/true, 2222u});
+  frame_sender.AddUrgentFrame(Http2PingFrame{/*ack=*/false, 3333u});
+
+  // Verify that frame serialization stats have not been recorded before
+  // SerializeUrgentFrames / SerializeRegularFrames is called.
+  stats_helper.ExpectWritesBegun(/*expected_count=*/1u);
+  stats_helper.ExpectSettingsWrites(/*expected_count=*/0u);
+  stats_helper.ExpectPingsSent(/*expected_count=*/0u);
+
+  // Step 3: Serialize both urgent and regular frames, matching
+  // MaybeWriteUrgentFrames and SerializeAndWrite in transport.
+  bool reset_ping_clock = false;
+  const SliceBuffer urgent_serialized = write_cycle.SerializeUrgentFrames(
+      WriteCycle::SerializeStats{reset_ping_clock, http2_transport_stats});
+  EXPECT_GT(urgent_serialized.Length(), 0u);
+
+  const SliceBuffer regular_serialized = write_cycle.SerializeRegularFrames(
+      WriteCycle::SerializeStats{reset_ping_clock, http2_transport_stats});
+  EXPECT_GT(regular_serialized.Length(), 0u);
+
+  // Step 4: Complete the write cycle.
+  write_cycle.BeginWrite(regular_serialized.Length());
+  write_cycle.EndWrite(/*success=*/true);
+  EndWriteCycle();
+
+  // Step 5: Verify all 5 write-cycle metrics in global stats.
+  stats_helper.ExpectWritesBegun(/*expected_count=*/1u);
+  stats_helper.ExpectWriteTargetSize(
+      /*value=*/static_cast<int>(target_write_size), /*expected_count=*/1u);
+  stats_helper.ExpectWriteDataFrameSize(
+      /*value=*/static_cast<int>(kData1.size()), /*expected_count=*/1u);
+  stats_helper.ExpectWriteDataFrameSize(/*value=*/0, /*expected_count=*/1u);
+  stats_helper.ExpectSettingsWrites(/*expected_count=*/1u);
+  stats_helper.ExpectPingsSent(/*expected_count=*/2u);
 }
 
 INSTANTIATE_TEST_SUITE_P(TransportWriteContextTest, TransportWriteContextTest,
