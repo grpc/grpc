@@ -176,7 +176,3 @@ build --@io_opentelemetry_cpp//api:with_abseil
 
 # Custom checks
 test:postmortem --//:postmortem_checks=true
-
-build --cxxopt=-Wno-invalid-partial-specialization
-build --host_linkopt=-fuse-ld=/usr/bin/ld.lld-22
-build --linkopt=-fuse-ld=/usr/bin/ld.lld-22
