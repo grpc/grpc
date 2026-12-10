@@ -113,7 +113,7 @@ class Http2SettingsHandshaker final : public Handshaker {
 void Http2SettingsHandshaker::DoHandshake(
     HandshakerArgs* args,
     absl::AnyInvocable<void(absl::Status)> on_handshake_done) {
-  if (args->exit_early || args->endpoint == nullptr) {
+  if (args->endpoint == nullptr) {
     InvokeOnHandshakeDone(args, std::move(on_handshake_done), absl::OkStatus());
     return;
   }
