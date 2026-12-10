@@ -50,7 +50,7 @@ class _ChannelzClient:
         try:
             await self._channel.close()
         finally:
-                await self._server.stop(None)
+            await self._server.stop(None)
 
     async def is_channel_listed(self, target):
         response = await self._stub.GetTopChannels(
