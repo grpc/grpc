@@ -52,7 +52,6 @@
 #include "src/core/call/metadata_batch.h"
 #include "src/core/call/status_util.h"
 #include "src/core/channelz/channelz.h"
-#include "src/core/config/config_vars.h"
 #include "src/core/lib/channel/channel_stack.h"
 #include "src/core/lib/compression/compression_internal.h"
 #include "src/core/lib/event_engine/event_engine_context.h"
@@ -118,9 +117,7 @@ using GrpcClosure = Closure;
 // Call
 
 Call::Call(bool is_client, Timestamp send_deadline, RefCountedPtr<Arena> arena)
-    : channelz::DataSource(ConfigVars::Get().ChannelzCallTracer()
-                               ? MakeRefCounted<channelz::CallNode>()
-                               : nullptr),
+    : channelz::DataSource(nullptr),
       arena_(std::move(arena)),
       send_deadline_(send_deadline),
       is_client_(is_client) {
