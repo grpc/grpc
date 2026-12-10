@@ -1853,6 +1853,7 @@ grpc_cc_library(
         "instrument",
         "loop",
         "map",
+        "per_cpu",
         "periodic_update",
         "poll",
         "race",

@@ -121,6 +121,7 @@ inline bool IsPromiseBatchCleanupOnCancelEnabled() { return true; }
 inline bool IsPromiseFilterClientHalfCloseEnabled() { return false; }
 inline bool IsRecvMessageFilterBypassFixEnabled() { return false; }
 inline bool IsReplaceAuthFilterEnabled() { return false; }
+inline bool IsResourceQuotaPerCpuCacheEnabled() { return false; }
 inline bool IsRetryInCallv3Enabled() { return false; }
 #define GRPC_EXPERIMENT_IS_INCLUDED_RETURN_PREEXISTING_ERRORS
 inline bool IsReturnPreexistingErrorsEnabled() { return true; }
@@ -204,6 +205,7 @@ inline bool IsPromiseBatchCleanupOnCancelEnabled() { return true; }
 inline bool IsPromiseFilterClientHalfCloseEnabled() { return false; }
 inline bool IsRecvMessageFilterBypassFixEnabled() { return false; }
 inline bool IsReplaceAuthFilterEnabled() { return false; }
+inline bool IsResourceQuotaPerCpuCacheEnabled() { return false; }
 inline bool IsRetryInCallv3Enabled() { return false; }
 #define GRPC_EXPERIMENT_IS_INCLUDED_RETURN_PREEXISTING_ERRORS
 inline bool IsReturnPreexistingErrorsEnabled() { return true; }
@@ -287,6 +289,7 @@ inline bool IsPromiseBatchCleanupOnCancelEnabled() { return true; }
 inline bool IsPromiseFilterClientHalfCloseEnabled() { return false; }
 inline bool IsRecvMessageFilterBypassFixEnabled() { return false; }
 inline bool IsReplaceAuthFilterEnabled() { return false; }
+inline bool IsResourceQuotaPerCpuCacheEnabled() { return false; }
 inline bool IsRetryInCallv3Enabled() { return false; }
 #define GRPC_EXPERIMENT_IS_INCLUDED_RETURN_PREEXISTING_ERRORS
 inline bool IsReturnPreexistingErrorsEnabled() { return true; }
@@ -352,6 +355,7 @@ enum ExperimentIds {
   kExperimentIdPromiseFilterClientHalfClose,
   kExperimentIdRecvMessageFilterBypassFix,
   kExperimentIdReplaceAuthFilter,
+  kExperimentIdResourceQuotaPerCpuCache,
   kExperimentIdRetryInCallv3,
   kExperimentIdReturnPreexistingErrors,
   kExperimentIdRingHashUpdateCleanup,
@@ -547,6 +551,10 @@ inline bool IsRecvMessageFilterBypassFixEnabled() {
 #define GRPC_EXPERIMENT_IS_INCLUDED_REPLACE_AUTH_FILTER
 inline bool IsReplaceAuthFilterEnabled() {
   return IsExperimentEnabled<kExperimentIdReplaceAuthFilter>();
+}
+#define GRPC_EXPERIMENT_IS_INCLUDED_RESOURCE_QUOTA_PER_CPU_CACHE
+inline bool IsResourceQuotaPerCpuCacheEnabled() {
+  return IsExperimentEnabled<kExperimentIdResourceQuotaPerCpuCache>();
 }
 #define GRPC_EXPERIMENT_IS_INCLUDED_RETRY_IN_CALLV3
 inline bool IsRetryInCallv3Enabled() {

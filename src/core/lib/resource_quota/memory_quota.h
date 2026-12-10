@@ -43,6 +43,7 @@
 #include "src/core/telemetry/instrument.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/orphanable.h"
+#include "src/core/util/per_cpu.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/sync.h"
 #include "src/core/util/time.h"
@@ -330,6 +331,21 @@ class BasicMemoryQuota final
   void FinishReclamation(uint64_t token, Waker waker);
   // Return some memory to the quota.
   void Return(size_t amount);
+  // Reserve bytes using the per-CPU shard cache when
+  // resource_quota_per_cpu_cache is enabled.
+  void ReserveFromCache(size_t amount);
+  // Release bytes to the per-CPU shard cache when resource_quota_per_cpu_cache
+  // is enabled. Bypasses caching when central free_bytes_ is at or below
+  // per_cpu_bypass_free_bytes_ (90% flush threshold + max cache budget) to
+  // prevent flush-refill storms.
+  void ReleaseToCache(size_t amount);
+  // Lock-free flush of all per-CPU shard caches back to central free_bytes_.
+  size_t FlushPerCpuCaches();
+  bool per_cpu_cache_enabled() const { return per_cpu_cache_enabled_; }
+  intptr_t TestOnlyFreeBytes() const {
+    return free_bytes_.load(std::memory_order_acquire);
+  }
+  size_t TestOnlyPerCpuCachedBytes() const;
   // Add allocator to list of allocators in small bucket. Returns allocator id.
   void AddNewAllocator(GrpcMemoryAllocatorImpl* allocator);
   // Remove allocator from list of allocators.
@@ -373,12 +389,33 @@ class BasicMemoryQuota final
     std::array<Shard, 16> shards;
   };
 
+  struct alignas(GPR_CACHELINE_SIZE) PerCpuCacheShard {
+    std::atomic<size_t> free_bytes{0};
+  };
+
   static constexpr intptr_t kInitialSize = std::numeric_limits<intptr_t>::max();
+  static constexpr size_t kMaxPerCpuCacheBytes = 1024 * 1024;
+  static constexpr size_t kMinPerCpuQuotaBytes = 8 * 1024 * 1024;
+  static constexpr size_t kMaxPerCpuShards = 64;
+  static_assert(kMinPerCpuQuotaBytes / (16 * kMaxPerCpuShards) >= 8 * 1024,
+                "Minimum per-CPU shard cap must stay at least 8 KiB");
 
   // Move allocator from big bucket to small bucket.
   void MaybeMoveAllocatorBigToSmall(GrpcMemoryAllocatorImpl* allocator);
   // Move allocator from small bucket to big bucket.
   void MaybeMoveAllocatorSmallToBig(GrpcMemoryAllocatorImpl* allocator);
+  // Flush non-empty per-CPU shards if apparent free bytes are in the high
+  // pressure zone (>= 90%), preventing cached credit from causing false
+  // rejection.
+  void MaybeFlushPerCpuCachesForPressure();
+  // Recompute per-CPU shard cap for the given quota_size.
+  void UpdatePerCpuShardCap(size_t quota_size);
+  // Deposit bytes into a per-CPU shard and enforce Dekker mutual visibility
+  // with FlushPerCpuCaches() so concurrent shrinks below kMinPerCpuQuotaBytes
+  // or overcommit flushes cannot strand cached credit.
+  void DepositToPerCpuShard(std::atomic<size_t>& shard_free, size_t amount);
+  // Donate excess bytes from a per-CPU shard back to central free_bytes_.
+  void DonatePerCpuShard(std::atomic<size_t>& shard_free, size_t cap);
 
   // The amount of memory that's free in this quota.
   // We use intptr_t as a reasonable proxy for ssize_t that's portable.
@@ -390,9 +427,14 @@ class BasicMemoryQuota final
   // Reclaimer queues.
   ReclaimerQueue reclaimers_[kNumReclamationPasses];
   // List of all allocators sorted into 2 buckets, small (<100 KB free bytes)
-  // and large (>500 KB free bytes).
+  // and large (>500 KB free bytes). Used only when !per_cpu_cache_enabled_.
   AllocatorBucket small_allocators_;
   AllocatorBucket big_allocators_;
+  const bool per_cpu_cache_enabled_;
+  Mutex set_size_mu_;
+  std::atomic<size_t> per_cpu_shard_cap_{0};
+  std::atomic<intptr_t> per_cpu_bypass_free_bytes_{0};
+  std::optional<PerCpu<PerCpuCacheShard>> per_cpu_cache_;
   // The reclaimer activity consumes reclaimers whenever we are in overcommit to
   // try and get back under memory limits.
   ActivityPtr reclaimer_activity_;
@@ -432,6 +474,10 @@ class GrpcMemoryAllocatorImpl final : public EventEngineMemoryAllocatorImpl {
 
   // Release some bytes that were previously reserved.
   void Release(size_t n) override {
+    if (memory_quota_->per_cpu_cache_enabled()) {
+      memory_quota_->ReleaseToCache(n);
+      return;
+    }
     // Add the released memory to our free bytes counter... if this increases
     // from  0 to non-zero, then we have more to do, otherwise, we're actually
     // done.
@@ -448,6 +494,7 @@ class GrpcMemoryAllocatorImpl final : public EventEngineMemoryAllocatorImpl {
 
   // Return all free bytes to quota.
   void ReturnFree() {
+    if (memory_quota_->per_cpu_cache_enabled()) return;
     size_t ret = free_bytes_.exchange(0, std::memory_order_acq_rel);
     if (ret == 0) return;
     GRPC_TRACE_LOG(resource_quota, INFO)
@@ -491,6 +538,8 @@ class GrpcMemoryAllocatorImpl final : public EventEngineMemoryAllocatorImpl {
  private:
   static constexpr size_t kMaxQuotaBufferSize = 1024 * 1024;
 
+  // Compute scaled reservation size for flexible MemoryRequests.
+  size_t ComputeReserveSize(MemoryRequest request);
   // Primitive reservation function.
   GRPC_MUST_USE_RESULT std::optional<size_t> TryReserve(MemoryRequest request);
   // This function may be invoked during a memory release operation.
@@ -617,6 +666,14 @@ class MemoryQuota final
 
   // Resize the quota to new_size.
   void SetSize(size_t new_size) { memory_quota_->SetSize(new_size); }
+
+  intptr_t TestOnlyFreeBytes() const {
+    return memory_quota_->TestOnlyFreeBytes();
+  }
+
+  size_t TestOnlyPerCpuCachedBytes() const {
+    return memory_quota_->TestOnlyPerCpuCachedBytes();
+  }
 
   // Return true if the controlled memory pressure is high enough to reject new
   // connections.

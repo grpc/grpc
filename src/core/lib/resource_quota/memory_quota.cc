@@ -25,12 +25,14 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <tuple>
 #include <utility>
 
 #include "src/core/channelz/channelz.h"
 #include "src/core/channelz/property_list.h"
 #include "src/core/lib/debug/trace.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/promise/exec_ctx_wakeup_scheduler.h"
 #include "src/core/lib/promise/loop.h"
@@ -272,12 +274,20 @@ Poll<RefCountedPtr<ReclaimerQueue::Handle>> ReclaimerQueue::PollNext() {
 GrpcMemoryAllocatorImpl::GrpcMemoryAllocatorImpl(
     std::shared_ptr<BasicMemoryQuota> memory_quota)
     : memory_quota_(memory_quota) {
+  if (memory_quota_->per_cpu_cache_enabled()) {
+    memory_quota_->ReserveFromCache(sizeof(GrpcMemoryAllocatorImpl));
+    return;
+  }
   memory_quota_->Take(
       /*allocator=*/this, taken_bytes_);
   memory_quota_->AddNewAllocator(this);
 }
 
 GrpcMemoryAllocatorImpl::~GrpcMemoryAllocatorImpl() {
+  if (memory_quota_->per_cpu_cache_enabled()) {
+    memory_quota_->ReleaseToCache(sizeof(GrpcMemoryAllocatorImpl));
+    return;
+  }
   GRPC_CHECK_EQ(free_bytes_.load(std::memory_order_acquire) +
                     sizeof(GrpcMemoryAllocatorImpl),
                 taken_bytes_.load(std::memory_order_relaxed));
@@ -285,7 +295,9 @@ GrpcMemoryAllocatorImpl::~GrpcMemoryAllocatorImpl() {
 }
 
 void GrpcMemoryAllocatorImpl::Shutdown() {
-  memory_quota_->RemoveAllocator(this);
+  if (!memory_quota_->per_cpu_cache_enabled()) {
+    memory_quota_->RemoveAllocator(this);
+  }
   std::shared_ptr<BasicMemoryQuota> memory_quota;
   OrphanablePtr<ReclaimerQueue::Handle>
       reclamation_handles[kNumReclamationPasses];
@@ -300,33 +312,8 @@ void GrpcMemoryAllocatorImpl::Shutdown() {
   }
 }
 
-size_t GrpcMemoryAllocatorImpl::Reserve(MemoryRequest request) {
-  // Validate request - performed here so we don't bloat the generated code with
-  // inlined asserts.
-  GRPC_CHECK(request.min() <= request.max());
-  GRPC_CHECK(request.max() <= MemoryRequest::max_allowed_size());
-  size_t old_free = free_bytes_.load(std::memory_order_relaxed);
-
-  while (true) {
-    // Attempt to reserve memory from our pool.
-    auto reservation = TryReserve(request);
-    if (reservation.has_value()) {
-      size_t new_free = free_bytes_.load(std::memory_order_relaxed);
-      memory_quota_->MaybeMoveAllocator(this, old_free, new_free);
-      return *reservation;
-    }
-
-    // If that failed, grab more from the quota and retry.
-    Replenish();
-  }
-}
-
-std::optional<size_t> GrpcMemoryAllocatorImpl::TryReserve(
-    MemoryRequest request) {
-  // How much memory should we request? (see the scaling below)
+size_t GrpcMemoryAllocatorImpl::ComputeReserveSize(MemoryRequest request) {
   size_t scaled_size_over_min = request.max() - request.min();
-  // Scale the request down according to memory pressure if we have that
-  // flexibility.
   if (scaled_size_over_min != 0) {
     const auto pressure_info = memory_quota_->GetPressureInfo();
     double pressure = pressure_info.pressure_control_value;
@@ -346,9 +333,39 @@ std::optional<size_t> GrpcMemoryAllocatorImpl::TryReserve(
       scaled_size_over_min = max_recommended_allocation_size - request.min();
     }
   }
+  return request.min() + scaled_size_over_min;
+}
 
+size_t GrpcMemoryAllocatorImpl::Reserve(MemoryRequest request) {
+  // Validate request - performed here so we don't bloat the generated code with
+  // inlined asserts.
+  GRPC_CHECK(request.min() <= request.max());
+  GRPC_CHECK(request.max() <= MemoryRequest::max_allowed_size());
+  if (memory_quota_->per_cpu_cache_enabled()) {
+    const size_t reserve = ComputeReserveSize(request);
+    memory_quota_->ReserveFromCache(reserve);
+    return reserve;
+  }
+  size_t old_free = free_bytes_.load(std::memory_order_relaxed);
+
+  while (true) {
+    // Attempt to reserve memory from our pool.
+    auto reservation = TryReserve(request);
+    if (reservation.has_value()) {
+      size_t new_free = free_bytes_.load(std::memory_order_relaxed);
+      memory_quota_->MaybeMoveAllocator(this, old_free, new_free);
+      return *reservation;
+    }
+
+    // If that failed, grab more from the quota and retry.
+    Replenish();
+  }
+}
+
+std::optional<size_t> GrpcMemoryAllocatorImpl::TryReserve(
+    MemoryRequest request) {
   // How much do we want to reserve?
-  const size_t reserve = request.min() + scaled_size_over_min;
+  const size_t reserve = ComputeReserveSize(request);
   // See how many bytes are available.
   size_t available = free_bytes_.load(std::memory_order_acquire);
   while (true) {
@@ -462,7 +479,13 @@ BasicMemoryQuota::BasicMemoryQuota(
     InstrumentStorageRefPtr<ResourceQuotaDomain> telemetry_storage)
     : channelz::DataSource(channelz_node),
       GaugeProvider(telemetry_storage),
+      per_cpu_cache_enabled_(IsResourceQuotaPerCpuCacheEnabled()),
       telemetry_storage_(std::move(telemetry_storage)) {
+  if (per_cpu_cache_enabled_) {
+    per_cpu_cache_.emplace(
+        PerCpuOptions().SetCpusPerShard(2).SetMaxShards(kMaxPerCpuShards));
+    UpdatePerCpuShardCap(kInitialSize);
+  }
   ProviderConstructed();
   channelz::DataSource::SourceConstructed();
 }
@@ -487,6 +510,12 @@ void BasicMemoryQuota::Start() {
           // If there's free memory we no longer need to reclaim memory!
           if (self->free_bytes_.load(std::memory_order_acquire) > 0) {
             return Pending{};
+          }
+          if (self->per_cpu_cache_enabled_) {
+            self->FlushPerCpuCaches();
+            if (self->free_bytes_.load(std::memory_order_acquire) > 0) {
+              return Pending{};
+            }
           }
           return 0;
         },
@@ -544,7 +573,17 @@ void BasicMemoryQuota::Start() {
 void BasicMemoryQuota::Stop() { reclaimer_activity_.reset(); }
 
 void BasicMemoryQuota::SetSize(size_t new_size) {
-  size_t old_size = quota_size_.exchange(new_size, std::memory_order_relaxed);
+  size_t old_size;
+  {
+    MutexLock lock(set_size_mu_);
+    old_size = quota_size_.exchange(new_size, std::memory_order_acq_rel);
+    if (per_cpu_cache_enabled_) {
+      UpdatePerCpuShardCap(new_size);
+      if (new_size < old_size) {
+        FlushPerCpuCaches();
+      }
+    }
+  }
   if (old_size < new_size) {
     // We're growing the quota.
     Return(new_size - old_size);
@@ -558,8 +597,9 @@ void BasicMemoryQuota::Take(GrpcMemoryAllocatorImpl* allocator, size_t amount) {
   // If there's a request for nothing, then do nothing!
   if (amount == 0) return;
   GRPC_DCHECK(amount <= std::numeric_limits<intptr_t>::max());
-  // Grab memory from the quota.
-  auto prior = free_bytes_.fetch_sub(amount, std::memory_order_acq_rel);
+  // Grab memory from the quota (seq_cst pairs with FlushPerCpuCaches()'s
+  // seq_cst fence and DepositToPerCpuShard()'s seq_cst free_bytes_ load).
+  auto prior = free_bytes_.fetch_sub(amount, std::memory_order_seq_cst);
   // If we push into overcommit, awake the reclaimer.
   if (prior >= 0 && prior < static_cast<intptr_t>(amount)) {
     if (reclaimer_activity_ != nullptr) {
@@ -606,6 +646,126 @@ void BasicMemoryQuota::FinishReclamation(uint64_t token, Waker waker) {
 
 void BasicMemoryQuota::Return(size_t amount) {
   free_bytes_.fetch_add(amount, std::memory_order_relaxed);
+}
+
+void BasicMemoryQuota::UpdatePerCpuShardCap(size_t quota_size) {
+  if (!per_cpu_cache_.has_value()) return;
+  const size_t flush_free = quota_size / 10;
+  if (quota_size < kMinPerCpuQuotaBytes) {
+    per_cpu_bypass_free_bytes_.store(static_cast<intptr_t>(flush_free),
+                                     std::memory_order_relaxed);
+    per_cpu_shard_cap_.store(0, std::memory_order_release);
+    return;
+  }
+  const size_t num_shards =
+      std::max<size_t>(1, per_cpu_cache_->end() - per_cpu_cache_->begin());
+  const size_t cap =
+      std::min<size_t>(kMaxPerCpuCacheBytes, quota_size / (16 * num_shards));
+  // Hysteresis band of one full cache budget (cap * num_shards <= 6.25% of
+  // quota_size) above the 90% flush threshold prevents flush-refill storms.
+  const size_t max_total_cached = cap * num_shards;
+  per_cpu_bypass_free_bytes_.store(
+      static_cast<intptr_t>(flush_free + max_total_cached),
+      std::memory_order_relaxed);
+  per_cpu_shard_cap_.store(cap, std::memory_order_release);
+}
+
+void BasicMemoryQuota::ReserveFromCache(size_t amount) {
+  if (amount == 0) return;
+  const size_t cap = per_cpu_shard_cap_.load(std::memory_order_relaxed);
+  const size_t refill = cap / 2;
+  if (GPR_UNLIKELY(cap == 0 || amount > refill)) {
+    Take(/*allocator=*/nullptr, amount);
+    return;
+  }
+  auto& shard_free = per_cpu_cache_->this_cpu().free_bytes;
+  size_t available = shard_free.load(std::memory_order_relaxed);
+  while (available >= amount) {
+    if (shard_free.compare_exchange_weak(available, available - amount,
+                                         std::memory_order_relaxed,
+                                         std::memory_order_relaxed)) {
+      return;
+    }
+  }
+  const intptr_t bypass_free =
+      per_cpu_bypass_free_bytes_.load(std::memory_order_relaxed);
+  const intptr_t free = free_bytes_.load(std::memory_order_relaxed);
+  if (free <= bypass_free ||
+      static_cast<size_t>(free - bypass_free) <= amount + refill) {
+    Take(/*allocator=*/nullptr, amount);
+    return;
+  }
+  Take(/*allocator=*/nullptr, amount + refill);
+  DepositToPerCpuShard(shard_free, refill);
+}
+
+void BasicMemoryQuota::ReleaseToCache(size_t amount) {
+  if (amount == 0) return;
+  const size_t cap = per_cpu_shard_cap_.load(std::memory_order_relaxed);
+  if (GPR_UNLIKELY(cap == 0 || amount > cap / 2 ||
+                   free_bytes_.load(std::memory_order_relaxed) <=
+                       per_cpu_bypass_free_bytes_.load(
+                           std::memory_order_relaxed))) {
+    Return(amount);
+    return;
+  }
+  DepositToPerCpuShard(per_cpu_cache_->this_cpu().free_bytes, amount);
+}
+
+void BasicMemoryQuota::DepositToPerCpuShard(std::atomic<size_t>& shard_free,
+                                            size_t amount) {
+  const size_t prev = shard_free.fetch_add(amount, std::memory_order_seq_cst);
+  const size_t current_cap = per_cpu_shard_cap_.load(std::memory_order_seq_cst);
+  if (GPR_UNLIKELY(current_cap == 0 ||
+                   free_bytes_.load(std::memory_order_seq_cst) <= 0)) {
+    const size_t ret = shard_free.exchange(0, std::memory_order_acq_rel);
+    if (ret > 0) Return(ret);
+  } else if (GPR_UNLIKELY(prev + amount > current_cap)) {
+    DonatePerCpuShard(shard_free, current_cap);
+  }
+}
+
+void BasicMemoryQuota::DonatePerCpuShard(std::atomic<size_t>& shard_free,
+                                         size_t cap) {
+  const size_t target = cap / 2;
+  size_t current = shard_free.load(std::memory_order_relaxed);
+  while (current > target) {
+    const size_t ret = current - target;
+    if (shard_free.compare_exchange_weak(current, target,
+                                         std::memory_order_relaxed,
+                                         std::memory_order_relaxed)) {
+      Return(ret);
+      return;
+    }
+  }
+}
+
+size_t BasicMemoryQuota::FlushPerCpuCaches() {
+  if (!per_cpu_cache_.has_value()) return 0;
+  // Dekker fence: ordered after UpdatePerCpuShardCap()'s release store and
+  // Take()'s seq_cst fetch_sub, pairing with DepositToPerCpuShard()'s seq_cst
+  // fetch_add + seq_cst cap/free_bytes_ loads so empty-shard relaxed checks
+  // cannot miss concurrent deposits on shrinks or overcommit.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  size_t total_returned = 0;
+  for (auto& shard : *per_cpu_cache_) {
+    if (shard.free_bytes.load(std::memory_order_relaxed) != 0) {
+      total_returned += shard.free_bytes.exchange(0, std::memory_order_acq_rel);
+    }
+  }
+  if (total_returned > 0) {
+    free_bytes_.fetch_add(total_returned, std::memory_order_acq_rel);
+  }
+  return total_returned;
+}
+
+size_t BasicMemoryQuota::TestOnlyPerCpuCachedBytes() const {
+  if (!per_cpu_cache_.has_value()) return 0;
+  size_t total = 0;
+  for (const auto& shard : *per_cpu_cache_) {
+    total += shard.free_bytes.load(std::memory_order_acquire);
+  }
+  return total;
 }
 
 void BasicMemoryQuota::AddNewAllocator(GrpcMemoryAllocatorImpl* allocator) {
@@ -703,7 +863,18 @@ void BasicMemoryQuota::MaybeMoveAllocatorSmallToBig(
   }
 }
 
+void BasicMemoryQuota::MaybeFlushPerCpuCachesForPressure() {
+  if (!per_cpu_cache_enabled_) return;
+  const size_t quota_size = quota_size_.load(std::memory_order_relaxed);
+  if (quota_size < 1) return;
+  if (free_bytes_.load(std::memory_order_relaxed) <=
+      static_cast<intptr_t>(quota_size / 10)) {
+    FlushPerCpuCaches();
+  }
+}
+
 BasicMemoryQuota::PressureInfo BasicMemoryQuota::GetPressureInfo() {
+  MaybeFlushPerCpuCachesForPressure();
   double free = free_bytes_.load();
   if (free < 0) free = 0;
   size_t quota_size = quota_size_.load();
@@ -733,11 +904,21 @@ void BasicMemoryQuota::AddData(channelz::DataSink sink) {
       channelz::PropertyList()
           .Set("free_bytes", free_bytes_.load(std::memory_order_relaxed))
           .Set("quota_size", quota_size_.load(std::memory_order_relaxed))
+          .Set("per_cpu_cached_bytes",
+               [this]() {
+                 if (!per_cpu_cache_.has_value()) return size_t{0};
+                 size_t total = 0;
+                 for (const auto& shard : *per_cpu_cache_) {
+                   total += shard.free_bytes.load(std::memory_order_relaxed);
+                 }
+                 return total;
+               }())
           .Set("container_memory_pressure", ContainerMemoryPressure())
           .Merge(pressure_tracker_.ChannelzProperties())
           .Set("allocators",
                [this]() {
                  channelz::PropertyTable table;
+                 if (per_cpu_cache_enabled_) return table;
                  for (auto& shard : small_allocators_.shards) {
                    MutexLock l(shard.shard_mu);
                    size_t i = 0;

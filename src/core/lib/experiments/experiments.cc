@@ -190,6 +190,11 @@ const char* const additional_constraints_recv_message_filter_bypass_fix = "{}";
 const char* const description_replace_auth_filter =
     "Replacing ServerAuthFilter in Call V3.";
 const char* const additional_constraints_replace_auth_filter = "{}";
+const char* const description_resource_quota_per_cpu_cache =
+    "Cache MemoryQuota free bytes in per-CPU shards on BasicMemoryQuota "
+    "instead of per-MemoryAllocator caches, bounding cached quota credit to "
+    "O(cores) and eliminating per-connection allocator registry mutexes.";
+const char* const additional_constraints_resource_quota_per_cpu_cache = "{}";
 const char* const description_retry_in_callv3 = "Support retries with call-v3";
 const char* const additional_constraints_retry_in_callv3 = "{}";
 const char* const description_return_preexisting_errors =
@@ -385,6 +390,9 @@ const ExperimentMetadata g_experiment_metadata[] = {
      true},
     {"replace_auth_filter", description_replace_auth_filter,
      additional_constraints_replace_auth_filter, nullptr, 0, false, true},
+    {"resource_quota_per_cpu_cache", description_resource_quota_per_cpu_cache,
+     additional_constraints_resource_quota_per_cpu_cache, nullptr, 0, false,
+     true},
     {"retry_in_callv3", description_retry_in_callv3,
      additional_constraints_retry_in_callv3, nullptr, 0, false, true},
     {"return_preexisting_errors", description_return_preexisting_errors,
@@ -611,6 +619,11 @@ const char* const additional_constraints_recv_message_filter_bypass_fix = "{}";
 const char* const description_replace_auth_filter =
     "Replacing ServerAuthFilter in Call V3.";
 const char* const additional_constraints_replace_auth_filter = "{}";
+const char* const description_resource_quota_per_cpu_cache =
+    "Cache MemoryQuota free bytes in per-CPU shards on BasicMemoryQuota "
+    "instead of per-MemoryAllocator caches, bounding cached quota credit to "
+    "O(cores) and eliminating per-connection allocator registry mutexes.";
+const char* const additional_constraints_resource_quota_per_cpu_cache = "{}";
 const char* const description_retry_in_callv3 = "Support retries with call-v3";
 const char* const additional_constraints_retry_in_callv3 = "{}";
 const char* const description_return_preexisting_errors =
@@ -806,6 +819,9 @@ const ExperimentMetadata g_experiment_metadata[] = {
      true},
     {"replace_auth_filter", description_replace_auth_filter,
      additional_constraints_replace_auth_filter, nullptr, 0, false, true},
+    {"resource_quota_per_cpu_cache", description_resource_quota_per_cpu_cache,
+     additional_constraints_resource_quota_per_cpu_cache, nullptr, 0, false,
+     true},
     {"retry_in_callv3", description_retry_in_callv3,
      additional_constraints_retry_in_callv3, nullptr, 0, false, true},
     {"return_preexisting_errors", description_return_preexisting_errors,
@@ -1032,6 +1048,11 @@ const char* const additional_constraints_recv_message_filter_bypass_fix = "{}";
 const char* const description_replace_auth_filter =
     "Replacing ServerAuthFilter in Call V3.";
 const char* const additional_constraints_replace_auth_filter = "{}";
+const char* const description_resource_quota_per_cpu_cache =
+    "Cache MemoryQuota free bytes in per-CPU shards on BasicMemoryQuota "
+    "instead of per-MemoryAllocator caches, bounding cached quota credit to "
+    "O(cores) and eliminating per-connection allocator registry mutexes.";
+const char* const additional_constraints_resource_quota_per_cpu_cache = "{}";
 const char* const description_retry_in_callv3 = "Support retries with call-v3";
 const char* const additional_constraints_retry_in_callv3 = "{}";
 const char* const description_return_preexisting_errors =
@@ -1227,6 +1248,9 @@ const ExperimentMetadata g_experiment_metadata[] = {
      true},
     {"replace_auth_filter", description_replace_auth_filter,
      additional_constraints_replace_auth_filter, nullptr, 0, false, true},
+    {"resource_quota_per_cpu_cache", description_resource_quota_per_cpu_cache,
+     additional_constraints_resource_quota_per_cpu_cache, nullptr, 0, false,
+     true},
     {"retry_in_callv3", description_retry_in_callv3,
      additional_constraints_retry_in_callv3, nullptr, 0, false, true},
     {"return_preexisting_errors", description_return_preexisting_errors,

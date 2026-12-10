@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -28,14 +29,18 @@
 #include <vector>
 
 #include "src/core/config/config_vars.h"
+#include "src/core/lib/experiments/config.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/resource_quota/resource_quota.h"
 #include "src/core/lib/resource_tracker/resource_tracker.h"
+#include "src/core/util/ref_counted_ptr.h"
+#include "src/core/util/sync.h"
 #include "test/core/resource_quota/call_checker.h"
 #include "test/core/test_util/test_config.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 
@@ -68,6 +73,21 @@ template <size_t kSize>
 struct Sized {
   char blah[kSize];
   virtual ~Sized() {}
+};
+
+class ScopedExperiment {
+ public:
+  explicit ScopedExperiment(absl::string_view experiments) {
+    ConfigVars::Reset();
+    ConfigVars::Overrides overrides;
+    overrides.experiments = std::string(experiments);
+    ConfigVars::SetOverrides(overrides);
+    TestOnlyReloadExperimentsFromConfigVariables();
+  }
+  ~ScopedExperiment() {
+    ConfigVars::Reset();
+    TestOnlyReloadExperimentsFromConfigVariables();
+  }
 };
 
 //
@@ -268,6 +288,246 @@ TEST(MemoryQuotaTest, ContainerMemoryAccountedFor) {
             original_memory_pressure);
 
   ResourceTracker::Set(nullptr);
+}
+
+TEST(MemoryQuotaTest, PerCpuCacheBoundsPhantomMemoryAcrossManyAllocators) {
+  ScopedExperiment exp("resource_quota_per_cpu_cache");
+  ExecCtx exec_ctx;
+
+  constexpr size_t kQuotaSize = 64 * 1024 * 1024;
+  auto quota =
+      MakeMemoryQuota(MakeRefCounted<channelz::ResourceQuotaNode>("per_cpu"));
+  quota->SetSize(kQuotaSize);
+
+  // Create 1,000 allocators that each reserve and release 8 KiB. Even at the
+  // 64-shard cap (cap = 64 KiB, refill = 32 KiB), 8 KiB stays inside the
+  // per-CPU cache while bounding cached credit to O(cores) rather than
+  // O(allocators).
+  std::vector<MemoryOwner> owners;
+  owners.reserve(1000);
+  for (int i = 0; i < 1000; ++i) {
+    owners.push_back(quota->CreateMemoryOwner());
+    auto res = owners.back().MakeReservation(MemoryRequest(8 * 1024));
+  }
+
+  EXPECT_GT(quota->TestOnlyPerCpuCachedBytes(), 0u);
+  EXPECT_LE(quota->TestOnlyPerCpuCachedBytes(), kQuotaSize / 16);
+  EXPECT_LT(owners.front().GetPressureInfo().instantaneous_pressure, 0.10);
+}
+
+TEST(MemoryQuotaTest, PerCpuCacheFlushesOnOvercommitBeforeReclaiming) {
+  ScopedExperiment exp("resource_quota_per_cpu_cache");
+  ExecCtx exec_ctx;
+
+  // 16 MiB quota -> shard cap >= 16 KiB (refill >= 8 KiB) for any core count
+  // up to 64 shards.
+  constexpr size_t kQuotaSize = 16 * 1024 * 1024;
+  auto quota = MakeMemoryQuota(
+      MakeRefCounted<channelz::ResourceQuotaNode>("per_cpu_flush"));
+  quota->SetSize(kQuotaSize);
+
+  auto owner_a = quota->CreateMemoryOwner();
+  auto owner_b = quota->CreateMemoryOwner();
+  bool reclaimer_called = false;
+  owner_b.PostReclaimer(
+      ReclamationPass::kBenign,
+      [&reclaimer_called](std::optional<ReclamationSweep> sweep) {
+        if (!sweep.has_value()) return;
+        reclaimer_called = true;
+      });
+
+  // Prime the current CPU's shard with cached free credit.
+  {
+    auto tmp = owner_a.MakeReservation(MemoryRequest(8 * 1024));
+  }
+  const size_t cached = quota->TestOnlyPerCpuCachedBytes();
+  ASSERT_GE(cached, 8 * 1024u);
+
+  // Reserve (16 MiB - 4 KiB) via >512 KiB allocations (bypassing shard cache on
+  // all core counts without calling GetPressureInfo()). Central free_bytes_
+  // goes <= -4 KiB while actual live usage is < 100%; overcommit must flush the
+  // shard and skip kBenign.
+  std::vector<MemoryAllocator::Reservation> live;
+  for (int i = 0; i < 15; ++i) {
+    live.push_back(owner_b.MakeReservation(MemoryRequest(1024 * 1024)));
+  }
+  live.push_back(owner_b.MakeReservation(MemoryRequest(1020 * 1024)));
+  exec_ctx.Flush();
+
+  EXPECT_FALSE(reclaimer_called);
+  EXPECT_LT(owner_b.GetPressureInfo().instantaneous_pressure, 1.0);
+}
+
+TEST(MemoryQuotaTest, PerCpuCacheMultiThreadedCrossThreadSliceTransfer) {
+  ScopedExperiment exp("resource_quota_per_cpu_cache");
+
+  constexpr size_t kLargeQuota = 64 * 1024 * 1024;
+  constexpr size_t kSmallQuota = 4 * 1024 * 1024;
+  auto quota = MakeMemoryQuota(
+      MakeRefCounted<channelz::ResourceQuotaNode>("per_cpu_mt"));
+  quota->SetSize(kLargeQuota);
+
+  // Run producers, cross-thread consumers, and a concurrent SetSize() resizer
+  // crossing above and below kMinPerCpuQuotaBytes (8 MiB), ending at
+  // kSmallQuota with no post-join flush so shard stranding cannot be masked.
+  constexpr int kProducers = 4;
+  constexpr int kConsumers = 4;
+  constexpr int kItersPerProducer = 250;
+  Mutex queue_mu;
+  std::vector<grpc_slice> queue;
+  std::atomic<int> producers_done{0};
+
+  std::vector<std::thread> producers;
+  producers.reserve(kProducers);
+  for (int t = 0; t < kProducers; ++t) {
+    producers.emplace_back([&]() {
+      ExecCtx exec_ctx;
+      auto owner = quota->CreateMemoryOwner();
+      for (int i = 0; i < kItersPerProducer; ++i) {
+        const size_t sz = (i % 10 == 0) ? (512 * 1024) : 8192;
+        grpc_slice s = owner.MakeSlice(MemoryRequest(sz));
+        MutexLock lock(queue_mu);
+        queue.push_back(s);
+      }
+      producers_done.fetch_add(1, std::memory_order_release);
+    });
+  }
+
+  std::vector<std::thread> consumers;
+  consumers.reserve(kConsumers);
+  for (int t = 0; t < kConsumers; ++t) {
+    consumers.emplace_back([&]() {
+      ExecCtx exec_ctx;
+      while (true) {
+        grpc_slice s;
+        bool has_slice = false;
+        {
+          MutexLock lock(queue_mu);
+          if (!queue.empty()) {
+            s = queue.back();
+            queue.pop_back();
+            has_slice = true;
+          }
+        }
+        if (has_slice) {
+          grpc_slice_unref(s);
+        } else if (producers_done.load(std::memory_order_acquire) ==
+                   kProducers) {
+          break;
+        } else {
+          std::this_thread::yield();
+        }
+      }
+    });
+  }
+
+  std::thread resizer([&]() {
+    ExecCtx exec_ctx;
+    for (int i = 0; i < 64; ++i) {
+      quota->SetSize(kLargeQuota);
+      std::this_thread::yield();
+      quota->SetSize(kSmallQuota);
+    }
+  });
+
+  for (auto& th : producers) th.join();
+  for (auto& th : consumers) th.join();
+  resizer.join();
+
+  ExecCtx exec_ctx;
+  EXPECT_EQ(quota->TestOnlyPerCpuCachedBytes(), 0u);
+  EXPECT_EQ(quota->TestOnlyFreeBytes(), static_cast<intptr_t>(kSmallQuota));
+}
+
+TEST(MemoryQuotaTest, PerCpuCacheSpeculativeRefillDoesNotTriggerOvercommit) {
+  ScopedExperiment exp("resource_quota_per_cpu_cache");
+  ExecCtx exec_ctx;
+
+  constexpr size_t kQuotaSize = 256 * 1024 * 1024;
+  auto quota = MakeMemoryQuota(
+      MakeRefCounted<channelz::ResourceQuotaNode>("per_cpu_no_spurious_oom"));
+  quota->SetSize(kQuotaSize);
+  auto owner = quota->CreateMemoryOwner();
+
+  // Flush the shard primed by CreateMemoryOwner() so all shards start at 0 and
+  // the 4 KiB reservation below must miss the shard and hit the refill guard.
+  quota->SetSize(kQuotaSize - 1);
+  quota->SetSize(kQuotaSize);
+  ASSERT_EQ(quota->TestOnlyPerCpuCachedBytes(), 0u);
+
+  bool reclaimer_called = false;
+  owner.PostReclaimer(
+      ReclamationPass::kBenign,
+      [&reclaimer_called](std::optional<ReclamationSweep> sweep) {
+        if (!sweep.has_value()) return;
+        reclaimer_called = true;
+      });
+
+  // Leave only 16 KiB free (less than shard refill >= 128 KiB). A 4 KiB
+  // reservation misses the empty shard and must take directly without
+  // speculative refill pushing free_bytes_ <= 0.
+  auto held = owner.MakeReservation(MemoryRequest(kQuotaSize - 16 * 1024));
+  ASSERT_GT(quota->TestOnlyFreeBytes(), 0);
+  auto small = owner.MakeReservation(MemoryRequest(4 * 1024));
+  EXPECT_GT(quota->TestOnlyFreeBytes(), 0);
+  EXPECT_EQ(quota->TestOnlyPerCpuCachedBytes(), 0u);
+  exec_ctx.Flush();
+  EXPECT_FALSE(reclaimer_called);
+}
+
+TEST(MemoryQuotaTest, PerCpuCachePressureFlushAndBoundarySizes) {
+  ScopedExperiment exp("resource_quota_per_cpu_cache");
+  ExecCtx exec_ctx;
+
+  constexpr size_t kQuotaSize = 64 * 1024 * 1024;
+  auto quota = MakeMemoryQuota(
+      MakeRefCounted<channelz::ResourceQuotaNode>("per_cpu_pressure_boundary"));
+  quota->SetSize(kQuotaSize);
+  auto owner = quota->CreateMemoryOwner();
+
+  // Prime the current CPU shard with cached bytes.
+  {
+    auto warm = owner.MakeReservation(MemoryRequest(16 * 1024));
+  }
+  const size_t cached = quota->TestOnlyPerCpuCachedBytes();
+  ASSERT_GT(cached, 0u);
+
+  // Reserve just below 90% live so (live + cached) >= 90% while live < 90%.
+  // GetPressureInfo() must flush shards and report instantaneous_pressure <
+  // 0.90 instead of false high pressure.
+  const size_t live_target =
+      static_cast<size_t>(kQuotaSize * 0.90) - cached / 2;
+  {
+    auto held = owner.MakeReservation(
+        MemoryRequest(live_target - sizeof(GrpcMemoryAllocatorImpl)));
+    ASSERT_LE(quota->TestOnlyFreeBytes(),
+              static_cast<intptr_t>(kQuotaSize / 10));
+    auto pressure = owner.GetPressureInfo();
+    EXPECT_EQ(quota->TestOnlyPerCpuCachedBytes(), 0u);
+    EXPECT_LT(pressure.instantaneous_pressure, 0.90);
+  }
+
+  // Below kMinPerCpuQuotaBytes (8 MiB), shards flush and accounting is direct.
+  quota->SetSize(4 * 1024 * 1024);
+  EXPECT_EQ(quota->TestOnlyPerCpuCachedBytes(), 0u);
+  const intptr_t free_before = quota->TestOnlyFreeBytes();
+  {
+    auto small = owner.MakeReservation(MemoryRequest(4 * 1024));
+    EXPECT_EQ(quota->TestOnlyPerCpuCachedBytes(), 0u);
+    EXPECT_EQ(quota->TestOnlyFreeBytes(), free_before - 4 * 1024);
+  }
+  EXPECT_EQ(quota->TestOnlyPerCpuCachedBytes(), 0u);
+  EXPECT_EQ(quota->TestOnlyFreeBytes(), free_before);
+
+  // SetSize(0) with cached bytes flushes cleanly and reports pressure == 1.0.
+  quota->SetSize(16 * 1024 * 1024);
+  {
+    auto warm = owner.MakeReservation(MemoryRequest(8 * 1024));
+  }
+  ASSERT_GT(quota->TestOnlyPerCpuCachedBytes(), 0u);
+  quota->SetSize(0);
+  EXPECT_EQ(quota->TestOnlyPerCpuCachedBytes(), 0u);
+  EXPECT_DOUBLE_EQ(owner.GetPressureInfo().instantaneous_pressure, 1.0);
 }
 
 }  // namespace testing
