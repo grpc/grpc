@@ -51,27 +51,29 @@ class TestCallFinalizer(AioTestBase):
         channel = cygrpc.AioChannel(
             _UNREACHABLE_TARGET.encode(), (), None, self.loop
         )
-        gc.disable()
         try:
-            call = Call(
-                channel.call(
-                    _UNREACHABLE_METHOD.encode(), None, None, None, None
-                ),
-                aio.Metadata(),
-                None,
-                None,
-                self.loop,
-            )
-            call.add_done_callback(callback)
-            del call
-            # simulating GC running on a loop's non-owning thread
-            await asyncio.to_thread(gc.collect)
-        finally:
-            gc.enable()
+            gc.disable()
+            try:
+                call = Call(
+                    channel.call(
+                        _UNREACHABLE_METHOD.encode(), None, None, None, None
+                    ),
+                    aio.Metadata(),
+                    None,
+                    None,
+                    self.loop,
+                )
+                call.add_done_callback(callback)
+                del call
+                # simulating GC running on a loop's non-owning thread
+                await asyncio.to_thread(gc.collect)
+            finally:
+                gc.enable()
 
-        await asyncio.wait_for(called.wait(), test_constants.SHORT_TIMEOUT)
-        self.assertEqual([loop_thread], callback_threads)
-        channel.close()
+            await asyncio.wait_for(called.wait(), test_constants.SHORT_TIMEOUT)
+            self.assertEqual([loop_thread], callback_threads)
+        finally:
+            channel.close()
 
 
 class TestInterceptedUnaryUnaryCallFinalizer(AioTestBase):
@@ -87,37 +89,39 @@ class TestInterceptedUnaryUnaryCallFinalizer(AioTestBase):
         channel = cygrpc.AioChannel(
             _UNREACHABLE_TARGET.encode(), (), None, self.loop
         )
-        intercepted_call = InterceptedUnaryUnaryCall(
-            [_PassThroughInterceptor()],
-            b"",
-            None,
-            aio.Metadata(),
-            None,
-            True,  # wait_for_ready; nothing listens on the target
-            channel,
-            _UNREACHABLE_METHOD.encode(),
-            None,
-            None,
-            self.loop,
-        )
-        call = await intercepted_call._interceptors_task
-        self.assertFalse(call.done())
-        call.add_done_callback(callback)
-        # only a reference cycle keeps the interceptor wrapper alive
-        intercepted_call._cycle = intercepted_call
-
-        gc.disable()
         try:
-            del intercepted_call
-            # simulating GC running on a loop's non-owning thread
-            await asyncio.to_thread(gc.collect)
-        finally:
-            gc.enable()
+            intercepted_call = InterceptedUnaryUnaryCall(
+                [_PassThroughInterceptor()],
+                b"",
+                None,
+                aio.Metadata(),
+                None,
+                True,  # wait_for_ready; nothing listens on the target
+                channel,
+                _UNREACHABLE_METHOD.encode(),
+                None,
+                None,
+                self.loop,
+            )
+            call = await intercepted_call._interceptors_task
+            self.assertFalse(call.done())
+            call.add_done_callback(callback)
+            # only a reference cycle keeps the interceptor wrapper alive
+            intercepted_call._cycle = intercepted_call
 
-        await asyncio.wait_for(called.wait(), test_constants.SHORT_TIMEOUT)
-        self.assertEqual([loop_thread], callback_threads)
-        self.assertTrue(call.cancelled())
-        channel.close()
+            gc.disable()
+            try:
+                del intercepted_call
+                # simulating GC running on a loop's non-owning thread
+                await asyncio.to_thread(gc.collect)
+            finally:
+                gc.enable()
+
+            await asyncio.wait_for(called.wait(), test_constants.SHORT_TIMEOUT)
+            self.assertEqual([loop_thread], callback_threads)
+            self.assertTrue(call.cancelled())
+        finally:
+            channel.close()
 
 
 if __name__ == "__main__":

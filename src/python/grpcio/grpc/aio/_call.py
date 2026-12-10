@@ -224,14 +224,13 @@ class Call(Generic[RequestType, ResponseType]):
         if not hasattr(self, "_cython_call") or self._cython_call.done():
             return
 
-        # `__del__` might be executed by any thread. Cancelling the call
-        # ends in `_AioCall.cancel()`, which must be executed on a loop's owning
-        # thread, since it resolves loop-related futures: status waiters and
-        # initial metadata waiters. Hand it to the loop even when already on its
-        # thread.
+        # `__del__` might be executed by any thread. `_AioCall.cancel()` must be
+        # executed on a loop's owning thread, since it resolves loop-related
+        # futures: status waiters and initial metadata waiters. Hand it to the
+        # loop even when already on its thread.
         try:
             self._loop.call_soon_threadsafe(
-                self._cancel, _GC_CANCELLATION_DETAILS
+                self._cython_call.cancel, _GC_CANCELLATION_DETAILS
             )
         except RuntimeError:
             # Event loop is closed

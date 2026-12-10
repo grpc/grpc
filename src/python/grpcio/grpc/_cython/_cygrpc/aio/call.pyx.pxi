@@ -229,15 +229,9 @@ cdef class _AioCall(GrpcCallWrapper):
         that already has its final status is left as is.
         """
         cdef object details_bytes = str_to_bytes(details)
-
-        # By implementation, grpc_call_cancel_with_status always return OK
-        cdef grpc_call_error error = grpc_call_cancel_with_status(
-            self.call,
-            code,
-            <char *>details_bytes,
-            NULL,
+        grpc_call_cancel_with_status(
+            self.call, code, <char *>details_bytes, NULL
         )
-        assert error == GRPC_CALL_OK
 
     def cancel(self, str details):
         """Cancels the RPC with given RPC status.

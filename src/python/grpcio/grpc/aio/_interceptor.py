@@ -364,13 +364,14 @@ class InterceptedCall:
             # Nothing to cancel.
             return
 
-        # `__del__` might be executed by any thread. Cancelling the coroutine
-        # ends in `_AioCall.cancel()`, which must be executed on a loop's owning
+        # `__del__` might be executed by any thread. Cancelling the task might
+        # end in `_AioCall.cancel()`, which must be executed on a loop's owning
         # thread, since it resolves loop-related futures: status waiters and
         # initial metadata waiters. Hand it to the loop even when already on its
-        # thread.
+        # thread. Mentioned task might be as well response iterator or another
+        # intercepted call.
         try:
-            task.get_loop().call_soon_threadsafe(self.cancel)
+            task.get_loop().call_soon_threadsafe(task.result().cancel)
         except RuntimeError:
             # Event loop is closed
             pass
