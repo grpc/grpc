@@ -632,8 +632,8 @@ TEST(ChannelInitServerV3FilterTest, V1AndV3OrderOnSameChannelInit) {
             std::vector<std::string>({"C", "B", "A", "terminator"}));
 
   std::vector<std::string> v3_order;
-  ChannelArgs args = ChannelArgs().Set(
-      "ordering_tracker", ChannelArgs::UnownedPointer(&v3_order));
+  ChannelArgs args = ChannelArgs().Set("ordering_tracker",
+                                       ChannelArgs::UnownedPointer(&v3_order));
   InterceptionChainBuilder chain_builder{args};
   init.AddToInterceptionChainBuilder(GRPC_SERVER_CHANNEL, chain_builder);
   EXPECT_EQ(v3_order, std::vector<std::string>({"A", "B", "C"}));
@@ -651,8 +651,8 @@ TEST(ChannelInitServerV3FilterTest, UnconstrainedTieBreakingPreserved) {
             std::vector<std::string>({"A", "B", "C", "terminator"}));
 
   std::vector<std::string> v3_order;
-  ChannelArgs args = ChannelArgs().Set(
-      "ordering_tracker", ChannelArgs::UnownedPointer(&v3_order));
+  ChannelArgs args = ChannelArgs().Set("ordering_tracker",
+                                       ChannelArgs::UnownedPointer(&v3_order));
   InterceptionChainBuilder chain_builder{args};
   init.AddToInterceptionChainBuilder(GRPC_SERVER_CHANNEL, chain_builder);
   EXPECT_EQ(v3_order, std::vector<std::string>({"A", "B", "C"}));
