@@ -3021,7 +3021,7 @@ static void read_action_parse_loop_locked_impl(
           tp->combiner->Run(
               grpc_core::NewClosure([t = std::move(t),
                                      handshake_settings_sent_time](
-                                        grpc_error_handle err) {
+                                        grpc_error_handle err) mutable {
                 read_action_parse_loop_locked_impl(
                     std::move(t), std::move(err), handshake_settings_sent_time);
               }),

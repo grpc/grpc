@@ -471,7 +471,7 @@ ChannelArgs MakeHandshakeTransportArgs(Timestamp sent_time) {
       .Set(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 1000)
       .Set("grpc.http2.settings_timeout", 100)
       .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
-          std::move(handshake_settings), sent_time));
+          handshake_settings, sent_time));
 }
 
 TEST(SettingsTimeout, HandshakeBufferedSettingsAckAfterForceOffload) {

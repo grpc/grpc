@@ -148,8 +148,7 @@ class Http2SettingsHandshakeResult final
  public:
   Http2SettingsHandshakeResult(Http2SettingsManager settings,
                                Timestamp settings_sent_time)
-      : settings_(std::move(settings)),
-        settings_sent_time_(settings_sent_time) {}
+      : settings_(settings), settings_sent_time_(settings_sent_time) {}
 
   static absl::string_view ChannelArgName() {
     return "grpc.internal.http2.settings_handshake_result";
