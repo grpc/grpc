@@ -173,7 +173,8 @@ absl::StatusOr<Rbac::Permission> ParseHeaders(const Json& json) {
         return absl::InvalidArgumentError("\"key\" is not a string.");
       }
       key = object.second.string();
-      if (absl::StartsWith(key, ":") || absl::StartsWith(key, "grpc-") ||
+      if (absl::StartsWith(key, ":") ||
+          absl::StartsWithIgnoreCase(key, "grpc-") ||
           IsUnsupportedHeader(key)) {
         return absl::InvalidArgumentError(
             absl::StrFormat("Unsupported \"key\" %s.", key));
