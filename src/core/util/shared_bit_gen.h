@@ -47,7 +47,7 @@ class SharedBitGen {
   SharedBitGen& operator=(SharedBitGen&&) = default;
 
   using result_type = absl::BitGen::result_type;
-  result_type operator()() { return GetBitGen()(); }
+  result_type operator()() { return bit_gen_(); }
 
   static constexpr auto min() { return absl::BitGen::min(); }
   static constexpr auto max() { return absl::BitGen::max(); }
@@ -55,10 +55,7 @@ class SharedBitGen {
  private:
   // TODO(ctiller): Perhaps use per-cpu storage? Would add additional overhead
   // for the mutex acquisition.
-  static absl::BitGen& GetBitGen() {
-    thread_local absl::BitGen bit_gen;
-    return bit_gen;
-  }
+  static thread_local absl::BitGen bit_gen_;
 };
 #endif  // defined(GRPC_CPU_INTENSIVE_BITGEN)
 
