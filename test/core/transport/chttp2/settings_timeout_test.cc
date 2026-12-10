@@ -378,9 +378,9 @@ struct FakeEndpoint {
       }
     }
     if (!hold) {
-      ExecCtx::Run(DEBUG_LOCATION, cb,
-                   destroyed ? absl::UnavailableError("destroyed")
-                             : absl::OkStatus());
+      ExecCtx::Run(
+          DEBUG_LOCATION, cb,
+          destroyed ? absl::UnavailableError("destroyed") : absl::OkStatus());
     }
   }
 
@@ -418,10 +418,16 @@ struct FakeEndpoint {
 
   static OrphanablePtr<grpc_endpoint> Create(
       std::shared_ptr<FakeEndpointState> state) {
-    static const grpc_endpoint_vtable kVtable = {
-        Read,          Write,         AddToPollset, AddToPollsetSet,
-        DeleteFromPollsetSet, Destroy, GetPeer,     GetLocalAddress,
-        GetFd,         CanTrackErr};
+    static const grpc_endpoint_vtable kVtable = {Read,
+                                                 Write,
+                                                 AddToPollset,
+                                                 AddToPollsetSet,
+                                                 DeleteFromPollsetSet,
+                                                 Destroy,
+                                                 GetPeer,
+                                                 GetLocalAddress,
+                                                 GetFd,
+                                                 CanTrackErr};
     auto* ep = new FakeEndpoint();
     ep->base.vtable = &kVtable;
     ep->state = std::move(state);
@@ -439,8 +445,8 @@ class DisconnectWatcher : public Transport::StateWatcher {
     disconnected_.Notify();
   }
   void OnPeerMaxConcurrentStreamsUpdate(
-      uint32_t, std::unique_ptr<MaxConcurrentStreamsUpdateDoneHandle>) override {
-  }
+      uint32_t,
+      std::unique_ptr<MaxConcurrentStreamsUpdateDoneHandle>) override {}
   grpc_pollset_set* interested_parties() const override { return nullptr; }
 
   absl::Status WaitForDisconnect() {

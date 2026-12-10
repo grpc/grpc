@@ -820,10 +820,16 @@ struct FakeEndpoint {
   static bool CanTrackErr(grpc_endpoint*) { return false; }
 
   static OrphanablePtr<grpc_endpoint> Create() {
-    static const grpc_endpoint_vtable kVtable = {
-        Read,          Write,         AddToPollset, AddToPollsetSet,
-        DeleteFromPollsetSet, Destroy, GetPeer,     GetLocalAddress,
-        GetFd,         CanTrackErr};
+    static const grpc_endpoint_vtable kVtable = {Read,
+                                                 Write,
+                                                 AddToPollset,
+                                                 AddToPollsetSet,
+                                                 DeleteFromPollsetSet,
+                                                 Destroy,
+                                                 GetPeer,
+                                                 GetLocalAddress,
+                                                 GetFd,
+                                                 CanTrackErr};
     auto* ep = new FakeEndpoint();
     ep->base.vtable = &kVtable;
     return OrphanablePtr<grpc_endpoint>(&ep->base);
@@ -871,29 +877,26 @@ class Http2SettingsHandshakerTest : public ::testing::TestWithParam<bool> {
 TEST_P(Http2SettingsHandshakerTest, IgnoresUndefinedFlagsOnInitialSettings) {
   ChannelArgs out_args;
   // SETTINGS frame with reserved flag 0x10 (non-ACK).
-  absl::Status status = RunSettingsHandshaker(
-      GetParam(),
-      MakeIncoming(absl::string_view("\x00\x00\x00\x04\x10\x00\x00\x00\x00", 9)),
-      &out_args);
+  absl::Status status =
+      RunSettingsHandshaker(GetParam(),
+                            MakeIncoming(absl::string_view(
+                                "\x00\x00\x00\x04\x10\x00\x00\x00\x00", 9)),
+                            &out_args);
   EXPECT_TRUE(status.ok()) << status;
   EXPECT_NE(out_args.GetObject<Http2SettingsHandshakeResult>(), nullptr);
 }
 
 TEST_P(Http2SettingsHandshakerTest, RejectsAckFlagOnInitialSettings) {
   // SETTINGS frame with ACK flag (0x01) as first frame.
-  EXPECT_FALSE(
-      RunSettingsHandshaker(
-          GetParam(),
-          MakeIncoming(
-              absl::string_view("\x00\x00\x00\x04\x01\x00\x00\x00\x00", 9)))
-          .ok());
+  EXPECT_FALSE(RunSettingsHandshaker(
+                   GetParam(), MakeIncoming(absl::string_view(
+                                   "\x00\x00\x00\x04\x01\x00\x00\x00\x00", 9)))
+                   .ok());
   // SETTINGS frame with ACK | reserved flag (0x11) as first frame.
-  EXPECT_FALSE(
-      RunSettingsHandshaker(
-          GetParam(),
-          MakeIncoming(
-              absl::string_view("\x00\x00\x00\x04\x11\x00\x00\x00\x00", 9)))
-          .ok());
+  EXPECT_FALSE(RunSettingsHandshaker(
+                   GetParam(), MakeIncoming(absl::string_view(
+                                   "\x00\x00\x00\x04\x11\x00\x00\x00\x00", 9)))
+                   .ok());
 }
 
 TEST_P(Http2SettingsHandshakerTest,
@@ -923,10 +926,11 @@ TEST_P(Http2SettingsHandshakerTest,
 
   // Empty initial SETTINGS leaves 65027/65029 updatable once later.
   ChannelArgs empty_out_args;
-  status = RunSettingsHandshaker(
-      GetParam(),
-      MakeIncoming(absl::string_view("\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9)),
-      &empty_out_args);
+  status =
+      RunSettingsHandshaker(GetParam(),
+                            MakeIncoming(absl::string_view(
+                                "\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9)),
+                            &empty_out_args);
   ASSERT_TRUE(status.ok()) << status;
   const auto* empty_result =
       empty_out_args.GetObject<Http2SettingsHandshakeResult>();
@@ -946,9 +950,9 @@ TEST_P(Http2SettingsHandshakerTest, AppliesInitialFlowControlSettings) {
   // initial window size and max frame size.
   auto low_pressure_quota = MakeResourceQuota("handshaker_low_pressure");
   ChannelArgs low_out_args;
-  absl::Status status = RunSettingsHandshaker(
-      GetParam(), incoming, &low_out_args,
-      ChannelArgs().SetObject(low_pressure_quota));
+  absl::Status status =
+      RunSettingsHandshaker(GetParam(), incoming, &low_out_args,
+                            ChannelArgs().SetObject(low_pressure_quota));
   ASSERT_TRUE(status.ok()) << status;
   const auto* low_result =
       low_out_args.GetObject<Http2SettingsHandshakeResult>();
@@ -973,11 +977,10 @@ TEST_P(Http2SettingsHandshakerTest, AppliesInitialFlowControlSettings) {
 
   // With BDP probing disabled, initial SETTINGS keeps static defaults.
   ChannelArgs no_bdp_out_args;
-  status = RunSettingsHandshaker(
-      GetParam(), incoming, &no_bdp_out_args,
-      ChannelArgs()
-          .SetObject(low_pressure_quota)
-          .Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
+  status = RunSettingsHandshaker(GetParam(), incoming, &no_bdp_out_args,
+                                 ChannelArgs()
+                                     .SetObject(low_pressure_quota)
+                                     .Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
   ASSERT_TRUE(status.ok()) << status;
   const auto* no_bdp_result =
       no_bdp_out_args.GetObject<Http2SettingsHandshakeResult>();

@@ -3325,7 +3325,8 @@ class ServerFramingMockEndpoint
     : public grpc_event_engine::experimental::MockEndpoint {
  public:
   ServerFramingMockEndpoint(
-      std::shared_ptr<grpc_event_engine::experimental::BaseMockEndpointController>
+      std::shared_ptr<
+          grpc_event_engine::experimental::BaseMockEndpointController>
           controller,
       TransportFramingEndpointExtension* extension)
       : MockEndpoint(std::move(controller)), extension_(extension) {}

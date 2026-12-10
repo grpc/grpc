@@ -361,12 +361,11 @@ void ApplyInitialFlowControlSettings(const ChannelArgs& channel_args,
     return;
   }
   auto* resource_quota = channel_args.GetObject<ResourceQuota>();
-  const double memory_pressure =
-      resource_quota != nullptr
-          ? resource_quota->memory_quota()
-                ->GetPressureInfo()
-                .pressure_control_value
-          : 0.0;
+  const double memory_pressure = resource_quota != nullptr
+                                     ? resource_quota->memory_quota()
+                                           ->GetPressureInfo()
+                                           .pressure_control_value
+                                     : 0.0;
   int64_t current_target_initial_window = kDefaultWindow;
   const int lookahead_bytes =
       channel_args.GetInt(GRPC_ARG_HTTP2_STREAM_LOOKAHEAD_BYTES).value_or(-1);
@@ -392,10 +391,10 @@ void ApplyInitialFlowControlSettings(const ChannelArgs& channel_args,
       channel_args
           .GetBool(GRPC_ARG_EXPERIMENTAL_HTTP2_PREFERRED_CRYPTO_FRAME_SIZE)
           .value_or(false)) {
-    const uint32_t new_preferred_rx_crypto_frame_size = Clamp(
-        static_cast<unsigned int>(new_frame_size * 2),
-        Http2Settings::min_preferred_receive_crypto_message_size(),
-        Http2Settings::max_preferred_receive_crypto_message_size());
+    const uint32_t new_preferred_rx_crypto_frame_size =
+        Clamp(static_cast<unsigned int>(new_frame_size * 2),
+              Http2Settings::min_preferred_receive_crypto_message_size(),
+              Http2Settings::max_preferred_receive_crypto_message_size());
     if (new_preferred_rx_crypto_frame_size !=
         kDefaultPreferredRxCryptoFrameSize) {
       local_settings.SetPreferredReceiveCryptoMessageSize(

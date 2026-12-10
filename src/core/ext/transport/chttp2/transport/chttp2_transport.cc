@@ -2074,7 +2074,8 @@ void grpc_chttp2_ping_timeout(
 
 static void settings_timeout_locked(grpc_chttp2_transport* t) {
   if (grpc_core::IsServerConnectionManagementEnabled() &&
-      (!t->closed_with_error.ok() || !t->close_transport_on_writes_finished.ok() ||
+      (!t->closed_with_error.ok() ||
+       !t->close_transport_on_writes_finished.ok() ||
        !t->settings.IsAwaitingAck())) {
     return;
   }
@@ -2090,7 +2091,8 @@ static void settings_timeout_locked(grpc_chttp2_transport* t) {
 }
 
 static void maybe_start_handshake_settings_timeout_locked(
-    grpc_chttp2_transport* t, grpc_core::Timestamp handshake_settings_sent_time) {
+    grpc_chttp2_transport* t,
+    grpc_core::Timestamp handshake_settings_sent_time) {
   if (t->keepalive_timeout == grpc_core::Duration::Infinity() ||
       !t->closed_with_error.ok() ||
       !t->close_transport_on_writes_finished.ok() ||
@@ -2104,8 +2106,8 @@ static void maybe_start_handshake_settings_timeout_locked(
   if (remaining <= grpc_core::Duration::Zero()) {
     settings_timeout_locked(t);
   } else {
-    t->settings_ack_watchdog = t->event_engine->RunAfter(
-        remaining, [t = t->Ref()]() mutable {
+    t->settings_ack_watchdog =
+        t->event_engine->RunAfter(remaining, [t = t->Ref()]() mutable {
           grpc_core::ExecCtx exec_ctx;
           grpc_chttp2_settings_timeout(std::move(t));
         });
@@ -3017,13 +3019,12 @@ static void read_action_parse_loop_locked_impl(
         auto* tp = t.get();
         if (handshake_settings_sent_time.has_value()) {
           tp->combiner->Run(
-              grpc_core::NewClosure(
-                  [t = std::move(t),
-                   handshake_settings_sent_time](grpc_error_handle err) {
-                    read_action_parse_loop_locked_impl(
-                        std::move(t), std::move(err),
-                        handshake_settings_sent_time);
-                  }),
+              grpc_core::NewClosure([t = std::move(t),
+                                     handshake_settings_sent_time](
+                                        grpc_error_handle err) {
+                read_action_parse_loop_locked_impl(
+                    std::move(t), std::move(err), handshake_settings_sent_time);
+              }),
               std::move(errors[0]));
         } else {
           tp->combiner->Run(
@@ -3099,10 +3100,9 @@ static void read_action_parse_loop_locked_impl(
         t.get(), *handshake_settings_sent_time);
   }
 
-  if (keep_reading &&
-      (!handshake_settings_sent_time.has_value() ||
-       (t->closed_with_error.ok() &&
-        t->close_transport_on_writes_finished.ok()))) {
+  if (keep_reading && (!handshake_settings_sent_time.has_value() ||
+                       (t->closed_with_error.ok() &&
+                        t->close_transport_on_writes_finished.ok()))) {
     if (t->num_pending_induced_frames >= DEFAULT_MAX_PENDING_INDUCED_FRAMES) {
       t->reading_paused_on_pending_induced_frames = true;
       GRPC_TRACE_LOG(http, INFO)

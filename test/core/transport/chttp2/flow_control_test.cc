@@ -416,8 +416,8 @@ TEST_F(FlowControlTest, ReportIfStalledReturnsExpectedStallType) {
 }
 
 TEST_F(FlowControlTest, ApplyInitialFlowControlSettingsLowMemoryPressure) {
-  auto* saved_mocker =
-      std::exchange(g_test_only_transport_target_window_estimates_mocker, nullptr);
+  auto* saved_mocker = std::exchange(
+      g_test_only_transport_target_window_estimates_mocker, nullptr);
   auto quota = MakeResourceQuota("low_pressure_test");
   ChannelArgs args = ChannelArgs().SetObject(quota);
   Http2Settings local_settings;
@@ -463,8 +463,8 @@ TEST_F(FlowControlTest, ApplyInitialFlowControlSettingsLowMemoryPressure) {
 }
 
 TEST_F(FlowControlTest, ApplyInitialFlowControlSettingsHighMemoryPressure) {
-  auto* saved_mocker =
-      std::exchange(g_test_only_transport_target_window_estimates_mocker, nullptr);
+  auto* saved_mocker = std::exchange(
+      g_test_only_transport_target_window_estimates_mocker, nullptr);
   auto quota = MakeResourceQuota("high_pressure_test");
   quota->memory_quota()->SetSize(0);
   ChannelArgs args = ChannelArgs().SetObject(quota);
@@ -482,8 +482,8 @@ TEST_F(FlowControlTest, ApplyInitialFlowControlSettingsHighMemoryPressure) {
 }
 
 TEST_F(FlowControlTest, ApplyInitialFlowControlSettingsBdpDisabled) {
-  auto* saved_mocker =
-      std::exchange(g_test_only_transport_target_window_estimates_mocker, nullptr);
+  auto* saved_mocker = std::exchange(
+      g_test_only_transport_target_window_estimates_mocker, nullptr);
   auto quota = MakeResourceQuota("bdp_disabled_test");
   ChannelArgs args =
       ChannelArgs().SetObject(quota).Set(GRPC_ARG_HTTP2_BDP_PROBE, false);
@@ -509,9 +509,8 @@ TEST_F(FlowControlTest, ApplyInitialFlowControlSettingsUsesTestMocker) {
   // current_target == 16384 and returns 1 MiB.
   Http2Settings local_settings_small;
   ApplyInitialFlowControlSettings(
-      ChannelArgs()
-          .SetObject(quota)
-          .Set(GRPC_ARG_HTTP2_STREAM_LOOKAHEAD_BYTES, 16384),
+      ChannelArgs().SetObject(quota).Set(GRPC_ARG_HTTP2_STREAM_LOOKAHEAD_BYTES,
+                                         16384),
       local_settings_small);
   EXPECT_EQ(local_settings_small.initial_window_size(), 1024u * 1024);
   EXPECT_EQ(local_settings_small.max_frame_size(), 1024u * 1024);

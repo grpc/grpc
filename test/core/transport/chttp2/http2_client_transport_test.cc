@@ -1784,10 +1784,12 @@ class TestFramingEndpointExtension : public TransportFramingEndpointExtension {
   std::vector<std::string> received_payloads_;
 };
 
-class FramingMockEndpoint : public grpc_event_engine::experimental::MockEndpoint {
+class FramingMockEndpoint
+    : public grpc_event_engine::experimental::MockEndpoint {
  public:
   FramingMockEndpoint(
-      std::shared_ptr<grpc_event_engine::experimental::BaseMockEndpointController>
+      std::shared_ptr<
+          grpc_event_engine::experimental::BaseMockEndpointController>
           controller,
       TransportFramingEndpointExtension* extension)
       : MockEndpoint(std::move(controller)), extension_(extension) {}
@@ -1816,9 +1818,9 @@ TEST_F(Http2ClientTransportTest, TestHandshakePipelinedInvalidFrame) {
   ASSERT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
   ASSERT_EQ(handshake_settings.ApplyIncomingSettings({}),
             Http2ErrorCode::kNoError);
-  ChannelArgs channel_args = GetChannelArgs().SetObject(
-      MakeRefCounted<Http2SettingsHandshakeResult>(handshake_settings,
-                                                   Timestamp::Now()));
+  ChannelArgs channel_args =
+      GetChannelArgs().SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+          handshake_settings, Timestamp::Now()));
 
   // Pre-buffer an invalid DATA frame on stream 0.
   SliceBuffer initial_read_buffer;

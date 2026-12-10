@@ -1282,11 +1282,11 @@ void Http2ClientTransport::MaybeInitializeSecurityFrameHandler() {
 void Http2ClientTransport::SpawnTransportLoops() {
   GRPC_HTTP2_CLIENT_DLOG << "Http2ClientTransport::SpawnTransportLoops Begin";
   if (!transport_write_context_.IsFirstWrite()) {
-    SpawnGuardedTransportParty(
-        "SpawnTransportLoops", [self = RefAsSubclass<Http2ClientTransport>()] {
-          self->SpawnTransportLoopsInternal();
-          return absl::OkStatus();
-        });
+    SpawnGuardedTransportParty("SpawnTransportLoops",
+                               [self = RefAsSubclass<Http2ClientTransport>()] {
+                                 self->SpawnTransportLoopsInternal();
+                                 return absl::OkStatus();
+                               });
     return;
   }
   SpawnTransportLoopsInternal();

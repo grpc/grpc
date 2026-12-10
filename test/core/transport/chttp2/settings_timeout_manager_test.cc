@@ -817,12 +817,11 @@ TEST_P(SettingsPromiseManagerTest,
 
   // First-time enabling of 65027 and 65029 in a subsequent SETTINGS frame
   // should succeed.
-  EXPECT_TRUE(
-      manager
-          ->BufferPeerSettings(
-              {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 1},
-               {Http2Settings::kGrpcAllowSecurityFrameWireId, 1}})
-          .IsOk());
+  EXPECT_TRUE(manager
+                  ->BufferPeerSettings(
+                      {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 1},
+                       {Http2Settings::kGrpcAllowSecurityFrameWireId, 1}})
+                  .IsOk());
   auto event_engine = grpc_event_engine::experimental::GetDefaultEventEngine();
   ApplySettingsResult apply_result;
   EXPECT_EQ(manager->MaybeReportAndApplyBufferedPeerSettings(event_engine.get(),
@@ -832,11 +831,10 @@ TEST_P(SettingsPromiseManagerTest,
   EXPECT_TRUE(manager->peer().allow_security_frame());
 
   // Flipping them in another subsequent SETTINGS frame should fail.
-  EXPECT_TRUE(
-      manager
-          ->BufferPeerSettings(
-              {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 0}})
-          .IsOk());
+  EXPECT_TRUE(manager
+                  ->BufferPeerSettings(
+                      {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 0}})
+                  .IsOk());
   EXPECT_EQ(manager->MaybeReportAndApplyBufferedPeerSettings(event_engine.get(),
                                                              apply_result),
             Http2ErrorCode::kConnectError);
