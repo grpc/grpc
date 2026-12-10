@@ -461,10 +461,10 @@ class ChannelInit {
   StackConfig stack_configs_[GRPC_NUM_CHANNEL_STACK_TYPES];
   bool fix_v3_filter_stack_server_side_ordering_ = false;
 
-  static DependencyTracker BuildDependencyTracker(
+  static void BuildDependencyTracker(
       const std::vector<std::unique_ptr<ChannelInit::FilterRegistration>>&
           filter_registrations,
-      bool reverse_ordering);
+      DependencyTracker& dependencies);
 
   static void SortFilterRegistrationsByDependencies(
       StackConfig& stack_config,
@@ -502,7 +502,7 @@ class ChannelInit {
       const std::vector<std::unique_ptr<ChannelInit::FilterRegistration>>&
           registrations,
       const DependencyTracker& dependencies, const std::vector<Filter>& filters,
-      const std::vector<size_t>& filter_indices,
+      const std::vector<std::size_t>& filter_indices,
       const std::vector<Filter>& terminal_filters);
 };
 

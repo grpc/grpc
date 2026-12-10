@@ -620,6 +620,44 @@ TEST(ChannelInitServerV3FilterTest, AfterBecomesBefore) {
       std::vector<std::string>({"A", "B", "C"}));
 }
 
+TEST(ChannelInitServerV3FilterTest, V1AndV3OrderOnSameChannelInit) {
+  ChannelInit::Builder b{/*fix_v3_filter_stack_server_side_ordering=*/true};
+  b.RegisterFilter<V3FilterA>(GRPC_SERVER_CHANNEL).FloatToTop();
+  b.RegisterFilter<V3FilterB>(GRPC_SERVER_CHANNEL);
+  b.RegisterFilter<V3FilterC>(GRPC_SERVER_CHANNEL).SinkToBottom();
+  b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator")).Terminal();
+  auto init = b.Build();
+
+  EXPECT_EQ(GetFilterNames(init, GRPC_SERVER_CHANNEL, ChannelArgs()),
+            std::vector<std::string>({"C", "B", "A", "terminator"}));
+
+  std::vector<std::string> v3_order;
+  ChannelArgs args = ChannelArgs().Set(
+      "ordering_tracker", ChannelArgs::UnownedPointer(&v3_order));
+  InterceptionChainBuilder chain_builder{args};
+  init.AddToInterceptionChainBuilder(GRPC_SERVER_CHANNEL, chain_builder);
+  EXPECT_EQ(v3_order, std::vector<std::string>({"A", "B", "C"}));
+}
+
+TEST(ChannelInitServerV3FilterTest, UnconstrainedTieBreakingPreserved) {
+  ChannelInit::Builder b{/*fix_v3_filter_stack_server_side_ordering=*/true};
+  b.RegisterFilter<V3FilterC>(GRPC_SERVER_CHANNEL);
+  b.RegisterFilter<V3FilterA>(GRPC_SERVER_CHANNEL);
+  b.RegisterFilter<V3FilterB>(GRPC_SERVER_CHANNEL);
+  b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator")).Terminal();
+  auto init = b.Build();
+
+  EXPECT_EQ(GetFilterNames(init, GRPC_SERVER_CHANNEL, ChannelArgs()),
+            std::vector<std::string>({"A", "B", "C", "terminator"}));
+
+  std::vector<std::string> v3_order;
+  ChannelArgs args = ChannelArgs().Set(
+      "ordering_tracker", ChannelArgs::UnownedPointer(&v3_order));
+  InterceptionChainBuilder chain_builder{args};
+  init.AddToInterceptionChainBuilder(GRPC_SERVER_CHANNEL, chain_builder);
+  EXPECT_EQ(v3_order, std::vector<std::string>({"A", "B", "C"}));
+}
+
 TEST(ChannelInitDeathTest, AmbiguousTopCrashes) {
   ChannelInit::Builder b;
   b.RegisterFilter(GRPC_CLIENT_CHANNEL, FilterNamed("c")).FloatToTop();

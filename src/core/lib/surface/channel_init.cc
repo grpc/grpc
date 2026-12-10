@@ -258,7 +258,7 @@ class ChannelInit::DependencyTracker {
         } else {
           return a.node->ordering() < b.node->ordering() ||
                  (a.node->ordering() == b.node->ordering() &&
-                  // Stil uses GT here to preserve lexicographical order.
+                  // Still uses GT here to preserve lexicographical order.
                   a.node->name() > b.node->name());
         }
       };
@@ -303,19 +303,13 @@ std::vector<ChannelInit::FilterNode> ChannelInit::SelectFiltersByPredicate(
     const std::vector<Filter>& filters,
     const std::vector<size_t>& filter_indices, ChannelStackBuilder* builder) {
   std::vector<FilterNode> filter_list;
-  // Make a local copy.
-  std::vector<size_t> indices = filter_indices;
-  if (!filters.empty() && indices.empty()) {
-    for (size_t i = 0; i < filters.size(); ++i) {
-      indices.push_back(i);
-    }
-  }
-  GRPC_CHECK_EQ(filters.size(), indices.size());
+  GRPC_CHECK(filter_indices.empty() || filter_indices.size() == filters.size());
 
   // Create an in-place linked list of individual filters
   int node_idx = 0;
-  for (int i = 0; i < filters.size(); ++i) {
-    const Filter& filter = filters[indices[i]];
+  for (size_t i = 0; i < filters.size(); ++i) {
+    const Filter& filter =
+        filter_indices.empty() ? filters[i] : filters[filter_indices[i]];
     if (!is_terminal && SkipV2(filter.version)) continue;
     if (!filter.CheckPredicates(builder->channel_args())) continue;
     filter_list.push_back(FilterNode{&filter, ++node_idx});
@@ -374,11 +368,10 @@ void ChannelInit::AppendFiltersToBuilder(
   };
 }
 
-ChannelInit::DependencyTracker ChannelInit::BuildDependencyTracker(
+void ChannelInit::BuildDependencyTracker(
     const std::vector<std::unique_ptr<ChannelInit::FilterRegistration>>&
         filter_registrations,
-    bool reverse_ordering) {
-  DependencyTracker dependencies{reverse_ordering};
+    DependencyTracker& dependencies) {
   for (const auto& registration : filter_registrations) {
     if (!registration->terminal_) {
       dependencies.Declare(registration.get());
@@ -401,7 +394,6 @@ ChannelInit::DependencyTracker ChannelInit::BuildDependencyTracker(
     }
   }
   dependencies.FinishDependencyMap();
-  return dependencies;
 }
 
 void ChannelInit::SortFilterRegistrationsByDependencies(
@@ -430,7 +422,8 @@ void ChannelInit::SortFilterRegistrationsByDependencies(
     }
   }
 
-  auto dependencies = BuildDependencyTracker(filter_registrations, false);
+  DependencyTracker dependencies{/*reverse_ordering=*/false};
+  BuildDependencyTracker(filter_registrations, dependencies);
 
   std::vector<Filter> filters;
   absl::flat_hash_map<const FilterRegistration*, size_t> idx_map;
@@ -448,8 +441,8 @@ void ChannelInit::SortFilterRegistrationsByDependencies(
   if (need_v1_compat_order) {
     // Rerun the same topological sort algorithm but invert the ordering.
     // Adds an override "v1_filter_indices" on top for backward compatibility.
-    auto v1_dependencies = BuildDependencyTracker(filter_registrations,
-                                                  /*reverse_ordering=*/true);
+    DependencyTracker v1_dependencies{/*reverse_ordering=*/true};
+    BuildDependencyTracker(filter_registrations, v1_dependencies);
     while (auto* registration = v1_dependencies.Next()) {
       v1_filter_indices.push_back(idx_map.at(registration));
     }
