@@ -20,4 +20,4 @@ cd $(dirname $0)/../../..
 
 source tools/internal_ci/helper_scripts/prepare_build_linux_rc
 
-LOCAL_ONLY_MODE=1 ALWAYS_BUILD=1 HOST_ARCH_ONLY=1 KEEP_GOING=1 tools/dockerfile/push_testing_images.sh
+LOCAL_ONLY_MODE=1 ALWAYS_BUILD=1 HOST_ARCH_ONLY=1 KEEP_GOING=1 DOCKER_BUILD_ATTEMPTS=3 tools/dockerfile/push_testing_images.sh

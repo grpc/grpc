@@ -41,8 +41,8 @@ and the underlying endpoint.
 ## Subdirectories
 
 *   **`alpn`**: Contains code for ALPN (Application-Layer Protocol Negotiation), which is used to select the HTTP/2 protocol during the TLS handshake. Consumed by TLS credentials code (`ssl_utils.cc`), not by the transports.
-*   **`client`**: Contains the client-side implementation of the CHTTP2 transport.
-*   **`server`**: Contains the server-side implementation of the CHTTP2 transport.
+*   **`client`**: Contains the shared client-side connector for CHTTP2 and PH2.
+*   **`server`**: Contains the shared server-side listener for CHTTP2 and PH2.
 *   **`transport`**: Contains the core implementation of the CHTTP2 and PH2 transports.
 *   Code in directories [`alpn`](./alpn), [`client`](./client) and [`server`](./server) is shared by PH2 and CHTTP2.
 
@@ -60,6 +60,7 @@ TODO(tjagtap) [PH2][P5][CHTTP2] Edit this doc when CHTTP2 is getting deleted.
 -->
 
 *   General Transport Files:
+    *   `call_tracer_wrapper.{h,cc}`: Wraps call tracer byte accounting for CHTTP2.
     *   `chttp2_transport.{h,cc}`: Core transport logic for both client and server.
     *   `internal.h`: Internal declarations for CHTTP2.
     *   `parsing.cc`: HTTP/2 incoming frame parsing and processing.
@@ -191,7 +192,7 @@ already known or in progress:
     *   `header_assembler.h`: Converts gRPC Initial and Trailing Metadata into HTTP2 HEADER and CONTINUATION Frames and back.
     *   `message_assembler.h`: Converts gRPC Messages into HTTP2 DATA Frames and back.
 *   Error Handling Classes:
-    *   `http2_status.h`: Custom HTTP/2 error types (Stream vs Connection).
+    *   `http2_status.h`: Custom HTTP/2 error types (Stream vs Connection). `Http2ErrorCode` and `GetMaxHttp2ErrorCode()` are also shared with CHTTP2.
 *   Ping and Keep Alive Helpers:
     *   `ping_promise.{h,cc}`
     *   `keepalive.{h,cc}`
@@ -207,11 +208,15 @@ already known or in progress:
     *   Owns the header assembler, and read-cycle limits.
 *   Security Frame : `security_frame.h`
 *   Resource Quota Reclaimer : `reclaimer.{h,cc}`
-    *   Owns the memory quota reclamation state for a PH2 transport.
+    *   Defines `ReclaimerInterface` for PH2 memory quota reclamation (implementation WIP).
+    *   Shared by PH2 Client and PH2 Server.
+*   Transport Stats : `http2_transport_stats.h`
+    *   Collects HTTP/2 transport telemetry and metrics for PH2.
     *   Shared by PH2 Client and PH2 Server.
 
 ## 3. Common Files (Shared by CHTTP2 and PH2)
 
+*   **`chttp2_plugin.cc`**: Registers the `"h2"` endpoint transport for both CHTTP2 and PH2.
 *   **`alpn`**: Contains code for ALPN (Application-Layer Protocol Negotiation), which is used to select the HTTP/2 protocol during the TLS handshake. Consumed by TLS credentials code (`ssl_utils.cc`), not by the transports.
 *   **`client/chttp2_connector.h`, `client/chttp2_connector.cc`**:
     *   These files define the client-side connector, which is responsible for creating a new HTTP2 transport.
@@ -233,14 +238,9 @@ already known or in progress:
     *   Other utilities: `bin_encoder.{h,cc}`, `decode_huff.{h,cc}`, `huffsyms.{h,cc}`, `varint.{h,cc}`
     *   `transport_common.{h,cc}`
     *   `internal_channel_arg_names.h`
+    *   `http2_stats_collector.{h,cc}`: Creates the HTTP/2 stats collector for CHTTP2 and PH2.
     *   `http2_ztrace_collector.h`: Collects events for z-trace debugging.
     *   `write_size_policy.{h,cc}`
-
-## 4. Unused or TBD Files
-
-*   TBD (ETA 2026-12-31):
-    *   `call_tracer_wrapper.{h,cc}`
-    *   `http2_stats_collector.{h,cc}`
 
 ## Key classes in CHTTP2 and their PH2 equivalents
 
@@ -282,7 +282,7 @@ The full test inventory lives in
     configuration for running end-to-end tests with PH2 transport.
     It enables/disables specific tests. It tests :
         1. PH2 client vs CHTTP2 server. (Done)
-        1. CHTTP2 client vs PH2 server. (Done. Insecure fixture only.)
+        1. CHTTP2 client vs PH2 server. (Done. 16 configs: insecure, secure, local, and retry.)
         1. PH2 client vs PH2 server. (Done. Insecure fixture only.)
 
 ## Dependencies for PH2
@@ -366,3 +366,4 @@ Last checked on 24-September-2026
 | PingOnResetStream | Misc | Ping On Reset Stream | 1 | When receiving RST_STREAM | Till ping ack/ping timeout | Till ping ack/ping timeout |
 | | | **Total** | 3 | | | |
 
+Note: Startup briefly spawns `SpawnTransportLoops` during preface read.

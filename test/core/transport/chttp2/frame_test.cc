@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "src/core/call/message.h"
@@ -229,6 +230,77 @@ TEST(Frame, Http2GoawayFrameSerialization) {
               /* Reserved (1), Last-Stream-ID (31) */ 0x7f, 0xff, 0xff, 0xff,
               /* Error Code (32) */ 0xff, 0xff, 0xff, 0xff,
               /* Additional Debug Data (..) */ 'h', 'e', 'l', 'l', 'o'));
+}
+
+void VerifyGoawayDebugDataSerialization(const size_t input_length,
+                                        const size_t expected_length) {
+  ASSERT_GT(expected_length, 0u);
+  ASSERT_LE(expected_length, input_length);
+  constexpr uint32_t kLastStreamId = 0x12345678u;
+  constexpr uint32_t kErrorCode =
+      static_cast<uint32_t>(Http2ErrorCode::kProtocolError);
+
+  // Build debug data with distinct start, end, and overflow bytes.
+  MutableSlice mutable_debug_data =
+      MutableSlice::CreateUninitialized(input_length);
+  std::fill(mutable_debug_data.begin(), mutable_debug_data.end(), 'a');
+  mutable_debug_data[0u] = 'b';
+  mutable_debug_data[expected_length - 1u] = 'c';
+  if (input_length > expected_length) {
+    mutable_debug_data[expected_length] = 'd';
+  }
+  Slice debug_data(std::move(mutable_debug_data));
+  const Slice expected_debug_data = debug_data.RefSubSlice(0u, expected_length);
+
+  // Serialize the GOAWAY frame.
+  std::vector<Http2Frame> frames;
+  frames.emplace_back(
+      Http2GoawayFrame{kLastStreamId, kErrorCode, std::move(debug_data)});
+  SliceBuffer out;
+  Serialize(absl::Span<Http2Frame>(frames), out);
+
+  // Verify serialized wire size and frame header fields.
+  const size_t expected_payload_length = 8u + expected_length;
+  ASSERT_EQ(out.Length(), kFrameHeaderSize + expected_payload_length);
+  uint8_t header_bytes[kFrameHeaderSize];
+  out.MoveFirstNBytesIntoBuffer(kFrameHeaderSize, header_bytes);
+  const Http2FrameHeader header = Http2FrameHeader::Parse(header_bytes);
+  EXPECT_EQ(header.length, expected_payload_length);
+  EXPECT_EQ(header.type, 7u);
+  EXPECT_EQ(header.flags, 0u);
+  EXPECT_EQ(header.stream_id, 0u);
+
+  // Parse the serialized payload and verify fields and debug data bytes.
+  ValueOrHttp2Status<Http2Frame> parsed =
+      ParseFramePayload(header, std::move(out));
+  ASSERT_TRUE(parsed.IsOk()) << parsed.DebugString();
+  ASSERT_TRUE(std::holds_alternative<Http2GoawayFrame>(parsed.value()));
+  const Http2GoawayFrame& parsed_goaway =
+      std::get<Http2GoawayFrame>(parsed.value());
+  EXPECT_EQ(parsed_goaway.last_stream_id, kLastStreamId);
+  EXPECT_EQ(parsed_goaway.error_code, kErrorCode);
+  EXPECT_EQ(parsed_goaway.debug_data.length(), expected_length);
+  EXPECT_TRUE(parsed_goaway.debug_data == expected_debug_data);
+}
+
+TEST(Frame, Http2GoawayFrameSerializationDebugDataLengthBounds) {
+  // Verify no truncation below or at kMaxGoawayDebugDataLength.
+  // Verify truncation occurs at kMaxGoawayDebugDataLength + 1.
+  {
+    SCOPED_TRACE("length < kMaxGoawayDebugDataLength");
+    VerifyGoawayDebugDataSerialization(RFC9113::kMaxGoawayDebugDataLength - 1u,
+                                       RFC9113::kMaxGoawayDebugDataLength - 1u);
+  }
+  {
+    SCOPED_TRACE("length == kMaxGoawayDebugDataLength");
+    VerifyGoawayDebugDataSerialization(RFC9113::kMaxGoawayDebugDataLength,
+                                       RFC9113::kMaxGoawayDebugDataLength);
+  }
+  {
+    SCOPED_TRACE("length == kMaxGoawayDebugDataLength + 1");
+    VerifyGoawayDebugDataSerialization(RFC9113::kMaxGoawayDebugDataLength + 1u,
+                                       RFC9113::kMaxGoawayDebugDataLength);
+  }
 }
 
 TEST(Frame, Http2WindowUpdateFrameSerialization) {
