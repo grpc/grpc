@@ -1822,6 +1822,9 @@ TEST_F(Http2ClientTransportTest, TestHandshakePipelinedInvalidFrame) {
       GetChannelArgs().SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
           handshake_settings, Timestamp::Now()));
 
+  // Release EventSequenceEndpoint's default PromiseEndpoint so its MockEndpoint
+  // does not retain a shared_ptr cycle back to endpoint().
+  endpoint()->promise_endpoint() = PromiseEndpoint();
   // Pre-buffer an invalid DATA frame on stream 0.
   SliceBuffer initial_read_buffer;
   initial_read_buffer.Append(
@@ -1848,6 +1851,7 @@ TEST_F(Http2ClientTransportTest, TestHandshakePipelinedInvalidFrame) {
   });
   client_transport_->SpawnTransportLoops();
   step->Wait();
+  client_transport_.reset();
   event_engine()->TickUntilIdle();
 }
 
@@ -1867,6 +1871,7 @@ TEST_F(Http2ClientTransportTest, TestHandshakePipelinedSettingsAck) {
           .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
               handshake_settings, Timestamp::Now() - Duration::Seconds(5)));
 
+  endpoint()->promise_endpoint() = PromiseEndpoint();
   SliceBuffer initial_read_buffer;
   EventEngineSlice ack = helper_.SerializedSettingsFrameAck();
   initial_read_buffer.Append(Slice(ack.TakeCSlice()));
@@ -1913,6 +1918,7 @@ TEST_F(Http2ClientTransportTest, TestHandshakePipelinedSecurityFramePreserved) {
           .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
               handshake_settings, Timestamp::Now()));
 
+  endpoint()->promise_endpoint() = PromiseEndpoint();
   TestFramingEndpointExtension framing_ext;
   SliceBuffer initial_read_buffer;
   EventEngineSlice sec_frame =

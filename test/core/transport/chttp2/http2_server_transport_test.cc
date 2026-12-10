@@ -3362,6 +3362,9 @@ TEST_F(Http2ServerTransportTest, TestHandshakePipelinedSecurityFramePreserved) {
           .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
               handshake_settings, Timestamp::Now()));
 
+  // Release EventSequenceEndpoint's default PromiseEndpoint so its MockEndpoint
+  // does not retain a shared_ptr cycle back to endpoint().
+  endpoint()->promise_endpoint() = PromiseEndpoint();
   TestServerFramingEndpointExtension framing_ext;
   SliceBuffer initial_read_buffer;
   EventEngineSlice sec_frame =
