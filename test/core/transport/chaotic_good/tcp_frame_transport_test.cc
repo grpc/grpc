@@ -32,7 +32,10 @@
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.pb.h"
 #include "test/core/transport/chaotic_good/test_frame.h"
 #include "test/core/transport/chaotic_good/test_frame.pb.h"
+#include "test/core/transport/util/mock_promise_endpoint.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_format.h"
 
@@ -313,6 +316,69 @@ auto ParseFrameProto(const std::string& proto) {
   chaotic_good_frame::TestFrame msg;
   CHECK(google::protobuf::TextFormat::ParseFromString(proto, &msg)) << proto;
   return msg;
+}
+
+// Why: a failed write to the control endpoint used to be swallowed. Reads kept
+// working, so the transport never closed and every later frame (for example a
+// server's replies) was stranded until the peer's deadline.
+// What: a control endpoint write error must close the frame transport and
+// reach the sink, even though the control read is still pending.
+TEST(TcpFrameTransportTest, ControlEndpointWriteErrorClosesTransport) {
+  // Setup: one control endpoint whose first write fails and whose read stays
+  // pending until teardown.
+  grpc_tracer_init();
+  auto engine = std::make_shared<FuzzingEventEngine>(
+      FuzzingEventEngine::Options(), fuzzing_event_engine::Actions());
+  util::testing::MockPromiseEndpoint control_endpoint(1234);
+  auto release_read = control_endpoint.ExpectDelayedReadClose(
+      absl::UnavailableError("test done"), engine.get());
+  EXPECT_CALL(*control_endpoint.endpoint, Write)
+      .WillOnce(::testing::WithArgs<0>(
+          [engine](absl::AnyInvocable<void(absl::Status)> on_writable) {
+            engine->Run([on_writable = std::move(on_writable)]() mutable {
+              on_writable(absl::UnavailableError("sendmsg: Broken pipe"));
+            });
+            return false;
+          }));
+  auto node = MakeTestChannelzSocketNode("server");
+  auto transport = MakeOrphanable<TcpFrameTransport>(
+      TcpFrameTransport::Options(),
+      std::move(control_endpoint.promise_endpoint),
+      std::vector<PendingConnection>(),
+      MakeRefCounted<TransportContext>(
+          std::static_pointer_cast<EventEngine>(engine), node));
+  auto arena = SimpleArenaAllocator()->MakeArena();
+  arena->SetContext(static_cast<EventEngine*>(engine.get()));
+  auto party = Party::Make(arena);
+  MpscReceiver<OutgoingFrame> receiver(1024 * 1024);
+  auto sender = receiver.MakeSender();
+  auto sink =
+      MakeRefCounted<TestSink>(absl::Span<const Frame>(), engine.get(), node);
+  transport->Start(party.get(), std::move(receiver), sink);
+
+  // Execution: send one small frame; it goes over the control endpoint.
+  sender.UnbufferedImmediateSend(
+      UntracedOutgoingFrame(chaotic_good::FrameFromTestFrame(ParseFrameProto(
+          R"pb(settings { alignment: 1 supported_features: UNSPECIFIED })pb"))),
+      1);
+  const Timestamp deadline = Timestamp::Now() + Duration::Minutes(5);
+  while (!sink->closed() && Timestamp::Now() < deadline) {
+    engine->Tick();
+  }
+
+  // Verification: the sink saw the write error.
+  ASSERT_TRUE(sink->closed()) << "transport stayed open after a control "
+                                 "endpoint write error";
+  EXPECT_EQ(sink->closed_status().code(), absl::StatusCode::kUnavailable);
+  EXPECT_THAT(sink->closed_status().message(),
+              ::testing::HasSubstr("CONTROL_CHANNEL: "));
+  EXPECT_THAT(sink->closed_status().message(),
+              ::testing::HasSubstr("Broken pipe"));
+
+  // Teardown.
+  release_read();
+  transport.reset();
+  engine->TickUntilIdle();
 }
 
 TEST(TcpFrameTransportTest, CanSendFramesRegression1) {
