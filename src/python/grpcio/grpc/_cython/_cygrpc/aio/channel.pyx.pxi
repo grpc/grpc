@@ -125,9 +125,10 @@ cdef class AioChannel:
         Returns:
           The registered call handle pointer as a Python Long.
         """
+        if self.closed():
+            raise UsageError('Channel is closed.')
         if method not in self._registered_call_handles:
-            self._registered_call_handles[method] = CallHandle(
-                cpython.PyLong_FromVoidPtr(self.channel), method)
+            self._registered_call_handles[method] = CallHandle(self, method)
         return self._registered_call_handles[method].call_handle
 
     def call(self,
