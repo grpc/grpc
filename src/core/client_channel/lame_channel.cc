@@ -37,7 +37,7 @@ RefCountedPtr<LameChannel> LameChannel::Create(std::string target,
 
 void LameChannel::StartCall(UnstartedCallHandler unstarted_handler) {
   auto handler = unstarted_handler.StartCall();
-  handler.PushServerTrailingMetadata(
+  handler.SpawnPushServerTrailingMetadata(
       CancelledServerMetadataFromStatus(status_));
 }
 
