@@ -5845,7 +5845,6 @@ grpc_cc_library(
         "activity",
         "all_ok",
         "arena",
-        "blackboard",
         "call_destination",
         "call_spine",
         "channel_args",
@@ -5867,6 +5866,7 @@ grpc_cc_library(
         "latch",
         "loop",
         "match",
+        "match_promise",
         "message",
         "metadata",
         "metadata_batch",
@@ -5885,6 +5885,7 @@ grpc_cc_library(
         "unique_type_name",
         "xds_common_types",
         "xds_server_grpc",
+        "xds_side_channel",
         "//:channel_arg_names",
         "//:config",
         "//:envoy_service_ext_proc_upb",
@@ -6762,6 +6763,7 @@ grpc_cc_library(
         "xds_http_filter",
         "xds_http_filter_registry",
         "xds_server_grpc",
+        "xds_side_channel",
         "//:ref_counted_ptr",
         "//:xds_client",
     ],
@@ -7019,6 +7021,27 @@ grpc_cc_library(
         "//:config",
         "//:ref_counted_ptr",
         "//:xds_client",
+    ],
+)
+
+grpc_cc_library(
+    name = "xds_side_channel",
+    srcs = [
+        "xds/grpc/xds_side_channel.cc",
+    ],
+    hdrs = [
+        "xds/grpc/xds_side_channel.h",
+    ],
+    external_deps = [
+        "absl/log",
+    ],
+    deps = [
+        "blackboard",
+        "unique_type_name",
+        "xds_server_grpc",
+        "//:grpc_trace",
+        "//:ref_counted_ptr",
+        "//:xds_transport",
     ],
 )
 
@@ -8199,7 +8222,6 @@ grpc_cc_library(
         "absl/random",
         "absl/status",
         "absl/status:statusor",
-        "absl/strings",
     ],
     deps = [
         "channel_args",
@@ -8515,6 +8537,7 @@ grpc_cc_library(
         "//:debug_location",
         "//:endpoint_addresses",
         "//:event_engine_base_hdrs",
+        "//:exec_ctx",
         "//:gpr",
         "//:grpc_base",
         "//:grpc_public_hdrs",
@@ -9179,14 +9202,19 @@ grpc_cc_library(
         "absl/container:flat_hash_map",
         "absl/container:flat_hash_set",
         "absl/log",
+        "absl/status",
+        "absl/status:statusor",
         "absl/strings",
     ],
     deps = [
+        "channel_args",
+        "dual_ref_counted",
         "grpc_check",
         "grpc_lb_xds_channel_args",
-        "grpc_xds_client",
+        "iomgr_fwd",
         "match",
         "ref_counted",
+        "useful",
         "xds_cluster",
         "xds_cluster_parser",
         "xds_config",
@@ -9200,6 +9228,10 @@ grpc_cc_library(
         "//:config",
         "//:grpc_resolver",
         "//:grpc_resolver_fake",
+        "//:orphanable",
+        "//:ref_counted_ptr",
+        "//:work_serializer",
+        "//:xds_client",
     ],
 )
 
@@ -12131,7 +12163,6 @@ grpc_cc_library(
     ],
     external_deps = [
         "absl/base:core_headers",
-        "absl/functional:any_invocable",
         "absl/functional:function_ref",
         "absl/log:check",
         "absl/log",
