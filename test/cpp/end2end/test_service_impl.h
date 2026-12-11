@@ -326,9 +326,15 @@ class TestMultipleServiceImpl : public RpcService {
           new std::thread([context] { internal::ServerTryCancel(context); });
     }
 
+    int server_finish_after_n_reads = internal::GetIntValueFromMetadata(
+        kServerFinishAfterNReads, context->client_metadata(), 0);
+
     int num_msgs_read = 0;
     while (reader->Read(&request)) {
       response->mutable_message()->append(request.message());
+      if (++num_msgs_read == server_finish_after_n_reads) {
+        break;
+      }
     }
     LOG(INFO) << "Read: " << num_msgs_read << " messages";
 
