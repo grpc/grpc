@@ -1018,6 +1018,66 @@ TEST(XdsBootstrapTest, AllowedGrpcServicesIgnoredWithoutEnvVar) {
   EXPECT_THAT(bootstrap->allowed_grpc_services(), ::testing::ElementsAre());
 }
 
+TEST(XdsBootstrapTest, ParseXdsBootstrapCallCredsOmitsInvalidConfig) {
+  auto json = JsonParse(R"({
+    "call_creds": [
+      {"type": "jwt_token_file"},
+      {"type": "jwt_token_file", "config": {"jwt_token_file": "/path/to/file"}}
+    ]
+  })");
+  ASSERT_TRUE(json.ok()) << json.status();
+  ValidationErrors errors;
+  auto call_creds_configs =
+      ParseXdsBootstrapCallCreds(*json, JsonArgs(), &errors);
+  EXPECT_EQ(errors.status(absl::StatusCode::kInvalidArgument,
+                          "validation failed")
+                .message(),
+            "validation failed: ["
+            "field:call_creds[0].config.jwt_token_file "
+            "error:field not present]");
+  GrpcXdsBootstrap::AllowedGrpcService service;
+  service.call_creds_configs = call_creds_configs;
+  EXPECT_EQ(service.ToString(),
+            "{call_creds={type=jwt_token_file, "
+            "config={path=\"/path/to/file\"}}}");
+  EXPECT_THAT(call_creds_configs,
+              ::testing::ElementsAre(EqCredsConfig(
+                  "jwt_token_file", "{path=\"/path/to/file\"}")));
+}
+
+TEST(XdsBootstrapTest, AllowedGrpcServiceToStringHandlesNullCallCreds) {
+  GrpcXdsBootstrap::AllowedGrpcService null_only;
+  null_only.channel_creds_config = nullptr;
+  null_only.call_creds_configs = {nullptr};
+  EXPECT_EQ(null_only.ToString(), "{call_creds=null}");
+
+  auto json = JsonParse(R"({
+    "channel_creds": [{"type": "insecure"}],
+    "call_creds": [
+      {"type": "jwt_token_file", "config": {"jwt_token_file": "/path/to/file"}}
+    ]
+  })");
+  ASSERT_TRUE(json.ok()) << json.status();
+  ValidationErrors errors;
+  GrpcXdsBootstrap::AllowedGrpcService mixed;
+  mixed.channel_creds_config =
+      ParseXdsBootstrapChannelCreds(*json, JsonArgs(), &errors);
+  auto valid_call_creds =
+      ParseXdsBootstrapCallCreds(*json, JsonArgs(), &errors);
+  ASSERT_TRUE(errors.ok()) << errors.status(absl::StatusCode::kInvalidArgument,
+                                            "unexpected errors");
+  ASSERT_EQ(valid_call_creds.size(), 1u);
+  mixed.call_creds_configs = {valid_call_creds[0], nullptr,
+                              valid_call_creds[0]};
+  EXPECT_EQ(mixed.ToString(),
+            "{channel_creds={type=insecure, config={}}, "
+            "call_creds={type=jwt_token_file, "
+            "config={path=\"/path/to/file\"}}, "
+            "call_creds=null, "
+            "call_creds={type=jwt_token_file, "
+            "config={path=\"/path/to/file\"}}}");
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace grpc_core
