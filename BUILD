@@ -1974,6 +1974,7 @@ grpc_cc_library(
         "//src/core:activity",
         "//src/core:arena",
         "//src/core:arena_promise",
+        "//src/core:call_destination",
         "//src/core:call_spine",
         "//src/core:cancel_callback",
         "//src/core:channel_args",

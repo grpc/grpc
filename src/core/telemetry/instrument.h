@@ -817,10 +817,10 @@ class HighContentionBackend final {
   explicit HighContentionBackend(size_t size);
 
   void Add(size_t index, uint64_t amount) {
-    counters_.this_cpu()[index].fetch_add(amount, std::memory_order_relaxed);
+    Counters()[index].fetch_add(amount, std::memory_order_relaxed);
   }
   void Subtract(size_t index, uint64_t amount) {
-    counters_.this_cpu()[index].fetch_sub(amount, std::memory_order_relaxed);
+    Counters()[index].fetch_sub(amount, std::memory_order_relaxed);
   }
   void Increment(size_t index) { Add(index, 1); }
   void Decrement(size_t index) { Subtract(index, 1); }
@@ -828,10 +828,23 @@ class HighContentionBackend final {
   uint64_t Sum(size_t index);
 
  private:
+  using CounterArray =
+      SingleSetPtr<std::atomic<int64_t>,
+                   std::default_delete<std::atomic<int64_t>[]>>;
+
+  std::atomic<int64_t>* Counters() {
+    auto& shard = counters_.this_cpu();
+    auto* counters = shard.Get();
+    if (GPR_UNLIKELY(counters == nullptr)) {
+      counters = shard.Set(new std::atomic<int64_t>[size_]());
+    }
+    return counters;
+  }
+
+  const size_t size_;
   // Since Increments and Decrements can happen on different CPUs, we need to
   // use a int64_t counter. The sum should still be a uint64_t.
-  PerCpu<std::unique_ptr<std::atomic<int64_t>[]>> counters_{
-      PerCpuOptions().SetMaxShards(16)};
+  PerCpu<CounterArray> counters_{PerCpuOptions().SetMaxShards(16)};
 };
 
 // MetricsSink is an interface for accumulating metrics.
