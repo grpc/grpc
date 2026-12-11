@@ -52,7 +52,7 @@ let package = Package(
 
   dependencies: [
     .package(url: "https://github.com/firebase/abseil-cpp-SwiftPM.git", "0.20260526.0"..<"0.20260527.0"),
-    .package(url: "https://github.com/firebase/boringssl-SwiftPM.git", "0.41.0"..<"0.42.0"),
+    .package(url: "https://github.com/firebase/boringssl-SwiftPM.git", "0.44.0"..<"0.45.0"),
   ],
 
   targets: [
