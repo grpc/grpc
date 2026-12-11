@@ -994,6 +994,8 @@ cdef class AioServer:
                                            server_credentials._credentials)
 
     async def _request_registered_call(self, bytes method):
+        if self._status == AIO_SERVER_STATUS_READY:
+            raise UsageError('Server not started')
         cdef grpc_call_error error
         cdef RPCState rpc_state = RPCState(self)
         cdef object future = self._loop.create_future()
@@ -1020,6 +1022,8 @@ cdef class AioServer:
         return rpc_state
 
     async def _request_call(self):
+        if self._status == AIO_SERVER_STATUS_READY:
+            raise UsageError('Server not started')
         cdef grpc_call_error error
         cdef RPCState rpc_state = RPCState(self)
         cdef object future = self._loop.create_future()
