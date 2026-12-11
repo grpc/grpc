@@ -30,7 +30,6 @@
 #include <optional>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "src/core/client_channel/channel_factory.h"
@@ -455,56 +454,35 @@ AutoshardingLbPolicy::Picker::PickFromEndpointIndices(
   // Scan the pool for a READY endpoint, starting from a random index and
   // triggering at most one connection attempt on an IDLE endpoint.
   size_t first_index = absl::Uniform<size_t>(SharedBitGen(), 0, indices.size());
-  std::optional<size_t> connecting_index;
-  std::optional<size_t> idle_index;
-  const absl::Status* last_failure = nullptr;
+  bool requested_connection = false;
+  bool found_connecting = false;
   for (size_t i = 0; i < indices.size(); ++i) {
-    const size_t index = indices[(first_index + i) % indices.size()];
-    const auto& endpoint_info = endpoints_[index];
+    const auto& endpoint_info =
+        endpoints_[indices[(first_index + i) % indices.size()]];
     switch (endpoint_info.state) {
       case GRPC_CHANNEL_READY:
         return endpoint_info.picker->Pick(args);
       case GRPC_CHANNEL_CONNECTING:
-        if (!connecting_index.has_value()) connecting_index = index;
+        found_connecting = true;
         break;
       case GRPC_CHANNEL_IDLE:
-        if (!idle_index.has_value()) {
+        if (!requested_connection) {
           RequestConnectionForEndpoint(endpoint_info.endpoint);
-          idle_index = index;
+          requested_connection = true;
         }
-        break;
-      case GRPC_CHANNEL_TRANSIENT_FAILURE:
-        last_failure = &endpoint_info.status;
         break;
       default:
         break;
     }
   }
-  // If we found a CONNECTING or IDLE endpoint, delegate to it.
-  // Otherwise, all endpoints are in TRANSIENT_FAILURE, so delegate to
-  // the first endpoint's picker to yield a detailed error message.  An
-  // endpoint reports TRANSIENT_FAILURE only from its child policy,
-  // together with a picker.
-  const size_t selected_index =
-      connecting_index.value_or(idle_index.value_or(indices[first_index]));
-  const auto& endpoint_info = endpoints_[selected_index];
-  PickResult result =
-      endpoint_info.picker == nullptr
-          ? PickResult::Queue(kDelayTypeConnecting,
-                              "child policy has not yet returned a picker")
-          : endpoint_info.picker->Pick(args);
-  auto* queue = std::get_if<PickResult::Queue>(&result.result);
-  if (queue != nullptr) {
-    if (last_failure != nullptr && !last_failure->ok()) {
-      // last_failure->message() already includes the subchannel status code.
-      queue->delay_reason =
-          absl::StrCat("autosharding: connecting (recent endpoint failure: ",
-                       last_failure->message(), "): ", queue->delay_reason);
-    } else {
-      queue->delay_reason = absl::StrCat("autosharding: ", queue->delay_reason);
-    }
+  if (requested_connection || found_connecting) {
+    return PickResult::Queue(kDelayTypeConnecting,
+                             "autosharding: connecting to endpoint");
   }
-  return result;
+  // All endpoints in TRANSIENT_FAILURE.  Delegate to the first endpoint's
+  // picker to yield a detailed error message.  An endpoint reports
+  // TRANSIENT_FAILURE only from its child policy, together with a picker.
+  return endpoints_[indices[first_index]].picker->Pick(args);
 }
 
 void AutoshardingLbPolicy::Picker::RequestConnectionForEndpoint(

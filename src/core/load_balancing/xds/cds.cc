@@ -344,7 +344,9 @@ absl::Status CdsLb::UpdateLocked(UpdateArgs args) {
                   new_config->cluster().as_string_view());
   }
   // Start dynamic subscription if needed.
-  if (new_config->is_dynamic() && subscription_ == nullptr) {
+  const bool newly_subscribed =
+      new_config->is_dynamic() && subscription_ == nullptr;
+  if (newly_subscribed) {
     GRPC_TRACE_LOG(cds_lb, INFO)
         << "[cdslb " << this << "] obtaining dynamic subscription for cluster "
         << cluster_name_.as_string_view();
@@ -381,12 +383,14 @@ absl::Status CdsLb::UpdateLocked(UpdateArgs args) {
           << cluster_name_.as_string_view()
           << ", waiting for subsequent update";
       // Stay in CONNECTING until we get an update that has the cluster.
-      channel_control_helper()->UpdateState(
-          GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
-          MakeRefCounted<QueuePicker>(
-              nullptr, kDelayTypeCdsDynamicDiscovery,
-              absl::StrCat("cds: waiting for CDS resource ",
-                           cluster_name_.as_string_view())));
+      if (newly_subscribed && child_policy_ == nullptr) {
+        channel_control_helper()->UpdateState(
+            GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
+            MakeRefCounted<QueuePicker>(
+                nullptr, kDelayTypeCdsDynamicDiscovery,
+                absl::StrCat("cds: waiting for CDS resource ",
+                             cluster_name_.as_string_view())));
+      }
       return absl::OkStatus();
     }
     // Not a dynamic cluster.  This should never happen.

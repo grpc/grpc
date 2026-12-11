@@ -342,11 +342,6 @@ void RoundRobin::RoundRobinEndpointList::UpdateStateCountersLocked(
 void RoundRobin::RoundRobinEndpointList::
     MaybeUpdateRoundRobinConnectivityStateLocked(absl::Status status_for_tf) {
   auto* round_robin = policy<RoundRobin>();
-  if (num_transient_failure_ == 0) {
-    last_failure_ = absl::OkStatus();
-  } else if (!status_for_tf.ok()) {
-    last_failure_ = status_for_tf;
-  }
   // If this is latest_pending_endpoint_list_, then swap it into
   // endpoint_list_ in the following cases:
   // - endpoint_list_ has no READY children.
@@ -393,18 +388,23 @@ void RoundRobin::RoundRobinEndpointList::
     GRPC_TRACE_LOG(round_robin, INFO)
         << "[RR " << round_robin << "] reporting CONNECTING with child list "
         << this;
-    ReportConnecting(CountersString(), last_failure_);
+    round_robin->channel_control_helper()->UpdateState(
+        GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
+        MakeRefCounted<QueuePicker>(
+            nullptr, kDelayTypeConnecting,
+            absl::StrCat("round_robin: connecting to endpoints (",
+                         CountersString(), ")")));
   } else if (num_transient_failure_ == size()) {
     GRPC_TRACE_LOG(round_robin, INFO)
         << "[RR " << round_robin
         << "] reporting TRANSIENT_FAILURE with child list " << this << ": "
         << status_for_tf;
-    ReportTransientFailure(
-        last_failure_.ok()
-            ? last_failure_
-            : absl::UnavailableError(absl::StrCat(
-                  "connections to all backends failing; last error: ",
-                  last_failure_.message())));
+    if (!status_for_tf.ok()) {
+      last_failure_ = absl::UnavailableError(
+          absl::StrCat("connections to all backends failing; last error: ",
+                       status_for_tf.message()));
+    }
+    ReportTransientFailure(last_failure_);
   }
 }
 

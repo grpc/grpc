@@ -33,7 +33,6 @@
 #include "test/core/test_util/test_config.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
-#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 
 namespace grpc_core {
@@ -88,54 +87,38 @@ TEST_F(WeightedTargetTest, ConnectingDelayReason) {
   // Initial state before children report pickers.
   ExpectConnectingUpdate(
       "weighted_target: connecting to targets (num_targets=2 num_connecting=2 "
-      "num_idle=0 num_transient_failure=0), target target0: child policy has "
-      "not yet returned a picker");
-  // 1. Both children connecting -> delegates to target0.
+      "num_idle=0 num_transient_failure=0)");
+  // 1. Both children connecting.
   sc0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
-  ExpectConnectingUpdate(absl::StrCat(
+  ExpectConnectingUpdate(
       "weighted_target: connecting to targets (num_targets=2 num_connecting=2 "
-      "num_idle=0 num_transient_failure=0), target target0: pick_first: "
-      "connecting to ",
-      kAddr0, " (subchannel 1 of 1)"));
+      "num_idle=0 num_transient_failure=0)");
   sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
-  ExpectConnectingUpdate(absl::StrCat(
+  ExpectConnectingUpdate(
       "weighted_target: connecting to targets (num_targets=2 num_connecting=2 "
-      "num_idle=0 num_transient_failure=0), target target0: pick_first: "
-      "connecting to ",
-      kAddr0, " (subchannel 1 of 1)"));
-  // 2. target0 is IDLE while target1 is CONNECTING -> prefers CONNECTING
-  //    target1.
+      "num_idle=0 num_transient_failure=0)");
+  // 2. target0 is IDLE while target1 is CONNECTING.
   sc0->SetConnectivityState(GRPC_CHANNEL_READY);
   auto picker = ExpectState(GRPC_CHANNEL_READY);
   EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr0);
   sc0->SetConnectivityState(GRPC_CHANNEL_IDLE);
   ExpectReresolutionRequest();
   EXPECT_TRUE(sc0->ConnectionRequested());
-  ExpectConnectingUpdate(absl::StrCat(
+  ExpectConnectingUpdate(
       "weighted_target: connecting to targets (num_targets=2 num_connecting=1 "
-      "num_idle=1 num_transient_failure=0), target target1: pick_first: "
-      "connecting to ",
-      kAddr1, " (subchannel 1 of 1)"));
-  // 3. target1 fails while target0 is IDLE -> reports IDLE fallback, then
-  //    CONNECTING as target0 reconnects, both with num_transient_failure=1
-  //    and last failure.
+      "num_idle=1 num_transient_failure=0)");
+  // 3. target1 fails while target0 is IDLE, then target0 reconnects.
   sc1->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
                             absl::UnavailableError("sc1 failed"));
   ExpectReresolutionRequest();
   ExpectStateAndQueuingPicker(
       GRPC_CHANNEL_IDLE,
       "weighted_target: connecting to targets (num_targets=2 num_connecting=0 "
-      "num_idle=1 num_transient_failure=1; last failure: UNAVAILABLE: "
-      "failed to connect to all addresses; last error: UNAVAILABLE: "
-      "sc1 failed), target target0: pick_first: connection closed; waiting "
-      "for exit-idle signal to reconnect");
+      "num_idle=1 num_transient_failure=1)");
   sc0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
-  ExpectConnectingUpdate(absl::StrCat(
+  ExpectConnectingUpdate(
       "weighted_target: connecting to targets (num_targets=2 num_connecting=1 "
-      "num_idle=0 num_transient_failure=1; last failure: UNAVAILABLE: "
-      "failed to connect to all addresses; last error: UNAVAILABLE: "
-      "sc1 failed), target target0: pick_first: connecting to ",
-      kAddr0, " (subchannel 1 of 1)"));
+      "num_idle=0 num_transient_failure=1)");
 }
 
 }  // namespace
