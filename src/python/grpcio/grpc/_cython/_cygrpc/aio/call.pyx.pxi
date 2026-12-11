@@ -18,7 +18,6 @@ _EMPTY_FLAGS = 0
 _EMPTY_MASK = 0
 _IMMUTABLE_EMPTY_METADATA = tuple()
 
-_UNKNOWN_CANCELLATION_DETAILS = 'RPC cancelled for unknown reason.'
 _OK_CALL_REPRESENTATION = ('<{} of RPC that terminated with:\n'
                            '\tstatus = {}\n'
                            '\tdetails = "{}"\n'
@@ -52,7 +51,6 @@ cdef class _AioCall(GrpcCallWrapper):
         self.call = NULL
         self._channel = channel
         self._loop = channel.loop
-        self._references = []
         self._status = None
         self._initial_metadata = None
         self._waiters_status = []
@@ -172,6 +170,10 @@ cdef class _AioCall(GrpcCallWrapper):
 
     cdef void _set_status(self, AioRpcStatus status) except *:
         cdef list waiters
+        if self._status is not None:
+            # The status is published once and never replaced. The first writer
+            # is final (as per sync stack).
+            return
 
         # No more waiters should be expected since status has been set.
         self._status = status
@@ -220,36 +222,35 @@ cdef class _AioCall(GrpcCallWrapper):
         else:
             return max(0, self._deadline - time.time())
 
-    def cancel(self, str details):
+    def cancel_in_core(self, grpc_status_code code, str details):
         """Cancels the RPC in Core with given RPC status.
 
-        Above abstractions must invoke this method to set Core objects into
-        proper state.
+        The status arrives through the pending receive status operation. A call
+        that already has its final status is left as is.
         """
+        cdef object details_bytes = str_to_bytes(details)
+        grpc_call_cancel_with_status(
+            self.call, code, <char *>details_bytes, NULL
+        )
+
+    def cancel(self, str details):
+        """Cancels the RPC with given RPC status.
+
+        Must be invoked on the loop's owning thread: it resolves loop-bound
+        futures (status and initial metadata waiters) and runs done callbacks.
+        """
+        if self._status is not None:
+            return
+
         self._is_locally_cancelled = True
 
-        cdef object details_bytes
-        cdef char *c_details
-        cdef grpc_call_error error
-
+        self.cancel_in_core(StatusCode.cancelled, details)
         self._set_status(AioRpcStatus(
             StatusCode.cancelled,
             details,
             None,
             None,
         ))
-
-        details_bytes = str_to_bytes(details)
-        self._references.append(details_bytes)
-        c_details = <char *>details_bytes
-        # By implementation, grpc_call_cancel_with_status always return OK
-        error = grpc_call_cancel_with_status(
-            self.call,
-            StatusCode.cancelled,
-            c_details,
-            NULL,
-        )
-        assert error == GRPC_CALL_OK
 
     def done(self):
         """Returns if the RPC call has finished.
@@ -325,14 +326,6 @@ cdef class _AioCall(GrpcCallWrapper):
             return True
 
         return False
-
-    def set_internal_error(self, str error_str):
-        self._set_status(AioRpcStatus(
-            StatusCode.internal,
-            'Internal error from Core',
-            (),
-            error_str,
-        ))
 
     async def unary_unary(self,
                           bytes request,
@@ -471,9 +464,13 @@ cdef class _AioCall(GrpcCallWrapper):
                 await _receive_initial_metadata(self,
                                                 self._loop),
             )
-        except ExecuteBatchError as batch_error:
+        except ExecuteBatchError:
             # Core should explain why this batch failed
             await status_task
+        except Exception:
+            # The RPC was not started, so Core could never complete the task
+            status_task.cancel()
+            raise
 
     async def stream_unary(self,
                            tuple outbound_initial_metadata,
@@ -485,6 +482,15 @@ cdef class _AioCall(GrpcCallWrapper):
         propagate the final status exception, then we have to raise it.
         Othersize, it would end normally and raise `StopAsyncIteration()`.
         """
+        # Peer may prematurely end this RPC at any point. We need a coroutine
+        # that watches if the server sends the final status.
+        response_task = self._loop.create_task(
+            self._handle_response_and_status_once_received()
+        )
+
+        if context is not None:
+            set_instrumentation_context_on_call_aio(self, context)
+
         try:
             # Sends out initial_metadata ASAP.
             await _send_initial_metadata(self,
@@ -500,19 +506,27 @@ cdef class _AioCall(GrpcCallWrapper):
             )
         except ExecuteBatchError:
             # Core should explain why this batch failed
-            await self._handle_status_once_received()
+            await response_task
 
             # Allow upper layer to proceed only if the status is set
             metadata_sent_observer()
             return None
+        except Exception:
+            # The RPC was not started, so Core could never complete the task
+            response_task.cancel()
+            raise
 
-        cdef tuple inbound_ops
+        return await response_task
+
+    async def _handle_response_and_status_once_received(self):
+        """Handles the response and the status sent by peer once received.
+
+        Returns:
+          The serialized response or None if the RPC has not ended with OK.
+        """
         cdef ReceiveMessageOperation receive_message_op = ReceiveMessageOperation(_EMPTY_FLAGS)
         cdef ReceiveStatusOnClientOperation receive_status_on_client_op = ReceiveStatusOnClientOperation(_EMPTY_FLAGS)
-
-        if context is not None:
-            set_instrumentation_context_on_call_aio(self, context)
-        inbound_ops = (receive_message_op, receive_status_on_client_op)
+        cdef tuple inbound_ops = (receive_message_op, receive_status_on_client_op)
 
         # Executes all operations in one batch.
         await execute_batch(self,
@@ -564,9 +578,13 @@ cdef class _AioCall(GrpcCallWrapper):
             self._set_initial_metadata(
                 await _receive_initial_metadata(self, self._loop)
             )
-        except ExecuteBatchError as batch_error:
+        except ExecuteBatchError:
             # Core should explain why this batch failed
             await status_task
 
             # Allow upper layer to proceed only if the status is set
             metadata_sent_observer()
+        except Exception:
+            # The RPC was not started, so Core could never complete the task
+            status_task.cancel()
+            raise

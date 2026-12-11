@@ -453,7 +453,7 @@ class TestStreamUnaryClientInterceptor(AioTestBase):
                     payload=payload
                 )
 
-                call = stub.StreamingInputCall()
+                call = stub.StreamingInputCall(wait_for_ready=True)
 
                 with self.assertRaises(asyncio.InvalidStateError):
                     for i in range(_NUM_STREAM_REQUESTS):
