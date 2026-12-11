@@ -37,6 +37,21 @@ cdef class _ChannelArg:
     if encoded_key is not key:
       references.append(encoded_key)
     self.c_argument.key = encoded_key
+    # POINTER-typed channel args: only a genuine pointer-supplying
+    # value may reach the __int__ branch below. An arbitrary object
+    # with __int__ would be taken as a raw C pointer and dereferenced
+    # by core (SIGSEGV) when a LOGICAL_DNS cluster is resolved
+    # (xds_dependency_manager.cc reads this key and calls Ref() on
+    # the pointer). This key has no Python-side __int__ producer, so
+    # it accepts only a wrapped grpc_arg.
+    if encoded_key in (b"grpc.TEST_ONLY.xds_logical_dns_cluster_fake_"
+                       b"resolver_response_generator",) and not isinstance(
+        value, _GrpcArgWrapper) and not (
+            isinstance(value, tuple) and len(value) == 2 and
+            value[0] == "grpc.python._cygrpc._GrpcArgWrapper"):
+      raise TypeError(
+          "Expected a _GrpcArgWrapper for {!r}, got {}".format(
+              encoded_key, type(value)))
     if isinstance(value, int):
       self.c_argument.type = GRPC_ARG_INTEGER
       self.c_argument.value.integer = value
