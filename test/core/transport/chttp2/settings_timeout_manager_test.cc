@@ -753,7 +753,9 @@ TEST_P(SettingsPromiseManagerTest, InitFromHandshakeExpiredTimeout) {
   auto manager = MakeRefCountedManager();
   ExecCtx exec_ctx;
   manager->SetSettingsTimeout(Duration::Seconds(60));
-  manager->InitFromHandshake(Http2Settings(), Http2Settings(),
+  Http2SettingsManager handshake_settings;
+  EXPECT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+  manager->InitFromHandshake(handshake_settings,
                              Timestamp::Now() - Duration::Seconds(61));
   EXPECT_TRUE(manager->ShouldSpawnWaitForSettingsTimeout());
   Notification notification;
@@ -772,7 +774,9 @@ TEST_P(SettingsPromiseManagerTest,
   auto manager = MakeRefCountedManager();
   ExecCtx exec_ctx;
   manager->SetSettingsTimeout(Duration::Milliseconds(100));
-  manager->InitFromHandshake(Http2Settings(), Http2Settings(),
+  Http2SettingsManager handshake_settings;
+  EXPECT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+  manager->InitFromHandshake(handshake_settings,
                              Timestamp::Now() - Duration::Seconds(5));
   EXPECT_TRUE(manager->OnSettingsAckReceived().IsOk());
   EXPECT_TRUE(manager->ShouldSpawnWaitForSettingsTimeout());
@@ -798,6 +802,42 @@ TEST_P(SettingsPromiseManagerTest,
         second_notification.Notify();
       });
   second_notification.WaitForNotification();
+}
+
+TEST_P(SettingsPromiseManagerTest,
+       InitFromHandshakeAllowsFirstTimeCustomSettingsAfterEmptyInitialFrame) {
+  auto manager = MakeRefCountedManager();
+  ExecCtx exec_ctx;
+  Http2SettingsManager handshake_settings;
+  EXPECT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+  // Peer's initial SETTINGS frame omitted 65027 and 65029.
+  EXPECT_EQ(handshake_settings.ApplyIncomingSettings({}),
+            Http2ErrorCode::kNoError);
+  manager->InitFromHandshake(handshake_settings, Timestamp::Now());
+
+  // First-time enabling of 65027 and 65029 in a subsequent SETTINGS frame
+  // should succeed.
+  EXPECT_TRUE(manager
+                  ->BufferPeerSettings(
+                      {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 1},
+                       {Http2Settings::kGrpcAllowSecurityFrameWireId, 1}})
+                  .IsOk());
+  auto event_engine = grpc_event_engine::experimental::GetDefaultEventEngine();
+  ApplySettingsResult apply_result;
+  EXPECT_EQ(manager->MaybeReportAndApplyBufferedPeerSettings(event_engine.get(),
+                                                             apply_result),
+            Http2ErrorCode::kNoError);
+  EXPECT_TRUE(manager->peer().allow_true_binary_metadata());
+  EXPECT_TRUE(manager->peer().allow_security_frame());
+
+  // Flipping them in another subsequent SETTINGS frame should fail.
+  EXPECT_TRUE(manager
+                  ->BufferPeerSettings(
+                      {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 0}})
+                  .IsOk());
+  EXPECT_EQ(manager->MaybeReportAndApplyBufferedPeerSettings(event_engine.get(),
+                                                             apply_result),
+            Http2ErrorCode::kConnectError);
 }
 
 INSTANTIATE_TEST_SUITE_P(IsClient, SettingsPromiseManagerTest,

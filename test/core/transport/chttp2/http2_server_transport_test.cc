@@ -42,6 +42,7 @@
 #include "src/core/call/metadata_info.h"
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
+#include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
 #include "src/core/ext/transport/chttp2/transport/http2_transport.h"
 #include "src/core/ext/transport/chttp2/transport/read_context.h"
@@ -58,11 +59,13 @@
 #include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/transport.h"
+#include "src/core/lib/transport/transport_framing_endpoint_extension.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h"
+#include "test/core/test_util/mock_endpoint.h"
 #include "test/core/transport/chttp2/http2_common_test_inputs.h"
 #include "test/core/transport/chttp2/http2_frame_test_helper.h"
 #include "test/core/transport/util/transport_test.h"
@@ -3385,6 +3388,103 @@ TEST_F(Http2ServerTransportTest, PerformOpGoawayBeforeSetCallDestination) {
   grpc_transport_op* disconnect_op = grpc_make_transport_op(nullptr);
   disconnect_op->disconnect_with_error = absl::UnavailableError("done");
   server_transport()->PerformOp(disconnect_op);
+  event_engine()->TickUntilIdle();
+}
+
+namespace {
+
+class TestServerFramingEndpointExtension
+    : public TransportFramingEndpointExtension {
+ public:
+  void SetSendFrameCallback(
+      absl::AnyInvocable<void(SliceBuffer)> send_frame_callback) override {
+    send_frame_callback_ = std::move(send_frame_callback);
+  }
+
+  void ReceiveFrame(SliceBuffer payload) override {
+    received_payloads_.push_back(payload.JoinIntoString());
+  }
+
+  absl::AnyInvocable<void(SliceBuffer)> send_frame_callback_;
+  std::vector<std::string> received_payloads_;
+};
+
+class ServerFramingMockEndpoint
+    : public grpc_event_engine::experimental::MockEndpoint {
+ public:
+  ServerFramingMockEndpoint(
+      std::shared_ptr<
+          grpc_event_engine::experimental::BaseMockEndpointController>
+          controller,
+      TransportFramingEndpointExtension* extension)
+      : MockEndpoint(std::move(controller)), extension_(extension) {}
+
+  void* QueryExtension(absl::string_view id) override {
+    if (id == TransportFramingEndpointExtension::EndpointExtensionName()) {
+      return extension_;
+    }
+    return MockEndpoint::QueryExtension(id);
+  }
+
+ private:
+  TransportFramingEndpointExtension* extension_;
+};
+
+}  // namespace
+
+TEST_F(Http2ServerTransportTest, TestHandshakePipelinedSecurityFramePreserved) {
+  // Verifies that a peer-pipelined SECURITY frame buffered right after the
+  // initial SETTINGS frame is delivered to TransportFramingEndpointExtension
+  // rather than dropped before MultiplexerLoop runs.
+  ExecCtx ctx;
+  Http2SettingsManager handshake_settings;
+  InitLocalSettings(handshake_settings.mutable_local(), /*is_client=*/false);
+  handshake_settings.mutable_local().SetAllowSecurityFrame(true);
+  ASSERT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+  ASSERT_EQ(handshake_settings.ApplyIncomingSettings(
+                {{Http2Settings::kGrpcAllowSecurityFrameWireId, 1}}),
+            Http2ErrorCode::kNoError);
+  ChannelArgs channel_args =
+      GetChannelArgs()
+          .Set(GRPC_ARG_SECURITY_FRAME_ALLOWED, true)
+          .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+              handshake_settings, Timestamp::Now()));
+
+  // Release EventSequenceEndpoint's default PromiseEndpoint so its MockEndpoint
+  // does not retain a shared_ptr cycle back to endpoint().
+  endpoint()->promise_endpoint() = PromiseEndpoint();
+  TestServerFramingEndpointExtension framing_ext;
+  SliceBuffer initial_read_buffer;
+  EventEngineSlice sec_frame =
+      helper_.SerializedSecurityFrame("pipelined-server-psp-key");
+  initial_read_buffer.Append(Slice(sec_frame.TakeCSlice()));
+  EventEngineSlice ack = helper_.SerializedSettingsFrameAck();
+  initial_read_buffer.Append(Slice(ack.TakeCSlice()));
+  PromiseEndpoint promise_endpoint(
+      std::make_unique<ServerFramingMockEndpoint>(endpoint(), &framing_ext),
+      std::move(initial_read_buffer));
+  const std::shared_ptr<EventSequenceEndpoint::Step> step =
+      endpoint()->NewStep();
+  step->ThenExpectWrite({helper_.SerializedSettingsFrameAck()});
+
+  OrphanablePtr<Http2ServerTransport> server_transport =
+      MakeOrphanable<Http2ServerTransport>(
+          std::move(promise_endpoint), std::move(channel_args), event_engine(),
+          /*on_receive_settings=*/nullptr, /*on_close_callback=*/nullptr);
+  server_transport->SetCallDestination(
+      MakeRefCounted<TestCallDestination>(this));
+  step->Wait();
+  event_engine()->Tick();
+
+  EXPECT_NE(framing_ext.send_frame_callback_, nullptr);
+  EXPECT_THAT(framing_ext.received_payloads_,
+              ::testing::ElementsAre("pipelined-server-psp-key"));
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get());
+  teardown_step->Wait();
+  server_transport.reset();
   event_engine()->TickUntilIdle();
 }
 
