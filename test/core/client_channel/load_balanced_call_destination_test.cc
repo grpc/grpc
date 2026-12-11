@@ -227,6 +227,48 @@ LOAD_BALANCED_CALL_DESTINATION_TEST(StartCallOnDestroyedChannel) {
   WaitForAllPendingWork();
 }
 
+// Why: when the client channel enters IDLE it publishes a null picker.  A pick
+// that was queued on the previous picker then sees nullptr, which used to fail
+// a CHECK.
+// What: the pick keeps waiting and completes once a new picker is published.
+LOAD_BALANCED_CALL_DESTINATION_TEST(QueuedPickWaitsAcrossNullPicker) {
+  // Setup: start a call and let its pick queue once.
+  auto call = MakeCall(MakeClientInitialMetadata());
+  SpawnTestSeq(call.initiator, "initiator",
+               [this, handler = std::move(call.handler)]() {
+                 destination_under_test().StartCall(handler);
+               });
+  auto queue_picker = MakeRefCounted<StrictMock<MockPicker>>();
+  std::atomic<bool> queued_once{false};
+  EXPECT_CALL(*queue_picker, Pick)
+      .WillOnce([&queued_once](LoadBalancingPolicy::PickArgs) {
+        queued_once.store(true, std::memory_order_relaxed);
+        return LoadBalancingPolicy::PickResult::Queue{};
+      });
+  picker().Set(queue_picker);
+  TickUntil<Empty>([&queued_once]() -> Poll<Empty> {
+    if (queued_once.load(std::memory_order_relaxed)) return Empty{};
+    return Pending();
+  });
+  // Execution: the channel enters IDLE (null picker), and the queued pick is
+  // woken and polled.
+  picker().Set(nullptr);
+  EXPECT_FALSE(
+      TryTickUntilTrue(std::chrono::milliseconds(100), []() { return false; }));
+  // Verification: a new picker completes the pick.
+  auto complete_picker = MakeRefCounted<StrictMock<MockPicker>>();
+  EXPECT_CALL(*complete_picker, Pick)
+      .WillOnce([this](LoadBalancingPolicy::PickArgs) {
+        return LoadBalancingPolicy::PickResult::Complete{subchannel()};
+      });
+  picker().Set(complete_picker);
+  auto handler = TickUntilCallStarted();
+  SpawnTestSeq(
+      call.initiator, "cancel",
+      [call_initiator = call.initiator]() mutable { call_initiator.Cancel(); });
+  WaitForAllPendingWork();
+}
+
 // TODO(roth, ctiller): more tests
 // - tests for the picker returning queue, fail, and drop results.
 

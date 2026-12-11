@@ -56,6 +56,11 @@ exports_files(
     ],
 )
 
+exports_files(
+    ["src/cpp/server/load_reporter/constants.h"],
+    visibility = ["//src/core:__pkg__"],
+)
+
 bool_flag(
     name = "small_client",
     build_setting_default = False,
@@ -285,11 +290,11 @@ config_setting(
 python_config_settings()
 
 # This should be updated along with build_handwritten.yaml
-g_stands_for = "googol"  # @unused
+g_stands_for = "garfield"  # @unused
 
-core_version = "58.0.0"  # @unused
+core_version = "59.0.0"  # @unused
 
-version = "1.86.0-dev"  # @unused
+version = "1.87.0-dev"  # @unused
 
 GPR_PUBLIC_HDRS = [
     "include/grpc/support/alloc.h",
@@ -1968,6 +1973,7 @@ grpc_cc_library(
         "//src/core:activity",
         "//src/core:arena",
         "//src/core:arena_promise",
+        "//src/core:call_destination",
         "//src/core:call_spine",
         "//src/core:cancel_callback",
         "//src/core:channel_args",
@@ -3034,7 +3040,6 @@ grpc_cc_library(
         "grpc++_config_proto",
         ":channelz_cc_grpc",
         "//src/core:channelz_v2tov1_convert",
-        "//src/core:experiments",
         "//src/core:notification",
         "//src/proto/grpc/channelz/v2:service_cc_grpc",
     ],
@@ -4755,6 +4760,7 @@ grpc_cc_library(
         "//src/core:xds/xds_client/xds_bootstrap.h",
         "//src/core:xds/xds_client/xds_channel_args.h",
         "//src/core:xds/xds_client/xds_client.h",
+        "//src/core:xds/xds_client/xds_client_interface.h",
         "//src/core:xds/xds_client/xds_locality.h",
         "//src/core:xds/xds_client/xds_metrics.h",
         "//src/core:xds/xds_client/xds_resource_type.h",
@@ -5462,6 +5468,11 @@ grpc_upb_proto_reflection_library(
 grpc_upb_proto_library(
     name = "envoy_type_http_upb",
     deps = ["@envoy_api//envoy/type/http/v3:pkg"],
+)
+
+grpc_upb_proto_library(
+    name = "envoy_extensions_load_balancing_policies_autosharding_upb",
+    deps = ["@envoy_api//envoy/extensions/load_balancing_policies/autosharding/v3:pkg"],
 )
 
 grpc_upb_proto_library(
