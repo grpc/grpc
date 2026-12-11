@@ -498,10 +498,11 @@ void NewChttp2ServerListener::ActiveConnection::
 NewChttp2ServerListener::HandshakingConnection::HandshakingConnection(
     RefCountedPtr<Server::ListenerState> listener_state,
     grpc_tcp_server* tcp_server, grpc_pollset* accepting_pollset,
-    AcceptorPtr acceptor, const ChannelArgs& args, MemoryOwner memory_owner)
-    : LogicalConnection(GRPC_TRACE_FLAG_ENABLED(chttp2_server_refcount)
-                            ? "NewChttp2ServerListener::HandshakingConnection"
-                            : nullptr),
+    AcceptorPtr acceptor, const ChannelArgs& args)
+    : InternallyRefCounted(
+          GRPC_TRACE_FLAG_ENABLED(chttp2_server_refcount)
+              ? "NewChttp2ServerListener::HandshakingConnection"
+              : nullptr),
       listener_state_(std::move(listener_state)),
       work_serializer_(
           args.GetObjectRef<grpc_event_engine::experimental::EventEngine>()),
@@ -529,45 +530,38 @@ NewChttp2ServerListener::HandshakingConnection::~HandshakingConnection() {
 void NewChttp2ServerListener::HandshakingConnection::Orphan() {
   work_serializer_.Run(
       [this]() {
-        // If HandshakingConnection is orphaned before handshake is established,
-        // shutdown the handshaker. If the server is stopping to serve or
-        // shutting down and a transport has already been established, GOAWAYs
-        // should be sent separately.
-        MaybeShutdownHandshakeLocked();
+        if (handshake_mgr_ != nullptr) {
+          handshake_mgr_->Shutdown(
+              absl::UnavailableError("Handshake cancelled"));
+          handshake_mgr_.reset();
+        }
         Unref();
       },
       DEBUG_LOCATION);
 }
 
-void NewChttp2ServerListener::HandshakingConnection::
-    MaybeShutdownHandshakeLocked() {
-  if (handshake_mgr_ == nullptr) return;
-  handshake_mgr_->Shutdown(absl::UnavailableError("Listener stopped serving."));
-  handshake_mgr_.reset();
-}
-
 void NewChttp2ServerListener::HandshakingConnection::Start(
     OrphanablePtr<grpc_endpoint> endpoint, const ChannelArgs& args) {
   work_serializer_.Run(
-      [self = RefAsSubclass<HandshakingConnection>(),
-       endpoint = std::move(endpoint),
-       args]() mutable { self->StartLocked(std::move(endpoint), args); },
+      [self = Ref(), endpoint = std::move(endpoint), args]() mutable {
+        self->StartLocked(std::move(endpoint), args);
+      },
       DEBUG_LOCATION);
 }
 
 void NewChttp2ServerListener::HandshakingConnection::StartLocked(
     OrphanablePtr<grpc_endpoint> endpoint, const ChannelArgs& args) {
-  // If the Connection is already shutdown at this point, it implies the
-  // owning NewChttp2ServerListener and all associated
-  // HandshakingConnections have been orphaned.
-  if (handshake_mgr_ == nullptr) return;
+  if (handshake_mgr_ == nullptr) {
+    listener_state_->OnHandshakeDone(this, /*transport=*/nullptr,
+                                     accepting_pollset_, args);
+    return;
+  }
   CoreConfiguration::Get().handshaker_registry().AddHandshakers(
       HANDSHAKER_SERVER, args, interested_parties_, handshake_mgr_.get());
   handshake_mgr_->Add(MakeHttp2SettingsHandshaker(/*is_client=*/false));
   handshake_mgr_->DoHandshake(
       std::move(endpoint), args, deadline_, acceptor_.get(),
-      [self = RefAsSubclass<HandshakingConnection>()](
-          absl::StatusOr<HandshakerArgs*> result) mutable {
+      [self = Ref()](absl::StatusOr<HandshakerArgs*> result) mutable {
         auto* self_ptr = self.get();
         self_ptr->work_serializer_.Run(
             [self = std::move(self), result = std::move(result)]() mutable {
@@ -582,39 +576,33 @@ void NewChttp2ServerListener::HandshakingConnection::OnHandshakeDoneLocked(
   // If the handshaking succeeded but there is no endpoint, then the
   // handshaker may have handed off the connection to some external
   // code, so we can just clean up here without creating a transport.
+  bool transport_passed_to_server = false;
+  ChannelArgs args;
+  if (handshake_mgr_ != nullptr && result.ok()) {
+    args = std::move((*result)->args);
+  }
+  const auto* settings_handshake_result =
+      args.GetObject<Http2SettingsHandshakeResult>();
   if (handshake_mgr_ != nullptr && result.ok() &&
-      (*result)->endpoint != nullptr) {
-    const auto* settings_handshake_result =
-        (*result)->args.GetObject<Http2SettingsHandshakeResult>();
-    GRPC_CHECK_NE(settings_handshake_result, nullptr);
-    const ChannelArgs channel_args =
-        (*result)->args.Remove(Http2SettingsHandshakeResult::ChannelArgName());
-    const bool is_callv3 =
-        (*result)->args.GetBool(GRPC_ARG_USE_V3_STACK).value_or(false);
+      (*result)->endpoint != nullptr && settings_handshake_result != nullptr) {
+    const bool is_callv3 = args.GetBool(GRPC_ARG_USE_V3_STACK).value_or(false);
     if (!is_callv3) {
-      RefCountedPtr<Transport> transport =
-          grpc_create_chttp2_transport((*result)->args,
-                                       std::move((*result)->endpoint), false)
-              ->Ref();
-      grpc_error_handle channel_init_err =
-          listener_state_->server()->SetupTransport(
-              transport.get(), accepting_pollset_, channel_args);
-      if (channel_init_err.ok()) {
-        transport_ = DownCast<grpc_chttp2_transport*>(transport.get())->Ref();
+      // v1 stack
+      OrphanablePtr<Transport> transport(grpc_create_chttp2_transport(
+          args, std::move((*result)->endpoint), false));
+      auto settings_sent_time = settings_handshake_result->settings_sent_time();
+      args = args.Remove(Http2SettingsHandshakeResult::ChannelArgName());
+      auto transport_ref = transport->Ref();
+      if (listener_state_->OnHandshakeDone(this, std::move(transport),
+                                           accepting_pollset_, args)) {
         grpc_chttp2_transport_start_reading(
-            transport.get(), (*result)->read_buffer.c_slice_buffer(),
+            transport_ref.get(), (*result)->read_buffer.c_slice_buffer(),
             /*notify_on_receive_settings=*/nullptr, nullptr,
-            [self = RefAsSubclass<HandshakingConnection>()]() {
-              self->OnClose();
-            },
-            settings_handshake_result->settings_sent_time());
-      } else {
-        // Failed to create channel from transport. Clean up.
-        LOG(ERROR) << "Failed to create channel: "
-                   << StatusToString(channel_init_err);
-        transport->Orphan();
+            /*notify_on_close=*/nullptr, settings_sent_time);
       }
+      transport_passed_to_server = true;
     } else {
+      // v3 stack
       std::unique_ptr<EventEngine::Endpoint> event_engine_endpoint =
           grpc_event_engine::experimental::
               grpc_take_wrapped_event_engine_endpoint(
@@ -625,122 +613,27 @@ void NewChttp2ServerListener::HandshakingConnection::OnHandshakeDoneLocked(
         PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
                                          std::move((*result)->read_buffer));
         std::shared_ptr<EventEngine> event_engine_ptr =
-            (*result)->args.GetObjectRef<EventEngine>();
-        auto* ph2_transport = new http2::Http2ServerTransport(
-            std::move(promise_endpoint), (*result)->args,
-            std::move(event_engine_ptr),
+            args.GetObjectRef<EventEngine>();
+        auto ph2_transport = MakeOrphanable<http2::Http2ServerTransport>(
+            std::move(promise_endpoint), args, std::move(event_engine_ptr),
             /*on_receive_settings=*/nullptr,
-            [self = RefAsSubclass<HandshakingConnection>()]() {
-              self->OnClose();
-            });
-        // SetupTransport will spawn the initial transport promises.
-        grpc_error_handle channel_init_err =
-            listener_state_->server()->SetupTransport(
-                ph2_transport, accepting_pollset_, channel_args);
-        if (GPR_LIKELY(channel_init_err.ok())) {
-          ph2_transport->Ref().release();
-          transport_ =
-              RefCountedPtr<http2::Http2ServerTransport>(ph2_transport);
-        } else {
-          LOG(ERROR) << "Failed to create channel: "
-                     << StatusToString(channel_init_err);
-          ph2_transport->Orphan();
-        }
+            /*on_close_callback=*/nullptr);
+        args = args.Remove(Http2SettingsHandshakeResult::ChannelArgName());
+        // OnHandshakeDone() will spawn the initial transport promises.
+        listener_state_->OnHandshakeDone(this, std::move(ph2_transport),
+                                         accepting_pollset_, args);
+        transport_passed_to_server = true;
       }
     }
+    // Since the handshake is done, we no longer need to shutdown the
+    // handshake when we get orphaned.
+    handshake_mgr_.reset();
   }
-  // Since the handshake manager is done, the connection no longer needs to
-  // shutdown the handshake when the listener needs to stop serving.
-  handshake_mgr_.reset();
-  listener_state_->OnHandshakeDone(this);
-  // Clean up if we don't have a transport
-  bool have_transport = Match(
-      transport_,
-      [](const RefCountedPtr<grpc_chttp2_transport>& t) {
-        return t != nullptr;
-      },
-      [](const RefCountedPtr<http2::Http2ServerTransport>& t) {
-        return t != nullptr;
-      });
-  if (!have_transport) {
-    listener_state_->connection_quota()->ReleaseConnections(1);
-    listener_state_->RemoveLogicalConnection(this);
+  // Clean up if we didn't create a transport.
+  if (!transport_passed_to_server) {
+    listener_state_->OnHandshakeDone(this, /*transport=*/nullptr,
+                                     accepting_pollset_, args);
   }
-}
-
-void NewChttp2ServerListener::HandshakingConnection::OnClose() {
-  listener_state_->RemoveLogicalConnection(this);
-  listener_state_->connection_quota()->ReleaseConnections(1);
-}
-
-void NewChttp2ServerListener::HandshakingConnection::SendGoAway() {
-  work_serializer_.Run(
-      [self = RefAsSubclass<HandshakingConnection>()]() mutable {
-        self->SendGoAwayImplLocked();
-      },
-      DEBUG_LOCATION);
-}
-
-void NewChttp2ServerListener::HandshakingConnection::SendGoAwayImplLocked() {
-  MaybeShutdownHandshakeLocked();
-  Match(
-      transport_,
-      [](const RefCountedPtr<grpc_chttp2_transport>& transport) {
-        // Send a GOAWAY if the transport exists
-        if (transport != nullptr) {
-          grpc_transport_op* op = grpc_make_transport_op(nullptr);
-          // Set an HTTP2 error of NO_ERROR to do graceful GOAWAYs.
-          op->goaway_error = grpc_error_set_int(
-              GRPC_ERROR_CREATE("Server is stopping to serve requests."),
-              StatusIntProperty::kHttp2Error,
-              static_cast<intptr_t>(Http2ErrorCode::kNoError));
-          transport->PerformOp(op);
-        }
-      },
-      [](const RefCountedPtr<http2::Http2ServerTransport>& transport) {
-        // Send a GOAWAY if the transport exists
-        if (transport != nullptr) {
-          grpc_transport_op* op = grpc_make_transport_op(nullptr);
-          // We send a non-ok status here to send the status message in the
-          // GOAWAY frame.
-          op->goaway_error =
-              absl::UnavailableError("Server is stopping to serve requests.");
-          transport->PerformOp(op);
-        }
-      });
-}
-
-void NewChttp2ServerListener::HandshakingConnection::DisconnectImmediately() {
-  work_serializer_.Run(
-      [self = RefAsSubclass<HandshakingConnection>()]() mutable {
-        self->DisconnectImmediatelyImplLocked();
-      },
-      DEBUG_LOCATION);
-}
-
-void NewChttp2ServerListener::HandshakingConnection::
-    DisconnectImmediatelyImplLocked() {
-  MaybeShutdownHandshakeLocked();
-  Match(
-      transport_,
-      [](const RefCountedPtr<grpc_chttp2_transport>& transport) {
-        // Disconnect immediately if the transport exists
-        if (transport != nullptr) {
-          grpc_transport_op* op = grpc_make_transport_op(nullptr);
-          op->disconnect_with_error = GRPC_ERROR_CREATE(
-              "Drain grace time expired. Closing connection immediately.");
-          transport->PerformOp(op);
-        }
-      },
-      [](const RefCountedPtr<http2::Http2ServerTransport>& transport) {
-        // Disconnect immediately if the transport exists
-        if (transport != nullptr) {
-          grpc_transport_op* op = grpc_make_transport_op(nullptr);
-          op->disconnect_with_error = absl::UnavailableError(
-              "Drain grace time expired. Closing connection immediately.");
-          transport->PerformOp(op);
-        }
-      });
 }
 
 //
@@ -894,6 +787,8 @@ void NewChttp2ServerListener::OnAccept(
           self->listener_state_->memory_quota(), peer)) {
     return;
   }
+  // TODO(roth): This check should probably be moved to the server code,
+  // so that it will work for any transport type.
   RefCountedPtr<MitigationEngine> mitigation_engine = self->mitigation_engine();
   if (mitigation_engine != nullptr) {
     auto action = mitigation_engine->EvaluateIncomingConnection(
@@ -943,16 +838,13 @@ void NewChttp2ServerListener::OnAccept(
   }
   auto connection = memory_owner.MakeOrphanable<HandshakingConnection>(
       self->listener_state_, self->tcp_server_, accepting_pollset,
-      std::move(acceptor), self->args_, std::move(memory_owner));
-  RefCountedPtr<HandshakingConnection> connection_ref =
-      connection->RefAsSubclass<HandshakingConnection>();
+      std::move(acceptor), self->args_);
+  RefCountedPtr<HandshakingConnection> connection_ref = connection->Ref();
   std::optional<ChannelArgs> new_args =
-      self->listener_state_->AddLogicalConnection(std::move(connection),
-                                                  self->args_, tcp);
+      self->listener_state_->AddHandshakingConnection(std::move(connection),
+                                                      self->args_, tcp);
   if (new_args.has_value()) {
     connection_ref->Start(std::move(endpoint), *new_args);
-  } else {
-    self->listener_state_->connection_quota()->ReleaseConnections(1);
   }
 }
 
@@ -1166,18 +1058,33 @@ void grpc_server_add_channel_from_fd(grpc_server* server, int fd,
   }
 
   if (!is_callv3) {
-    grpc_core::Transport* transport = grpc_create_chttp2_transport(
-        server_args, std::move(server_endpoint), false  // is_client
-    );
-    grpc_error_handle error =
-        core_server->SetupTransport(transport, nullptr, server_args);
-    if (error.ok()) {
-      grpc_chttp2_transport_start_reading(transport, nullptr, nullptr, nullptr,
-                                          nullptr);
+    if (!grpc_core::IsServerConnectionManagementEnabled()) {
+      grpc_core::Transport* transport = grpc_create_chttp2_transport(
+          server_args, std::move(server_endpoint), false  // is_client
+      );
+      grpc_error_handle error =
+          core_server->SetupTransport(transport, nullptr, server_args);
+      if (error.ok()) {
+        grpc_chttp2_transport_start_reading(transport, nullptr, nullptr,
+                                            nullptr, nullptr);
+      } else {
+        LOG(ERROR) << "Failed to create channel: "
+                   << grpc_core::StatusToString(error);
+        transport->Orphan();
+      }
     } else {
-      LOG(ERROR) << "Failed to create channel: "
-                 << grpc_core::StatusToString(error);
-      transport->Orphan();
+      grpc_core::OrphanablePtr<grpc_core::Transport> transport(
+          grpc_create_chttp2_transport(server_args, std::move(server_endpoint),
+                                       /*is_client=*/false));
+      auto transport_ref = transport->Ref();
+      absl::Status status = core_server->LegacyAddConnection(
+          std::move(transport), nullptr, server_args);
+      if (status.ok()) {
+        grpc_chttp2_transport_start_reading(transport_ref.get(), nullptr,
+                                            nullptr, nullptr, nullptr);
+      } else {
+        LOG(ERROR) << "Failed to create channel: " << status;
+      }
     }
   } else {
     std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
@@ -1188,18 +1095,32 @@ void grpc_server_add_channel_from_fd(grpc_server* server, int fd,
           std::move(event_engine_endpoint), grpc_core::SliceBuffer());
       std::shared_ptr<grpc_event_engine::experimental::EventEngine>
           event_engine_ptr = server_args.GetObjectRef<grpc_core::EventEngine>();
-      grpc_core::Transport* transport =
-          new grpc_core::http2::Http2ServerTransport(
-              std::move(promise_endpoint), server_args,
-              std::move(event_engine_ptr), [](absl::StatusOr<uint32_t>) {},
-              /*on_close_callback=*/nullptr);
-      grpc_error_handle error =
-          core_server->SetupTransport(transport, nullptr, server_args);
-      // SetupTransport will spawn the initial transport promises.
-      if (!error.ok()) {
-        LOG(ERROR) << "Failed to create channel: "
-                   << grpc_core::StatusToString(error);
-        transport->Orphan();
+      if (!grpc_core::IsServerConnectionManagementEnabled()) {
+        grpc_core::Transport* transport =
+            new grpc_core::http2::Http2ServerTransport(
+                std::move(promise_endpoint), server_args,
+                std::move(event_engine_ptr), [](absl::StatusOr<uint32_t>) {},
+                /*on_close_callback=*/nullptr);
+        grpc_error_handle error =
+            core_server->SetupTransport(transport, nullptr, server_args);
+        // SetupTransport will spawn the initial transport promises.
+        if (!error.ok()) {
+          LOG(ERROR) << "Failed to create channel: "
+                     << grpc_core::StatusToString(error);
+          transport->Orphan();
+        }
+      } else {
+        grpc_core::OrphanablePtr<grpc_core::Transport> transport(
+            new grpc_core::http2::Http2ServerTransport(
+                std::move(promise_endpoint), server_args,
+                std::move(event_engine_ptr), [](absl::StatusOr<uint32_t>) {},
+                /*on_close_callback=*/nullptr));
+        // LegacyAddConnection() will spawn the initial transport promises.
+        absl::Status status = core_server->LegacyAddConnection(
+            std::move(transport), nullptr, server_args);
+        if (!status.ok()) {
+          LOG(ERROR) << "Failed to create connection: " << status;
+        }
       }
     } else {
       LOG(ERROR) << "Failed to take endpoint.";

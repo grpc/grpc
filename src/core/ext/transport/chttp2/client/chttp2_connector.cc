@@ -394,8 +394,7 @@ void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
         (*result)->args.GetObject<Http2SettingsHandshakeResult>();
     GRPC_CHECK_NE(settings_handshake_result, nullptr);
     result_->max_concurrent_streams =
-        settings_handshake_result->peer_initial_settings()
-            .max_concurrent_streams();
+        settings_handshake_result->settings().peer().max_concurrent_streams();
     const bool is_callv1 =
         !((*result)->args.GetBool(GRPC_ARG_USE_V3_STACK).value_or(false));
     if (is_callv1) {

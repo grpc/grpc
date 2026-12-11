@@ -1945,6 +1945,7 @@ grpc_cc_library(
         "absl/status",
         "absl/status:statusor",
         "absl/strings",
+        "absl/time",
     ],
     visibility = ["//bazel:alt_grpc_base_legacy"],
     deps = [
@@ -1954,6 +1955,7 @@ grpc_cc_library(
         "channel_arg_names",
         "channelz",
         "config",
+        "connection_hdrs",
         "cpp_impl_of",
         "debug_location",
         "exec_ctx",
@@ -1973,6 +1975,7 @@ grpc_cc_library(
         "//src/core:activity",
         "//src/core:arena",
         "//src/core:arena_promise",
+        "//src/core:call_connection_context",
         "//src/core:call_destination",
         "//src/core:call_spine",
         "//src/core:cancel_callback",
@@ -1986,6 +1989,7 @@ grpc_cc_library(
         "//src/core:connectivity_state",
         "//src/core:context",
         "//src/core:dual_ref_counted",
+        "//src/core:endpoint_info_handshaker",
         "//src/core:error",
         "//src/core:error_utils",
         "//src/core:experiments",
@@ -2508,6 +2512,18 @@ grpc_cc_library(
 )
 
 grpc_cc_library(
+    name = "connection_hdrs",
+    hdrs = [
+        "include/grpc/connection.h",
+    ],
+    external_deps = [
+        "absl/strings",
+        "absl/time",
+    ],
+    visibility = ["//:__subpackages__"],
+)
+
+grpc_cc_library(
     name = "grpc_security_constants",
     hdrs = [
         "include/grpc/grpc_security_constants.h",
@@ -2932,6 +2948,28 @@ grpc_cc_library(
         ":reflection_v1alpha_cc_grpc",
     ],
     alwayslink = 1,
+)
+
+grpc_cc_library(
+    name = "grpcpp_server_connection",
+    srcs = [
+        "src/cpp/server/server_connection.cc",
+    ],
+    public_hdrs = [
+        "include/grpcpp/server_connection.h",
+    ],
+    visibility = [
+        "//:__subpackages__",
+        "//bazel:server_connection",
+    ],
+    deps = [
+        "connection_hdrs",
+        "grpc++_public_hdrs",
+        "grpc_base",
+        "//src/core:arena",
+        "//src/core:call_connection_context",
+        "//src/core:grpc_check",
+    ],
 )
 
 grpc_cc_library(
