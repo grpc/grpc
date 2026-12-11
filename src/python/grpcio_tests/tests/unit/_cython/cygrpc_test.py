@@ -84,6 +84,37 @@ class TypeSmokeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Test method anyway!"):
             channel.next_call_event()
 
+    def test_register_method_after_destroy_unstarted(self):
+        """register_method() on a destroyed server raises instead of crashing.
+
+        destroy() frees the C server and sets c_server to NULL. Without the
+        NULL check in register_method(), the NULL pointer would be passed to
+        grpc_server_register_method() and segfault the process. With it,
+        ValueError is raised.
+
+        gRPC's own callers never do this, so this only guards direct use of
+        the private Cython API. A regression here crashes the test runner
+        rather than failing this test.
+        """
+        server = cygrpc.Server((), False)
+        server.destroy()
+        with self.assertRaisesRegex(ValueError, "the server has been destroyed"):
+            server.register_method("/t/M")
+
+    def test_register_method_after_destroy_started(self):
+        """register_method() on a destroyed STARTED server raises instead of crashing.
+
+        Same sink as the unstarted case, reached after start() + destroy().
+        A regression here crashes the test runner rather than failing this
+        test.
+        """
+        server = cygrpc.Server((), False)
+        server.add_http2_port(b"127.0.0.1:0")
+        server.start(backup_queue=True)
+        server.destroy()
+        with self.assertRaisesRegex(ValueError, "the server has been destroyed"):
+            server.register_method("/t/N")
+
     def test_metadata_plugin_call_credentials_up_down(self):
         cygrpc.MetadataPluginCallCredentials(
             _metadata_plugin, b"test plugin name!"
