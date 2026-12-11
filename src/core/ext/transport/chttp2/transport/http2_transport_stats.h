@@ -32,6 +32,7 @@
 #include "src/core/telemetry/stats_data.h"
 #include "src/core/transport/auth_context.h"
 #include "src/core/util/time.h"
+#include "src/core/util/useful.h"
 
 namespace grpc_core {
 namespace http2 {
@@ -57,25 +58,29 @@ class Http2TransportStats {
 
   // Records the payload size (in bytes) of an incoming DATA frame.
   void RecordReadDataFrameSize(const uint32_t data_frame_size) {
-    stats_collector_->IncrementHttp2ReadDataFrameSize(data_frame_size);
+    stats_collector_->IncrementHttp2ReadDataFrameSize(
+        ClampToNonNegativeInt(data_frame_size));
   }
 
   // Records the payload size (in bytes) of an outgoing gRPC message.
   // This function is thread-safe.
   void RecordSendMessageSize(const uint64_t send_message_size) {
-    stats_collector_->IncrementHttp2SendMessageSize(send_message_size);
+    stats_collector_->IncrementHttp2SendMessageSize(
+        ClampToNonNegativeInt(send_message_size));
   }
 
   // Increments the count of transport write cycles initiated and records the
   // target byte size available for writing in a transport write cycle.
   void BeginWrite(const size_t write_target_size) {
     stats_collector_->IncrementHttp2WritesBegun();
-    stats_collector_->IncrementHttp2WriteTargetSize(write_target_size);
+    stats_collector_->IncrementHttp2WriteTargetSize(
+        ClampToNonNegativeInt(write_target_size));
   }
 
   // Records the payload size (in bytes) of an outgoing DATA frame.
   void RecordWriteDataFrameSize(const size_t data_frame_size) {
-    stats_collector_->IncrementHttp2WriteDataFrameSize(data_frame_size);
+    stats_collector_->IncrementHttp2WriteDataFrameSize(
+        ClampToNonNegativeInt(data_frame_size));
   }
 
   // Increments the count of non-ACK SETTINGS frames sent.
@@ -93,10 +98,12 @@ class Http2TransportStats {
     const Timestamp now = Timestamp::Now();
     if (last_transport_window_update_time_ != Timestamp::InfPast()) {
       stats_collector_->IncrementHttp2TransportWindowUpdatePeriod(
-          (now - last_transport_window_update_time_).millis());
+          ClampToNonNegativeInt(
+              (now - last_transport_window_update_time_).millis()));
     }
     last_transport_window_update_time_ = now;
-    stats_collector_->IncrementHttp2TransportRemoteWindowUpdate(increment);
+    stats_collector_->IncrementHttp2TransportRemoteWindowUpdate(
+        ClampToNonNegativeInt(increment));
   }
 
   // Records the window size increment from an incoming stream-level
@@ -108,9 +115,10 @@ class Http2TransportStats {
     const Timestamp now = Timestamp::Now();
     if (last_window_update_time != Timestamp::InfPast()) {
       stats_collector_->IncrementHttp2StreamWindowUpdatePeriod(
-          (now - last_window_update_time).millis());
+          ClampToNonNegativeInt((now - last_window_update_time).millis()));
     }
-    stats_collector_->IncrementHttp2StreamRemoteWindowUpdate(increment);
+    stats_collector_->IncrementHttp2StreamRemoteWindowUpdate(
+        ClampToNonNegativeInt(increment));
     return now;
   }
 
