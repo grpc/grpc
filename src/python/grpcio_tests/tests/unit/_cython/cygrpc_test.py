@@ -84,6 +84,33 @@ class TypeSmokeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Test method anyway!"):
             channel.next_call_event()
 
+    def test_compression_algorithm_name_invalid(self):
+        """compression_algorithm_name() on an invalid algorithm raises.
+
+        The core grpc_compression_algorithm_name() returns 0 for an
+        invalid algorithm without setting *name. Without the return
+        check here, the uninitialized pointer was returned as bytes
+        (a strlen-terminated read of stack memory), so e.g.
+        compression_algorithm_name(999) returned varying garbage
+        bytes on every call. With the check, ValueError is raised.
+        Valid algorithms are unaffected.
+        """
+        with self.assertRaisesRegex(ValueError, "999"):
+            cygrpc.compression_algorithm_name(999)
+        # Negative input instead of 2**31: 2**31 overflows the C enum
+        # conversion on some platforms/Cython versions (OverflowError
+        # before core is reached), while -1 always reaches core and
+        # is rejected there.
+        with self.assertRaisesRegex(ValueError, "-1"):
+            cygrpc.compression_algorithm_name(-1)
+        self.assertEqual(
+            b"identity", cygrpc.compression_algorithm_name(0)
+        )
+        self.assertEqual(
+            b"deflate", cygrpc.compression_algorithm_name(1)
+        )
+        self.assertEqual(b"gzip", cygrpc.compression_algorithm_name(2))
+
     def test_metadata_plugin_call_credentials_up_down(self):
         cygrpc.MetadataPluginCallCredentials(
             _metadata_plugin, b"test plugin name!"
