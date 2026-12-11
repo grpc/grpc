@@ -423,6 +423,23 @@ TEST(Http2SettingsTest, WireIdToNameWorks) {
   EXPECT_EQ(Http2Settings::WireIdToName(65030), "UNKNOWN (65030)");
 }
 
+TEST(Http2SettingsTest, IsKnownSettingIdWorks) {
+  EXPECT_TRUE(Http2Settings::IsKnownSettingId(1));
+  EXPECT_TRUE(Http2Settings::IsKnownSettingId(2));
+  EXPECT_TRUE(Http2Settings::IsKnownSettingId(3));
+  EXPECT_TRUE(Http2Settings::IsKnownSettingId(4));
+  EXPECT_TRUE(Http2Settings::IsKnownSettingId(5));
+  EXPECT_TRUE(Http2Settings::IsKnownSettingId(6));
+  EXPECT_TRUE(Http2Settings::IsKnownSettingId(65027));
+  EXPECT_TRUE(Http2Settings::IsKnownSettingId(65028));
+  EXPECT_TRUE(Http2Settings::IsKnownSettingId(65029));
+
+  EXPECT_FALSE(Http2Settings::IsKnownSettingId(0));
+  EXPECT_FALSE(Http2Settings::IsKnownSettingId(7));
+  EXPECT_FALSE(Http2Settings::IsKnownSettingId(65026));
+  EXPECT_FALSE(Http2Settings::IsKnownSettingId(65030));
+}
+
 TEST(Http2SettingsTest, ApplyHeaderTableSizeWorks) {
   Http2Settings settings;
   EXPECT_EQ(settings.Apply(1, 1), Http2ErrorCode::kNoError);
@@ -644,72 +661,49 @@ TEST(Http2SettingsManagerTest,
             Http2ErrorCode::kConnectError);
 }
 
-TEST(Http2SettingsManagerTest, NoAckNeededInitially) {
-  // No ACK should be sent initially.
+TEST(Http2SettingsManagerTest, InitFromHandshakeWorks) {
   Http2SettingsManager settings_manager;
-  EXPECT_EQ(settings_manager.MaybeSendAck(), 0u);
-}
+  Http2Settings local_sent;
+  local_sent.SetInitialWindowSize(100000);
+  local_sent.SetMaxFrameSize(32768);
+  Http2Settings peer_initial;
+  peer_initial.SetMaxConcurrentStreams(50);
+  peer_initial.SetAllowTrueBinaryMetadata(true);
 
-TEST(Http2SettingsManagerTest, AckNeededAfterEmptySettings) {
-  // If we receive an empty SETTINGS frame, we should send an ACK.
-  Http2SettingsManager settings_manager;
-  settings_manager.OnSettingsReceived();
-  EXPECT_EQ(settings_manager.MaybeSendAck(), 1u);
-  EXPECT_EQ(settings_manager.MaybeSendAck(), 0u);
-}
+  EXPECT_FALSE(settings_manager.IsAwaitingAck());
+  settings_manager.InitFromHandshake(local_sent, peer_initial);
 
-TEST(Http2SettingsManagerTest, AckNeededAfterValidSettings) {
-  // If we receive a valid SETTINGS frame, we should send an ACK.
-  Http2SettingsManager settings_manager;
-  std::vector<Http2SettingsFrame::Setting> settings = {
-      {Http2Settings::kHeaderTableSizeWireId, 1000},
-      {Http2Settings::kMaxConcurrentStreamsWireId, 200}};
-  settings_manager.OnSettingsReceived();
-  EXPECT_EQ(settings_manager.MaybeSendAck(), 1u);
-  EXPECT_EQ(settings_manager.MaybeSendAck(), 0u);
-}
-
-TEST(Http2SettingsManagerTest, MultipleAcksNeeded) {
-  // If we receive multiple SETTINGS frames before sending an ACK,
-  // we should send an ACK for each.
-  Http2SettingsManager settings_manager;
-  settings_manager.OnSettingsReceived();
-  settings_manager.OnSettingsReceived();
-  EXPECT_EQ(settings_manager.MaybeSendAck(), 2u);
-  EXPECT_EQ(settings_manager.MaybeSendAck(), 0u);
-}
-
-TEST(Http2SettingsManagerTest, PreviousSettingsPromiseResolved) {
-  Http2SettingsManager settings_manager;
-  EXPECT_TRUE(settings_manager.IsPreviousSettingsPromiseResolved());
-  settings_manager.SetPreviousSettingsPromiseResolved(false);
-  EXPECT_FALSE(settings_manager.IsPreviousSettingsPromiseResolved());
-  settings_manager.SetPreviousSettingsPromiseResolved(true);
-  EXPECT_TRUE(settings_manager.IsPreviousSettingsPromiseResolved());
-}
-
-TEST(Http2SettingsManagerTest, MaybeSendUpdateWithPreviousSettingsPromise) {
-  Http2SettingsManager settings_manager;
-  // Initially, settings should be sent.
-  EXPECT_THAT(settings_manager.MaybeSendUpdate(),
-              SettingsFrame(KeyValueVec{{4, 65535}}));
+  EXPECT_TRUE(settings_manager.IsAwaitingAck());
+  EXPECT_EQ(settings_manager.local(), local_sent);
+  EXPECT_EQ(settings_manager.acked().initial_window_size(), 65535u);
+  EXPECT_EQ(settings_manager.peer(), peer_initial);
+  // Since the initial SETTINGS frame was already sent during handshake and
+  // local_ has not changed since, MaybeSendUpdate() should return nullopt.
+  EXPECT_EQ(settings_manager.MaybeSendUpdate(), std::nullopt);
+  // Receiving the peer's ACK of the handshake SETTINGS frame should succeed.
   EXPECT_TRUE(settings_manager.AckLastSend());
-  // If we set promise resolved to false, MaybeSendUpdate should return nullopt.
-  settings_manager.SetPreviousSettingsPromiseResolved(false);
-  EXPECT_EQ(settings_manager.MaybeSendUpdate(), std::nullopt);
-  // If we set promise resolved to true, MaybeSendUpdate should return nullopt
-  // as settings are already sent.
-  settings_manager.SetPreviousSettingsPromiseResolved(true);
-  EXPECT_EQ(settings_manager.MaybeSendUpdate(), std::nullopt);
+  EXPECT_FALSE(settings_manager.IsAwaitingAck());
+  EXPECT_EQ(settings_manager.acked(), local_sent);
+  // A second unsolicited ACK should fail.
+  EXPECT_FALSE(settings_manager.AckLastSend());
+}
 
-  // Change settings
-  settings_manager.mutable_local().SetMaxFrameSize(100000);
-  settings_manager.SetPreviousSettingsPromiseResolved(false);
+TEST(Http2SettingsManagerTest, InitFromHandshakeWithSubsequentLocalUpdate) {
+  Http2SettingsManager settings_manager;
+  Http2Settings local_sent;
+  local_sent.SetInitialWindowSize(100000);
+  Http2Settings peer_initial;
+
+  settings_manager.InitFromHandshake(local_sent, peer_initial);
+  // Mutate local settings before receiving the ACK for the handshake SETTINGS.
+  settings_manager.mutable_local().SetMaxFrameSize(32768);
+  // While waiting for the handshake SETTINGS ACK, MaybeSendUpdate() returns
+  // nullopt.
   EXPECT_EQ(settings_manager.MaybeSendUpdate(), std::nullopt);
-  settings_manager.SetPreviousSettingsPromiseResolved(true);
-  EXPECT_THAT(settings_manager.MaybeSendUpdate(),
-              SettingsFrame(KeyValueVec{{5, 100000}}));
+  // Once the handshake SETTINGS ACK arrives, MaybeSendUpdate() sends the diff.
   EXPECT_TRUE(settings_manager.AckLastSend());
+  EXPECT_THAT(settings_manager.MaybeSendUpdate(),
+              SettingsFrame(KeyValueVec{{5, 32768}}));
 }
 
 }  // namespace grpc_core

@@ -19,10 +19,12 @@
 #ifndef GRPC_TEST_CORE_TSI_TRANSPORT_SECURITY_TEST_LIB_H
 #define GRPC_TEST_CORE_TSI_TRANSPORT_SECURITY_TEST_LIB_H
 
+#include <grpc/event_engine/event_engine.h>
 #include <grpc/support/sync.h>
 #include <openssl/x509v3.h>
 
 #include "src/core/tsi/transport_security_interface.h"
+#include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h"
 
 #define TSI_TEST_TINY_HANDSHAKE_BUFFER_SIZE 32
 #define TSI_TEST_SMALL_HANDSHAKE_BUFFER_SIZE 128
@@ -33,7 +35,10 @@
 #define TSI_TEST_SMALL_SERVER_MAX_OUTPUT_PROTECTED_FRAME_SIZE 43
 #define TSI_TEST_DEFAULT_BUFFER_SIZE 4096
 #define TSI_TEST_DEFAULT_PROTECTED_BUFFER_SIZE 16384
-#define TSI_TEST_DEFAULT_CHANNEL_SIZE 32768
+// Sized to fit large post-quantum handshakes (e.g. ML-DSA-87 certificate
+// chains, TLS 1.3 NewSessionTicket messages embedding the client chain, and
+// TSI_TEST_BIG_MESSAGE_SIZE round-trip frames) in the simulated channel buffer.
+#define TSI_TEST_DEFAULT_CHANNEL_SIZE 131072
 #define TSI_TEST_BIG_MESSAGE_SIZE 17000
 #define TSI_TEST_SMALL_MESSAGE_SIZE 10
 #define TSI_TEST_NUM_OF_ARGUMENTS 7
@@ -217,7 +222,9 @@ void tsi_test_frame_protector_receive_message_from_peer(
 // This method performs a full TSI handshake between a client and a server.
 // Note that the test library will implement the new TSI handshaker API to
 // perform handshakes.
-void tsi_test_do_handshake(tsi_test_fixture* fixture);
+void tsi_test_do_handshake(tsi_test_fixture* fixture,
+                           grpc_event_engine::experimental::FuzzingEventEngine*
+                               event_engine = nullptr);
 
 // This method performs a round trip test between the client and the server.
 // That is, the client sends a protected message to a server who receives the

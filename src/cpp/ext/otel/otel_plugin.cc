@@ -63,6 +63,10 @@ bool IsMetricEnabledByDefault(absl::string_view) { return false; }
 bool IsOpenTelemetryLabelOptional(absl::string_view label_key) {
   // TODO(ctiller): register other optional labels here with
   // `if (label_key =="xyz") return true;` checks.
+  if (label_key == grpc_core::kMetricLabelLocality ||
+      label_key == grpc_core::kMetricLabelBackendService) {
+    return true;
+  }
   return absl::StartsWith(label_key, "test_optional.");
 }
 
@@ -71,6 +75,10 @@ absl::string_view OpenTelemetryMethodKey() { return "grpc.method"; }
 absl::string_view OpenTelemetryStatusKey() { return "grpc.status"; }
 
 absl::string_view OpenTelemetryTargetKey() { return "grpc.target"; }
+
+absl::string_view OpenTelemetryCustomLabelKey() {
+  return grpc_core::kMetricLabelTelemetry;
+}
 
 namespace {
 absl::flat_hash_set<std::string> BaseMetrics() {
@@ -85,6 +93,8 @@ absl::flat_hash_set<std::string> BaseMetrics() {
       std::string(
           grpc::OpenTelemetryPluginBuilder::
               kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName),
+      std::string(
+          grpc::OpenTelemetryPluginBuilder::kClientCallDurationInstrumentName),
       std::string(
           grpc::OpenTelemetryPluginBuilder::kServerCallStartedInstrumentName),
       std::string(
@@ -499,45 +509,65 @@ class OpenTelemetryPluginImpl::CounterExporter final {
                       observer,
                   grpc_core::InstrumentMetadata::Shape shape)
         : observer_(std::move(observer)), shape_(shape) {}
-    void Counter(absl::Span<const std::string> label_keys,
+    void Counter(grpc_core::InstrumentLabelList label_keys,
                  absl::Span<const std::string> label_values, absl::string_view,
                  uint64_t value) override {
       GRPC_DCHECK(
           std::holds_alternative<grpc_core::InstrumentMetadata::CounterShape>(
               shape_));
+      std::vector<std::string> label_key_strings;
+      label_key_strings.reserve(label_keys.size());
+      for (const auto& label : label_keys) {
+        label_key_strings.push_back(std::string(label.label()));
+      }
       LOG(ERROR) << "Counter: " << value
-                 << " label_keys: " << absl::StrJoin(label_keys, ",")
+                 << " label_keys: " << absl::StrJoin(label_key_strings, ",")
                  << " label_values: " << absl::StrJoin(label_values, ",");
-      ExportedMetricKeyValueIterable labels_iterable(label_keys, label_values);
+      ExportedMetricKeyValueIterable labels_iterable(label_key_strings,
+                                                     label_values);
       observer_->Observe(value, labels_iterable);
     }
-    void UpDownCounter(absl::Span<const std::string> label_keys,
+    void UpDownCounter(grpc_core::InstrumentLabelList label_keys,
                        absl::Span<const std::string> label_values,
                        absl::string_view, uint64_t value) override {
       GRPC_DCHECK(std::holds_alternative<
                   grpc_core::InstrumentMetadata::UpDownCounterShape>(shape_));
+      std::vector<std::string> label_key_strings;
+      label_key_strings.reserve(label_keys.size());
+      for (const auto& label : label_keys) {
+        label_key_strings.push_back(std::string(label.label()));
+      }
       LOG(ERROR) << "UpDownCounter: " << value
-                 << " label_keys: " << absl::StrJoin(label_keys, ",")
+                 << " label_keys: " << absl::StrJoin(label_key_strings, ",")
                  << " label_values: " << absl::StrJoin(label_values, ",");
-      ExportedMetricKeyValueIterable labels_iterable(label_keys, label_values);
+      ExportedMetricKeyValueIterable labels_iterable(label_key_strings,
+                                                     label_values);
       observer_->Observe(value, labels_iterable);
     }
-    void Histogram(absl::Span<const std::string>, absl::Span<const std::string>,
-                   absl::string_view, grpc_core::HistogramBuckets,
-                   absl::Span<const uint64_t>) override {
+    void Int64Histogram(grpc_core::InstrumentLabelList,
+                        absl::Span<const std::string>, absl::string_view,
+                        grpc_core::Int64HistogramBuckets,
+                        absl::Span<const uint64_t>) override {
       LOG(FATAL) << "Expected a counter, got a histogram";
     }
-    void DoubleGauge(absl::Span<const std::string>,
+    void DoubleHistogram(grpc_core::InstrumentLabelList,
+                         absl::Span<const std::string>, absl::string_view,
+                         grpc_core::DoubleHistogramBuckets,
+                         absl::Span<const uint64_t>) override {
+      LOG(FATAL) << "Expected a counter, got a double histogram";
+    }
+    void DoubleGauge(grpc_core::InstrumentLabelList,
                      absl::Span<const std::string>, absl::string_view,
                      double) override {
       LOG(FATAL) << "Expected a counter, got a double gauge";
     }
-    void IntGauge(absl::Span<const std::string>, absl::Span<const std::string>,
+    void IntGauge(grpc_core::InstrumentLabelList, absl::Span<const std::string>,
                   absl::string_view, int64_t) override {
       LOG(FATAL) << "Expected a counter, got an int gauge";
     }
-    void UintGauge(absl::Span<const std::string>, absl::Span<const std::string>,
-                   absl::string_view, uint64_t) override {
+    void UintGauge(grpc_core::InstrumentLabelList,
+                   absl::Span<const std::string>, absl::string_view,
+                   uint64_t) override {
       LOG(FATAL) << "Expected a counter, got a uint gauge";
     }
 
@@ -556,7 +586,6 @@ void OpenTelemetryPluginImpl::QueryMetrics(
     absl::Span<const absl::string_view> metrics, grpc_core::MetricsSink& sink) {
   grpc_core::MetricsQuery()
       .OnlyMetrics(std::vector<std::string>(metrics.begin(), metrics.end()))
-      .CollapseLabels(collapse_labels_)
       .Run(collection_scope_, sink);
 }
 
@@ -634,6 +663,15 @@ OpenTelemetryPluginImpl::OpenTelemetryPluginImpl(
               grpc::OpenTelemetryPluginBuilder::
                   kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName),
           "Compressed message bytes received per call attempt", "By");
+    }
+    if (metrics.contains(grpc::OpenTelemetryPluginBuilder::
+                             kClientCallDurationInstrumentName)) {
+      client_.call.duration = meter->CreateDoubleHistogram(
+          std::string(grpc::OpenTelemetryPluginBuilder::
+                          kClientCallDurationInstrumentName),
+          "End-to-end time taken to complete an RPC from the application’s "
+          "perspective",
+          "s");
     }
     if (metrics.contains(grpc::OpenTelemetryPluginBuilder::
                              kServerCallStartedInstrumentName)) {
@@ -716,10 +754,10 @@ OpenTelemetryPluginImpl::OpenTelemetryPluginImpl(
           [&](const grpc_core::InstrumentMetadata::Description* description) {
             if (!metrics.contains(description->name)) return;
             for (const auto& label : description->domain->label_names()) {
-              if (!internal::IsOpenTelemetryLabelOptional(label) ||
-                  optional_label_keys.find(label) !=
+              if (!internal::IsOpenTelemetryLabelOptional(label.label()) ||
+                  optional_label_keys.find(label.label()) !=
                       optional_label_keys.end()) {
-                labels.insert(label);
+                labels.insert(std::string(label.label()));
               }
             }
             grpc_core::Match(
@@ -751,12 +789,26 @@ OpenTelemetryPluginImpl::OpenTelemetryPluginImpl(
                 [&](grpc_core::InstrumentMetadata::UintGaugeShape) {
                   LOG(FATAL) << "Uint gauge shape is not supported yet";
                 },
-                [&](grpc_core::InstrumentMetadata::HistogramShape) {
-                  LOG(FATAL) << "Histogram shape is not supported yet";
+                [&](grpc_core::InstrumentMetadata::Int64HistogramShape) {
+                  uint64_histograms_.emplace(
+                      description, meter->CreateUInt64Histogram(
+                                       std::string(description->name),
+                                       std::string(description->description),
+                                       std::string(description->unit)));
+                },
+                [&](grpc_core::InstrumentMetadata::DoubleHistogramShape) {
+                  double_histograms_.emplace(
+                      description, meter->CreateDoubleHistogram(
+                                       std::string(description->name),
+                                       std::string(description->description),
+                                       std::string(description->unit)));
                 });
           });
-      std::vector<std::string> labels_vec(labels.begin(), labels.end());
-      collection_scope_ = grpc_core::CreateCollectionScope({}, labels_vec);
+      grpc_core::InstrumentLabelSet label_set;
+      for (const auto& label : labels) {
+        label_set.Set(grpc_core::InstrumentLabel(label));
+      }
+      collection_scope_ = grpc_core::CreateCollectionScope({}, label_set);
     }
     // Non-per-call metrics.
     grpc_core::GlobalInstrumentsRegistry::ForEach(
@@ -899,21 +951,19 @@ OpenTelemetryPluginImpl::~OpenTelemetryPluginImpl() {
   }
 }
 
-namespace {
-constexpr absl::string_view kLocality = "grpc.lb.locality";
-constexpr absl::string_view kBackendService = "grpc.lb.backend_service";
-}  // namespace
-
 absl::string_view OpenTelemetryPluginImpl::OptionalLabelKeyToString(
     grpc_core::ClientCallTracerInterface::CallAttemptTracer::OptionalLabelKey
         key) {
   switch (key) {
     case grpc_core::ClientCallTracerInterface::CallAttemptTracer::
         OptionalLabelKey::kLocality:
-      return kLocality;
+      return grpc_core::kMetricLabelLocality;
     case grpc_core::ClientCallTracerInterface::CallAttemptTracer::
         OptionalLabelKey::kBackendService:
-      return kBackendService;
+      return grpc_core::kMetricLabelBackendService;
+    case grpc_core::ClientCallTracerInterface::CallAttemptTracer::
+        OptionalLabelKey::kTelemetryLabel:
+      return OpenTelemetryCustomLabelKey();
     default:
       grpc_core::Crash("Illegal OptionalLabelKey index");
   }
@@ -922,12 +972,15 @@ absl::string_view OpenTelemetryPluginImpl::OptionalLabelKeyToString(
 std::optional<
     grpc_core::ClientCallTracerInterface::CallAttemptTracer::OptionalLabelKey>
 OpenTelemetryPluginImpl::OptionalLabelStringToKey(absl::string_view key) {
-  if (key == kLocality) {
+  if (key == grpc_core::kMetricLabelLocality) {
     return grpc_core::ClientCallTracerInterface::CallAttemptTracer::
         OptionalLabelKey::kLocality;
-  } else if (key == kBackendService) {
+  } else if (key == grpc_core::kMetricLabelBackendService) {
     return grpc_core::ClientCallTracerInterface::CallAttemptTracer::
         OptionalLabelKey::kBackendService;
+  } else if (key == OpenTelemetryCustomLabelKey()) {
+    return grpc_core::ClientCallTracerInterface::CallAttemptTracer::
+        OptionalLabelKey::kTelemetryLabel;
   }
   return std::nullopt;
 }
@@ -1100,6 +1153,103 @@ void OpenTelemetryPluginImpl::RecordHistogram(
   }
 }
 
+namespace {
+
+// ScopedKeyValueIterable filters label keys and values based on a collection
+// scope.
+class ScopedKeyValueIterable final
+    : public opentelemetry::common::KeyValueIterable {
+ public:
+  ScopedKeyValueIterable(const grpc_core::InstrumentLabelList& domain_labels,
+                         absl::Span<const std::string> label_values,
+                         const grpc_core::CollectionScope& collection_scope)
+      : domain_labels_(domain_labels),
+        label_values_(label_values),
+        collection_scope_(collection_scope) {
+    GRPC_CHECK_EQ(domain_labels_.size(), label_values_.size());
+  }
+
+  bool ForEachKeyValue(opentelemetry::nostd::function_ref<
+                       bool(opentelemetry::nostd::string_view,
+                            opentelemetry::common::AttributeValue)>
+                           callback) const noexcept override {
+    for (size_t i = 0; i < domain_labels_.size(); ++i) {
+      if (collection_scope_.ObservesLabel(domain_labels_[i])) {
+        if (!callback(
+                AbslStrViewToOpenTelemetryStrView(domain_labels_[i].label()),
+                AbslStrViewToOpenTelemetryStrView(label_values_[i]))) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  size_t size() const noexcept override {
+    size_t count = 0;
+    for (const grpc_core::InstrumentLabel label : domain_labels_) {
+      if (collection_scope_.ObservesLabel(label)) ++count;
+    }
+    return count;
+  }
+
+ private:
+  const grpc_core::InstrumentLabelList& domain_labels_;
+  const absl::Span<const std::string> label_values_;
+  const grpc_core::CollectionScope& collection_scope_;
+};
+
+}  // namespace
+
+// Filters labels based on the collection scope and records value in the stored
+// histogram. Returns if no histogram with this description exists.
+// OpenTelemetry only has uint64 histograms so negative values are stored in the
+// "0" bucket.
+void OpenTelemetryPluginImpl::RecordHistogram(
+    const grpc_core::InstrumentMetadata::Description* description,
+    int64_t value, absl::Span<const std::string> label_values) {
+  if (meter_provider_ == nullptr || description == nullptr ||
+      collection_scope_ == nullptr) {
+    return;
+  }
+  auto hist = uint64_histograms_.find(description);
+  if (hist == uint64_histograms_.end() || hist->second == nullptr) return;
+  const grpc_core::InstrumentLabelList domain_labels =
+      description->domain->label_names();
+  if (domain_labels.empty()) {
+    hist->second->Record(static_cast<uint64_t>(value < 0 ? 0 : value),
+                         opentelemetry::context::Context{});
+  } else {
+    hist->second->Record(
+        static_cast<uint64_t>(value < 0 ? 0 : value),
+        ScopedKeyValueIterable(domain_labels, label_values, *collection_scope_),
+        opentelemetry::context::Context{});
+  }
+}
+
+// Filters labels based on the collection scope and records value in the stored
+// histogram. Returns if no histogram with this description exists.
+void OpenTelemetryPluginImpl::RecordHistogram(
+    const grpc_core::InstrumentMetadata::Description* description, double value,
+    absl::Span<const std::string> label_values) {
+  if (meter_provider_ == nullptr || description == nullptr ||
+      collection_scope_ == nullptr) {
+    return;
+  }
+  auto hist = double_histograms_.find(description);
+  if (hist == double_histograms_.end() || hist->second == nullptr) return;
+  const grpc_core::InstrumentLabelList domain_labels =
+      description->domain->label_names();
+  if (domain_labels.empty()) {
+    hist->second->Record(value, opentelemetry::context::Context{});
+  } else {
+    hist->second->Record(
+        value,
+        ScopedKeyValueIterable(domain_labels, label_values, *collection_scope_),
+        opentelemetry::context::Context{});
+  }
+}
+
 void OpenTelemetryPluginImpl::AddCallback(
     grpc_core::RegisteredMetricCallback* callback) {
   if (meter_provider_ == nullptr) return;
@@ -1107,7 +1257,7 @@ void OpenTelemetryPluginImpl::AddCallback(
       std::variant<CallbackGaugeState<int64_t>*, CallbackGaugeState<double>*>>
       gauges_that_need_to_add_callback;
   {
-    grpc_core::MutexLock lock(&mu_);
+    grpc_core::MutexLock lock(mu_);
     callback_timestamps_.emplace(callback, grpc_core::Timestamp::InfPast());
     for (const auto& handle : callback->metrics()) {
       const auto& descriptor =
@@ -1181,7 +1331,7 @@ void OpenTelemetryPluginImpl::RemoveCallback(
     grpc_core::RegisteredMetricCallback* callback) {
   if (meter_provider_ == nullptr) return;
   {
-    grpc_core::MutexLock lock(&mu_);
+    grpc_core::MutexLock lock(mu_);
     callback_timestamps_.erase(callback);
     for (const auto& handle : callback->metrics()) {
       const auto& descriptor =
@@ -1273,7 +1423,7 @@ void OpenTelemetryPluginImpl::CallbackGaugeState<ValueType>::
                           void* arg) {
   auto* callback_gauge_state = static_cast<CallbackGaugeState<ValueType>*>(arg);
   auto now = grpc_core::Timestamp::Now();
-  grpc_core::MutexLock plugin_lock(&callback_gauge_state->ot_plugin->mu_);
+  grpc_core::MutexLock plugin_lock(callback_gauge_state->ot_plugin->mu_);
   for (auto& elem : callback_gauge_state->caches) {
     auto* registered_metric_callback = elem.first;
     auto iter = callback_gauge_state->ot_plugin->callback_timestamps_.find(
@@ -1508,6 +1658,8 @@ constexpr absl::string_view OpenTelemetryPluginBuilder::
     kClientAttemptSentTotalCompressedMessageSizeInstrumentName;
 constexpr absl::string_view OpenTelemetryPluginBuilder::
     kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName;
+constexpr absl::string_view
+    OpenTelemetryPluginBuilder::kClientCallDurationInstrumentName;
 constexpr absl::string_view
     OpenTelemetryPluginBuilder::kServerCallStartedInstrumentName;
 constexpr absl::string_view

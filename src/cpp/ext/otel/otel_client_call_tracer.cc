@@ -18,12 +18,15 @@
 
 #include "src/cpp/ext/otel/otel_client_call_tracer.h"
 
+#include <grpc/context_types.h>
 #include <grpc/status.h>
+#include <grpc/support/log.h>
 #include <grpc/support/port_platform.h>
 #include <grpc/support/time.h>
 #include <stdint.h>
 
 #include <array>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -48,6 +51,7 @@
 #include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/lib/surface/call.h"
 #include "src/core/telemetry/tcp_tracer.h"
+#include "src/core/telemetry/telemetry_label.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/sync.h"
 #include "src/cpp/ext/otel/key_value_iterable.h"
@@ -120,12 +124,23 @@ OpenTelemetryPluginImpl::ClientCallTracerInterface::
         OpenTelemetryPluginImpl::ClientCallTracerInterface* const parent,
         uint64_t attempt_num, bool is_transparent_retry)
     : parent_(parent), start_time_(absl::Now()) {
+  absl::string_view telemetry_label;
+  if (auto* label = parent->arena_->GetContext<grpc_core::TelemetryLabel>();
+      label != nullptr) {
+    telemetry_label = label->value;
+  }
+  SetOptionalLabelImpl(OptionalLabelKey::kTelemetryLabel, telemetry_label);
   if (parent_->otel_plugin_->client_.attempt.started != nullptr) {
-    std::array<std::pair<absl::string_view, absl::string_view>, 2>
+    absl::InlinedVector<std::pair<absl::string_view, absl::string_view>, 3>
         additional_labels = {
             {{OpenTelemetryMethodKey(), parent_->MethodForStats()},
              {OpenTelemetryTargetKey(),
               parent_->scope_config_->filtered_target()}}};
+    if (parent->otel_plugin_->per_call_optional_label_bits_.test(
+            static_cast<size_t>(OptionalLabelKey::kTelemetryLabel))) {
+      additional_labels.emplace_back(OpenTelemetryCustomLabelKey(),
+                                     telemetry_label);
+    }
     // We might not have all the injected labels that we want at this point, so
     // avoid recording a subset of injected labels here.
     parent_->otel_plugin_->client_.attempt.started->Add(
@@ -173,6 +188,15 @@ void OpenTelemetryPluginImpl::ClientCallTracerInterface::CallAttemptTracer<
 template <typename UnrefBehavior>
 void OpenTelemetryPluginImpl::ClientCallTracerInterface::CallAttemptTracer<
     UnrefBehavior>::RecordSendInitialMetadata(grpc_metadata_batch*
+                                                  send_initial_metadata) {
+  GRPC_CHECK(
+      !grpc_core::IsCallTracerSendInitialMetadataIsAnAnnotationEnabled());
+  MutateSendInitialMetadata(send_initial_metadata);
+}
+
+template <typename UnrefBehavior>
+void OpenTelemetryPluginImpl::ClientCallTracerInterface::CallAttemptTracer<
+    UnrefBehavior>::MutateSendInitialMetadata(grpc_metadata_batch*
                                                   send_initial_metadata) {
   parent_->scope_config_->active_plugin_options_view().ForEach(
       [&](const InternalOpenTelemetryPluginOption& plugin_option,
@@ -315,7 +339,7 @@ void OpenTelemetryPluginImpl::ClientCallTracerInterface::
         ->Record(incoming_bytes, labels, opentelemetry::context::Context{});
   }
   if (parent_->otel_plugin_->client_.call.retry_delay != nullptr) {
-    grpc_core::MutexLock lock(&parent_->mu_);
+    grpc_core::MutexLock lock(parent_->mu_);
     if (--parent_->num_active_attempts_ == 0) {
       parent_->time_at_last_attempt_end_ = absl::Now();
     }
@@ -364,8 +388,17 @@ void OpenTelemetryPluginImpl::ClientCallTracerInterface::CallAttemptTracer<
 
 template <typename UnrefBehavior>
 void OpenTelemetryPluginImpl::ClientCallTracerInterface::CallAttemptTracer<
-    UnrefBehavior>::RecordAnnotation(const Annotation& /*annotation*/) {
-  // Not implemented
+    UnrefBehavior>::RecordAnnotation(const Annotation& annotation) {
+  if (annotation.type() == grpc_core::CallTracerAnnotationInterface::
+                               AnnotationType::kSendInitialMetadata ||
+      annotation.type() == grpc_core::CallTracerAnnotationInterface::
+                               AnnotationType::kSendTrailingMetadata) {
+    // Otel does not have any immutable tracing for send initial/trailing
+    // metadata. All Otel work for send initial/trailing metadata is mutation,
+    // which is handled in MutateSendInitialMetadata/MutateSendTrailingMetadata.
+    return;
+  }
+  RecordAnnotation(annotation.ToString());
 }
 
 template <typename UnrefBehavior>
@@ -393,6 +426,15 @@ template <typename UnrefBehavior>
 void OpenTelemetryPluginImpl::ClientCallTracerInterface::CallAttemptTracer<
     UnrefBehavior>::SetOptionalLabel(OptionalLabelKey key,
                                      grpc_core::RefCountedStringValue value) {
+  SetOptionalLabelImpl(key, std::move(value));
+}
+
+template <typename UnrefBehavior>
+void OpenTelemetryPluginImpl::ClientCallTracerInterface::
+    CallAttemptTracer<UnrefBehavior>::SetOptionalLabelImpl(
+        OptionalLabelKey key,
+        std::variant<grpc_core::RefCountedStringValue, absl::string_view>
+            value) {
   GRPC_CHECK(key < OptionalLabelKey::kSize);
   optional_labels_[static_cast<size_t>(key)] = std::move(value);
 }
@@ -425,7 +467,8 @@ OpenTelemetryPluginImpl::ClientCallTracerInterface::ClientCallTracerInterface(
       arena_(arena),
       registered_method_(registered_method),
       otel_plugin_(otel_plugin),
-      scope_config_(std::move(scope_config)) {
+      scope_config_(std::move(scope_config)),
+      start_time_(absl::Now()) {
   if (otel_plugin_->tracer_ != nullptr) {
     opentelemetry::trace::StartSpanOptions options;
     // Get the parent span from the parent call if available, otherwise fall
@@ -448,36 +491,41 @@ OpenTelemetryPluginImpl::ClientCallTracerInterface::ClientCallTracerInterface(
     }
     span_ = otel_plugin_->tracer_->StartSpan(
         absl::StrCat("Sent.", GetMethodFromPath(path_)), options);
+    // Publish this call's span as its census_context, as the server call
+    // tracer does, so that calls made on behalf of this call (e.g., the
+    // ext_authz and ext_proc side-channel calls made by xDS filters) are
+    // traced as its children.  The span lives as long as this tracer, which
+    // lives as long as the call.
+    arena->SetContext<census_context>(
+        reinterpret_cast<census_context*>(span_.get()));
   }
 }
 
 OpenTelemetryPluginImpl::ClientCallTracerInterface::
     ~ClientCallTracerInterface() {
-  std::array<std::pair<opentelemetry::nostd::string_view,
-                       opentelemetry::common::AttributeValue>,
-             2>
-      attributes = {
-          std::pair(AbslStringViewToNoStdStringView(OpenTelemetryMethodKey()),
-                    opentelemetry::common::AttributeValue(
-                        AbslStringViewToNoStdStringView(MethodForStats()))),
-          std::pair(AbslStringViewToNoStdStringView(OpenTelemetryTargetKey()),
-                    opentelemetry::common::AttributeValue(
-                        AbslStringViewToNoStdStringView(
-                            scope_config_->filtered_target())))};
-  if (otel_plugin_->client_.call.retries != nullptr && retries_ > 1) {
-    otel_plugin_->client_.call.retries->Record(
-        retries_ - 1, attributes, opentelemetry::context::Context{});
-  }
-  if (otel_plugin_->client_.call.transparent_retries != nullptr &&
-      transparent_retries_ != 0) {
-    otel_plugin_->client_.call.transparent_retries->Record(
-        transparent_retries_, attributes, opentelemetry::context::Context{});
-  }
-  if (otel_plugin_->client_.call.retry_delay != nullptr &&
-      retry_delay_ != absl::ZeroDuration() && retries_ > 1) {
-    otel_plugin_->client_.call.retry_delay->Record(
-        absl::ToDoubleSeconds(retry_delay_), attributes,
-        opentelemetry::context::Context{});
+  const bool record_retries =
+      otel_plugin_->client_.call.retries != nullptr && retries_ > 1;
+  const bool record_transparent_retries =
+      otel_plugin_->client_.call.transparent_retries != nullptr &&
+      transparent_retries_ != 0;
+  const bool record_retry_delay =
+      otel_plugin_->client_.call.retry_delay != nullptr &&
+      retry_delay_ != absl::ZeroDuration() && retries_ > 1;
+  if (record_retries || record_transparent_retries || record_retry_delay) {
+    AttributeVector attributes = GetAttributes();
+    if (record_retries) {
+      otel_plugin_->client_.call.retries->Record(
+          retries_ - 1, attributes, opentelemetry::context::Context{});
+    }
+    if (record_transparent_retries) {
+      otel_plugin_->client_.call.transparent_retries->Record(
+          transparent_retries_, attributes, opentelemetry::context::Context{});
+    }
+    if (record_retry_delay) {
+      otel_plugin_->client_.call.retry_delay->Record(
+          absl::ToDoubleSeconds(retry_delay_), attributes,
+          opentelemetry::context::Context{});
+    }
   }
   if (span_ != nullptr) {
     span_->End();
@@ -493,7 +541,7 @@ OpenTelemetryPluginImpl::ClientCallTracerInterface::StartNewAttempt(
   bool is_first_attempt = true;
   uint64_t attempt_num;
   {
-    grpc_core::MutexLock lock(&mu_);
+    grpc_core::MutexLock lock(mu_);
     if (transparent_retries_ != 0 || retries_ != 0) {
       is_first_attempt = false;
       if (otel_plugin_->client_.call.retry_delay != nullptr &&
@@ -540,6 +588,58 @@ void OpenTelemetryPluginImpl::ClientCallTracerInterface::RecordAnnotation(
 void OpenTelemetryPluginImpl::ClientCallTracerInterface::RecordAnnotation(
     const Annotation& /*annotation*/) {
   // Not implemented
+}
+
+void OpenTelemetryPluginImpl::ClientCallTracerInterface::RecordEnd(
+    const absl::Status& status) {
+  if (span_ != nullptr) {
+    if (status.ok()) {
+      span_->SetStatus(opentelemetry::trace::StatusCode::kOk);
+    } else {
+      span_->SetStatus(opentelemetry::trace::StatusCode::kError,
+                       status.ToString());
+    }
+  }
+  if (otel_plugin_->client_.call.duration == nullptr) {
+    return;
+  }
+  AttributeVector attributes =
+      GetAttributes(static_cast<grpc_status_code>(status.code()));
+  double elapsed_seconds = absl::ToDoubleSeconds(absl::Now() - start_time_);
+  otel_plugin_->client_.call.duration->Record(
+      elapsed_seconds, attributes, opentelemetry::context::Context{});
+}
+
+OpenTelemetryPluginImpl::ClientCallTracerInterface::AttributeVector
+OpenTelemetryPluginImpl::ClientCallTracerInterface::GetAttributes(
+    std::optional<grpc_status_code> status_code) const {
+  AttributeVector attributes = {
+      std::pair(AbslStringViewToNoStdStringView(OpenTelemetryMethodKey()),
+                opentelemetry::common::AttributeValue(
+                    AbslStringViewToNoStdStringView(MethodForStats()))),
+      std::pair(
+          AbslStringViewToNoStdStringView(OpenTelemetryTargetKey()),
+          opentelemetry::common::AttributeValue(AbslStringViewToNoStdStringView(
+              scope_config_->filtered_target())))};
+  if (status_code.has_value()) {
+    attributes.emplace_back(
+        AbslStringViewToNoStdStringView(OpenTelemetryStatusKey()),
+        opentelemetry::common::AttributeValue(AbslStringViewToNoStdStringView(
+            grpc_status_code_to_string(*status_code))));
+  }
+  if (otel_plugin_->per_call_optional_label_bits_.test(static_cast<size_t>(
+          grpc_core::ClientCallTracerInterface::CallAttemptTracer::
+              OptionalLabelKey::kTelemetryLabel))) {
+    absl::string_view value{};
+    if (auto* label = arena_->GetContext<grpc_core::TelemetryLabel>();
+        label != nullptr) {
+      value = label->value;
+    }
+    attributes.emplace_back(
+        AbslStringViewToNoStdStringView(OpenTelemetryCustomLabelKey()),
+        AbslStringViewToNoStdStringView(value));
+  }
+  return attributes;
 }
 
 }  // namespace internal

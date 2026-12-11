@@ -17,6 +17,7 @@
 #ifndef GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_HTTP2_SETTINGS_MANAGER_H
 #define GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_HTTP2_SETTINGS_MANAGER_H
 
+#include <grpc/impl/channel_arg_names.h>
 #include <grpc/support/port_platform.h>
 #include <stdint.h>
 
@@ -28,12 +29,14 @@
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
+#include "src/core/lib/channel/channel_args.h"
+#include "src/core/util/ref_counted.h"
+#include "src/core/util/time.h"
+#include "src/core/util/useful.h"
 #include "absl/strings/string_view.h"
 
 namespace grpc_core {
 
-// TODO(tjagtap) [PH2][P1][Settings] : Add new DCHECKs to PH2-Only functions in
-// this class.
 class Http2SettingsManager {
  public:
   // Only local and peer settings can be edited by the transport.
@@ -45,6 +48,11 @@ class Http2SettingsManager {
   // default values.
   const Http2Settings& acked() const { return acked_; }
   const Http2Settings& peer() const { return peer_; }
+
+  // Initializes settings state when the initial SETTINGS frame exchange was
+  // performed during the connection handshake.
+  void InitFromHandshake(const Http2Settings& local_settings_sent,
+                         const Http2Settings& peer_initial_settings);
 
   channelz::PropertyGrid ChannelzProperties() const {
     return channelz::PropertyGrid()
@@ -59,14 +67,6 @@ class Http2SettingsManager {
   // peer. Transport MUST send a frame returned by this function to the peer.
   // This function is not idempotent.
   std::optional<Http2SettingsFrame> MaybeSendUpdate();
-
-  // Returns 0 if we don't need to send a SETTINGS ACK frame to the peer.
-  // Returns n>0 if we need to send n SETTINGS ACK frames to the peer.
-  // Transport MUST send one SETTINGS ACK frame for each count returned by this
-  // function to the peer.
-  // This function is not idempotent.
-  uint32_t MaybeSendAck();
-  void OnSettingsReceived() { ++num_acks_to_send_; }
 
   // To be called from a promise based HTTP2 transport only
   http2::Http2ErrorCode ApplyIncomingSettings(
@@ -89,12 +89,7 @@ class Http2SettingsManager {
   // This function is not idempotent.
   GRPC_MUST_USE_RESULT bool AckLastSend();
 
-  GRPC_MUST_USE_RESULT bool IsPreviousSettingsPromiseResolved() const {
-    return did_previous_settings_promise_resolve_;
-  }
-  void SetPreviousSettingsPromiseResolved(const bool value) {
-    did_previous_settings_promise_resolve_ = value;
-  }
+  bool IsAwaitingAck() const { return update_state_ == UpdateState::kSending; }
 
  private:
   struct CountUpdates {
@@ -151,18 +146,45 @@ class Http2SettingsManager {
   Http2Settings local_;
   Http2Settings sent_;
   Http2Settings acked_;
-
-  // For CHTTP2, MaybeSendUpdate() checks `update_state_` to ensure only one
-  // SETTINGS frame is in flight at a time. PH2 requires an additional
-  // constraint: a new SETTINGS frame cannot be sent until the SETTINGS-ACK
-  // timeout promise for the previous frame has resolved. This flag tracks this
-  // condition for PH2.
-  // TODO(tjagtap) [PH2][P1][Settings] : Refactor this.
-  bool did_previous_settings_promise_resolve_ = true;
-
-  // Number of incoming SETTINGS frames that we have received but not ACKed yet.
-  uint32_t num_acks_to_send_ = 0;
 };
+
+// Channel arg object carrying the initial HTTP/2 SETTINGS frames exchanged
+// during the handshake to the HTTP/2 transport.
+class Http2SettingsHandshakeResult final
+    : public RefCounted<Http2SettingsHandshakeResult> {
+ public:
+  Http2SettingsHandshakeResult(const Http2Settings& local_settings_sent,
+                               const Http2Settings& peer_initial_settings,
+                               Timestamp settings_sent_time)
+      : local_settings_sent_(local_settings_sent),
+        peer_initial_settings_(peer_initial_settings),
+        settings_sent_time_(settings_sent_time) {}
+
+  static absl::string_view ChannelArgName() {
+    return "grpc.internal.http2.settings_handshake_result";
+  }
+  static int ChannelArgsCompare(const Http2SettingsHandshakeResult* a,
+                                const Http2SettingsHandshakeResult* b) {
+    return QsortCompare(a, b);
+  }
+
+  const Http2Settings& local_settings_sent() const {
+    return local_settings_sent_;
+  }
+  const Http2Settings& peer_initial_settings() const {
+    return peer_initial_settings_;
+  }
+  Timestamp settings_sent_time() const { return settings_sent_time_; }
+
+ private:
+  Http2Settings local_settings_sent_;
+  Http2Settings peer_initial_settings_;
+  Timestamp settings_sent_time_;
+};
+
+void InitLocalSettings(Http2Settings& settings, bool is_client);
+void ReadSettingsFromChannelArgs(const ChannelArgs& channel_args,
+                                 Http2Settings& local_settings, bool is_client);
 
 }  // namespace grpc_core
 

@@ -14,10 +14,12 @@
 // limitations under the License.
 //
 
+#include "src/core/load_balancing/xds/cds.h"
+
+#include <grpc/channel_factory.h>
 #include <grpc/grpc_security.h>
 #include <grpc/impl/connectivity_state.h>
 #include <grpc/support/json.h>
-#include <grpc/support/port_platform.h>
 
 #include <algorithm>
 #include <map>
@@ -32,6 +34,7 @@
 
 #include "src/core/client_channel/client_channel_internal.h"
 #include "src/core/config/core_configuration.h"
+#include "src/core/config/experiment_env_var.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/debug/trace.h"
 #include "src/core/lib/iomgr/pollset_set.h"
@@ -41,10 +44,11 @@
 #include "src/core/load_balancing/lb_policy_factory.h"
 #include "src/core/load_balancing/lb_policy_registry.h"
 #include "src/core/load_balancing/outlier_detection/outlier_detection.h"
+#include "src/core/load_balancing/pick_first/pick_first.h"
 #include "src/core/load_balancing/xds/xds_channel_args.h"
 #include "src/core/resolver/xds/xds_dependency_manager.h"
 #include "src/core/util/debug_location.h"
-#include "src/core/util/env.h"
+#include "src/core/util/down_cast.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/json/json.h"
 #include "src/core/util/json/json_args.h"
@@ -56,9 +60,11 @@
 #include "src/core/util/time.h"
 #include "src/core/util/unique_type_name.h"
 #include "src/core/util/work_serializer.h"
+#include "src/core/xds/grpc/xds_client_grpc.h"
 #include "src/core/xds/grpc/xds_cluster.h"
 #include "src/core/xds/grpc/xds_common_types.h"
 #include "src/core/xds/grpc/xds_health_status.h"
+#include "src/core/xds/grpc/xds_transport_factory_grpc.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -69,14 +75,97 @@ namespace grpc_core {
 
 namespace {
 
-// TODO(roth): Remove this after the 1.63 release.
-bool XdsAggregateClusterBackwardCompatibilityEnabled() {
-  auto value = GetEnv("GRPC_XDS_AGGREGATE_CLUSTER_BACKWARD_COMPAT");
-  if (!value.has_value()) return false;
-  bool parsed_value;
-  bool parse_succeeded = gpr_parse_bool_value(value->c_str(), &parsed_value);
-  return parse_succeeded && parsed_value;
+// We need at least one priority for each discovery mechanism, just so that we
+// have a child in which to create the xds_cluster_impl policy.  This ensures
+// that we properly handle the case of a discovery mechanism dropping 100% of
+// calls, the OnError() case, and the OnResourceDoesNotExist() case.
+const XdsEndpointResource::PriorityList& GetUpdatePriorityList(
+    const XdsEndpointResource* update) {
+  static const NoDestruct<XdsEndpointResource::PriorityList>
+      kPriorityListWithEmptyPriority(1);
+  if (update == nullptr || update->priorities.empty()) {
+    return *kPriorityListWithEmptyPriority;
+  }
+  return update->priorities;
 }
+
+}  // namespace
+
+void CdsChildNameState::Update(
+    const XdsConfig::ClusterConfig* old_cluster,
+    const XdsConfig::ClusterConfig::EndpointConfig& endpoint_config) {
+  // First, build some maps from locality to child number and the reverse
+  // from old_cluster and current state.
+  std::map<XdsLocalityName*, size_t /*child_number*/, XdsLocalityName::Less>
+      locality_child_map;
+  std::map<size_t, std::set<XdsLocalityName*, XdsLocalityName::Less>>
+      child_locality_map;
+  if (old_cluster != nullptr) {
+    auto* old_endpoint_config =
+        std::get_if<XdsConfig::ClusterConfig::EndpointConfig>(
+            &old_cluster->children);
+    if (old_endpoint_config != nullptr) {
+      const auto& prev_priority_list =
+          GetUpdatePriorityList(old_endpoint_config->endpoints.get());
+      for (size_t priority = 0; priority < prev_priority_list.size();
+           ++priority) {
+        size_t child_number = priority_child_numbers_[priority];
+        const auto& localities = prev_priority_list[priority].localities;
+        for (const auto& [locality_name, _] : localities) {
+          locality_child_map[locality_name] = child_number;
+          child_locality_map[child_number].insert(locality_name);
+        }
+      }
+    }
+  }
+  // Now construct new priority child numbers for the new cluster based on
+  // the maps constructed above.
+  std::vector<size_t> new_priority_child_numbers;
+  const XdsEndpointResource::PriorityList& priority_list =
+      GetUpdatePriorityList(endpoint_config.endpoints.get());
+  for (size_t priority = 0; priority < priority_list.size(); ++priority) {
+    const auto& localities = priority_list[priority].localities;
+    std::optional<size_t> child_number;
+    // If one of the localities in this priority already existed, reuse its
+    // child number.
+    for (const auto& [locality_name, _] : localities) {
+      if (!child_number.has_value()) {
+        auto it = locality_child_map.find(locality_name);
+        if (it != locality_child_map.end()) {
+          child_number = it->second;
+          locality_child_map.erase(it);
+          // Remove localities that *used* to be in this child number, so
+          // that we don't incorrectly reuse this child number for a
+          // subsequent priority.
+          for (XdsLocalityName* old_locality :
+               child_locality_map[*child_number]) {
+            locality_child_map.erase(old_locality);
+          }
+        }
+      } else {
+        // Remove all localities that are now in this child number, so
+        // that we don't accidentally reuse this child number for a
+        // subsequent priority.
+        locality_child_map.erase(locality_name);
+      }
+    }
+    // If we didn't find an existing child number, assign a new one.
+    if (!child_number.has_value()) {
+      for (child_number = next_available_child_number_;
+           child_locality_map.find(*child_number) != child_locality_map.end();
+           ++(*child_number)) {
+      }
+      next_available_child_number_ = *child_number + 1;
+      // Add entry so we know that the child number is in use.
+      // (Don't need to add the list of localities, since we won't use them.)
+      child_locality_map[*child_number];
+    }
+    new_priority_child_numbers.push_back(*child_number);
+  }
+  priority_child_numbers_ = std::move(new_priority_child_numbers);
+}
+
+namespace {
 
 constexpr absl::string_view kCds = "cds_experimental";
 
@@ -93,7 +182,7 @@ class CdsLbConfig final : public LoadBalancingPolicy::Config {
 
   absl::string_view name() const override { return kCds; }
 
-  const std::string& cluster() const { return cluster_; }
+  const RefCountedStringValue& cluster() const { return cluster_; }
   bool is_dynamic() const { return is_dynamic_; }
 
   static const JsonLoaderInterface* JsonLoader(const JsonArgs&) {
@@ -106,7 +195,7 @@ class CdsLbConfig final : public LoadBalancingPolicy::Config {
   }
 
  private:
-  std::string cluster_;
+  RefCountedStringValue cluster_;
   bool is_dynamic_ = false;
 };
 
@@ -160,37 +249,19 @@ class CdsLb final : public LoadBalancingPolicy {
     }
   };
 
-  // State used to retain child policy names for the priority policy.
-  struct ChildNameState {
-    std::vector<size_t /*child_number*/> priority_child_numbers;
-    size_t next_available_child_number = 0;
-
-    void Reset() {
-      priority_child_numbers.clear();
-      next_available_child_number = 0;
-    }
-  };
-
   ~CdsLb() override;
 
   void ShutdownLocked() override;
 
-  // Computes child numbers for new_cluster, reusing child numbers
-  // from old_cluster and child_name_state_ in an intelligent
-  // way to avoid unnecessary churn.
-  ChildNameState ComputeChildNames(
-      const XdsConfig::ClusterConfig* old_cluster,
-      const XdsConfig::ClusterConfig& new_cluster,
-      const XdsConfig::ClusterConfig::EndpointConfig& endpoint_config) const;
-
-  std::string GetChildPolicyName(const std::string& cluster, size_t priority);
-
   Json CreateChildPolicyConfigForLeafCluster(
       const XdsConfig::ClusterConfig& new_cluster,
-      const XdsConfig::ClusterConfig::EndpointConfig& endpoint_config,
-      const XdsClusterResource* aggregate_cluster_resource);
+      const XdsConfig::ClusterConfig::EndpointConfig& endpoint_config);
   Json CreateChildPolicyConfigForAggregateCluster(
       const XdsConfig::ClusterConfig::AggregateConfig& aggregate_config);
+
+  ChannelArgs UpdateChannelFactory(
+      const XdsConfig::ClusterConfig* old_cluster_config,
+      const XdsClusterResource& new_cluster, ChannelArgs args);
 
   void ResetState();
 
@@ -202,7 +273,11 @@ class CdsLb final : public LoadBalancingPolicy {
   // Cluster subscription, for dynamic clusters (e.g., RLS).
   RefCountedPtr<XdsDependencyManager::ClusterSubscription> subscription_;
 
-  ChildNameState child_name_state_;
+  CdsChildNameState child_name_state_;
+
+  // Channel factory for the GrpcServices in the LB policy config of a
+  // leaf cluster (gRFC A119).  Null if there are none.
+  std::shared_ptr<experimental::ChannelFactory> channel_factory_;
 
   // Child LB policy.
   OrphanablePtr<LoadBalancingPolicy> child_policy_;
@@ -238,88 +313,27 @@ void CdsLb::ExitIdleLocked() {
   if (child_policy_ != nullptr) child_policy_->ExitIdleLocked();
 }
 
-// We need at least one priority for each discovery mechanism, just so that we
-// have a child in which to create the xds_cluster_impl policy.  This ensures
-// that we properly handle the case of a discovery mechanism dropping 100% of
-// calls, the OnError() case, and the OnResourceDoesNotExist() case.
-const XdsEndpointResource::PriorityList& GetUpdatePriorityList(
-    const XdsEndpointResource* update) {
-  static const NoDestruct<XdsEndpointResource::PriorityList>
-      kPriorityListWithEmptyPriority(1);
-  if (update == nullptr || update->priorities.empty()) {
-    return *kPriorityListWithEmptyPriority;
-  }
-  return update->priorities;
-}
-
 std::string MakeChildPolicyName(absl::string_view cluster,
                                 size_t child_number) {
   return absl::StrCat("{cluster=", cluster, ", child_number=", child_number,
                       "}");
 }
 
-class PriorityEndpointIterator final : public EndpointAddressesIterator {
- public:
-  PriorityEndpointIterator(
-      RefCountedStringValue cluster_name, bool use_http_connect,
-      std::shared_ptr<const XdsEndpointResource> endpoints,
-      std::vector<size_t /*child_number*/> priority_child_numbers)
-      : cluster_name_(std::move(cluster_name)),
-        use_http_connect_(use_http_connect),
-        endpoints_(std::move(endpoints)),
-        priority_child_numbers_(std::move(priority_child_numbers)) {}
-
-  void ForEach(absl::FunctionRef<void(const EndpointAddresses&)> callback)
-      const override {
-    const auto& priority_list = GetUpdatePriorityList(endpoints_.get());
-    for (size_t priority = 0; priority < priority_list.size(); ++priority) {
-      const auto& priority_entry = priority_list[priority];
-      std::string priority_child_name = MakeChildPolicyName(
-          cluster_name_.as_string_view(), priority_child_numbers_[priority]);
-      for (const auto& [locality_name, locality] : priority_entry.localities) {
-        std::vector<RefCountedStringValue> hierarchical_path = {
-            RefCountedStringValue(priority_child_name),
-            locality_name->human_readable_string()};
-        auto hierarchical_path_attr =
-            MakeRefCounted<HierarchicalPathArg>(std::move(hierarchical_path));
-        for (const auto& endpoint : locality.endpoints) {
-          uint32_t endpoint_weight =
-              locality.lb_weight *
-              endpoint.args().GetInt(GRPC_ARG_ADDRESS_WEIGHT).value_or(1);
-          ChannelArgs args =
-              endpoint.args()
-                  .SetObject(hierarchical_path_attr)
-                  .Set(GRPC_ARG_ADDRESS_WEIGHT, endpoint_weight)
-                  .SetObject(locality_name->Ref())
-                  .Set(GRPC_ARG_XDS_LOCALITY_WEIGHT, locality.lb_weight);
-          if (!use_http_connect_) args = args.Remove(GRPC_ARG_XDS_HTTP_PROXY);
-          callback(EndpointAddresses(endpoint.addresses(), args));
-        }
-      }
-    }
-  }
-
- private:
-  RefCountedStringValue cluster_name_;
-  bool use_http_connect_;
-  std::shared_ptr<const XdsEndpointResource> endpoints_;
-  std::vector<size_t /*child_number*/> priority_child_numbers_;
-};
-
 absl::Status CdsLb::UpdateLocked(UpdateArgs args) {
   // Get new config.
   auto new_config = args.config.TakeAsSubclass<CdsLbConfig>();
   GRPC_TRACE_LOG(cds_lb, INFO)
       << "[cdslb " << this
-      << "] received update: cluster=" << new_config->cluster()
+      << "] received update: cluster=" << new_config->cluster().as_string_view()
       << " is_dynamic=" << new_config->is_dynamic();
   GRPC_CHECK(new_config != nullptr);
   // Cluster name should never change, because we should use a different
   // child name in xds_cluster_manager in that case.
   if (cluster_name_.as_string_view().empty()) {
-    cluster_name_ = RefCountedStringValue(new_config->cluster());
+    cluster_name_ = new_config->cluster();
   } else {
-    GRPC_CHECK_EQ(cluster_name_.as_string_view(), new_config->cluster());
+    GRPC_CHECK_EQ(cluster_name_.as_string_view(),
+                  new_config->cluster().as_string_view());
   }
   // Start dynamic subscription if needed.
   if (new_config->is_dynamic() && subscription_ == nullptr) {
@@ -391,37 +405,6 @@ absl::Status CdsLb::UpdateLocked(UpdateArgs args) {
       }
     }
   }
-  // TODO(roth): Remove this after the 1.63 release.
-  const XdsClusterResource* aggregate_cluster_resource = nullptr;
-  static constexpr absl::string_view kArgXdsAggregateClusterName =
-      GRPC_ARG_NO_SUBCHANNEL_PREFIX "xds_aggregate_cluster_name";
-  if (XdsAggregateClusterBackwardCompatibilityEnabled()) {
-    if (std::holds_alternative<XdsConfig::ClusterConfig::EndpointConfig>(
-            new_cluster_config->children)) {
-      auto aggregate_cluster = args.args.GetString(kArgXdsAggregateClusterName);
-      if (aggregate_cluster.has_value()) {
-        auto it = new_xds_config->clusters.find(*aggregate_cluster);
-        if (it == new_xds_config->clusters.end()) {
-          // Cluster not present.  This should never happen.
-          absl::Status status = absl::UnavailableError(
-              absl::StrCat("xDS config has no entry for aggregate cluster ",
-                           *aggregate_cluster));
-          ReportTransientFailure(status);
-          return status;
-        }
-        auto& aggregate_cluster_config = it->second;
-        if (!aggregate_cluster_config.ok()) {
-          ReportTransientFailure(aggregate_cluster_config.status());
-          return aggregate_cluster_config.status();
-        }
-        GRPC_CHECK_NE(aggregate_cluster_config->cluster, nullptr);
-        aggregate_cluster_resource = aggregate_cluster_config->cluster.get();
-      }
-    } else {
-      args.args = args.args.Set(kArgXdsAggregateClusterName,
-                                cluster_name_.as_string_view());
-    }
-  }
   // Construct child policy config and update state based on the cluster type.
   Json child_policy_config_json;
   UpdateArgs update_args;
@@ -430,13 +413,12 @@ absl::Status CdsLb::UpdateLocked(UpdateArgs args) {
       // Leaf cluster.
       [&](const XdsConfig::ClusterConfig::EndpointConfig& endpoint_config) {
         // Compute new child numbers.
-        child_name_state_ = ComputeChildNames(
-            old_cluster_config, *new_cluster_config, endpoint_config);
+        child_name_state_.Update(old_cluster_config, endpoint_config);
         // Populate addresses and resolution_note for child policy.
-        update_args.addresses = std::make_shared<PriorityEndpointIterator>(
+        update_args.addresses = std::make_shared<CdsPriorityEndpointIterator>(
             cluster_name_, new_cluster_config->cluster->use_http_connect,
             endpoint_config.endpoints,
-            child_name_state_.priority_child_numbers);
+            child_name_state_.priority_child_numbers());
         std::vector<absl::string_view> resolution_notes;
         if (!args.resolution_note.empty()) {
           resolution_notes.emplace_back(args.resolution_note);
@@ -447,14 +429,19 @@ absl::Status CdsLb::UpdateLocked(UpdateArgs args) {
         update_args.resolution_note = absl::StrJoin(resolution_notes, "; ");
         // Construct child policy config.
         child_policy_config_json = CreateChildPolicyConfigForLeafCluster(
-            *new_cluster_config, endpoint_config, aggregate_cluster_resource);
+            *new_cluster_config, endpoint_config);
         // Pass backend service label to child policy.
         args.args = args.args.Set(GRPC_ARG_BACKEND_SERVICE,
                                   cluster_name_.as_string_view());
+        args.args = UpdateChannelFactory(old_cluster_config,
+                                         *new_cluster_config->cluster,
+                                         std::move(args.args));
       },
       // Aggregate cluster.
       [&](const XdsConfig::ClusterConfig::AggregateConfig& aggregate_config) {
         child_name_state_.Reset();
+        // No channel factory for aggregate clusters (gRFC A119).
+        channel_factory_.reset();
         // Populate resolution_note for child policy.
         update_args.resolution_note = aggregate_config.resolution_note;
         // Construct child policy config.
@@ -504,104 +491,47 @@ absl::Status CdsLb::UpdateLocked(UpdateArgs args) {
   return child_policy_->UpdateLocked(std::move(update_args));
 }
 
-CdsLb::ChildNameState CdsLb::ComputeChildNames(
-    const XdsConfig::ClusterConfig* old_cluster,
-    const XdsConfig::ClusterConfig& new_cluster,
-    const XdsConfig::ClusterConfig::EndpointConfig& endpoint_config) const {
-  GRPC_CHECK(!std::holds_alternative<XdsConfig::ClusterConfig::AggregateConfig>(
-      new_cluster.children));
-  // First, build some maps from locality to child number and the reverse
-  // from old_cluster and child_name_state_.
-  std::map<XdsLocalityName*, size_t /*child_number*/, XdsLocalityName::Less>
-      locality_child_map;
-  std::map<size_t, std::set<XdsLocalityName*, XdsLocalityName::Less>>
-      child_locality_map;
-  if (old_cluster != nullptr) {
-    auto* old_endpoint_config =
-        std::get_if<XdsConfig::ClusterConfig::EndpointConfig>(
-            &old_cluster->children);
-    if (old_endpoint_config != nullptr) {
-      const auto& prev_priority_list =
-          GetUpdatePriorityList(old_endpoint_config->endpoints.get());
-      for (size_t priority = 0; priority < prev_priority_list.size();
-           ++priority) {
-        size_t child_number =
-            child_name_state_.priority_child_numbers[priority];
-        const auto& localities = prev_priority_list[priority].localities;
-        for (const auto& [locality_name, _] : localities) {
-          locality_child_map[locality_name] = child_number;
-          child_locality_map[child_number].insert(locality_name);
-        }
-      }
-    }
+// Adds the channel factory for the GrpcServices in the LB policy config of
+// a leaf cluster to args (gRFC A119).  Creates a new factory only when the
+// GrpcServices change, so that recreated child policies reuse channels.
+ChannelArgs CdsLb::UpdateChannelFactory(
+    const XdsConfig::ClusterConfig* old_cluster_config,
+    const XdsClusterResource& new_cluster, ChannelArgs args) {
+  const XdsGrpcServiceMap& grpc_services = new_cluster.lb_policy_grpc_services;
+  if (grpc_services.empty()) {
+    channel_factory_.reset();
+    return args;
   }
-  // Now construct new state containing priority child numbers for the new
-  // cluster based on the maps constructed above.
-  ChildNameState new_child_name_state;
-  new_child_name_state.next_available_child_number =
-      child_name_state_.next_available_child_number;
-  const XdsEndpointResource::PriorityList& priority_list =
-      GetUpdatePriorityList(endpoint_config.endpoints.get());
-  for (size_t priority = 0; priority < priority_list.size(); ++priority) {
-    const auto& localities = priority_list[priority].localities;
-    std::optional<size_t> child_number;
-    // If one of the localities in this priority already existed, reuse its
-    // child number.
-    for (const auto& [locality_name, _] : localities) {
-      if (!child_number.has_value()) {
-        auto it = locality_child_map.find(locality_name);
-        if (it != locality_child_map.end()) {
-          child_number = it->second;
-          locality_child_map.erase(it);
-          // Remove localities that *used* to be in this child number, so
-          // that we don't incorrectly reuse this child number for a
-          // subsequent priority.
-          for (XdsLocalityName* old_locality :
-               child_locality_map[*child_number]) {
-            locality_child_map.erase(old_locality);
-          }
-        }
-      } else {
-        // Remove all localities that are now in this child number, so
-        // that we don't accidentally reuse this child number for a
-        // subsequent priority.
-        locality_child_map.erase(locality_name);
-      }
-    }
-    // If we didn't find an existing child number, assign a new one.
-    if (!child_number.has_value()) {
-      for (child_number = new_child_name_state.next_available_child_number;
-           child_locality_map.find(*child_number) != child_locality_map.end();
-           ++(*child_number)) {
-      }
-      new_child_name_state.next_available_child_number = *child_number + 1;
-      // Add entry so we know that the child number is in use.
-      // (Don't need to add the list of localities, since we won't use them.)
-      child_locality_map[*child_number];
-    }
-    new_child_name_state.priority_child_numbers.push_back(*child_number);
+  if (channel_factory_ == nullptr || old_cluster_config == nullptr ||
+      !GrpcServiceMapsEqual(
+          old_cluster_config->cluster->lb_policy_grpc_services,
+          grpc_services)) {
+    // The xDS resolver always passes the XdsClient to the CDS policy.
+    auto* xds_client = args.GetObject<GrpcXdsClient>();
+    GRPC_CHECK_NE(xds_client, nullptr);
+    // The channel factory gets transports from the XdsClient's transport
+    // factory, so channels are shared with other xDS users.
+    channel_factory_ = std::make_shared<XdsTransportFactoryWrapper>(
+        DownCast<GrpcXdsTransportFactory*>(xds_client->transport_factory())
+            ->RefAsSubclass<GrpcXdsTransportFactory>(),
+        grpc_services);
+    GRPC_TRACE_LOG(cds_lb, INFO)
+        << "[cdslb " << this << "] created channel factory "
+        << channel_factory_.get() << " for " << grpc_services.size()
+        << " GrpcService(s)";
   }
-  return new_child_name_state;
+  return args.SetObject(channel_factory_);
 }
 
 Json CdsLb::CreateChildPolicyConfigForLeafCluster(
     const XdsConfig::ClusterConfig& new_cluster,
-    const XdsConfig::ClusterConfig::EndpointConfig& endpoint_config,
-    const XdsClusterResource* aggregate_cluster_resource) {
+    const XdsConfig::ClusterConfig::EndpointConfig& endpoint_config) {
   const auto& cluster_resource = *new_cluster.cluster;
   const bool is_logical_dns =
       std::holds_alternative<XdsClusterResource::LogicalDns>(
           cluster_resource.type);
   // Determine what xDS LB policy to use.
-  Json xds_lb_policy;
-  // TODO(roth): Remove this "if" condition after the 1.63 release.
-  if (XdsAggregateClusterBackwardCompatibilityEnabled() &&
-      aggregate_cluster_resource != nullptr) {
-    xds_lb_policy =
-        Json::FromArray(aggregate_cluster_resource->lb_policy_config);
-  } else {
-    xds_lb_policy = Json::FromArray(new_cluster.cluster->lb_policy_config);
-  }
+  Json xds_lb_policy = Json::FromArray(new_cluster.cluster->lb_policy_config);
   // Wrap it in the priority policy.
   Json::Object priority_children;
   Json::Array priority_priorities;
@@ -609,9 +539,9 @@ Json CdsLb::CreateChildPolicyConfigForLeafCluster(
       GetUpdatePriorityList(endpoint_config.endpoints.get());
   for (size_t priority = 0; priority < priority_list.size(); ++priority) {
     // Add priority entry, with the appropriate child name.
-    std::string child_name =
-        MakeChildPolicyName(cluster_name_.as_string_view(),
-                            child_name_state_.priority_child_numbers[priority]);
+    std::string child_name = MakeChildPolicyName(
+        cluster_name_.as_string_view(),
+        child_name_state_.priority_child_numbers()[priority]);
     priority_priorities.emplace_back(Json::FromString(child_name));
     Json::Object child_config = {{"config", xds_lb_policy}};
     if (!is_logical_dns) {
@@ -736,6 +666,7 @@ void CdsLb::ResetState() {
   cluster_name_ = RefCountedStringValue("");
   xds_config_.reset();
   child_name_state_.Reset();
+  channel_factory_.reset();
   if (child_policy_ != nullptr) {
     grpc_pollset_set_del_pollset_set(child_policy_->interested_parties(),
                                      interested_parties());
@@ -773,6 +704,83 @@ class CdsLbFactory final : public LoadBalancingPolicyFactory {
 };
 
 }  // namespace
+
+CdsPriorityEndpointIterator::CdsPriorityEndpointIterator(
+    RefCountedStringValue cluster_name, bool use_http_connect,
+    std::shared_ptr<const XdsEndpointResource> endpoints,
+    std::vector<size_t /*child_number*/> priority_child_numbers)
+    : cluster_name_(std::move(cluster_name)),
+      use_http_connect_(use_http_connect),
+      endpoints_(std::move(endpoints)),
+      priority_child_numbers_(std::move(priority_child_numbers)) {}
+
+void CdsPriorityEndpointIterator::ForEach(
+    absl::FunctionRef<void(const EndpointAddresses&)> callback) const {
+  const auto& priority_list = GetUpdatePriorityList(endpoints_.get());
+  bool weighted_shuffling_enabled = PfWeightedShufflingEnabled();
+  for (size_t priority = 0; priority < priority_list.size(); ++priority) {
+    const auto& priority_entry = priority_list[priority];
+    std::string priority_child_name = MakeChildPolicyName(
+        cluster_name_.as_string_view(), priority_child_numbers_[priority]);
+    uint64_t locality_weight_sum = 0;
+    if (weighted_shuffling_enabled) {
+      for (const auto& [_, locality] : priority_entry.localities) {
+        locality_weight_sum += locality.lb_weight;
+      }
+      // This should never happen because the resource parsing code will strip
+      // out any localities with weight 0. However, we check this defensively.
+      if (locality_weight_sum == 0) locality_weight_sum = 1;
+    }
+    for (const auto& [locality_name, locality] : priority_entry.localities) {
+      uint32_t normalized_locality_weight = 1;
+      uint64_t endpoint_weight_sum = 0;
+      if (weighted_shuffling_enabled) {
+        normalized_locality_weight =
+            (locality.lb_weight * (uint64_t(1) << 31)) / locality_weight_sum;
+        for (const auto& endpoint : locality.endpoints) {
+          int weight =
+              endpoint.args().GetInt(GRPC_ARG_ADDRESS_WEIGHT).value_or(1);
+          endpoint_weight_sum += weight <= 0 ? 1 : weight;
+        }
+        // This should never happen because the resource validation code will
+        // reject the resource if any endpoint has weight 0. However, we check
+        // this defensively.
+        if (endpoint_weight_sum == 0) endpoint_weight_sum = 1;
+      }
+      std::vector<RefCountedStringValue> hierarchical_path = {
+          RefCountedStringValue(priority_child_name),
+          locality_name->human_readable_string()};
+      auto hierarchical_path_attr =
+          MakeRefCounted<HierarchicalPathArg>(std::move(hierarchical_path));
+      for (const auto& endpoint : locality.endpoints) {
+        int weight_arg =
+            endpoint.args().GetInt(GRPC_ARG_ADDRESS_WEIGHT).value_or(1);
+        uint32_t raw_endpoint_weight = weight_arg <= 0 ? 1 : weight_arg;
+        uint32_t endpoint_weight;
+        if (weighted_shuffling_enabled) {
+          uint32_t normalized_endpoint_weight =
+              (raw_endpoint_weight * (uint64_t(1) << 31)) / endpoint_weight_sum;
+          endpoint_weight = (uint64_t(normalized_locality_weight) *
+                             normalized_endpoint_weight) >>
+                            31;
+          if (endpoint_weight == 0) endpoint_weight = 1;
+        } else {
+          endpoint_weight = locality.lb_weight * raw_endpoint_weight;
+        }
+        ChannelArgs args =
+            endpoint.args()
+                .SetObject(hierarchical_path_attr)
+                .Set(GRPC_ARG_ADDRESS_WEIGHT, endpoint_weight)
+                .SetObject(locality_name->Ref())
+                .Set(GRPC_ARG_XDS_LOCALITY_WEIGHT, locality.lb_weight)
+                .Set(GRPC_ARG_LB_LOCALITY,
+                     locality_name->human_readable_string().as_string_view());
+        if (!use_http_connect_) args = args.Remove(GRPC_ARG_XDS_HTTP_PROXY);
+        callback(EndpointAddresses(endpoint.addresses(), args));
+      }
+    }
+  }
+}
 
 void RegisterCdsLbPolicy(CoreConfiguration::Builder* builder) {
   builder->lb_policy_registry()->RegisterLoadBalancingPolicyFactory(

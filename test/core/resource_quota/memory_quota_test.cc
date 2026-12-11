@@ -16,6 +16,7 @@
 
 #include <grpc/slice.h>
 #include <grpc/support/log.h>
+#include <stdint.h>
 
 #include <algorithm>
 #include <atomic>
@@ -28,6 +29,7 @@
 
 #include "src/core/config/config_vars.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
+#include "src/core/lib/resource_quota/resource_quota.h"
 #include "src/core/lib/resource_tracker/resource_tracker.h"
 #include "test/core/resource_quota/call_checker.h"
 #include "test/core/test_util/test_config.h"
@@ -166,6 +168,19 @@ TEST(MemoryQuotaTest, MakeSlice) {
   }
 }
 
+// SliceRefCountSize() must be the exact size of the header that MakeSlice()
+// places in front of the payload, so callers can subtract it from a block size.
+TEST(MemoryQuotaTest, SliceRefCountSizeMatchesPayloadOffset) {
+  ExecCtx exec_ctx;
+  MemoryQuota memory_quota(MakeRefCounted<channelz::ResourceQuotaNode>("foo"));
+  auto memory_allocator = memory_quota.CreateMemoryAllocator("bar");
+  grpc_slice slice = memory_allocator.MakeSlice(MemoryRequest(100));
+  EXPECT_EQ(static_cast<size_t>(slice.data.refcounted.bytes -
+                                reinterpret_cast<uint8_t*>(slice.refcount)),
+            GrpcMemoryAllocatorImpl::SliceRefCountSize());
+  grpc_slice_unref(slice);
+}
+
 TEST(MemoryQuotaTest, ContainerAllocator) {
   ExecCtx exec_ctx;
   MemoryQuota memory_quota(MakeRefCounted<channelz::ResourceQuotaNode>("foo"));
@@ -212,6 +227,26 @@ TEST(MemoryQuotaTest, AllMemoryQuotas) {
   EXPECT_EQ(gather(), std::set<std::string>({"m1", "m2"}));
   m1.reset();
   EXPECT_EQ(gather(), std::set<std::string>({"m2"}));
+}
+
+TEST(MemoryQuotaTest, TakeCanRunWithoutExecCtx) {
+  // Confirm that we are indeed running without an ExecCtx.
+  EXPECT_EQ(ExecCtx::Get(), nullptr);
+
+  // Create a resource quota with a small memory limit.
+  auto quota = MakeResourceQuota("test_resource_quota");
+  quota->memory_quota()->SetSize(1024);
+
+  {
+    // Create an allocator from this quota.
+    auto allocator =
+        quota->memory_quota()->CreateMemoryAllocator("test_allocator");
+
+    // Since the quota is 1024 and we ask for 2048, it will enter overcommit.
+    // In overcommit, Take() calls ForceWakeup() on the reclaimer activity.
+    auto slice = allocator.MakeSlice(2048);
+    grpc_slice_unref(slice);
+  }
 }
 
 TEST(MemoryQuotaTest, ContainerMemoryAccountedFor) {

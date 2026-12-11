@@ -20,12 +20,14 @@
 
 #include <thread>
 
+#include "src/core/call/metadata_batch.h"
 #include "src/core/config/core_configuration.h"
 #include "src/core/credentials/transport/insecure/insecure_credentials.h"
 #include "src/core/credentials/transport/tls/grpc_tls_credentials_options.h"
 #include "src/core/credentials/transport/tls/tls_credentials.h"
 #include "src/core/credentials/transport/transport_credentials.h"
 #include "src/core/ext/transport/chttp2/server/chttp2_server.h"
+#include "src/core/mitigation_engine/mitigation_engine.h"
 #include "src/core/server/server.h"
 #include "src/core/util/host_port.h"
 #include "test/core/end2end/cq_verifier.h"
@@ -34,6 +36,7 @@
 #include "test/core/test_util/test_config.h"
 #include "test/core/test_util/tls_utils.h"
 #include "gtest/gtest.h"
+#include "absl/status/status.h"
 #include "absl/synchronization/notification.h"
 
 using grpc_event_engine::experimental::EventEngine;
@@ -71,10 +74,7 @@ class ActiveConnectionTestPeer {
       NewChttp2ServerListener::ActiveConnection* connection)
       : connection_(connection) {}
 
-  void OnClose() {
-    NewChttp2ServerListener::ActiveConnection::OnClose(connection_,
-                                                       absl::OkStatus());
-  }
+  void OnClose() { connection_->OnClose(); }
 
   NewChttp2ServerListener::ActiveConnection::HandshakingState*
   handshaking_state() {
@@ -160,7 +160,7 @@ class ListenerStateTestPeer {
 
   // Returns the number of connections currently being actively tracked
   size_t ConnectionsSize() {
-    MutexLock lock(&listener_state_->mu_);
+    MutexLock lock(listener_state_->mu_);
     return listener_state_->connections_.size();
   }
 
@@ -169,6 +169,38 @@ class ListenerStateTestPeer {
 };
 
 namespace {
+
+class TestMitigationEngine : public MitigationEngine {
+ public:
+  std::optional<Action> EvaluateIncomingConnection(
+      const EvaluateArgs& args) override {
+    if (args.peer_address == "ipv4:127.0.0.1:12345") {
+      return Action::kCloseConnection;
+    }
+    return std::nullopt;
+  }
+
+  std::optional<Action> EvaluateIncomingMetadata(
+      absl::string_view, absl::string_view,
+      const EvaluateArgs& /*args*/) override {
+    return std::nullopt;
+  }
+
+  std::optional<Action> EvaluateAllIncomingMetadata(
+      const grpc_metadata_batch&, const EvaluateArgs& /*args*/) override {
+    return std::nullopt;
+  }
+};
+
+class TestMitigationEngineProvider : public MitigationEngineProvider {
+ public:
+  explicit TestMitigationEngineProvider(RefCountedPtr<MitigationEngine> engine)
+      : engine_(std::move(engine)) {}
+  RefCountedPtr<MitigationEngine> GetEngine() override { return engine_; }
+
+ private:
+  RefCountedPtr<MitigationEngine> engine_;
+};
 
 class Chttp2ServerListenerTest : public ::testing::Test {
  protected:
@@ -270,6 +302,43 @@ TEST_F(Chttp2ServerListenerTest, ConnectionRefusedAfterShutdown) {
   cqv.Verify();
 }
 
+TEST_F(Chttp2ServerListenerTest, EvaluateIncomingConnectionRejected) {
+  auto engine = MakeRefCounted<TestMitigationEngine>();
+  auto provider = MakeRefCounted<TestMitigationEngineProvider>(engine);
+
+  args_ = CoreConfiguration::Get()
+              .channel_args_preconditioning()
+              .PreconditionChannelArgs(nullptr);
+  args_ = args_.SetObject(provider);
+
+  server_ = MakeOrphanable<Server>(args_);
+  grpc_server_add_http2_port(
+      server_->c_ptr(),
+      JoinHostPort("localhost", grpc_pick_unused_port_or_die()).c_str(),
+      MakeRefCounted<InsecureServerCredentials>().get());
+  cq_ = grpc_completion_queue_create_for_next(/*reserved=*/nullptr);
+  server_->RegisterCompletionQueue(cq_);
+  grpc_server_start(server_->c_ptr());
+  listener_state_ =
+      ServerTestPeer(server_.get()).listener_states().front().get();
+  listener_ = DownCast<NewChttp2ServerListener*>(listener_state_->listener());
+
+  listener_state_->connection_quota()->SetMaxIncomingConnections(10);
+
+  auto mock_endpoint_controller =
+      grpc_event_engine::experimental::MockEndpointController::Create(
+          args_.GetObjectRef<EventEngine>());
+
+  Chttp2ServerListenerTestPeer(listener_).OnAccept(
+      /*tcp=*/mock_endpoint_controller->TakeCEndpoint(),
+      /*accepting_pollset=*/nullptr,
+      /*server_acceptor=*/nullptr);
+
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      0);
+}
+
 using Chttp2ActiveConnectionTest = Chttp2ServerListenerTest;
 
 TEST_F(Chttp2ActiveConnectionTest, CloseWithoutHandshakeStarting) {
@@ -286,8 +355,6 @@ TEST_F(Chttp2ActiveConnectionTest, CloseWithoutHandshakeStarting) {
   EXPECT_EQ(
       listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
       1);
-  connection->RefAsSubclass<NewChttp2ServerListener::ActiveConnection>()
-      .release();  // Ref for OnClose
   // On close, the connection count should go back to 0.
   ActiveConnectionTestPeer(connection.get()).OnClose();
   EXPECT_EQ(
@@ -308,13 +375,16 @@ RefCountedPtr<grpc_server_credentials> CreateSecureServerCredentials() {
   grpc_tls_identity_pairs_add_pair(server_pairs, server_key.c_str(),
                                    server_cert.c_str());
   grpc_tls_certificate_provider* server_provider =
-      grpc_tls_certificate_provider_static_data_create(ca_cert.c_str(),
-                                                       server_pairs);
-  grpc_tls_credentials_options_set_certificate_provider(options,
-                                                        server_provider);
+      grpc_tls_certificate_provider_in_memory_create();
+  grpc_tls_certificate_provider_in_memory_set_root_certificate(server_provider,
+                                                               ca_cert.c_str());
+  grpc_tls_certificate_provider_in_memory_set_identity_certificate(
+      server_provider, server_pairs);
+  grpc_tls_credentials_options_set_root_certificate_provider(options,
+                                                             server_provider);
+  grpc_tls_credentials_options_set_identity_certificate_provider(
+      options, server_provider);
   grpc_tls_certificate_provider_release(server_provider);
-  grpc_tls_credentials_options_watch_root_certs(options);
-  grpc_tls_credentials_options_watch_identity_key_cert_pairs(options);
   // Set client certificate request type.
   grpc_tls_credentials_options_set_cert_request_type(
       options, GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY);
@@ -337,8 +407,6 @@ TEST_F(Chttp2ActiveConnectionTest, CloseDuringHandshake) {
   EXPECT_EQ(
       listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
       1);
-  connection->RefAsSubclass<NewChttp2ServerListener::ActiveConnection>()
-      .release();  // Ref for OnClose
   // On close, the connection count should go back to 0.
   ActiveConnectionTestPeer(connection.get()).OnClose();
   EXPECT_EQ(

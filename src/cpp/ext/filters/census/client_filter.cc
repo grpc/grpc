@@ -132,6 +132,13 @@ OpenCensusCallTracer::OpenCensusCallAttemptTracer::OpenCensusCallAttemptTracer(
 
 void OpenCensusCallTracer::OpenCensusCallAttemptTracer::
     RecordSendInitialMetadata(grpc_metadata_batch* send_initial_metadata) {
+  GRPC_CHECK(
+      !grpc_core::IsCallTracerSendInitialMetadataIsAnAnnotationEnabled());
+  MutateSendInitialMetadata(send_initial_metadata);
+}
+
+void OpenCensusCallTracer::OpenCensusCallAttemptTracer::
+    MutateSendInitialMetadata(grpc_metadata_batch* send_initial_metadata) {
   if (parent_->tracing_enabled_) {
     char tracing_buf[kMaxTraceContextLen];
     size_t tracing_len = TraceContextSerialize(context_.Context(), tracing_buf,
@@ -257,7 +264,7 @@ void OpenCensusCallTracer::OpenCensusCallAttemptTracer::RecordEnd() {
         {{RpcClientSentMessagesPerRpc(), sent_message_count_},
          {RpcClientReceivedMessagesPerRpc(), recv_message_count_}},
         tags);
-    grpc_core::MutexLock lock(&parent_->mu_);
+    grpc_core::MutexLock lock(parent_->mu_);
     if (--parent_->num_active_rpcs_ == 0) {
       parent_->time_at_last_attempt_end_ = absl::Now();
     }
@@ -292,6 +299,12 @@ void OpenCensusCallTracer::OpenCensusCallAttemptTracer::RecordAnnotation(
   }
 
   switch (annotation.type()) {
+    case grpc_core::CallTracerAnnotationInterface::AnnotationType::
+        kSendInitialMetadata:
+      // Census does not have any immutable tracing for send initial metadata.
+      // All Census work for send initial metadata is mutation, which is handled
+      // in MutateSendInitialMetadata.
+      break;
     // Annotations are expensive to create. We should only create it if the
     // call is being sampled by default.
     default:
@@ -349,7 +362,7 @@ OpenCensusCallTracer::StartNewAttempt(bool is_transparent_retry) {
   bool is_first_attempt = true;
   uint64_t attempt_num;
   {
-    grpc_core::MutexLock lock(&mu_);
+    grpc_core::MutexLock lock(mu_);
     if (transparent_retries_ != 0 || retries_ != 0) {
       is_first_attempt = false;
       if (OpenCensusStatsEnabled() && num_active_rpcs_ == 0) {

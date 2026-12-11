@@ -120,7 +120,7 @@ bool PrivateGenerator::PrintBetaServicer(const grpc_generator::Service* service,
   StringMap service_dict;
   service_dict["Service"] = service->name();
   out->Print("\n\n");
-  out->Print(service_dict, "class Beta$Service$Servicer(object):\n");
+  out->Print(service_dict, "class Beta$Service$Servicer:\n");
   {
     IndentScope raii_class_indent(out);
     out->Print(
@@ -156,7 +156,7 @@ bool PrivateGenerator::PrintBetaStub(const grpc_generator::Service* service,
   StringMap service_dict;
   service_dict["Service"] = service->name();
   out->Print("\n\n");
-  out->Print(service_dict, "class Beta$Service$Stub(object):\n");
+  out->Print(service_dict, "class Beta$Service$Stub:\n");
   {
     IndentScope raii_class_indent(out);
     out->Print(
@@ -280,8 +280,6 @@ bool PrivateGenerator::PrintBetaServerFactory(
       method_dict["Method"] = name_and_implementation_constructor->first;
       method_dict["Constructor"] = name_and_implementation_constructor->second;
       IndentScope raii_descriptions_indent(out);
-      const std::string method_name =
-          name_and_implementation_constructor->first;
       out->Print(method_dict,
                  "(\'$PackageQualifiedServiceName$\', \'$Method$\'): "
                  "face_utilities.$Constructor$(servicer.$Method$),\n");
@@ -410,7 +408,7 @@ bool PrivateGenerator::PrintStub(
   StringMap dict;
   dict["Service"] = service->name();
   out->Print("\n\n");
-  out->Print(dict, "class $Service$Stub(object):\n");
+  out->Print(dict, "class $Service$Stub:\n");
   {
     IndentScope raii_class_indent(out);
     StringVector service_comments = service->GetAllComments();
@@ -478,7 +476,7 @@ bool PrivateGenerator::PrintServicer(const grpc_generator::Service* service,
   StringMap service_dict;
   service_dict["Service"] = service->name();
   out->Print("\n\n");
-  out->Print(service_dict, "class $Service$Servicer(object):\n");
+  out->Print(service_dict, "class $Service$Servicer:\n");
   {
     IndentScope raii_class_indent(out);
     StringVector service_comments = service->GetAllComments();
@@ -591,7 +589,7 @@ bool PrivateGenerator::PrintServiceClass(
   dict["Service"] = service->name();
   out->Print("\n\n");
   out->Print(" # This class is part of an EXPERIMENTAL API.\n");
-  out->Print(dict, "class $Service$(object):\n");
+  out->Print(dict, "class $Service$:\n");
   {
     IndentScope class_indent(out);
     StringVector service_comments = service->GetAllComments();

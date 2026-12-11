@@ -23,6 +23,7 @@ def get_github_repo(lang):
         "go": "https://github.com/grpc/grpc-go.git",
         "java": "https://github.com/grpc/grpc-java.git",
         "node": "https://github.com/grpc/grpc-node.git",
+        "rust": "https://github.com/grpc/grpc-rust.git",
         # all other languages use the grpc.git repo.
     }.get(lang, "https://github.com/grpc/grpc.git")
 
@@ -45,7 +46,7 @@ def should_build_docker_interop_image_from_release_tag(lang):
     # All dockerfile definitions live in grpc/grpc repository.
     # For language that have a separate repo, we need to use
     # dockerfile definitions from head of grpc/grpc.
-    if lang in ["go", "java", "node"]:
+    if lang in ["go", "java", "node", "rust"]:
         return False
     return True
 
@@ -58,8 +59,9 @@ LANG_RUNTIME_MATRIX = {
     "python": ["python", "pythonasyncio"],
     "node": ["node"],
     "ruby": ["ruby"],
-    "php": ["php7"],
+    "php": ["php8"],
     "csharp": ["csharp", "csharpcoreclr"],
+    "rust": ["rust"],
 }
 
 
@@ -145,6 +147,13 @@ LANG_RELEASE_MATRIX = {
             ("v1.74.0", ReleaseInfo()),
             ("v1.75.1", ReleaseInfo()),
             ("v1.76.0", ReleaseInfo()),
+            ("v1.78.0", ReleaseInfo()),
+            ("v1.80.0", ReleaseInfo()),
+            ("v1.81.1", ReleaseInfo()),
+            ("v1.82.0", ReleaseInfo()),
+            ("v1.83.0", ReleaseInfo()),
+            ("v1.84.1", ReleaseInfo()),
+            ("v1.85.0", ReleaseInfo()),
         ]
     ),
     "go": OrderedDict(
@@ -325,6 +334,15 @@ LANG_RELEASE_MATRIX = {
             ("v1.74.3", ReleaseInfo()),
             ("v1.75.1", ReleaseInfo()),
             ("v1.76.0", ReleaseInfo()),
+            ("v1.77.0", ReleaseInfo()),
+            ("v1.78.0", ReleaseInfo()),
+            ("v1.79.3", ReleaseInfo()),
+            ("v1.80.0", ReleaseInfo()),
+            ("v1.81.0", ReleaseInfo()),
+            ("v1.82.0", ReleaseInfo()),
+            ("v1.83.2", ReleaseInfo()),
+            ("v1.84.0", ReleaseInfo()),
+            ("v1.85.0", ReleaseInfo()),
         ]
     ),
     "java": OrderedDict(
@@ -479,7 +497,17 @@ LANG_RELEASE_MATRIX = {
             ("v1.73.0", ReleaseInfo()),
             ("v1.74.0", ReleaseInfo()),
             ("v1.75.0", ReleaseInfo()),
-            ("v1.76.0", ReleaseInfo()),
+            ("v1.76.1", ReleaseInfo()),
+            ("v1.77.0", ReleaseInfo()),
+            ("v1.78.0", ReleaseInfo()),
+            ("v1.79.0", ReleaseInfo()),
+            ("v1.80.0", ReleaseInfo()),
+            ("v1.81.0", ReleaseInfo()),
+            ("v1.82.0", ReleaseInfo()),
+            ("v1.83.1", ReleaseInfo()),
+            ("v1.84.3", ReleaseInfo()),
+            ("v1.85.1", ReleaseInfo()),
+            ("v1.86.0", ReleaseInfo()),
         ]
     ),
     "python": OrderedDict(
@@ -732,165 +760,111 @@ LANG_RELEASE_MATRIX = {
             ),
             (
                 "v1.44.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.46.2",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.47.1",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.48.3",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.49.1",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.52.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.53.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.54.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.55.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.56.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.57.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.58.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.60.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.61.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.62.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.63.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.64.1",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.65.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.66.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.67.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.69.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.70.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.71.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.72.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.73.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.74.0",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             (
                 "v1.75.1",
-                ReleaseInfo(
-                    runtimes=["python"], testcases_file="python__master"
-                ),
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
             ),
             # Python images can't be anymore built without #40959 temporary fix,
             # or #40833 proper pyproject migration.
@@ -898,9 +872,47 @@ LANG_RELEASE_MATRIX = {
             # (
             #     "v1.76.0",
             #     ReleaseInfo(
-            #         runtimes=["python"], testcases_file="python__master"
+            #         runtimes=["python"], testcases_file="python__py39"
             #     ),
             # ),
+            (
+                "v1.78.0",
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
+            ),
+            (
+                "v1.80.0",
+                ReleaseInfo(runtimes=["python"], testcases_file="python__py39"),
+            ),
+            (
+                "v1.81.1",
+                ReleaseInfo(
+                    runtimes=["python"], testcases_file="python__py310"
+                ),
+            ),
+            (
+                "v1.82.1",
+                ReleaseInfo(
+                    runtimes=["python"], testcases_file="python__py310"
+                ),
+            ),
+            (
+                "v1.83.0",
+                ReleaseInfo(
+                    runtimes=["python"], testcases_file="python__py310"
+                ),
+            ),
+            (
+                "v1.84.1",
+                ReleaseInfo(
+                    runtimes=["python"], testcases_file="python__py310"
+                ),
+            ),
+            (
+                "v1.85.0",
+                ReleaseInfo(
+                    runtimes=["python"], testcases_file="python__py310"
+                ),
+            ),
         ]
     ),
     "node": OrderedDict(
@@ -1010,78 +1022,139 @@ LANG_RELEASE_MATRIX = {
             ("v1.74.0", ReleaseInfo()),
             ("v1.75.1", ReleaseInfo()),
             ("v1.76.0", ReleaseInfo()),
+            ("v1.78.0", ReleaseInfo()),
+            ("v1.80.0", ReleaseInfo()),
+            ("v1.81.1", ReleaseInfo()),
+            ("v1.82.0", ReleaseInfo()),
+            ("v1.83.0", ReleaseInfo()),
+            ("v1.84.1", ReleaseInfo()),
+            ("v1.85.0", ReleaseInfo()),
         ]
     ),
     "php": OrderedDict(
         [
-            ("v1.0.1", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.1.4", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.2.5", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.3.9", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.4.2", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.6.6", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.7.2", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.8.0", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.9.1", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.10.1", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.11.1", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.12.0", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.13.0", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.14.1", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.15.0", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.16.0", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.17.1", ReleaseInfo(testcases_file="php__v1.0.1")),
-            ("v1.18.0", ReleaseInfo()),
+            (
+                "v1.0.1",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.1.4",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.2.5",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.3.9",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.4.2",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.6.6",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.7.2",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.8.0",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.9.1",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.10.1",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.11.1",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.12.0",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.13.0",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.14.1",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.15.0",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.16.0",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            (
+                "v1.17.1",
+                ReleaseInfo(runtimes=["php7"], testcases_file="php__v1.0.1"),
+            ),
+            ("v1.18.0", ReleaseInfo(runtimes=["php7"])),
             # v1.19 and v1.20 were deliberately omitted here because of an issue.
             # See https://github.com/grpc/grpc/issues/18264
-            ("v1.21.4", ReleaseInfo()),
-            ("v1.22.0", ReleaseInfo()),
-            ("v1.22.1", ReleaseInfo()),
-            ("v1.23.0", ReleaseInfo()),
-            ("v1.24.0", ReleaseInfo()),
-            ("v1.25.0", ReleaseInfo()),
-            ("v1.26.0", ReleaseInfo()),
-            ("v1.27.3", ReleaseInfo()),
-            ("v1.30.0", ReleaseInfo()),
-            ("v1.31.1", ReleaseInfo()),
-            ("v1.32.0", ReleaseInfo()),
-            ("v1.33.2", ReleaseInfo()),
-            ("v1.34.0", ReleaseInfo()),
-            ("v1.35.0", ReleaseInfo()),
-            ("v1.36.3", ReleaseInfo()),
-            ("v1.37.0", ReleaseInfo()),
-            ("v1.38.0", ReleaseInfo()),
-            ("v1.39.0", ReleaseInfo()),
-            ("v1.41.1", ReleaseInfo()),
-            ("v1.42.0", ReleaseInfo()),
-            ("v1.43.0", ReleaseInfo()),
-            ("v1.44.0", ReleaseInfo()),
-            ("v1.46.2", ReleaseInfo()),
-            ("v1.47.1", ReleaseInfo()),
-            ("v1.48.3", ReleaseInfo()),
-            ("v1.49.1", ReleaseInfo()),
-            ("v1.52.0", ReleaseInfo()),
-            ("v1.53.0", ReleaseInfo()),
-            ("v1.54.0", ReleaseInfo()),
-            ("v1.55.0", ReleaseInfo()),
-            ("v1.56.0", ReleaseInfo()),
-            ("v1.57.0", ReleaseInfo()),
-            ("v1.58.0", ReleaseInfo()),
-            ("v1.60.0", ReleaseInfo()),
-            ("v1.61.0", ReleaseInfo()),
-            ("v1.62.0", ReleaseInfo()),
-            ("v1.63.0", ReleaseInfo()),
-            ("v1.64.0", ReleaseInfo()),
-            ("v1.65.0", ReleaseInfo()),
-            ("v1.66.0", ReleaseInfo()),
-            ("v1.67.0", ReleaseInfo()),
-            ("v1.70.0", ReleaseInfo()),
-            ("v1.71.0", ReleaseInfo()),
-            ("v1.72.0", ReleaseInfo()),
-            ("v1.73.0", ReleaseInfo()),
-            ("v1.74.0", ReleaseInfo()),
-            ("v1.75.1", ReleaseInfo()),
-            ("v1.76.0", ReleaseInfo()),
+            ("v1.21.4", ReleaseInfo(runtimes=["php7"])),
+            ("v1.22.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.22.1", ReleaseInfo(runtimes=["php7"])),
+            ("v1.23.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.24.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.25.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.26.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.27.3", ReleaseInfo(runtimes=["php7"])),
+            ("v1.30.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.31.1", ReleaseInfo(runtimes=["php7"])),
+            ("v1.32.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.33.2", ReleaseInfo(runtimes=["php7"])),
+            ("v1.34.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.35.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.36.3", ReleaseInfo(runtimes=["php7"])),
+            ("v1.37.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.38.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.39.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.41.1", ReleaseInfo(runtimes=["php7"])),
+            ("v1.42.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.43.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.44.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.46.2", ReleaseInfo(runtimes=["php7"])),
+            ("v1.47.1", ReleaseInfo(runtimes=["php7"])),
+            ("v1.48.3", ReleaseInfo(runtimes=["php7"])),
+            ("v1.49.1", ReleaseInfo(runtimes=["php7"])),
+            ("v1.52.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.53.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.54.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.55.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.56.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.57.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.58.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.60.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.61.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.62.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.63.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.64.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.65.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.66.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.67.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.70.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.71.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.72.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.73.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.74.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.75.1", ReleaseInfo(runtimes=["php7"])),
+            ("v1.76.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.78.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.80.0", ReleaseInfo(runtimes=["php7"])),
+            ("v1.85.0", ReleaseInfo()),
         ]
     ),
     "csharp": OrderedDict(
@@ -1141,4 +1214,5 @@ LANG_RELEASE_MATRIX = {
             ("v1.46.2", ReleaseInfo()),
         ]
     ),
+    "rust": OrderedDict([]),
 }

@@ -64,6 +64,7 @@ namespace grpc_core {
 // }
 // Reference : https://www.rfc-editor.org/rfc/rfc9113.html#name-frame-format
 constexpr uint8_t kFrameHeaderSize = 9;
+constexpr uint8_t kSecurityFrameType = 200u;
 
 // DATA frame
 struct Http2DataFrame {
@@ -236,7 +237,7 @@ struct SerializeReturn {
 // Http2UnknownFrame.
 // It is expected that hdr.length == payload.Length().
 http2::ValueOrHttp2Status<Http2Frame> ParseFramePayload(
-    const Http2FrameHeader& hdr, SliceBuffer payload);
+    const Http2FrameHeader& hdr, SliceBuffer&& payload);
 
 // Serialize frame and append to out, leaves frames in an unknown state (may
 // move things out of frames)
@@ -252,19 +253,41 @@ size_t GetFrameMemoryUsage(const Http2Frame& frame);
 // GRPC Header
 
 constexpr uint8_t kGrpcHeaderSizeInBytes = 5;
+constexpr uint8_t kGrpcMessageHeaderNoFlags = 0;
+constexpr uint8_t kGrpcMessageHeaderWriteInternalCompress = 1;
 
 struct GrpcMessageHeader {
-  uint8_t flags = 0;
+  uint32_t flags = 0;
   uint32_t length = 0;
 };
 
 // If the payload SliceBuffer is too small to hold a gRPC header, this function
 // will crash. The calling function MUST ensure that the payload SliceBuffer
 // has length greater than or equal to the gRPC header.
-GrpcMessageHeader ExtractGrpcHeader(SliceBuffer& payload);
+http2::ValueOrHttp2Status<GrpcMessageHeader> ExtractGrpcHeader(
+    SliceBuffer& payload);
 
-void AppendGrpcHeaderToSliceBuffer(SliceBuffer& payload, const uint8_t flags,
-                                   const uint32_t length);
+void AppendGrpcHeaderToSliceBuffer(SliceBuffer& payload, uint32_t flags,
+                                   uint32_t length);
+
+///////////////////////////////////////////////////////////////////////////////
+// Frame limits
+
+constexpr uint16_t kMaxNoopDataFrames = 16384u;
+constexpr uint16_t kMaxNoopContinuationFrames = 128u;
+
+struct Http2FrameCountTracker {
+  void OnLastContinuationFrame() { noop_continuation_frames = 0u; }
+
+  std::string DebugString() const {
+    return absl::StrCat(
+        "{ noop_continuation_frames : ", noop_continuation_frames,
+        ", noop_data_frames : ", noop_data_frames, "}");
+  }
+
+  uint16_t noop_continuation_frames = 0u;
+  uint16_t noop_data_frames = 0u;
+};
 
 ///////////////////////////////////////////////////////////////////////////////
 // Validations
@@ -272,11 +295,14 @@ void AppendGrpcHeaderToSliceBuffer(SliceBuffer& payload, const uint8_t flags,
 http2::Http2Status ValidateSettingsValues(
     std::vector<Http2SettingsFrame::Setting>& list);
 
-http2::Http2Status ValidateFrameHeader(uint32_t max_frame_size_setting,
-                                       bool incoming_header_in_progress,
-                                       uint32_t incoming_header_stream_id,
-                                       Http2FrameHeader& current_frame_header,
-                                       uint32_t last_stream_id, bool is_client);
+// The checks in this function MUST be done before the frame payload is read.
+http2::Http2Status ValidateFrameHeader(
+    const uint32_t max_frame_size_setting,
+    const bool incoming_header_in_progress,
+    const uint32_t incoming_header_stream_id,
+    const Http2FrameHeader& current_frame_header, const uint32_t last_stream_id,
+    const bool is_client, const bool is_first_settings_processed,
+    Http2FrameCountTracker& tracker, const uint32_t max_security_frame_size);
 
 ///////////////////////////////////////////////////////////////////////////////
 // RFC9113 Related Strings and Consts
@@ -297,7 +323,7 @@ inline constexpr absl::string_view kHeaderStreamIdMustBeNonZero =
 inline constexpr absl::string_view kContinuationStreamIdMustBeNonZero =
     "RFC9113: CONTINUATION frames MUST be associated with a stream";
 inline constexpr absl::string_view kRstStreamStreamIdMustBeNonZero =
-    "RFC9113: RST_STREAM frames frames MUST be associated with a stream";
+    "RFC9113: RST_STREAM frames MUST be associated with a stream";
 
 // Zero Stream Identifier
 inline constexpr absl::string_view kPingStreamIdMustBeZero =
@@ -340,8 +366,7 @@ inline constexpr absl::string_view kPaddingLengthLargerThanFrameLength =
 // Misc Errors
 inline constexpr absl::string_view kNoPushPromise =
     "RFC9113: PUSH_PROMISE MUST NOT be sent if the SETTINGS_ENABLE_PUSH "
-    "setting of the "
-    "peer endpoint is set to 0";
+    "setting of the peer endpoint is set to 0";
 
 inline constexpr absl::string_view kAssemblerContiguousSequenceError =
     "RFC9113 : Field blocks MUST be transmitted as a contiguous sequence "
@@ -372,6 +397,27 @@ inline constexpr absl::string_view kIncorrectFrameSizeSetting =
 inline constexpr absl::string_view kSettingsTimeout =
     "Settings timeout. The HTTP2 settings frame was not ACKed within the "
     "timeout. Connection will be closed";
+inline constexpr absl::string_view kLastStreamClosed =
+    "Closing last stream and cannot create any more streams.";
+inline constexpr absl::string_view kReceivedStreamAfterGoaway =
+    "Received new stream after GOAWAY was received.";
+inline constexpr absl::string_view kFirstSettingsFrameClient =
+    "RFC9113: The server connection preface consists of a potentially empty "
+    "SETTINGS frame that MUST be the first frame the server sends in the "
+    "HTTP/2 connection. Clients and servers MUST treat an invalid connection "
+    "preface as a connection error of type PROTOCOL_ERROR.";
+inline constexpr absl::string_view kFirstSettingsFrameServer =
+    "RFC9113: The client connection preface starts with a sequence of 24 "
+    "octets. This sequence is followed by a SETTINGS frame, which MAY be "
+    "empty. Clients and servers MUST treat an invalid connection preface as a "
+    "connection error of type PROTOCOL_ERROR.";
+
+inline constexpr absl::string_view kIdleStreamError =
+    "Stream Idle : Receiving any frame other than HEADERS or PRIORITY on a "
+    "stream in this state MUST be treated as a connection error of type "
+    "PROTOCOL_ERROR.";
+inline constexpr absl::string_view kMaxConcurrentStreamsExceeded =
+    "Exceeded MAX_CONCURRENT_STREAMS limit.";
 
 inline constexpr uint32_t kMaxStreamId31Bit = 0x7fffffffu;
 inline constexpr uint32_t kMaxSize31Bit = 0x7fffffffu;
@@ -381,12 +427,50 @@ inline constexpr uint32_t kMaximumFrameSize = 16777215;
 // Default Initial Window Size as per RFC 9113 Section 6.5.2
 inline constexpr uint32_t kHttp2InitialWindowSize = 65535u;
 
+// Subtract 8 bytes for the fixed GOAWAY payload fields
+// (4-byte Last-Stream-ID and 4-byte Error Code).
+inline constexpr uint32_t kMaxGoawayDebugDataLength = kMaximumFrameSize - 8u;
+
 }  // namespace RFC9113
 
 namespace GrpcErrors {
+
 inline constexpr absl::string_view kTooManyMetadata =
     "gRPC Error : A gRPC server can send upto 1 initial metadata followed by "
-    "upto 1 trailing metadata";
+    "upto 1 trailing metadata.";
+inline constexpr absl::string_view kOutOfOrderDataFrame =
+    "gRPC Transport Error : DATA frames must follow initial metadata and "
+    "precede trailing metadata.";
+inline constexpr absl::string_view kTooManyZeroLengthContinuationFrames =
+    "gRPC Transport Error : Received too many zero length CONTINUATION frames "
+    "without end_headers flag set";
+inline constexpr absl::string_view kTooManyZeroLengthDataFrames =
+    "gRPC Transport Error : Received too many zero length DATA frames";
+inline constexpr absl::string_view kUnsolicitedSettingsAck =
+    "gRPC Transport Error : Received unsolicited SETTINGS ACK.";
+inline constexpr absl::string_view kFailedToEnqueueStream =
+    "gRPC Transport Error : Failed to enqueue stream to writable stream list";
+inline constexpr absl::string_view kStreamCreationFailed =
+    "gRPC Transport Error : Stream creation failed";
+inline constexpr absl::string_view kTransportUnderHighMemoryPressure =
+    "gRPC Stream Error : Server is under memory pressure. Stream rejected.";
+inline constexpr absl::string_view kRejectStreamBeforeSettingsAck =
+    "gRPC Stream Error : Rejecting stream before settings have been "
+    "acknowledged.";
+inline constexpr absl::string_view kRejectStreamOverload =
+    "Rejecting stream due to overload protection.";
+
+inline constexpr uint32_t kDefaultMaxPendingInducedFrames = 10000u;
+
+// Security frame related limits and errors
+inline constexpr uint32_t kMaxSecurityFrameSize = 16u * 1024u;
+inline constexpr int kMinMaxSecurityFrameSize = 0;
+inline constexpr absl::string_view kSecurityFrameTooLarge =
+    "gRPC Transport Error : Security frame is larger than the maximum allowed "
+    "size : ";
+inline constexpr absl::string_view kTooManySecurityFrames =
+    "gRPC Transport Error : Received too many security frames";
+
 }  // namespace GrpcErrors
 
 }  // namespace grpc_core

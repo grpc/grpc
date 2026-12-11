@@ -14,54 +14,88 @@
 
 #include "src/core/telemetry/instrument.h"
 
+#include <cstdint>
 #include <thread>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/random/random.h"
+#include "absl/types/span.h"
 
 namespace grpc_core {
 
 using instrument_detail::InstrumentIndex;
-using ::testing::ElementsAre;
-using ::testing::ElementsAreArray;
+
+MATCHER_P(InstrumentLabelListElementsAreArray, expected, "") {
+  std::vector<std::string> actual;
+  actual.reserve(arg.size());
+  for (size_t i = 0; i < arg.size(); ++i) {
+    actual.push_back(std::string(arg[i].label()));
+  }
+  return ::testing::ExplainMatchResult(::testing::ElementsAreArray(expected),
+                                       actual, result_listener);
+}
 
 using GetStorageTest = InstrumentTest;
 using MetricsQueryTest = InstrumentTest;
 using InstrumentIndexDeathTest = InstrumentTest;
 using StorageReapingTest = InstrumentTest;
 using InstrumentHandleTest = InstrumentTest;
+using InstrumentLabelTest = InstrumentTest;
+using InstrumentLabelListTest = InstrumentTest;
+using InstrumentIndexTest = InstrumentTest;
+using DomainStorageTest = InstrumentTest;
+using CollectionScopeTest = InstrumentTest;
+
+class MockInstrumentRecorder : public InstrumentRecorder {
+ public:
+  ~MockInstrumentRecorder() override = default;
+  MOCK_METHOD(void, RecordHistogram,
+              (const InstrumentMetadata::Description* description,
+               int64_t value, absl::Span<const std::string> label_values),
+              (override));
+  MOCK_METHOD(void, RecordHistogram,
+              (const InstrumentMetadata::Description* description, double value,
+               absl::Span<const std::string> label_values),
+              (override));
+};
 
 class MockMetricsSink : public MetricsSink {
  public:
   virtual ~MockMetricsSink() = default;
   MOCK_METHOD(void, Counter,
-              (absl::Span<const std::string> label_keys,
+              (InstrumentLabelList label_keys,
                absl::Span<const std::string> label, absl::string_view name,
                uint64_t value),
               (override));
   MOCK_METHOD(void, UpDownCounter,
-              (absl::Span<const std::string> label_keys,
+              (InstrumentLabelList label_keys,
                absl::Span<const std::string> label, absl::string_view name,
                uint64_t value),
               (override));
-  MOCK_METHOD(void, Histogram,
-              (absl::Span<const std::string> label_keys,
+  MOCK_METHOD(void, Int64Histogram,
+              (InstrumentLabelList label_keys,
                absl::Span<const std::string> label, absl::string_view name,
-               HistogramBuckets bounds, absl::Span<const uint64_t> counts),
+               Int64HistogramBuckets bounds, absl::Span<const uint64_t> counts),
+              (override));
+  MOCK_METHOD(void, DoubleHistogram,
+              (InstrumentLabelList label_keys,
+               absl::Span<const std::string> label, absl::string_view name,
+               DoubleHistogramBuckets bounds,
+               absl::Span<const uint64_t> counts),
               (override));
   MOCK_METHOD(void, DoubleGauge,
-              (absl::Span<const std::string> label_keys,
+              (InstrumentLabelList label_keys,
                absl::Span<const std::string> labels, absl::string_view name,
                double value),
               (override));
   MOCK_METHOD(void, IntGauge,
-              (absl::Span<const std::string> label_keys,
+              (InstrumentLabelList label_keys,
                absl::Span<const std::string> labels, absl::string_view name,
                int64_t value),
               (override));
   MOCK_METHOD(void, UintGauge,
-              (absl::Span<const std::string> label_keys,
+              (InstrumentLabelList label_keys,
                absl::Span<const std::string> labels, absl::string_view name,
                uint64_t value),
               (override));
@@ -75,9 +109,29 @@ std::vector<std::string> TupleToVector(std::tuple<LabelNames...> labels) {
   return std::apply(make_vector, std::move(labels));
 }
 
+template <size_t N>
+std::vector<std::string> TupleToVector(FixedInstrumentLabelList<N> labels) {
+  auto list = labels.ToList();
+  std::vector<std::string> result;
+  result.reserve(list.size());
+  for (size_t i = 0; i < list.size(); ++i) {
+    result.push_back(std::string(list[i].label()));
+  }
+  return result;
+}
+
+std::vector<std::string> LabelListToVector(const InstrumentLabelList& list) {
+  std::vector<std::string> result;
+  result.reserve(list.size());
+  for (size_t i = 0; i < list.size(); ++i) {
+    result.push_back(std::string(list[i].label()));
+  }
+  return result;
+}
+
 template <typename Domain>
 std::vector<std::string> DomainLabels() {
-  return TupleToVector(Domain::kLabels);
+  return TupleToVector(Domain::Labels());
 }
 
 class InstrumentTest : public ::testing::Test {
@@ -91,7 +145,7 @@ class HighContentionDomain final
  public:
   using Backend = HighContentionBackend;
   static constexpr absl::string_view kName = "high_contention";
-  static constexpr auto kLabels = Labels();
+  GRPC_EMPTY_INSTRUMENT_DOMAIN_LABELS();
 
   static inline const auto kCounter =
       RegisterCounter("high_contention", "Desc", "unit");
@@ -101,13 +155,19 @@ class LowContentionDomain final : public InstrumentDomain<LowContentionDomain> {
  public:
   using Backend = LowContentionBackend;
   static constexpr absl::string_view kName = "low_contention";
-  static constexpr auto kLabels = Labels("grpc.target");
+  GRPC_INSTRUMENT_DOMAIN_LABELS("grpc.target");
 
   static inline const auto kCounter =
       RegisterCounter("low_contention", "Desc", "unit");
   static inline const auto kExponentialHistogram =
-      RegisterHistogram<ExponentialHistogramShape>("exponential_histogram",
-                                                   "Desc", "unit", 1024, 20);
+      RegisterInt64Histogram<ExponentialInt64HistogramShape>(
+          "exponential_histogram", "Desc", "unit", 1024, 20);
+  static inline const auto kLinearDoubleHistogram =
+      RegisterDoubleHistogram<LinearDoubleHistogramShape>(
+          "linear_double_histogram", "Desc", "unit", 0.0, 10.0, 10);
+  static inline const auto kExponentialDoubleHistogram =
+      RegisterDoubleHistogram<ExponentialDoubleHistogramShape>(
+          "exponential_double_histogram", "Desc", "unit", 1000.0, 10, 1.0);
   static inline const auto kDoubleGauge =
       RegisterDoubleGauge("double_gauge", "Desc", "unit");
   static inline const auto kIntGauge =
@@ -123,7 +183,7 @@ class InstanceCounterDomain final
  public:
   using Backend = LowContentionBackend;
   static constexpr absl::string_view kName = "instance_counter";
-  static constexpr auto kLabels = Labels("grpc.target");
+  GRPC_INSTRUMENT_DOMAIN_LABELS("grpc.target");
 
   static inline const auto kInstanceCounter =
       RegisterCounter("instance_counter", "Desc", "unit");
@@ -133,7 +193,7 @@ class TestDomain1 : public InstrumentDomain<TestDomain1> {
  public:
   using Backend = LowContentionBackend;
   static constexpr absl::string_view kName = "test_domain1";
-  static constexpr auto kLabels = Labels("label1");
+  GRPC_INSTRUMENT_DOMAIN_LABELS("label1");
   static inline const auto kCounter1 = RegisterCounter("test.counter1", "", "");
 };
 
@@ -141,7 +201,7 @@ class TestDomain2 : public InstrumentDomain<TestDomain2> {
  public:
   using Backend = LowContentionBackend;
   static constexpr absl::string_view kName = "test_domain2";
-  static constexpr auto kLabels = Labels("label2", "label3");
+  GRPC_INSTRUMENT_DOMAIN_LABELS("label2", "label3");
   static inline const auto kCounter2 = RegisterCounter("test.counter2", "", "");
 };
 
@@ -150,7 +210,7 @@ class GarbageCollectionTestDomain
  public:
   using Backend = LowContentionBackend;
   static constexpr absl::string_view kName = "gc_test";
-  static constexpr auto kLabels = Labels("label");
+  GRPC_INSTRUMENT_DOMAIN_LABELS("label");
   static inline const auto kTestCounter =
       RegisterCounter("gc-test.counter", "", "");
 };
@@ -161,7 +221,7 @@ class FanOutDomain final : public InstrumentDomain<FanOutDomain> {
  public:
   using Backend = LowContentionBackend;
   static constexpr absl::string_view kName = "fan_out";
-  static constexpr auto kLabels = Labels("grpc.target", "grpc.method");
+  GRPC_INSTRUMENT_DOMAIN_LABELS("grpc.target", "grpc.method");
 
   static inline const auto kCounter =
       RegisterCounter("fan_out", "Desc", "unit");
@@ -236,20 +296,29 @@ TEST_F(MetricsQueryTest, HighContention) {
   auto scope = CreateCollectionScope({}, {});
   auto storage = HighContentionDomain::GetStorage(scope);
   ::testing::StrictMock<MockMetricsSink> sink;
-  EXPECT_CALL(sink, Counter(ElementsAre(), absl::Span<const std::string>(),
-                            "high_contention", 0));
+  EXPECT_CALL(
+      sink,
+      Counter(InstrumentLabelListElementsAreArray(std::vector<std::string>{}),
+              ::testing::ElementsAreArray(absl::Span<const std::string>()),
+              "high_contention", 0));
   MetricsQuery().OnlyMetrics({"high_contention"}).Run(scope, sink);
   ::testing::Mock::VerifyAndClearExpectations(&sink);
   storage->Increment(HighContentionDomain::kCounter);
-  EXPECT_CALL(sink, Counter(ElementsAre(), absl::Span<const std::string>(),
-                            "high_contention", 1));
+  EXPECT_CALL(
+      sink,
+      Counter(InstrumentLabelListElementsAreArray(std::vector<std::string>{}),
+              ::testing::ElementsAreArray(absl::Span<const std::string>()),
+              "high_contention", 1));
   MetricsQuery().OnlyMetrics({"high_contention"}).Run(scope, sink);
   ::testing::Mock::VerifyAndClearExpectations(&sink);
   storage.reset();
   scope = CreateCollectionScope({}, {});
   storage = HighContentionDomain::GetStorage(scope);
-  EXPECT_CALL(sink, Counter(ElementsAre(), absl::Span<const std::string>(),
-                            "high_contention", 0));
+  EXPECT_CALL(
+      sink,
+      Counter(InstrumentLabelListElementsAreArray(std::vector<std::string>{}),
+              ::testing::ElementsAreArray(absl::Span<const std::string>()),
+              "high_contention", 0));
   MetricsQuery().OnlyMetrics({"high_contention"}).Run(scope, sink);
 }
 
@@ -257,42 +326,44 @@ TEST_F(MetricsQueryTest, HighContention) {
 // Verifies that increments are recorded for the correct label and that storage
 // is reset after being released.
 TEST_F(MetricsQueryTest, LowContention) {
-  const std::vector<std::string> kLabels = {"grpc.target"};
-  auto scope = CreateCollectionScope({}, kLabels);
+  auto scope = CreateCollectionScope({}, {"grpc.target"});
   auto storage = LowContentionDomain::GetStorage(scope, "example.com");
   std::vector<std::string> label_keys = {"grpc.target"};
   std::vector<std::string> label = {"example.com"};
   ::testing::StrictMock<MockMetricsSink> sink;
-  EXPECT_CALL(sink, Counter(ElementsAreArray(label_keys),
-                            ElementsAreArray(label), "low_contention", 0));
+  EXPECT_CALL(sink,
+              Counter(InstrumentLabelListElementsAreArray(label_keys),
+                      ::testing::ElementsAreArray(label), "low_contention", 0));
   MetricsQuery().OnlyMetrics({"low_contention"}).Run(scope, sink);
   ::testing::Mock::VerifyAndClearExpectations(&sink);
   storage->Increment(LowContentionDomain::kCounter);
-  EXPECT_CALL(sink, Counter(ElementsAreArray(label_keys),
-                            ElementsAreArray(label), "low_contention", 1));
+  EXPECT_CALL(sink,
+              Counter(InstrumentLabelListElementsAreArray(label_keys),
+                      ::testing::ElementsAreArray(label), "low_contention", 1));
   MetricsQuery().OnlyMetrics({"low_contention"}).Run(scope, sink);
   ::testing::Mock::VerifyAndClearExpectations(&sink);
   storage.reset();
-  scope = CreateCollectionScope({}, kLabels);
+  scope = CreateCollectionScope({}, {"grpc.target"});
   storage = LowContentionDomain::GetStorage(scope, "example.com");
-  EXPECT_CALL(sink, Counter(ElementsAreArray(label_keys),
-                            ElementsAreArray(label), "low_contention", 0));
+  EXPECT_CALL(sink,
+              Counter(InstrumentLabelListElementsAreArray(label_keys),
+                      ::testing::ElementsAreArray(label), "low_contention", 0));
   MetricsQuery().OnlyMetrics({"low_contention"}).Run(scope, sink);
 }
 
 // Tests histogram functionality in a low-contention domain.
 // Verifies that increments are recorded in the correct histogram bucket.
 TEST_F(MetricsQueryTest, LowContentionHistogram) {
-  const std::vector<std::string> kLabels = {"grpc.target"};
-  auto scope = CreateCollectionScope({}, kLabels);
+  auto scope = CreateCollectionScope({}, {"grpc.target"});
   std::vector<uint64_t> value_before;
   auto storage = LowContentionDomain::GetStorage(scope, "example.com");
   ::testing::StrictMock<MockMetricsSink> sink;
   std::vector<std::string> label_keys = {"grpc.target"};
   std::vector<std::string> label = {"example.com"};
-  EXPECT_CALL(sink,
-              Histogram(ElementsAreArray(label_keys), ElementsAreArray(label),
-                        "exponential_histogram", ::testing::_, ::testing::_))
+  EXPECT_CALL(
+      sink, Int64Histogram(InstrumentLabelListElementsAreArray(label_keys),
+                           ::testing::ElementsAreArray(label),
+                           "exponential_histogram", ::testing::_, ::testing::_))
       .WillOnce([&value_before](auto, auto, auto, auto, auto counts) {
         value_before.assign(counts.begin(), counts.end());
       });
@@ -301,15 +372,55 @@ TEST_F(MetricsQueryTest, LowContentionHistogram) {
       .WithLabelEq("grpc.target", "example.com")
       .Run(scope, sink);
   ::testing::Mock::VerifyAndClearExpectations(&sink);
+  ASSERT_FALSE(value_before.empty());
   std::vector<uint64_t> expect_value = value_before;
   expect_value[0] += 1;
-  storage->Increment(LowContentionDomain::kExponentialHistogram, 0);
-  EXPECT_CALL(sink, Histogram(ElementsAreArray(label_keys),
-                              ElementsAreArray(label), "exponential_histogram",
-                              ::testing::_, absl::MakeConstSpan(expect_value)))
+  storage->Increment(LowContentionDomain::kExponentialHistogram, 0, nullptr);
+  EXPECT_CALL(
+      sink, Int64Histogram(InstrumentLabelListElementsAreArray(label_keys),
+                           absl::MakeConstSpan(label), "exponential_histogram",
+                           ::testing::_, absl::MakeConstSpan(expect_value)))
       .Times(1);
   MetricsQuery()
       .OnlyMetrics({"exponential_histogram"})
+      .WithLabelEq("grpc.target", "example.com")
+      .Run(scope, sink);
+  ::testing::Mock::VerifyAndClearExpectations(&sink);
+}
+
+TEST_F(MetricsQueryTest, LowContentionDoubleHistogram) {
+  auto scope = CreateCollectionScope({}, {"grpc.target"});
+  std::vector<uint64_t> value_before;
+  auto storage = LowContentionDomain::GetStorage(scope, "example.com");
+  ::testing::StrictMock<MockMetricsSink> sink;
+  std::vector<std::string> label_keys = {"grpc.target"};
+  std::vector<std::string> label = {"example.com"};
+  EXPECT_CALL(sink,
+              DoubleHistogram(InstrumentLabelListElementsAreArray(label_keys),
+                              ::testing::ElementsAreArray(label),
+                              "exponential_double_histogram", ::testing::_,
+                              ::testing::_))
+      .WillOnce([&value_before](auto, auto, auto, auto, auto counts) {
+        value_before.assign(counts.begin(), counts.end());
+      });
+  MetricsQuery()
+      .OnlyMetrics({"exponential_double_histogram"})
+      .WithLabelEq("grpc.target", "example.com")
+      .Run(scope, sink);
+  ::testing::Mock::VerifyAndClearExpectations(&sink);
+  ASSERT_FALSE(value_before.empty());
+  std::vector<uint64_t> expect_value = value_before;
+  expect_value[0] += 1;
+  storage->Increment(LowContentionDomain::kExponentialDoubleHistogram, 0.5,
+                     nullptr);
+  EXPECT_CALL(sink,
+              DoubleHistogram(InstrumentLabelListElementsAreArray(label_keys),
+                              absl::MakeConstSpan(label),
+                              "exponential_double_histogram", ::testing::_,
+                              absl::MakeConstSpan(expect_value)))
+      .Times(1);
+  MetricsQuery()
+      .OnlyMetrics({"exponential_double_histogram"})
       .WithLabelEq("grpc.target", "example.com")
       .Run(scope, sink);
   ::testing::Mock::VerifyAndClearExpectations(&sink);
@@ -319,8 +430,7 @@ TEST_F(MetricsQueryTest, LowContentionHistogram) {
 // Verifies that a GaugeProvider can register itself and provide correct values
 // during a query.
 TEST_F(MetricsQueryTest, LowContentionGauge) {
-  const std::vector<std::string> kLabels = {"grpc.target"};
-  auto scope = CreateCollectionScope({}, kLabels);
+  auto scope = CreateCollectionScope({}, {"grpc.target"});
   auto storage = LowContentionDomain::GetStorage(scope, "example.com");
   std::vector<std::string> label_keys = {"grpc.target"};
   std::vector<std::string> label = {"example.com"};
@@ -344,15 +454,18 @@ TEST_F(MetricsQueryTest, LowContentionGauge) {
   };
   MyGaugeProvider provider(storage);
 
+  EXPECT_CALL(sink, DoubleGauge(InstrumentLabelListElementsAreArray(
+                                    DomainLabels<LowContentionDomain>()),
+                                ::testing::ElementsAreArray(label),
+                                "double_gauge", 1.23));
   EXPECT_CALL(sink,
-              DoubleGauge(ElementsAreArray(DomainLabels<LowContentionDomain>()),
-                          ElementsAreArray(label), "double_gauge", 1.23));
+              IntGauge(InstrumentLabelListElementsAreArray(
+                           DomainLabels<LowContentionDomain>()),
+                       ::testing::ElementsAreArray(label), "int_gauge", -456));
   EXPECT_CALL(sink,
-              IntGauge(ElementsAreArray(DomainLabels<LowContentionDomain>()),
-                       ElementsAreArray(label), "int_gauge", -456));
-  EXPECT_CALL(sink,
-              UintGauge(ElementsAreArray(DomainLabels<LowContentionDomain>()),
-                        ElementsAreArray(label), "uint_gauge", 789));
+              UintGauge(InstrumentLabelListElementsAreArray(
+                            DomainLabels<LowContentionDomain>()),
+                        ::testing::ElementsAreArray(label), "uint_gauge", 789));
   MetricsQuery()
       .OnlyMetrics({"double_gauge", "int_gauge", "uint_gauge"})
       .Run(scope, sink);
@@ -363,8 +476,7 @@ TEST_F(MetricsQueryTest, LowContentionGauge) {
 // Verifies that metrics for different label combinations are reported correctly
 // and that collapsing labels aggregates the results as expected.
 TEST_F(MetricsQueryTest, FanOut) {
-  const std::vector<std::string> kLabels = {"grpc.target", "grpc.method"};
-  auto scope = CreateCollectionScope({}, kLabels);
+  auto scope = CreateCollectionScope({}, {"grpc.target", "grpc.method"});
   std::vector<std::string> label_keys = {"grpc.target", "grpc.method"};
   auto storage_foo = FanOutDomain::GetStorage(scope, "example.com", "foo");
   std::vector<std::string> label_foo = {"example.com", "foo"};
@@ -372,64 +484,74 @@ TEST_F(MetricsQueryTest, FanOut) {
   std::vector<std::string> label_bar = {"example.com", "bar"};
   {
     ::testing::StrictMock<MockMetricsSink> sink;
-    EXPECT_CALL(sink, Counter(ElementsAreArray(label_keys),
-                              ElementsAreArray(label_foo), "fan_out", 0));
-    EXPECT_CALL(sink, Counter(ElementsAreArray(label_keys),
-                              ElementsAreArray(label_bar), "fan_out", 0));
+    EXPECT_CALL(sink,
+                Counter(InstrumentLabelListElementsAreArray(label_keys),
+                        ::testing::ElementsAreArray(label_foo), "fan_out", 0));
+    EXPECT_CALL(sink,
+                Counter(InstrumentLabelListElementsAreArray(label_keys),
+                        ::testing::ElementsAreArray(label_bar), "fan_out", 0));
     MetricsQuery().OnlyMetrics({"fan_out"}).Run(scope, sink);
   }
   storage_foo->Increment(FanOutDomain::kCounter);
   storage_bar->Increment(FanOutDomain::kCounter);
   {
     ::testing::StrictMock<MockMetricsSink> sink;
-    EXPECT_CALL(sink, Counter(ElementsAreArray(label_keys),
-                              ElementsAreArray(label_foo), "fan_out", 1));
-    EXPECT_CALL(sink, Counter(ElementsAreArray(label_keys),
-                              ElementsAreArray(label_bar), "fan_out", 1));
+    EXPECT_CALL(sink,
+                Counter(InstrumentLabelListElementsAreArray(label_keys),
+                        ::testing::ElementsAreArray(label_foo), "fan_out", 1));
+    EXPECT_CALL(sink,
+                Counter(InstrumentLabelListElementsAreArray(label_keys),
+                        ::testing::ElementsAreArray(label_bar), "fan_out", 1));
     MetricsQuery().OnlyMetrics({"fan_out"}).Run(scope, sink);
   }
   {
     const std::vector<std::string> label_all = {"example.com"};
     ::testing::StrictMock<MockMetricsSink> sink;
-    EXPECT_CALL(
-        sink,
-        Counter(ElementsAreArray(std::vector<std::string>({"grpc.target"})),
-                ElementsAreArray(label_all), "fan_out", 2));
+    EXPECT_CALL(sink,
+                Counter(::testing::ResultOf(
+                            LabelListToVector,
+                            ::testing::ElementsAreArray(
+                                std::vector<std::string>({"grpc.target"}))),
+                        ::testing::ElementsAreArray(label_all), "fan_out", 2));
     MetricsQuery()
         .OnlyMetrics({"fan_out"})
-        .CollapseLabels({"grpc.method"})
+        .CollapseLabels({InstrumentLabel("grpc.method")})
         .Run(scope, sink);
   }
   storage_foo.reset();
   storage_bar.reset();
   {
     ::testing::StrictMock<MockMetricsSink> sink;
-    EXPECT_CALL(sink, Counter(ElementsAreArray(label_keys),
-                              ElementsAreArray(label_foo), "fan_out", 1));
-    EXPECT_CALL(sink, Counter(ElementsAreArray(label_keys),
-                              ElementsAreArray(label_bar), "fan_out", 1));
+    EXPECT_CALL(sink,
+                Counter(InstrumentLabelListElementsAreArray(label_keys),
+                        ::testing::ElementsAreArray(label_foo), "fan_out", 1));
+    EXPECT_CALL(sink,
+                Counter(InstrumentLabelListElementsAreArray(label_keys),
+                        ::testing::ElementsAreArray(label_bar), "fan_out", 1));
     MetricsQuery().OnlyMetrics({"fan_out"}).Run(scope, sink);
   }
   storage_foo = FanOutDomain::GetStorage(scope, "example.com", "foo");
   storage_bar = FanOutDomain::GetStorage(scope, "example.com", "bar");
   {
     ::testing::StrictMock<MockMetricsSink> sink;
-    EXPECT_CALL(sink, Counter(ElementsAreArray(label_keys),
-                              ElementsAreArray(label_foo), "fan_out", 1));
-    EXPECT_CALL(sink, Counter(ElementsAreArray(label_keys),
-                              ElementsAreArray(label_bar), "fan_out", 1));
+    EXPECT_CALL(sink,
+                Counter(InstrumentLabelListElementsAreArray(label_keys),
+                        ::testing::ElementsAreArray(label_foo), "fan_out", 1));
+    EXPECT_CALL(sink,
+                Counter(InstrumentLabelListElementsAreArray(label_keys),
+                        ::testing::ElementsAreArray(label_bar), "fan_out", 1));
     MetricsQuery().OnlyMetrics({"fan_out"}).Run(scope, sink);
   }
   {
     const std::vector<std::string> label_all = {"example.com"};
     ::testing::StrictMock<MockMetricsSink> sink;
-    EXPECT_CALL(
-        sink,
-        Counter(ElementsAreArray(std::vector<std::string>({"grpc.target"})),
-                ElementsAreArray(label_all), "fan_out", 2));
+    EXPECT_CALL(sink,
+                Counter(InstrumentLabelListElementsAreArray(
+                            std::vector<std::string>({"grpc.target"})),
+                        ::testing::ElementsAreArray(label_all), "fan_out", 2));
     MetricsQuery()
         .OnlyMetrics({"fan_out"})
-        .CollapseLabels({"grpc.method"})
+        .CollapseLabels({InstrumentLabel("grpc.method")})
         .Run(scope, sink);
   }
 }
@@ -439,8 +561,7 @@ TEST_F(MetricsQueryTest, FanOut) {
 // and that label filtering works. It also confirms that gauges are not
 // aggregated when labels are collapsed.
 TEST_F(MetricsQueryTest, FanOutGauge) {
-  const std::vector<std::string> kLabels = {"grpc.target", "grpc.method"};
-  auto scope = CreateCollectionScope({}, kLabels);
+  auto scope = CreateCollectionScope({}, {"grpc.target", "grpc.method"});
   std::vector<std::string> label_keys = {"grpc.target", "grpc.method"};
   auto storage_foo = FanOutDomain::GetStorage(scope, "example.com", "foo");
   std::vector<std::string> label_foo = {"example.com", "foo"};
@@ -467,19 +588,24 @@ TEST_F(MetricsQueryTest, FanOutGauge) {
   MyGaugeProvider provider_foo(storage_foo, 1.1);
   MyGaugeProvider provider_bar(storage_bar, 2.2);
 
-  EXPECT_CALL(sink,
-              DoubleGauge(ElementsAreArray(DomainLabels<FanOutDomain>()),
-                          ElementsAreArray(label_foo), "fan_out_double", 1.1));
-  EXPECT_CALL(sink,
-              DoubleGauge(ElementsAreArray(DomainLabels<FanOutDomain>()),
-                          ElementsAreArray(label_bar), "fan_out_double", 2.2));
+  EXPECT_CALL(sink, DoubleGauge(InstrumentLabelListElementsAreArray(
+                                    DomainLabels<FanOutDomain>()),
+                                ::testing::ElementsAreArray(label_foo),
+                                "fan_out_double", 1.1));
+  EXPECT_CALL(sink, DoubleGauge(InstrumentLabelListElementsAreArray(
+                                    DomainLabels<FanOutDomain>()),
+                                ::testing::ElementsAreArray(label_bar),
+                                "fan_out_double", 2.2));
   MetricsQuery().OnlyMetrics({"fan_out_double"}).Run(scope, sink);
   ::testing::Mock::VerifyAndClearExpectations(&sink);
 
   // Test label equality filter
-  EXPECT_CALL(sink,
-              DoubleGauge(ElementsAreArray(DomainLabels<FanOutDomain>()),
-                          ElementsAreArray(label_foo), "fan_out_double", 1.1));
+  EXPECT_CALL(
+      sink, DoubleGauge(
+                ::testing::ResultOf(
+                    LabelListToVector,
+                    ::testing::ElementsAreArray(DomainLabels<FanOutDomain>())),
+                ::testing::ElementsAreArray(label_foo), "fan_out_double", 1.1));
   MetricsQuery()
       .OnlyMetrics({"fan_out_double"})
       .WithLabelEq("grpc.method", "foo")
@@ -493,7 +619,7 @@ TEST_F(MetricsQueryTest, FanOutGauge) {
       .Times(0);
   MetricsQuery()
       .OnlyMetrics({"fan_out_double"})
-      .CollapseLabels({"grpc.method"})
+      .CollapseLabels({InstrumentLabel("grpc.method")})
       .Run(scope, sink);
   ::testing::Mock::VerifyAndClearExpectations(&sink);
 }
@@ -501,40 +627,44 @@ TEST_F(MetricsQueryTest, FanOutGauge) {
 // Tests the `WithLabelEq` filter in MetricsQuery.
 // Verifies that only metrics matching the specified label values are returned.
 TEST_F(MetricsQueryTest, LowContentionUpDownCounter) {
-  const std::vector<std::string> kLabels = {"grpc.target"};
+  const InstrumentLabelSet kLabels = {"grpc.target"};
   auto scope = CreateCollectionScope({}, kLabels);
   auto storage = LowContentionDomain::GetStorage(scope, "example.com");
   std::vector<std::string> label_keys = {"grpc.target"};
   std::vector<std::string> label = {"example.com"};
   ::testing::StrictMock<MockMetricsSink> sink;
   EXPECT_CALL(
-      sink, UpDownCounter(ElementsAreArray(label_keys), ElementsAreArray(label),
-                          "up_down_counter", 0));
+      sink,
+      UpDownCounter(InstrumentLabelListElementsAreArray(label_keys),
+                    ::testing::ElementsAreArray(label), "up_down_counter", 0));
   MetricsQuery().OnlyMetrics({"up_down_counter"}).Run(scope, sink);
   ::testing::Mock::VerifyAndClearExpectations(&sink);
   storage->Increment(LowContentionDomain::kUpDownCounter);
   EXPECT_CALL(
-      sink, UpDownCounter(ElementsAreArray(label_keys), ElementsAreArray(label),
-                          "up_down_counter", 1));
+      sink,
+      UpDownCounter(InstrumentLabelListElementsAreArray(label_keys),
+                    ::testing::ElementsAreArray(label), "up_down_counter", 1));
   MetricsQuery().OnlyMetrics({"up_down_counter"}).Run(scope, sink);
   ::testing::Mock::VerifyAndClearExpectations(&sink);
   storage->Decrement(LowContentionDomain::kUpDownCounter);
   EXPECT_CALL(
-      sink, UpDownCounter(ElementsAreArray(label_keys), ElementsAreArray(label),
-                          "up_down_counter", 0));
+      sink,
+      UpDownCounter(InstrumentLabelListElementsAreArray(label_keys),
+                    ::testing::ElementsAreArray(label), "up_down_counter", 0));
   MetricsQuery().OnlyMetrics({"up_down_counter"}).Run(scope, sink);
   ::testing::Mock::VerifyAndClearExpectations(&sink);
   storage.reset();
   scope = CreateCollectionScope({}, kLabels);
   storage = LowContentionDomain::GetStorage(scope, "example.com");
   EXPECT_CALL(
-      sink, UpDownCounter(ElementsAreArray(label_keys), ElementsAreArray(label),
-                          "up_down_counter", 0));
+      sink,
+      UpDownCounter(InstrumentLabelListElementsAreArray(label_keys),
+                    ::testing::ElementsAreArray(label), "up_down_counter", 0));
   MetricsQuery().OnlyMetrics({"up_down_counter"}).Run(scope, sink);
 }
 
 TEST_F(MetricsQueryTest, FanOutUpDownCounter) {
-  const std::vector<std::string> kLabels = {"grpc.target", "grpc.method"};
+  const InstrumentLabelSet kLabels = {"grpc.target", "grpc.method"};
   auto scope = CreateCollectionScope({}, kLabels);
   std::vector<std::string> label_keys = {"grpc.target", "grpc.method"};
   auto storage_foo = FanOutDomain::GetStorage(scope, "example.com", "foo");
@@ -546,39 +676,45 @@ TEST_F(MetricsQueryTest, FanOutUpDownCounter) {
   storage_bar->Increment(FanOutDomain::kUpDownCounter);
   {
     ::testing::StrictMock<MockMetricsSink> sink;
-    EXPECT_CALL(
-        sink, UpDownCounter(ElementsAreArray(label_keys),
-                            ElementsAreArray(label_foo), "fan_out_up_down", 1));
-    EXPECT_CALL(
-        sink, UpDownCounter(ElementsAreArray(label_keys),
-                            ElementsAreArray(label_bar), "fan_out_up_down", 2));
+    EXPECT_CALL(sink,
+                UpDownCounter(InstrumentLabelListElementsAreArray(label_keys),
+                              ::testing::ElementsAreArray(label_foo),
+                              "fan_out_up_down", 1));
+    EXPECT_CALL(sink,
+                UpDownCounter(InstrumentLabelListElementsAreArray(label_keys),
+                              ::testing::ElementsAreArray(label_bar),
+                              "fan_out_up_down", 2));
     MetricsQuery().OnlyMetrics({"fan_out_up_down"}).Run(scope, sink);
   }
   {
     const std::vector<std::string> label_all = {"example.com"};
     ::testing::StrictMock<MockMetricsSink> sink;
-    EXPECT_CALL(sink,
-                UpDownCounter(
-                    ElementsAreArray(std::vector<std::string>({"grpc.target"})),
-                    ElementsAreArray(label_all), "fan_out_up_down", 3));
+    EXPECT_CALL(
+        sink,
+        UpDownCounter(
+            ::testing::ResultOf(LabelListToVector,
+                                ::testing::ElementsAreArray(
+                                    std::vector<std::string>({"grpc.target"}))),
+            ::testing::ElementsAreArray(label_all), "fan_out_up_down", 3));
     MetricsQuery()
         .OnlyMetrics({"fan_out_up_down"})
-        .CollapseLabels({"grpc.method"})
+        .CollapseLabels({InstrumentLabel("grpc.method")})
         .Run(scope, sink);
   }
 }
 
 TEST_F(MetricsQueryTest, LabelEq) {
-  const std::vector<std::string> kLabels = {"grpc.target", "grpc.method"};
-  auto scope = CreateCollectionScope({}, kLabels);
+  auto scope = CreateCollectionScope({}, {"grpc.target", "grpc.method"});
   std::vector<std::string> label_keys = {"grpc.target", "grpc.method"};
   auto storage_foo = FanOutDomain::GetStorage(scope, "example.com", "foo");
   std::vector<std::string> label_foo = {"example.com", "foo"};
   auto storage_bar = FanOutDomain::GetStorage(scope, "example.com", "bar");
   auto storage_baz = FanOutDomain::GetStorage(scope, "example.org", "baz");
   ::testing::StrictMock<MockMetricsSink> sink;
-  EXPECT_CALL(sink, Counter(ElementsAreArray(DomainLabels<FanOutDomain>()),
-                            ElementsAreArray(label_foo), "fan_out", 0));
+  EXPECT_CALL(
+      sink,
+      Counter(InstrumentLabelListElementsAreArray(DomainLabels<FanOutDomain>()),
+              ::testing::ElementsAreArray(label_foo), "fan_out", 0));
   MetricsQuery()
       .OnlyMetrics({"fan_out"})
       .WithLabelEq("grpc.target", "example.com")
@@ -588,8 +724,10 @@ TEST_F(MetricsQueryTest, LabelEq) {
   storage_foo->Increment(FanOutDomain::kCounter);
   storage_bar->Increment(FanOutDomain::kCounter);
   storage_baz->Increment(FanOutDomain::kCounter);
-  EXPECT_CALL(sink, Counter(ElementsAreArray(DomainLabels<FanOutDomain>()),
-                            ElementsAreArray(label_foo), "fan_out", 1));
+  EXPECT_CALL(
+      sink,
+      Counter(InstrumentLabelListElementsAreArray(DomainLabels<FanOutDomain>()),
+              ::testing::ElementsAreArray(label_foo), "fan_out", 1));
   MetricsQuery()
       .OnlyMetrics({"fan_out"})
       .WithLabelEq("grpc.target", "example.com")
@@ -629,29 +767,35 @@ TEST_F(MetricsQueryTest, ThreadStress) {
       absl::BitGen gen;
       while (!done.load(std::memory_order_relaxed)) {
         storage->Increment(LowContentionDomain::kExponentialHistogram,
-                           absl::Uniform(gen, 0, 1024));
+                           absl::Uniform(gen, 0, 1024), nullptr);
       }
     });
     threads.emplace_back([&]() {
       class NoopSink final : public MetricsSink {
        public:
-        void Counter(absl::Span<const std::string> label_keys,
+        void Counter(InstrumentLabelList label_keys,
                      absl::Span<const std::string> label,
                      absl::string_view name, uint64_t value) override {}
-        void UpDownCounter(absl::Span<const std::string> label_keys,
+        void UpDownCounter(InstrumentLabelList label_keys,
                            absl::Span<const std::string> label,
                            absl::string_view name, uint64_t value) override {}
-        void Histogram(absl::Span<const std::string> label_keys,
-                       absl::Span<const std::string> label,
-                       absl::string_view name, HistogramBuckets bounds,
-                       absl::Span<const uint64_t> counts) override {}
-        void DoubleGauge(absl::Span<const std::string> label_keys,
+        void Int64Histogram(InstrumentLabelList label_keys,
+                            absl::Span<const std::string> label,
+                            absl::string_view name,
+                            Int64HistogramBuckets bounds,
+                            absl::Span<const uint64_t> counts) override {}
+        void DoubleHistogram(InstrumentLabelList label_keys,
+                             absl::Span<const std::string> label,
+                             absl::string_view name,
+                             DoubleHistogramBuckets bounds,
+                             absl::Span<const uint64_t> counts) override {}
+        void DoubleGauge(InstrumentLabelList label_keys,
                          absl::Span<const std::string> labels,
                          absl::string_view name, double value) override {}
-        void IntGauge(absl::Span<const std::string> label_keys,
+        void IntGauge(InstrumentLabelList label_keys,
                       absl::Span<const std::string> labels,
                       absl::string_view name, int64_t value) override {}
-        void UintGauge(absl::Span<const std::string> label_keys,
+        void UintGauge(InstrumentLabelList label_keys,
                        absl::Span<const std::string> labels,
                        absl::string_view name, uint64_t value) override {}
       };
@@ -686,43 +830,37 @@ TEST_F(MetricsQueryTest, ThreadStress) {
   }
 }
 
-// Tests that a registered histogram collection hook is called when a histogram
-// is incremented.
-TEST_F(InstrumentTest, HistogramHook) {
-  auto scope = CreateCollectionScope({}, {});
-  ::testing::MockFunction<void(
-      const InstrumentMetadata::Description* instrument,
-      absl::Span<const std::string> labels, int64_t value)>
-      hook;
-  RegisterHistogramCollectionHook(hook.AsStdFunction());
+TEST_F(InstrumentTest, InstrumentRecorder) {
+  auto scope = CreateCollectionScope({}, {"grpc.target"});
   auto storage = LowContentionDomain::GetStorage(scope, "example.com");
-  std::vector<std::string> label = {std::string(kOmittedLabel)};
-  EXPECT_CALL(hook, Call(::testing::_, ElementsAreArray(label), 10));
-  storage->Increment(LowContentionDomain::kExponentialHistogram, 10);
-  ::testing::Mock::VerifyAndClearExpectations(&hook);
+  ::testing::StrictMock<MockInstrumentRecorder> recorder;
+
+  EXPECT_CALL(
+      recorder,
+      RecordHistogram(InstrumentIndex::Get().Find(
+                          LowContentionDomain::kExponentialHistogram.name()),
+                      ::testing::Matcher<int64_t>(int64_t{0}),
+                      ::testing::ElementsAre("example.com")));
+  storage->Increment(LowContentionDomain::kExponentialHistogram, 0, &recorder);
+
+  EXPECT_CALL(recorder,
+              RecordHistogram(
+                  InstrumentIndex::Get().Find(
+                      LowContentionDomain::kExponentialDoubleHistogram.name()),
+                  ::testing::Matcher<double>(0.5),
+                  ::testing::ElementsAre("example.com")));
+  storage->Increment(LowContentionDomain::kExponentialDoubleHistogram, 0.5,
+                     &recorder);
+
+  storage->Increment(LowContentionDomain::kExponentialHistogram, 0, nullptr);
 }
 
-// Tests that multiple registered histogram collection hooks are all called when
-// a histogram is incremented.
-TEST_F(InstrumentTest, MultipleHistogramHooks) {
-  auto scope = CreateCollectionScope({}, {});
-  ::testing::MockFunction<void(
-      const InstrumentMetadata::Description* instrument,
-      absl::Span<const std::string> labels, int64_t value)>
-      hook1;
-  ::testing::MockFunction<void(
-      const InstrumentMetadata::Description* instrument,
-      absl::Span<const std::string> labels, int64_t value)>
-      hook2;
-  RegisterHistogramCollectionHook(hook1.AsStdFunction());
-  RegisterHistogramCollectionHook(hook2.AsStdFunction());
-  auto storage = LowContentionDomain::GetStorage(scope, "example.com");
-  std::vector<std::string> label = {std::string(kOmittedLabel)};
-  EXPECT_CALL(hook1, Call(::testing::_, ElementsAreArray(label), 10));
-  EXPECT_CALL(hook2, Call(::testing::_, ElementsAreArray(label), 10));
-  storage->Increment(LowContentionDomain::kExponentialHistogram, 10);
-  ::testing::Mock::VerifyAndClearExpectations(&hook1);
-  ::testing::Mock::VerifyAndClearExpectations(&hook2);
+TEST_F(InstrumentLabelListTest, FixedToList) {
+  FixedInstrumentLabelList<2> fixed("label1", "label2");
+  InstrumentLabelList list = fixed.ToList();
+  EXPECT_EQ(list.size(), 2);
+  EXPECT_EQ(list[0].label(), "label1");
+  EXPECT_EQ(list[1].label(), "label2");
 }
 
 // Verifies that calling GetStorage with the same labels multiple times returns
@@ -740,7 +878,7 @@ TEST_F(GetStorageTest, SameInstanceForRepeatedCalls) {
 // scope.
 TEST_F(MetricsQueryTest, NewStorageVisibleInQuery) {
   ::testing::StrictMock<MockMetricsSink> sink;
-  std::vector<std::string> label = {std::string(kOmittedLabel)};
+  std::vector<std::string> label = {};
   auto scope = CreateCollectionScope({}, {});
 
   // Initial query, storage doesn't exist yet.
@@ -752,9 +890,10 @@ TEST_F(MetricsQueryTest, NewStorageVisibleInQuery) {
   storage->Increment(LowContentionDomain::kCounter);
 
   // Query again with the same scope, new storage should be visible.
-  EXPECT_CALL(sink,
-              Counter(ElementsAreArray(DomainLabels<LowContentionDomain>()),
-                      ElementsAreArray(label), "low_contention", 1));
+  EXPECT_CALL(
+      sink,
+      Counter(InstrumentLabelListElementsAreArray(std::vector<std::string>{}),
+              ::testing::ElementsAreArray(label), "low_contention", 1));
   MetricsQuery().OnlyMetrics({"low_contention"}).Run(scope, sink);
   ::testing::Mock::VerifyAndClearExpectations(&sink);
 }
@@ -774,15 +913,19 @@ TEST_F(InstrumentTest, CollectionScopeSnapshotsExistingMetrics) {
 
   // Query the data.
   ::testing::StrictMock<MockMetricsSink> sink;
-  std::vector<std::string> low_contention_label = {std::string(kOmittedLabel)};
-  std::vector<std::string> fan_out_label = {std::string(kOmittedLabel),
-                                            std::string(kOmittedLabel)};
+  std::vector<std::string> low_contention_label = {};
+  std::vector<std::string> fan_out_label = {};
+  EXPECT_CALL(sink,
+              Counter(::testing::ResultOf(LabelListToVector,
+                                          ::testing::ElementsAreArray(
+                                              std::vector<std::string>{})),
+                      ::testing::ElementsAreArray(low_contention_label),
+                      "low_contention", 1));
   EXPECT_CALL(
-      sink,
-      Counter(ElementsAreArray(DomainLabels<LowContentionDomain>()),
-              ElementsAreArray(low_contention_label), "low_contention", 1));
-  EXPECT_CALL(sink, Counter(ElementsAreArray(DomainLabels<FanOutDomain>()),
-                            ElementsAreArray(fan_out_label), "fan_out", 5));
+      sink, Counter(::testing::ResultOf(LabelListToVector,
+                                        ::testing::ElementsAreArray(
+                                            std::vector<std::string>{})),
+                    ::testing::ElementsAreArray(fan_out_label), "fan_out", 5));
   MetricsQuery().OnlyMetrics({"low_contention", "fan_out"}).Run(scope, sink);
 }
 
@@ -802,15 +945,17 @@ TEST_F(InstrumentTest, CollectionScopeSeesNewMetrics) {
 
   // Query the data using the original scope.
   ::testing::StrictMock<MockMetricsSink> sink;
-  std::vector<std::string> low_contention_label = {std::string(kOmittedLabel)};
-  std::vector<std::string> fan_out_label = {std::string(kOmittedLabel),
-                                            std::string(kOmittedLabel)};
+  std::vector<std::string> low_contention_label = {};
+  std::vector<std::string> fan_out_label = {};
   EXPECT_CALL(
       sink,
-      Counter(ElementsAreArray(DomainLabels<LowContentionDomain>()),
-              ElementsAreArray(low_contention_label), "low_contention", 1));
-  EXPECT_CALL(sink, Counter(ElementsAreArray(DomainLabels<FanOutDomain>()),
-                            ElementsAreArray(fan_out_label), "fan_out", 5));
+      Counter(InstrumentLabelListElementsAreArray(std::vector<std::string>{}),
+              ::testing::ElementsAreArray(low_contention_label),
+              "low_contention", 1));
+  EXPECT_CALL(
+      sink,
+      Counter(InstrumentLabelListElementsAreArray(std::vector<std::string>{}),
+              ::testing::ElementsAreArray(fan_out_label), "fan_out", 5));
   MetricsQuery().OnlyMetrics({"low_contention", "fan_out"}).Run(scope, sink);
 }
 
@@ -820,10 +965,11 @@ TEST_F(MetricsQueryTest, ScopedLabels) {
   auto s2 = FanOutDomain::GetStorage(scope, "t1", "m2");
   s1->Increment(FanOutDomain::kCounter);
   s2->Increment(FanOutDomain::kCounter);
-  std::vector<std::string> label = {"t1", std::string(kOmittedLabel)};
+  std::vector<std::string> label = {"t1"};
   ::testing::StrictMock<MockMetricsSink> sink;
-  EXPECT_CALL(sink, Counter(ElementsAreArray(DomainLabels<FanOutDomain>()),
-                            ElementsAreArray(label), "fan_out", 2));
+  EXPECT_CALL(sink, Counter(InstrumentLabelListElementsAreArray(
+                                std::vector<std::string>{"grpc.target"}),
+                            ::testing::ElementsAreArray(label), "fan_out", 2));
   MetricsQuery().OnlyMetrics({"fan_out"}).Run(scope, sink);
 }
 
@@ -841,8 +987,9 @@ TEST_F(MetricsQueryTest, StorageIsNotSharedWhenChildLabelsAreDifferent) {
   auto s1 = FanOutDomain::GetStorage(parent_scope, "t1", "m1");
   auto s2 = FanOutDomain::GetStorage(child_scope, "t1", "m1");
   EXPECT_NE(s1.get(), s2.get());
-  EXPECT_THAT(s1->label(), ElementsAre("t1", std::string(kOmittedLabel)));
-  EXPECT_THAT(s2->label(), ElementsAre("t1", "m1"));
+  EXPECT_THAT(s1->label(),
+              ::testing::ElementsAre("t1", std::string(kOmittedLabel)));
+  EXPECT_THAT(s2->label(), ::testing::ElementsAre("t1", "m1"));
 }
 
 TEST_F(MetricsQueryTest, HierarchicalQuery) {
@@ -852,13 +999,15 @@ TEST_F(MetricsQueryTest, HierarchicalQuery) {
   auto s2 = FanOutDomain::GetStorage(child_scope, "t2", "m2");
   s1->Increment(FanOutDomain::kCounter);
   s2->Increment(FanOutDomain::kCounter);
-  std::vector<std::string> label1 = {"t1", std::string(kOmittedLabel)};
-  std::vector<std::string> label2 = {"t2", "m2"};
+  std::vector<std::string> label1 = {"t1"};
+  std::vector<std::string> label2 = {"t2"};
   ::testing::StrictMock<MockMetricsSink> sink;
-  EXPECT_CALL(sink, Counter(ElementsAreArray(DomainLabels<FanOutDomain>()),
-                            ElementsAreArray(label1), "fan_out", 1));
-  EXPECT_CALL(sink, Counter(ElementsAreArray(DomainLabels<FanOutDomain>()),
-                            ElementsAreArray(label2), "fan_out", 1));
+  EXPECT_CALL(sink, Counter(InstrumentLabelListElementsAreArray(
+                                std::vector<std::string>{"grpc.target"}),
+                            ::testing::ElementsAreArray(label1), "fan_out", 1));
+  EXPECT_CALL(sink, Counter(InstrumentLabelListElementsAreArray(
+                                std::vector<std::string>{"grpc.target"}),
+                            ::testing::ElementsAreArray(label2), "fan_out", 1));
   MetricsQuery().OnlyMetrics({"fan_out"}).Run(parent_scope, sink);
 }
 
@@ -870,10 +1019,11 @@ TEST_F(MetricsQueryTest, AggregationOnChildDestruction) {
   s_p->Increment(FanOutDomain::kCounter);
   s_c->Increment(FanOutDomain::kCounter);
   child_scope.reset();
-  std::vector<std::string> label = {"t1", std::string(kOmittedLabel)};
+  std::vector<std::string> label = {"t1"};
   ::testing::StrictMock<MockMetricsSink> sink;
-  EXPECT_CALL(sink, Counter(ElementsAreArray(DomainLabels<FanOutDomain>()),
-                            ElementsAreArray(label), "fan_out", 2));
+  EXPECT_CALL(sink, Counter(InstrumentLabelListElementsAreArray(
+                                std::vector<std::string>{"grpc.target"}),
+                            ::testing::ElementsAreArray(label), "fan_out", 2));
   MetricsQuery().OnlyMetrics({"fan_out"}).Run(parent_scope, sink);
 }
 
@@ -898,13 +1048,17 @@ TEST_F(MetricsQueryTest, AggregationToMultipleParents) {
   // child scope destroyed, s_c should be aggregated to p1 and p2.
   ::testing::StrictMock<MockMetricsSink> sink1;
   ::testing::StrictMock<MockMetricsSink> sink2;
-  std::vector<std::string> label1 = {"t", std::string(kOmittedLabel)};
-  std::vector<std::string> label2 = {std::string(kOmittedLabel), "m"};
-  EXPECT_CALL(sink1, Counter(ElementsAreArray(DomainLabels<FanOutDomain>()),
-                             ElementsAreArray(label1), "fan_out", 2));
+  std::vector<std::string> label1 = {"t"};
+  std::vector<std::string> label2 = {"m"};
+  EXPECT_CALL(sink1,
+              Counter(InstrumentLabelListElementsAreArray(
+                          std::vector<std::string>{"grpc.target"}),
+                      ::testing::ElementsAreArray(label1), "fan_out", 2));
   MetricsQuery().OnlyMetrics({"fan_out"}).Run(p1, sink1);
-  EXPECT_CALL(sink2, Counter(ElementsAreArray(DomainLabels<FanOutDomain>()),
-                             ElementsAreArray(label2), "fan_out", 2));
+  EXPECT_CALL(sink2,
+              Counter(InstrumentLabelListElementsAreArray(
+                          std::vector<std::string>{"grpc.method"}),
+                      ::testing::ElementsAreArray(label2), "fan_out", 2));
   MetricsQuery().OnlyMetrics({"fan_out"}).Run(p2, sink2);
 }
 
@@ -915,6 +1069,342 @@ TEST_F(MetricsQueryTest, StorageNotSharedWithMultipleParents) {
   auto s1 = FanOutDomain::GetStorage(p1, "t", "m");
   auto sc = FanOutDomain::GetStorage(child, "t", "m");
   EXPECT_NE(s1.get(), sc.get());
+}
+
+// The tests below model a stats plugin scope with one child scope per channel.
+// Each child has more than one parent (e.g. the global scope and the plugin
+// scope), so it owns its own storage, and every child's storage carries the
+// same observed labels. MetricsQuery::Run must emit one summed row per
+// (label values, metric name) instead of one row per storage, whether or not
+// any label is collapsed. Otherwise sinks that compute deltas against a single
+// previous value per metric diff one channel's total against another's.
+
+TEST_F(MetricsQueryTest, SumsChildStorageCountersWithSameObservedLabels) {
+  auto global_scope = CreateCollectionScope({}, {});
+  auto plugin_scope = CreateCollectionScope({}, {"grpc.target"});
+  auto channel_a = CreateCollectionScope({global_scope, plugin_scope}, {});
+  auto channel_b = CreateCollectionScope({global_scope, plugin_scope}, {});
+  auto storage_a = LowContentionDomain::GetStorage(channel_a, "example.com");
+  auto storage_b = LowContentionDomain::GetStorage(channel_b, "example.com");
+  ASSERT_NE(storage_a.get(), storage_b.get());
+  storage_a->Increment(LowContentionDomain::kCounter);
+  storage_b->Increment(LowContentionDomain::kCounter);
+  storage_b->Increment(LowContentionDomain::kCounter);
+  const std::vector<std::string> label_keys = {"grpc.target"};
+  const std::vector<std::string> label = {"example.com"};
+  {
+    ::testing::StrictMock<MockMetricsSink> sink;
+    EXPECT_CALL(
+        sink, Counter(InstrumentLabelListElementsAreArray(label_keys),
+                      ::testing::ElementsAreArray(label), "low_contention", 3));
+    MetricsQuery().OnlyMetrics({"low_contention"}).Run(plugin_scope, sink);
+  }
+  // Tearing a channel down folds its storage into the parent scopes, so the
+  // summed value must not change.
+  storage_b.reset();
+  channel_b.reset();
+  {
+    ::testing::StrictMock<MockMetricsSink> sink;
+    EXPECT_CALL(
+        sink, Counter(InstrumentLabelListElementsAreArray(label_keys),
+                      ::testing::ElementsAreArray(label), "low_contention", 3));
+    MetricsQuery().OnlyMetrics({"low_contention"}).Run(plugin_scope, sink);
+  }
+}
+
+TEST_F(MetricsQueryTest, SumsChildStorageHistogramsWithSameObservedLabels) {
+  auto global_scope = CreateCollectionScope({}, {});
+  auto plugin_scope = CreateCollectionScope({}, {"grpc.target"});
+  auto channel_a = CreateCollectionScope({global_scope, plugin_scope}, {});
+  auto channel_b = CreateCollectionScope({global_scope, plugin_scope}, {});
+  auto storage_a = LowContentionDomain::GetStorage(channel_a, "example.com");
+  auto storage_b = LowContentionDomain::GetStorage(channel_b, "example.com");
+  ASSERT_NE(storage_a.get(), storage_b.get());
+  storage_a->Increment(LowContentionDomain::kExponentialHistogram, 0, nullptr);
+  storage_b->Increment(LowContentionDomain::kExponentialHistogram, 0, nullptr);
+  storage_b->Increment(LowContentionDomain::kExponentialHistogram, 0, nullptr);
+  const std::vector<std::string> label_keys = {"grpc.target"};
+  const std::vector<std::string> label = {"example.com"};
+  std::vector<uint64_t> counts;
+  ::testing::StrictMock<MockMetricsSink> sink;
+  EXPECT_CALL(
+      sink, Int64Histogram(InstrumentLabelListElementsAreArray(label_keys),
+                           ::testing::ElementsAreArray(label),
+                           "exponential_histogram", ::testing::_, ::testing::_))
+      .WillOnce([&counts](auto, auto, auto, auto, auto c) {
+        counts.assign(c.begin(), c.end());
+      });
+  MetricsQuery().OnlyMetrics({"exponential_histogram"}).Run(plugin_scope, sink);
+  // All three samples are 0, so the summed row has them all in bucket 0.
+  ASSERT_FALSE(counts.empty());
+  uint64_t total = 0;
+  for (uint64_t count : counts) total += count;
+  EXPECT_EQ(counts[0], 3);
+  EXPECT_EQ(total, 3);
+}
+
+// Mirrors how XorStatsPlugin queries TCP telemetry: it collapses labels that
+// its scope never observes. The collapse is then a no-op, but child storages
+// with identical observed labels must still be summed.
+TEST_F(MetricsQueryTest, CollapsingUnobservedLabelStillSumsChildStorages) {
+  auto global_scope = CreateCollectionScope({}, {});
+  auto plugin_scope = CreateCollectionScope({}, {"grpc.target"});
+  auto channel_a = CreateCollectionScope({global_scope, plugin_scope}, {});
+  auto channel_b = CreateCollectionScope({global_scope, plugin_scope}, {});
+  auto storage_a = FanOutDomain::GetStorage(channel_a, "example.com", "foo");
+  auto storage_b = FanOutDomain::GetStorage(channel_b, "example.com", "bar");
+  ASSERT_NE(storage_a.get(), storage_b.get());
+  storage_a->Increment(FanOutDomain::kCounter);
+  storage_b->Increment(FanOutDomain::kCounter);
+  storage_b->Increment(FanOutDomain::kCounter);
+  const std::vector<std::string> label_keys = {"grpc.target"};
+  const std::vector<std::string> label = {"example.com"};
+  ::testing::StrictMock<MockMetricsSink> sink;
+  EXPECT_CALL(sink, Counter(InstrumentLabelListElementsAreArray(label_keys),
+                            ::testing::ElementsAreArray(label), "fan_out", 3));
+  MetricsQuery()
+      .OnlyMetrics({"fan_out"})
+      .CollapseLabels({InstrumentLabel("grpc.method")})
+      .Run(plugin_scope, sink);
+}
+
+// Gauges are not aggregatable: when no label is collapsed, each storage's gauge
+// must still be forwarded unchanged, even if several storages share the same
+// observed labels.
+TEST_F(MetricsQueryTest, GaugesFromChildStoragesWithSameLabelsAreForwarded) {
+  auto global_scope = CreateCollectionScope({}, {});
+  auto plugin_scope = CreateCollectionScope({}, {"grpc.target"});
+  auto channel_a = CreateCollectionScope({global_scope, plugin_scope}, {});
+  auto channel_b = CreateCollectionScope({global_scope, plugin_scope}, {});
+  auto storage_a = LowContentionDomain::GetStorage(channel_a, "example.com");
+  auto storage_b = LowContentionDomain::GetStorage(channel_b, "example.com");
+  ASSERT_NE(storage_a.get(), storage_b.get());
+
+  class MyGaugeProvider final : public GaugeProvider<LowContentionDomain> {
+   public:
+    MyGaugeProvider(InstrumentStorageRefPtr<LowContentionDomain> storage,
+                    double value)
+        : GaugeProvider(std::move(storage)), value_(value) {
+      ProviderConstructed();
+    }
+    ~MyGaugeProvider() { ProviderDestructing(); }
+
+    void PopulateGaugeData(
+        GaugeSink<LowContentionDomain>& gauge_sink) override {
+      gauge_sink.Set(LowContentionDomain::kDoubleGauge, value_);
+    }
+
+   private:
+    double value_;
+  };
+  MyGaugeProvider provider_a(storage_a, 1.5);
+  MyGaugeProvider provider_b(storage_b, 2.5);
+
+  const std::vector<std::string> label_keys = {"grpc.target"};
+  const std::vector<std::string> label = {"example.com"};
+  ::testing::StrictMock<MockMetricsSink> sink;
+  EXPECT_CALL(sink, DoubleGauge(InstrumentLabelListElementsAreArray(label_keys),
+                                ::testing::ElementsAreArray(label),
+                                "double_gauge", 1.5));
+  EXPECT_CALL(sink, DoubleGauge(InstrumentLabelListElementsAreArray(label_keys),
+                                ::testing::ElementsAreArray(label),
+                                "double_gauge", 2.5));
+  MetricsQuery().OnlyMetrics({"double_gauge"}).Run(plugin_scope, sink);
+}
+
+TEST_F(InstrumentLabelTest, RegistrationConsistency) {
+  InstrumentLabel label1("foo");
+  InstrumentLabel label2("foo");
+  EXPECT_EQ(label1.index(), label2.index());
+  EXPECT_EQ(label1.label(), "foo");
+  EXPECT_EQ(label2.label(), "foo");
+  EXPECT_EQ(label1, label2);
+}
+
+TEST_F(InstrumentLabelTest, RegistrationUniqueness) {
+  InstrumentLabel label1("foo");
+  InstrumentLabel label2("bar");
+  EXPECT_NE(label1.index(), label2.index());
+  EXPECT_EQ(label1.label(), "foo");
+  EXPECT_EQ(label2.label(), "bar");
+  EXPECT_NE(label1, label2);
+}
+
+TEST_F(InstrumentLabelTest, Comparison) {
+  InstrumentLabel label1("foo");
+  InstrumentLabel label2("bar");
+  InstrumentLabel label3("foo");
+  EXPECT_EQ(label1, label3);
+  EXPECT_NE(label1, label2);
+  EXPECT_TRUE(label1 == label3);
+  EXPECT_FALSE(label1 == label2);
+  EXPECT_TRUE(label1 != label2);
+  EXPECT_FALSE(label1 != label3);
+}
+
+TEST_F(InstrumentLabelTest, CopyAndMove) {
+  InstrumentLabel label1("foo");
+  InstrumentLabel label2(label1);
+  EXPECT_EQ(label1, label2);
+  EXPECT_EQ(label1.index(), label2.index());
+
+  // Disable linter -- the move *is* unnecessary, but we want to test it anyway.
+  // NOLINTNEXTLINE(performance-move-const-arg)
+  InstrumentLabel label3(std::move(label1));
+  EXPECT_EQ(label2, label3);
+  EXPECT_EQ(label2.index(), label3.index());
+
+  InstrumentLabel label4("bar");
+  label4 = label2;
+  EXPECT_EQ(label2, label4);
+  EXPECT_EQ(label2.index(), label4.index());
+
+  InstrumentLabel label5("baz");
+  // Disable linter -- the move *is* unnecessary, but we want to test it anyway.
+  // NOLINTNEXTLINE(performance-move-const-arg)
+  label5 = std::move(label2);
+  EXPECT_EQ(label3, label5);
+  EXPECT_EQ(label3.index(), label5.index());
+}
+
+TEST_F(InstrumentLabelListTest, AppendAndIterate) {
+  InstrumentLabelList list;
+  InstrumentLabel label1("foo");
+  InstrumentLabel label2("bar");
+  list.Append(label1);
+  list.Append(label2);
+  EXPECT_EQ(list.size(), 2);
+  EXPECT_EQ(list[0], label1);
+  EXPECT_EQ(list[1], label2);
+}
+
+TEST_F(InstrumentLabelListTest, SetToList) {
+  InstrumentLabelSet set;
+  InstrumentLabel label1("foo");
+  InstrumentLabel label2("bar");
+  set.Set(label1);
+  set.Set(label2);
+  InstrumentLabelList list = set.ToList();
+  EXPECT_EQ(list.size(), 2);
+  // Order is not guaranteed by Set, but we can check for presence.
+  bool found_foo = false;
+  bool found_bar = false;
+  for (size_t i = 0; i < list.size(); ++i) {
+    if (list[i] == label1) found_foo = true;
+    if (list[i] == label2) found_bar = true;
+  }
+  EXPECT_TRUE(found_foo);
+  EXPECT_TRUE(found_bar);
+}
+
+TEST_F(InstrumentLabelListTest, CopyAndMove) {
+  InstrumentLabelList list1;
+  InstrumentLabel label1("foo");
+  InstrumentLabel label2("bar");
+  list1.Append(label1);
+  list1.Append(label2);
+
+  InstrumentLabelList list2(list1);
+  EXPECT_EQ(list2.size(), 2);
+  EXPECT_EQ(list2[0].label(), "foo");
+  EXPECT_EQ(list2[1].label(), "bar");
+
+  // Disable linter -- the move *is* unnecessary, but we want to test it anyway.
+  // NOLINTNEXTLINE(performance-move-const-arg)
+  InstrumentLabelList list3(std::move(list1));
+  EXPECT_EQ(list3.size(), 2);
+  EXPECT_EQ(list3[0].label(), "foo");
+  EXPECT_EQ(list3[1].label(), "bar");
+
+  InstrumentLabelList list4;
+  list4 = list2;
+  EXPECT_EQ(list4.size(), 2);
+  EXPECT_EQ(list4[0].label(), "foo");
+  EXPECT_EQ(list4[1].label(), "bar");
+
+  InstrumentLabelList list5;
+  // Disable linter -- the move *is* unnecessary, but we want to test it anyway.
+  // NOLINTNEXTLINE(performance-move-const-arg)
+  list5 = std::move(list2);
+  EXPECT_EQ(list5.size(), 2);
+  EXPECT_EQ(list5[0].label(), "foo");
+  EXPECT_EQ(list5[1].label(), "bar");
+}
+
+TEST_F(InstrumentIndexTest, RegistrationAndLookup) {
+  // The instruments are already registered by the static initializers in
+  // other tests, so we can just check if they exist.
+  const auto* desc = InstrumentIndex::Get().Find("low_contention");
+  ASSERT_NE(desc, nullptr);
+  EXPECT_EQ(desc->name, "low_contention");
+  EXPECT_EQ(desc->unit, "unit");
+
+  desc = InstrumentIndex::Get().Find("non_existent_metric");
+  EXPECT_EQ(desc, nullptr);
+}
+
+TEST_F(DomainStorageTest, CounterIncrement) {
+  auto scope = CreateCollectionScope({}, {"grpc.target"});
+  auto storage = LowContentionDomain::GetStorage(scope, "example.com");
+  storage->Increment(LowContentionDomain::kCounter);
+  EXPECT_EQ(storage->SumCounter(LowContentionDomain::kCounter.offset()), 1);
+}
+
+TEST_F(DomainStorageTest, GaugeProvider) {
+  auto scope = CreateCollectionScope({}, {"grpc.target"});
+  auto storage = LowContentionDomain::GetStorage(scope, "example.com");
+  class MyGaugeProvider final : public GaugeProvider<LowContentionDomain> {
+   public:
+    explicit MyGaugeProvider(
+        InstrumentStorageRefPtr<LowContentionDomain> storage)
+        : GaugeProvider(std::move(storage)) {
+      ProviderConstructed();
+    }
+    ~MyGaugeProvider() { ProviderDestructing(); }
+    void PopulateGaugeData(
+        GaugeSink<LowContentionDomain>& gauge_sink) override {
+      gauge_sink.Set(LowContentionDomain::kDoubleGauge, 1.23);
+    }
+  };
+  MyGaugeProvider provider(storage);
+  instrument_detail::GaugeStorage gauge_storage(storage->domain());
+  storage->FillGaugeStorage(gauge_storage);
+  EXPECT_EQ(gauge_storage.GetDouble(LowContentionDomain::kDoubleGauge.offset()),
+            1.23);
+}
+
+TEST_F(CollectionScopeTest, StorageCollection) {
+  auto scope = CreateCollectionScope({}, {"grpc.target"});
+  auto storage = LowContentionDomain::GetStorage(scope, "example.com");
+  std::vector<instrument_detail::DomainStorage*> storages;
+  scope->ForEachUniqueStorage(
+      [&](instrument_detail::DomainStorage* s) { storages.push_back(s); });
+  EXPECT_EQ(storages.size(), 1);
+  EXPECT_EQ(storages[0], storage.get());
+}
+
+TEST_F(CollectionScopeTest, HierarchicalStorageCollection) {
+  LOG(INFO) << "Labels array: " << InstrumentLabel::RegistrationDebugString();
+  GRPC_CHECK_EQ(FanOutDomain::Domain()->label_names()[0].label(),
+                "grpc.target");
+  GRPC_CHECK_EQ(FanOutDomain::Domain()->label_names()[1].label(),
+                "grpc.method");
+  auto parent_scope = CreateCollectionScope({}, {"grpc.target"});
+  auto child_scope = CreateCollectionScope({parent_scope}, {"grpc.method"});
+  auto s1 = FanOutDomain::GetStorage(parent_scope, "t1", "m1");
+  auto s2 = FanOutDomain::GetStorage(child_scope, "t2", "m2");
+  std::vector<instrument_detail::DomainStorage*> storages;
+  parent_scope->ForEachUniqueStorage(
+      [&](instrument_detail::DomainStorage* s) { storages.push_back(s); });
+  EXPECT_EQ(storages.size(), 2);
+  bool found_s1 = false;
+  bool found_s2 = false;
+  for (auto* s : storages) {
+    if (s == s1.get()) found_s1 = true;
+    if (s == s2.get()) found_s2 = true;
+  }
+  EXPECT_TRUE(found_s1);
+  EXPECT_TRUE(found_s2);
 }
 
 }  // namespace grpc_core

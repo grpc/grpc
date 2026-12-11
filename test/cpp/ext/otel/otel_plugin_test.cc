@@ -20,7 +20,9 @@
 
 #include <grpcpp/ext/otel_plugin.h>
 #include <grpcpp/grpcpp.h>
+#include <grpcpp/security/credentials.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <ratio>
@@ -37,6 +39,7 @@
 #include "src/core/config/core_configuration.h"
 #include "src/core/lib/event_engine/channel_args_endpoint_config.h"
 #include "src/core/telemetry/call_tracer.h"
+#include "src/core/telemetry/telemetry_label.h"
 #include "test/core/test_util/fail_first_call_filter.h"
 #include "test/core/test_util/fake_stats_plugin.h"
 #include "test/core/test_util/test_config.h"
@@ -45,6 +48,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/strings/string_view.h"
 
 namespace grpc {
 namespace testing {
@@ -195,6 +199,70 @@ TEST_F(OpenTelemetryPluginEnd2EndTest,
       std::get_if<std::string>(&attributes.at("grpc.status"));
   ASSERT_NE(status_value, nullptr);
   EXPECT_EQ(*status_value, "OK");
+}
+
+TEST_F(OpenTelemetryPluginEnd2EndTest, ClientCallDuration) {
+  Init(std::move(Options().set_metric_names(
+      {grpc::OpenTelemetryPluginBuilder::kClientCallDurationInstrumentName})));
+  SendRPC();
+  const char* kMetricName = "grpc.client.call.duration";
+  auto data = ReadCurrentMetricsData(
+      [&](const absl::flat_hash_map<
+          std::string,
+          std::vector<opentelemetry::sdk::metrics::PointDataAttributes>>&
+              data) { return !data.contains(kMetricName); });
+  ASSERT_EQ(data[kMetricName].size(), 1);
+  auto point_data =
+      std::get_if<opentelemetry::sdk::metrics::HistogramPointData>(
+          &data[kMetricName][0].point_data);
+  ASSERT_NE(point_data, nullptr);
+  ASSERT_EQ(point_data->count_, 1);
+  const auto& attributes = data[kMetricName][0].attributes.GetAttributes();
+  EXPECT_EQ(attributes.size(), 3);
+  const auto* method_value =
+      std::get_if<std::string>(&attributes.at("grpc.method"));
+  ASSERT_NE(method_value, nullptr);
+  EXPECT_EQ(*method_value, kMethodName);
+  const auto* target_value =
+      std::get_if<std::string>(&attributes.at("grpc.target"));
+  ASSERT_NE(target_value, nullptr);
+  EXPECT_EQ(*target_value, canonical_server_address_);
+  const auto* status_value =
+      std::get_if<std::string>(&attributes.at("grpc.status"));
+  ASSERT_NE(status_value, nullptr);
+  EXPECT_EQ(*status_value, "OK");
+}
+
+// This call has no attempts. The target URI is invalid so the resolver returns
+// no addresses.
+TEST_F(OpenTelemetryPluginEnd2EndTest, ClientCallDurationZeroAttempts) {
+  Init(std::move(Options().set_metric_names(
+      {grpc::OpenTelemetryPluginBuilder::kClientAttemptStartedInstrumentName,
+       grpc::OpenTelemetryPluginBuilder::kClientCallDurationInstrumentName})));
+  ResetStub(grpc::CreateChannel("dns:///", grpc::InsecureChannelCredentials()));
+  SendRPC();
+  const char* kAttemptStartedMetricName = "grpc.client.attempt.started";
+  const char* kCallDurationMetricName = "grpc.client.call.duration";
+  auto data = ReadCurrentMetricsData(
+      [&](const absl::flat_hash_map<
+          std::string,
+          std::vector<opentelemetry::sdk::metrics::PointDataAttributes>>&
+              data) { return !data.contains(kCallDurationMetricName); });
+  EXPECT_FALSE(data.contains(kAttemptStartedMetricName));
+  EXPECT_THAT(
+      data[kCallDurationMetricName],
+      ::testing::ElementsAre(::testing::AllOf(
+          AttributesEq(
+              std::array<absl::string_view, 3>{"grpc.method", "grpc.target",
+                                               "grpc.status"},
+              std::array<absl::string_view, 3>{kMethodName, "dns:///",
+                                               "UNKNOWN"},
+              std::array<absl::string_view, 0>{},
+              std::array<absl::string_view, 0>{}),
+          HistogramResultEq(
+              IsWithinRange(0.0, 0.5 * grpc_test_slowdown_factor()),
+              IsWithinRange(0.0, 0.5 * grpc_test_slowdown_factor()),
+              IsWithinRange(0.0, 0.5 * grpc_test_slowdown_factor()), 1))));
 }
 
 TEST_F(OpenTelemetryPluginEnd2EndTest, ServerCallStarted) {
@@ -352,7 +420,9 @@ TEST_F(OpenTelemetryPluginEnd2EndTest, RetryStatsWithRetries) {
                              grpc::OpenTelemetryPluginBuilder::
                                  kClientCallTransparentRetriesInstrumentName,
                              grpc::OpenTelemetryPluginBuilder::
-                                 kClientCallRetryDelayInstrumentName})
+                                 kClientCallRetryDelayInstrumentName,
+                             grpc::OpenTelemetryPluginBuilder::
+                                 kClientCallDurationInstrumentName})
           .set_service_config(
               "{\n"
               "  \"methodConfig\": [ {\n"
@@ -382,16 +452,18 @@ TEST_F(OpenTelemetryPluginEnd2EndTest, RetryStatsWithRetries) {
   const char* kTransparentRetryMetricName =
       "grpc.client.call.transparent_retries";
   const char* kRetryDelayMetricName = "grpc.client.call.retry_delay";
+  const char* kCallDurationMetricName = "grpc.client.call.duration";
   auto data = ReadCurrentMetricsData(
       [&](const absl::flat_hash_map<
           std::string,
           std::vector<opentelemetry::sdk::metrics::PointDataAttributes>>&
               data) {
         return !data.contains(kRetryMetricName) ||
-               !data.contains(kRetryDelayMetricName);
+               !data.contains(kRetryDelayMetricName) ||
+               !data.contains(kCallDurationMetricName);
       });
 
-  ASSERT_EQ(data.size(), 2);
+  ASSERT_EQ(data.size(), 3);
   // Check for retry stats
   EXPECT_THAT(data[kRetryMetricName],
               ::testing::UnorderedElementsAre(::testing::AllOf(
@@ -420,6 +492,21 @@ TEST_F(OpenTelemetryPluginEnd2EndTest, RetryStatsWithRetries) {
               IsWithinRange(0.1, 0.3 * grpc_test_slowdown_factor()), 1))));
   // No transparent retry stats reported
   EXPECT_FALSE(data.contains(kTransparentRetryMetricName));
+  // Check for call duration stats (1 call across 3 attempts, includes backoff)
+  EXPECT_THAT(
+      data[kCallDurationMetricName],
+      ::testing::ElementsAre(::testing::AllOf(
+          AttributesEq(
+              std::array<absl::string_view, 3>{"grpc.method", "grpc.target",
+                                               "grpc.status"},
+              std::array<absl::string_view, 3>{
+                  kMethodName, canonical_server_address_, "ABORTED"},
+              std::array<absl::string_view, 0>{},
+              std::array<absl::string_view, 0>{}),
+          HistogramResultEq(
+              IsWithinRange(0.1, 0.6 * grpc_test_slowdown_factor()),
+              IsWithinRange(0.1, 0.6 * grpc_test_slowdown_factor()),
+              IsWithinRange(0.1, 0.6 * grpc_test_slowdown_factor()), 1))));
 }
 
 class OTelMetricsTestForTransparentRetries
@@ -476,6 +563,122 @@ TEST_F(OTelMetricsTestForTransparentRetries, RetryStatsWithTransparentRetries) {
                                     ::testing::Eq(int64_t(1)), 1))));
   // No retry delay reported
   EXPECT_FALSE(data.contains(kRetryDelayMetricName));
+}
+
+TEST_F(OTelMetricsTestForTransparentRetries, TelemetryLabelPropagation) {
+  Init(std::move(
+      Options()
+          .set_metric_names(
+              {grpc::OpenTelemetryPluginBuilder::
+                   kClientCallTransparentRetriesInstrumentName,
+               grpc::OpenTelemetryPluginBuilder::
+                   kClientAttemptStartedInstrumentName,
+               grpc::OpenTelemetryPluginBuilder::
+                   kClientAttemptDurationInstrumentName,
+               grpc::OpenTelemetryPluginBuilder::
+                   kClientAttemptSentTotalCompressedMessageSizeInstrumentName,
+               grpc::OpenTelemetryPluginBuilder::
+                   kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName})
+          .add_optional_label("grpc.client.call.custom")));
+  const char* kTransparentRetryMetricName =
+      "grpc.client.call.transparent_retries";
+  const std::string kTelemetryLabelValue = "custom label";
+  ChannelArguments args;
+  args.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
+  auto channel = grpc::CreateCustomChannel(
+      server_address_, grpc::InsecureChannelCredentials(), args);
+  ResetStub(std::move(channel));
+  {
+    EchoRequest request;
+    request.mutable_param()->mutable_expected_error()->set_code(
+        StatusCode::ABORTED);
+    request.set_message("foo");
+    EchoResponse response;
+    grpc::ClientContext context;
+    context.SetContext(grpc::TelemetryLabel{kTelemetryLabelValue});
+    grpc::Status status = stub_->Echo(&context, request, &response);
+    EXPECT_EQ(status.error_code(), StatusCode::ABORTED);
+  }
+  auto data = ReadCurrentMetricsData([&](const absl::flat_hash_map<
+                                         std::string,
+                                         std::vector<
+                                             opentelemetry::sdk::metrics::
+                                                 PointDataAttributes>>& data) {
+    return !data.contains(kTransparentRetryMetricName) ||
+           !data.contains(grpc::OpenTelemetryPluginBuilder::
+                              kClientAttemptStartedInstrumentName) ||
+           !data.contains(grpc::OpenTelemetryPluginBuilder::
+                              kClientAttemptDurationInstrumentName) ||
+           !data.contains(
+               grpc::OpenTelemetryPluginBuilder::
+                   kClientAttemptSentTotalCompressedMessageSizeInstrumentName) ||
+           !data.contains(
+               grpc::OpenTelemetryPluginBuilder::
+                   kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName);
+  });
+  ASSERT_EQ(data.size(), 5);
+  // Check for transparent retry stats
+  EXPECT_THAT(
+      data[kTransparentRetryMetricName],
+      ::testing::UnorderedElementsAre(::testing::AllOf(
+          AttributesEq(
+              std::array<absl::string_view, 2>{"grpc.method", "grpc.target"},
+              std::array<absl::string_view, 2>{kMethodName,
+                                               canonical_server_address_},
+              std::array<absl::string_view, 1>{"grpc.client.call.custom"},
+              std::array<absl::string_view, 1>{kTelemetryLabelValue}),
+          HistogramResultEq(::testing::Eq(int64_t(1)),
+                            ::testing::Eq(int64_t(1)),
+                            ::testing::Eq(int64_t(1)), 1))));
+  // Verify client side metric (grpc.client.attempt.started)
+  ASSERT_EQ(data[grpc::OpenTelemetryPluginBuilder::
+                     kClientAttemptStartedInstrumentName]
+                .size(),
+            1);
+  const auto& client_attributes =
+      data[grpc::OpenTelemetryPluginBuilder::
+               kClientAttemptStartedInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(
+      std::get<std::string>(client_attributes.at("grpc.client.call.custom")),
+      kTelemetryLabelValue);
+  // Verify client side metric (grpc.client.attempt.duration)
+  ASSERT_EQ(data[grpc::OpenTelemetryPluginBuilder::
+                     kClientAttemptDurationInstrumentName]
+                .size(),
+            2);
+  for (const auto& point : data[grpc::OpenTelemetryPluginBuilder::
+                                    kClientAttemptDurationInstrumentName]) {
+    const auto& attrs = point.attributes.GetAttributes();
+    EXPECT_EQ(std::get<std::string>(attrs.at("grpc.client.call.custom")),
+              kTelemetryLabelValue);
+  }
+  // Verify client side metric
+  // (grpc.client.attempt.sent_total_compressed_message_size)
+  ASSERT_EQ(data[grpc::OpenTelemetryPluginBuilder::
+                     kClientAttemptSentTotalCompressedMessageSizeInstrumentName]
+                .size(),
+            2);
+  for (const auto& point :
+       data[grpc::OpenTelemetryPluginBuilder::
+                kClientAttemptSentTotalCompressedMessageSizeInstrumentName]) {
+    const auto& attrs = point.attributes.GetAttributes();
+    EXPECT_EQ(std::get<std::string>(attrs.at("grpc.client.call.custom")),
+              kTelemetryLabelValue);
+  }
+  // Verify client side metric
+  // (grpc.client.attempt.rcvd_total_compressed_message_size)
+  ASSERT_EQ(data[grpc::OpenTelemetryPluginBuilder::
+                     kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName]
+                .size(),
+            2);
+  for (const auto& point :
+       data[grpc::OpenTelemetryPluginBuilder::
+                kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName]) {
+    const auto& attrs = point.attributes.GetAttributes();
+    EXPECT_EQ(std::get<std::string>(attrs.at("grpc.client.call.custom")),
+              kTelemetryLabelValue);
+  }
 }
 
 // Make sure that no meter provider results in normal operations.
@@ -896,6 +1099,7 @@ TEST_F(OpenTelemetryPluginEnd2EndTest, OptionalPerCallLabels) {
                                  kServerCallDurationInstrumentName})
           .add_optional_label("grpc.lb.locality")
           .add_optional_label("grpc.lb.backend_service")
+          .add_optional_label("grpc.client.call.custom")
           .set_labels_to_inject(
               {{grpc_core::ClientCallTracerInterface::CallAttemptTracer::
                     OptionalLabelKey::kLocality,
@@ -903,7 +1107,13 @@ TEST_F(OpenTelemetryPluginEnd2EndTest, OptionalPerCallLabels) {
                {grpc_core::ClientCallTracerInterface::CallAttemptTracer::
                     OptionalLabelKey::kBackendService,
                 grpc_core::RefCountedStringValue("backend_service")}})));
-  SendRPC();
+  const std::string kTelemetryLabelValue = "custom label";
+  EchoRequest request;
+  request.set_message("foo");
+  EchoResponse response;
+  grpc::ClientContext context;
+  context.SetContext(grpc_core::TelemetryLabel{kTelemetryLabelValue});
+  grpc::Status status = stub_->Echo(&context, request, &response);
   auto data = ReadCurrentMetricsData(
       [&](const absl::flat_hash_map<
           std::string,
@@ -925,6 +1135,9 @@ TEST_F(OpenTelemetryPluginEnd2EndTest, OptionalPerCallLabels) {
                            ::testing::Key("grpc.lb.locality"))),
                        ::testing::Not(::testing::Contains(
                            ::testing::Key("grpc.lb.backend_service")))));
+  EXPECT_EQ(
+      std::get<std::string>(client_attributes.at("grpc.client.call.custom")),
+      kTelemetryLabelValue);
   // Verify client side metric (grpc.client.attempt.duration) sees this label.
   ASSERT_EQ(data["grpc.client.attempt.duration"].size(), 1);
   const auto& client_duration_attributes =
@@ -935,6 +1148,9 @@ TEST_F(OpenTelemetryPluginEnd2EndTest, OptionalPerCallLabels) {
   EXPECT_EQ(std::get<std::string>(
                 client_duration_attributes.at("grpc.lb.backend_service")),
             "backend_service");
+  EXPECT_EQ(std::get<std::string>(
+                client_duration_attributes.at("grpc.client.call.custom")),
+            kTelemetryLabelValue);
   // Verify server metric (grpc.server.call.started) does not see this label
   ASSERT_EQ(data["grpc.server.call.started"].size(), 1);
   const auto& server_attributes =
@@ -965,7 +1181,8 @@ TEST_F(OpenTelemetryPluginEnd2EndTest, OptionalPerCallLabelsWhenNotAvailable) {
           .set_metric_names({grpc::OpenTelemetryPluginBuilder::
                                  kClientAttemptDurationInstrumentName})
           .add_optional_label("grpc.lb.locality")
-          .add_optional_label("grpc.lb.backend_service")));
+          .add_optional_label("grpc.lb.backend_service")
+          .add_optional_label("grpc.client.call.custom")));
   SendRPC();
   auto data = ReadCurrentMetricsData(
       [&](const absl::flat_hash_map<
@@ -982,6 +1199,9 @@ TEST_F(OpenTelemetryPluginEnd2EndTest, OptionalPerCallLabelsWhenNotAvailable) {
       "");
   EXPECT_EQ(std::get<std::string>(
                 client_duration_attributes.at("grpc.lb.backend_service")),
+            "");
+  EXPECT_EQ(std::get<std::string>(
+                client_duration_attributes.at("grpc.client.call.custom")),
             "");
 }
 
@@ -1341,6 +1561,510 @@ TEST_F(OpenTelemetryPluginEnd2EndTest, RegisterMultipleStatsPluginsPerServer) {
                       ::testing::Field(&opentelemetry::sdk::metrics::
                                            HistogramPointData::count_,
                                        ::testing::Eq(1)))))))));
+}
+
+TEST_F(OpenTelemetryPluginEnd2EndTest, ClientHandshakes) {
+  if (!grpc_core::IsOtelExportTelemetryDomainsEnabled()) {
+    GTEST_SKIP() << "Test requires otel_export_telemetry_domains to be enabled";
+  }
+  Init(std::move(Options()
+                     .set_metric_names({grpc::OpenTelemetryPluginBuilder::
+                                            kClientHandshakesInstrumentName})
+                     .add_optional_label("grpc.lb.locality")
+                     .add_optional_label("grpc.lb.backend_service")
+                     .set_client_credentials_options(
+                         MakeClientTlsOptions("src/core/tsi/test_creds/ca.pem"))
+                     .set_server_credentials_options(MakeServerTlsOptions(
+                         "src/core/tsi/test_creds/ca.pem",
+                         "src/core/tsi/test_creds/server1.key",
+                         "src/core/tsi/test_creds/server1.pem"))));
+  SendRPC();
+  const char* kMetricName = "grpc.client.tls.handshakes";
+  auto data = ReadCurrentMetricsData(
+      [&](const absl::flat_hash_map<
+          std::string,
+          std::vector<opentelemetry::sdk::metrics::PointDataAttributes>>&
+              data) { return !data.contains(kMetricName); });
+  ASSERT_EQ(data[kMetricName].size(), 1);
+  const auto& point = data[kMetricName][0];
+  EXPECT_THAT(
+      point.point_data,
+      ::testing::VariantWith<opentelemetry::sdk::metrics::SumPointData>(
+          ::testing::Field(&opentelemetry::sdk::metrics::SumPointData::value_,
+                           ::testing::VariantWith<int64_t>(1))));
+  EXPECT_THAT(
+      point.attributes.GetAttributes(),
+      ::testing::UnorderedElementsAre(
+          ::testing::Pair("grpc.tls.handshake.result",
+                          ::testing::VariantWith<std::string>("OK")),
+          ::testing::Pair("grpc.target", ::testing::VariantWith<std::string>(
+                                             canonical_server_address_)),
+          ::testing::Pair("grpc.tls.handshake.resumed",
+                          ::testing::VariantWith<std::string>("false")),
+          ::testing::Pair("grpc.lb.locality",
+                          ::testing::VariantWith<std::string>("")),
+          ::testing::Pair("grpc.lb.backend_service",
+                          ::testing::VariantWith<std::string>(""))));
+}
+
+TEST_F(OpenTelemetryPluginEnd2EndTest, ServerHandshakes) {
+  if (!grpc_core::IsOtelExportTelemetryDomainsEnabled()) {
+    GTEST_SKIP() << "Test requires otel_export_telemetry_domains to be enabled";
+  }
+  Init(std::move(Options()
+                     .set_metric_names({grpc::OpenTelemetryPluginBuilder::
+                                            kServerHandshakesInstrumentName})
+                     .set_client_credentials_options(
+                         MakeClientTlsOptions("src/core/tsi/test_creds/ca.pem"))
+                     .set_server_credentials_options(MakeServerTlsOptions(
+                         "src/core/tsi/test_creds/ca.pem",
+                         "src/core/tsi/test_creds/server1.key",
+                         "src/core/tsi/test_creds/server1.pem"))));
+  SendRPC();
+  const char* kMetricName = "grpc.server.tls.handshakes";
+  auto data = ReadCurrentMetricsData(
+      [&](const absl::flat_hash_map<
+          std::string,
+          std::vector<opentelemetry::sdk::metrics::PointDataAttributes>>&
+              data) { return !data.contains(kMetricName); });
+  ASSERT_EQ(data[kMetricName].size(), 1);
+  const auto& point = data[kMetricName][0];
+  EXPECT_THAT(
+      point.point_data,
+      ::testing::VariantWith<opentelemetry::sdk::metrics::SumPointData>(
+          ::testing::Field(&opentelemetry::sdk::metrics::SumPointData::value_,
+                           ::testing::VariantWith<int64_t>(1))));
+  EXPECT_THAT(
+      point.attributes.GetAttributes(),
+      ::testing::UnorderedElementsAre(
+          ::testing::Pair("grpc.tls.handshake.result",
+                          ::testing::VariantWith<std::string>("OK")),
+          ::testing::Pair("grpc.tls.handshake.resumed",
+                          ::testing::VariantWith<std::string>("false"))));
+}
+
+TEST_F(OpenTelemetryPluginEnd2EndTest, HandshakesWithBadServerCert) {
+  if (!grpc_core::IsOtelExportTelemetryDomainsEnabled()) {
+    GTEST_SKIP() << "Test requires otel_export_telemetry_domains to be enabled";
+  }
+  Init(std::move(Options()
+                     .set_metric_names({grpc::OpenTelemetryPluginBuilder::
+                                            kClientHandshakesInstrumentName})
+                     .add_optional_label("grpc.lb.locality")
+                     .add_optional_label("grpc.lb.backend_service")
+                     .set_client_credentials_options(
+                         MakeClientTlsOptions("src/core/tsi/test_creds/ca.pem"))
+                     .set_server_credentials_options(MakeServerTlsOptions(
+                         "src/core/tsi/test_creds/ca.pem",
+                         "src/core/tsi/test_creds/badserver.key",
+                         "src/core/tsi/test_creds/badserver.pem"))));
+  SendRPC();
+  const char* kMetricName = "grpc.client.tls.handshakes";
+  auto data = ReadCurrentMetricsData(
+      [&](const absl::flat_hash_map<
+          std::string,
+          std::vector<opentelemetry::sdk::metrics::PointDataAttributes>>&
+              data) {
+        if (!data.contains(kMetricName)) return true;
+        for (const auto& point : data.at(kMetricName)) {
+          const auto& attributes = point.attributes.GetAttributes();
+          if (attributes.find("grpc.tls.handshake.result") !=
+              attributes.end()) {
+            const auto* status = std::get_if<std::string>(
+                &attributes.at("grpc.tls.handshake.result"));
+            if (status != nullptr && *status != "OK") {
+              return false;
+            }
+          }
+        }
+        return true;
+      });
+  const opentelemetry::sdk::metrics::PointDataAttributes* failure_point =
+      nullptr;
+  for (const auto& point : data.at(kMetricName)) {
+    const auto& attributes = point.attributes.GetAttributes();
+    if (attributes.find("grpc.tls.handshake.result") != attributes.end()) {
+      const auto* status =
+          std::get_if<std::string>(&attributes.at("grpc.tls.handshake.result"));
+      if (status != nullptr && *status != "OK") {
+        failure_point = &point;
+        break;
+      }
+    }
+  }
+  ASSERT_NE(failure_point, nullptr);
+  EXPECT_THAT(
+      failure_point->point_data,
+      ::testing::VariantWith<opentelemetry::sdk::metrics::SumPointData>(
+          ::testing::Field(&opentelemetry::sdk::metrics::SumPointData::value_,
+                           ::testing::VariantWith<int64_t>(1))));
+  EXPECT_THAT(
+      failure_point->attributes.GetAttributes(),
+      ::testing::UnorderedElementsAre(
+          ::testing::Pair(
+              "grpc.tls.handshake.result",
+              ::testing::VariantWith<std::string>(::testing::Ne("OK"))),
+          ::testing::Pair("grpc.target", ::testing::VariantWith<std::string>(
+                                             canonical_server_address_)),
+          ::testing::Pair("grpc.tls.handshake.resumed",
+                          ::testing::VariantWith<std::string>("false")),
+          ::testing::Pair("grpc.lb.locality",
+                          ::testing::VariantWith<std::string>("")),
+          ::testing::Pair("grpc.lb.backend_service",
+                          ::testing::VariantWith<std::string>(""))));
+}
+
+TEST_F(OpenTelemetryPluginEnd2EndTest, HandshakesWithBadClientCert) {
+  if (!grpc_core::IsOtelExportTelemetryDomainsEnabled()) {
+    GTEST_SKIP() << "Test requires otel_export_telemetry_domains to be enabled";
+  }
+  Init(std::move(Options()
+                     .set_metric_names({grpc::OpenTelemetryPluginBuilder::
+                                            kServerHandshakesInstrumentName})
+                     .set_client_credentials_options(MakeClientTlsOptions(
+                         "src/core/tsi/test_creds/ca.pem",
+                         "src/core/tsi/test_creds/badclient.key",
+                         "src/core/tsi/test_creds/badclient.pem"))
+                     .set_server_credentials_options(MakeServerTlsOptions(
+                         "src/core/tsi/test_creds/ca.pem",
+                         "src/core/tsi/test_creds/server1.key",
+                         "src/core/tsi/test_creds/server1.pem",
+                         /*require_client_cert=*/true))));
+  SendRPC();
+  const char* kMetricName = "grpc.server.tls.handshakes";
+  auto data = ReadCurrentMetricsData(
+      [&](const absl::flat_hash_map<
+          std::string,
+          std::vector<opentelemetry::sdk::metrics::PointDataAttributes>>&
+              data) {
+        if (!data.contains(kMetricName)) return true;
+        for (const auto& point : data.at(kMetricName)) {
+          const auto& attributes = point.attributes.GetAttributes();
+          if (attributes.find("grpc.tls.handshake.result") !=
+              attributes.end()) {
+            const auto* status = std::get_if<std::string>(
+                &attributes.at("grpc.tls.handshake.result"));
+            if (status != nullptr && *status != "OK") {
+              return false;
+            }
+          }
+        }
+        return true;
+      });
+  const opentelemetry::sdk::metrics::PointDataAttributes* failure_point =
+      nullptr;
+  for (const auto& point : data.at(kMetricName)) {
+    const auto& attributes = point.attributes.GetAttributes();
+    if (attributes.find("grpc.tls.handshake.result") != attributes.end()) {
+      const auto* status =
+          std::get_if<std::string>(&attributes.at("grpc.tls.handshake.result"));
+      if (status != nullptr && *status != "OK") {
+        failure_point = &point;
+        break;
+      }
+    }
+  }
+  ASSERT_NE(failure_point, nullptr);
+  EXPECT_THAT(
+      failure_point->point_data,
+      ::testing::VariantWith<opentelemetry::sdk::metrics::SumPointData>(
+          ::testing::Field(&opentelemetry::sdk::metrics::SumPointData::value_,
+                           ::testing::VariantWith<int64_t>(1))));
+  EXPECT_THAT(
+      failure_point->attributes.GetAttributes(),
+      ::testing::UnorderedElementsAre(
+          ::testing::Pair(
+              "grpc.tls.handshake.result",
+              ::testing::VariantWith<std::string>(::testing::Ne("OK"))),
+          ::testing::Pair("grpc.tls.handshake.resumed",
+                          ::testing::VariantWith<std::string>("false"))));
+}
+
+TEST_F(OpenTelemetryPluginEnd2EndTest, TelemetryLabelPropagation) {
+  Init(std::move(
+      Options()
+          .set_metric_names(
+              {OpenTelemetryPluginBuilder::kClientAttemptStartedInstrumentName,
+               OpenTelemetryPluginBuilder::kClientAttemptDurationInstrumentName,
+               OpenTelemetryPluginBuilder::
+                   kClientAttemptSentTotalCompressedMessageSizeInstrumentName,
+               OpenTelemetryPluginBuilder::
+                   kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName,
+               OpenTelemetryPluginBuilder::kClientCallRetriesInstrumentName,
+               OpenTelemetryPluginBuilder::kClientCallRetryDelayInstrumentName,
+               OpenTelemetryPluginBuilder::kClientCallDurationInstrumentName})
+          .add_optional_label("grpc.client.call.custom")
+          .set_service_config(
+              "{\n"
+              "  \"methodConfig\": [ {\n"
+              "    \"name\": [\n"
+              "      { \"service\": \"grpc.testing.EchoTestService\" }\n"
+              "    ],\n"
+              "    \"retryPolicy\": {\n"
+              "      \"maxAttempts\": 3,\n"
+              "      \"initialBackoff\": \"0.1s\",\n"
+              "      \"maxBackoff\": \"120s\",\n"
+              "      \"backoffMultiplier\": 1,\n"
+              "      \"retryableStatusCodes\": [ \"ABORTED\" ]\n"
+              "    }\n"
+              "  } ]\n"
+              "}")));
+  const std::string kTelemetryLabelValue = "custom label";
+  {
+    EchoRequest request;
+    request.mutable_param()->mutable_expected_error()->set_code(
+        StatusCode::ABORTED);
+    request.set_message("foo");
+    EchoResponse response;
+    grpc::ClientContext context;
+    context.SetContext(grpc_core::TelemetryLabel{kTelemetryLabelValue});
+    grpc::Status status = stub_->Echo(&context, request, &response);
+    EXPECT_EQ(status.error_code(), StatusCode::ABORTED);
+  }
+  auto data = ReadCurrentMetricsData([&](const absl::flat_hash_map<
+                                         std::string,
+                                         std::vector<
+                                             opentelemetry::sdk::metrics::
+                                                 PointDataAttributes>>& data) {
+    return !data.contains(OpenTelemetryPluginBuilder::
+                              kClientAttemptStartedInstrumentName) ||
+           !data.contains(OpenTelemetryPluginBuilder::
+                              kClientAttemptDurationInstrumentName) ||
+           !data.contains(
+               OpenTelemetryPluginBuilder::
+                   kClientAttemptSentTotalCompressedMessageSizeInstrumentName) ||
+           !data.contains(
+               OpenTelemetryPluginBuilder::
+                   kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName) ||
+           !data.contains(
+               OpenTelemetryPluginBuilder::kClientCallRetriesInstrumentName) ||
+           !data.contains(OpenTelemetryPluginBuilder::
+                              kClientCallRetryDelayInstrumentName) ||
+           !data.contains(
+               OpenTelemetryPluginBuilder::kClientCallDurationInstrumentName);
+  });
+  // Verify client side metric (grpc.client.attempt.started)
+  ASSERT_EQ(
+      data[OpenTelemetryPluginBuilder::kClientAttemptStartedInstrumentName]
+          .size(),
+      1);
+  const auto& client_attributes =
+      data[OpenTelemetryPluginBuilder::kClientAttemptStartedInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(
+      std::get<std::string>(client_attributes.at("grpc.client.call.custom")),
+      kTelemetryLabelValue);
+  // Verify client side metric (grpc.client.attempt.duration)
+  ASSERT_EQ(
+      data[OpenTelemetryPluginBuilder::kClientAttemptDurationInstrumentName]
+          .size(),
+      1);
+  const auto& client_duration_attributes =
+      data[OpenTelemetryPluginBuilder::kClientAttemptDurationInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(std::get<std::string>(
+                client_duration_attributes.at("grpc.client.call.custom")),
+            kTelemetryLabelValue);
+  // Verify client side metric
+  // (grpc.client.attempt.sent_total_compressed_message_size)
+  ASSERT_EQ(data[OpenTelemetryPluginBuilder::
+                     kClientAttemptSentTotalCompressedMessageSizeInstrumentName]
+                .size(),
+            1);
+  const auto& client_sent_msg_size_attributes =
+      data[OpenTelemetryPluginBuilder::
+               kClientAttemptSentTotalCompressedMessageSizeInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(std::get<std::string>(
+                client_sent_msg_size_attributes.at("grpc.client.call.custom")),
+            kTelemetryLabelValue);
+  // Verify client side metric
+  // (grpc.client.attempt.rcvd_total_compressed_message_size)
+  ASSERT_EQ(data[OpenTelemetryPluginBuilder::
+                     kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName]
+                .size(),
+            1);
+  const auto& client_rcvd_msg_size_attributes =
+      data[OpenTelemetryPluginBuilder::
+               kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(std::get<std::string>(
+                client_rcvd_msg_size_attributes.at("grpc.client.call.custom")),
+            kTelemetryLabelValue);
+  // Verify client side metric (grpc.client.call.retries)
+  ASSERT_EQ(
+      data[OpenTelemetryPluginBuilder::kClientCallRetriesInstrumentName].size(),
+      1);
+  const auto& client_retries_attributes =
+      data[OpenTelemetryPluginBuilder::kClientCallRetriesInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(std::get<std::string>(
+                client_retries_attributes.at("grpc.client.call.custom")),
+            kTelemetryLabelValue);
+  // Verify client side metric (grpc.client.call.retry_delay)
+  ASSERT_EQ(
+      data[OpenTelemetryPluginBuilder::kClientCallRetryDelayInstrumentName]
+          .size(),
+      1);
+  const auto& client_retry_delay_attributes =
+      data[OpenTelemetryPluginBuilder::kClientCallRetryDelayInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(std::get<std::string>(
+                client_retry_delay_attributes.at("grpc.client.call.custom")),
+            kTelemetryLabelValue);
+  // Verify client side metric (grpc.client.call.duration)
+  ASSERT_EQ(data[OpenTelemetryPluginBuilder::kClientCallDurationInstrumentName]
+                .size(),
+            1);
+  const auto& client_call_duration_attributes =
+      data[OpenTelemetryPluginBuilder::kClientCallDurationInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(std::get<std::string>(
+                client_call_duration_attributes.at("grpc.client.call.custom")),
+            kTelemetryLabelValue);
+}
+
+TEST_F(OpenTelemetryPluginEnd2EndTest,
+       TelemetryLabelPropagationWhenNotProvided) {
+  Init(std::move(
+      Options()
+          .set_metric_names(
+              {OpenTelemetryPluginBuilder::kClientAttemptStartedInstrumentName,
+               OpenTelemetryPluginBuilder::kClientAttemptDurationInstrumentName,
+               OpenTelemetryPluginBuilder::
+                   kClientAttemptSentTotalCompressedMessageSizeInstrumentName,
+               OpenTelemetryPluginBuilder::
+                   kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName,
+               OpenTelemetryPluginBuilder::kClientCallRetriesInstrumentName,
+               OpenTelemetryPluginBuilder::kClientCallRetryDelayInstrumentName,
+               OpenTelemetryPluginBuilder::kClientCallDurationInstrumentName})
+          .add_optional_label("grpc.client.call.custom")
+          .set_service_config(
+              "{\n"
+              "  \"methodConfig\": [ {\n"
+              "    \"name\": [\n"
+              "      { \"service\": \"grpc.testing.EchoTestService\" }\n"
+              "    ],\n"
+              "    \"retryPolicy\": {\n"
+              "      \"maxAttempts\": 3,\n"
+              "      \"initialBackoff\": \"0.1s\",\n"
+              "      \"maxBackoff\": \"120s\",\n"
+              "      \"backoffMultiplier\": 1,\n"
+              "      \"retryableStatusCodes\": [ \"ABORTED\" ]\n"
+              "    }\n"
+              "  } ]\n"
+              "}")));
+  {
+    EchoRequest request;
+    request.mutable_param()->mutable_expected_error()->set_code(
+        StatusCode::ABORTED);
+    request.set_message("foo");
+    EchoResponse response;
+    grpc::ClientContext context;
+    grpc::Status status = stub_->Echo(&context, request, &response);
+    EXPECT_EQ(status.error_code(), StatusCode::ABORTED);
+  }
+  auto data = ReadCurrentMetricsData([&](const absl::flat_hash_map<
+                                         std::string,
+                                         std::vector<
+                                             opentelemetry::sdk::metrics::
+                                                 PointDataAttributes>>& data) {
+    return !data.contains(OpenTelemetryPluginBuilder::
+                              kClientAttemptStartedInstrumentName) ||
+           !data.contains(OpenTelemetryPluginBuilder::
+                              kClientAttemptDurationInstrumentName) ||
+           !data.contains(
+               OpenTelemetryPluginBuilder::
+                   kClientAttemptSentTotalCompressedMessageSizeInstrumentName) ||
+           !data.contains(
+               OpenTelemetryPluginBuilder::
+                   kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName) ||
+           !data.contains(
+               OpenTelemetryPluginBuilder::kClientCallRetriesInstrumentName) ||
+           !data.contains(OpenTelemetryPluginBuilder::
+                              kClientCallRetryDelayInstrumentName) ||
+           !data.contains(
+               OpenTelemetryPluginBuilder::kClientCallDurationInstrumentName);
+  });
+  // Verify client side metric (grpc.client.attempt.started)
+  ASSERT_EQ(
+      data[OpenTelemetryPluginBuilder::kClientAttemptStartedInstrumentName]
+          .size(),
+      1);
+  const auto& client_attributes =
+      data[OpenTelemetryPluginBuilder::kClientAttemptStartedInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(
+      std::get<std::string>(client_attributes.at("grpc.client.call.custom")),
+      "");
+  // Verify client side metric (grpc.client.attempt.duration)
+  ASSERT_EQ(
+      data[OpenTelemetryPluginBuilder::kClientAttemptDurationInstrumentName]
+          .size(),
+      1);
+  const auto& client_duration_attributes =
+      data[OpenTelemetryPluginBuilder::kClientAttemptDurationInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(std::get<std::string>(
+                client_duration_attributes.at("grpc.client.call.custom")),
+            "");
+  // Verify client side metric
+  // (grpc.client.attempt.sent_total_compressed_message_size)
+  ASSERT_EQ(data[OpenTelemetryPluginBuilder::
+                     kClientAttemptSentTotalCompressedMessageSizeInstrumentName]
+                .size(),
+            1);
+  const auto& client_sent_msg_size_attributes =
+      data[OpenTelemetryPluginBuilder::
+               kClientAttemptSentTotalCompressedMessageSizeInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(std::get<std::string>(
+                client_sent_msg_size_attributes.at("grpc.client.call.custom")),
+            "");
+  // Verify client side metric
+  // (grpc.client.attempt.rcvd_total_compressed_message_size)
+  ASSERT_EQ(data[OpenTelemetryPluginBuilder::
+                     kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName]
+                .size(),
+            1);
+  const auto& client_rcvd_msg_size_attributes =
+      data[OpenTelemetryPluginBuilder::
+               kClientAttemptRcvdTotalCompressedMessageSizeInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(std::get<std::string>(
+                client_rcvd_msg_size_attributes.at("grpc.client.call.custom")),
+            "");
+  // Verify client side metric (grpc.client.call.retries)
+  ASSERT_EQ(
+      data[OpenTelemetryPluginBuilder::kClientCallRetriesInstrumentName].size(),
+      1);
+  const auto& client_retries_attributes =
+      data[OpenTelemetryPluginBuilder::kClientCallRetriesInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(std::get<std::string>(
+                client_retries_attributes.at("grpc.client.call.custom")),
+            "");
+  // Verify client side metric (grpc.client.call.retry_delay)
+  ASSERT_EQ(
+      data[OpenTelemetryPluginBuilder::kClientCallRetryDelayInstrumentName]
+          .size(),
+      1);
+  const auto& client_retry_delay_attributes =
+      data[OpenTelemetryPluginBuilder::kClientCallRetryDelayInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(std::get<std::string>(
+                client_retry_delay_attributes.at("grpc.client.call.custom")),
+            "");
+  // Verify client side metric (grpc.client.call.duration)
+  ASSERT_EQ(data[OpenTelemetryPluginBuilder::kClientCallDurationInstrumentName]
+                .size(),
+            1);
+  const auto& client_call_duration_attributes =
+      data[OpenTelemetryPluginBuilder::kClientCallDurationInstrumentName][0]
+          .attributes.GetAttributes();
+  EXPECT_EQ(std::get<std::string>(
+                client_call_duration_attributes.at("grpc.client.call.custom")),
+            "");
 }
 
 }  // namespace

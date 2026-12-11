@@ -18,23 +18,46 @@
 #ifndef GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_PING_PROMISE_H
 #define GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_PING_PROMISE_H
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/ping_abuse_policy.h"
 #include "src/core/ext/transport/chttp2/transport/ping_callbacks.h"
 #include "src/core/ext/transport/chttp2/transport/ping_rate_policy.h"
-#include "src/core/lib/promise/if.h"
+#include "src/core/ext/transport/chttp2/transport/write_cycle.h"
+#include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/promise/inter_activity_latch.h"
+#include "src/core/lib/promise/latch.h"
 #include "src/core/lib/promise/map.h"
+#include "src/core/lib/promise/poll.h"
 #include "src/core/lib/promise/promise.h"
+#include "src/core/lib/promise/race.h"
+#include "src/core/lib/promise/seq.h"
+#include "src/core/lib/promise/sleep.h"
+#include "src/core/lib/promise/try_seq.h"
 #include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/shared_bit_gen.h"
 #include "src/core/util/time.h"
+#include "absl/functional/any_invocable.h"
+#include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 
 namespace grpc_core {
 namespace http2 {
+
+#define GRPC_HTTP2_PING_LOG                                \
+  LOG_IF(INFO, (GRPC_TRACE_FLAG_ENABLED(http) ||           \
+                GRPC_TRACE_FLAG_ENABLED(bdp_estimator) ||  \
+                GRPC_TRACE_FLAG_ENABLED(http_keepalive) || \
+                GRPC_TRACE_FLAG_ENABLED(http2_ping)))
 
 // Ping Promise Spawns Overview
 
@@ -60,7 +83,7 @@ namespace http2 {
 class PingInterface {
  public:
   // Returns a promise that triggers a write cycle on the transport.
-  virtual Promise<absl::Status> TriggerWrite() = 0;
+  virtual absl::Status TriggerWrite() = 0;
 
   // Returns a promise that handles the ping timeout.
   virtual Promise<absl::Status> PingTimeout() = 0;
@@ -72,19 +95,119 @@ class PingInterface {
 // returned by this class on the same transport party.
 class PingManager {
  public:
-  PingManager(const ChannelArgs& channel_args,
+  // Arguments for the ping timeout promise of a ping that was just sent.
+  // Returned by NotifyPingSent() and consumed by TimeoutPromise().
+  struct PingTimeoutArgs {
+    // Opaque data of the ping frame that was sent.
+    uint64_t opaque_data;
+    // Set by the EventEngine timer when the ping timeout fires.
+    std::shared_ptr<InterActivityLatch<void>> timeout;
+    // Set by AckPing() on the transport party when the ping ack is received.
+    std::shared_ptr<Latch<void>> ack;
+  };
+
+ private:
+  struct TriggerPingArgs {
+    TriggerPingArgs(std::optional<Duration> delayed_ping_wait,
+                    bool need_to_ping)
+        : delayed_ping_wait(delayed_ping_wait), need_to_ping(need_to_ping) {
+      GRPC_DCHECK(!(delayed_ping_wait.has_value() && need_to_ping));
+    }
+
+    std::optional<Duration> delayed_ping_wait;
+    bool need_to_ping;
+  };
+  class PingPromiseCallbacks {
+   public:
+    explicit PingPromiseCallbacks(
+        std::shared_ptr<grpc_event_engine::experimental::EventEngine>
+            event_engine)
+        : event_engine_(event_engine) {}
+    ~PingPromiseCallbacks() { CancelCallbacks(); }
+    Promise<absl::Status> RequestPing(absl::AnyInvocable<void()> on_initiate,
+                                      bool important);
+    Promise<absl::Status> WaitForPingAck();
+    void CancelCallbacks() {
+      important_ping_requested_ = false;
+      ping_callbacks_.CancelAll(event_engine_.get());
+    }
+    uint64_t StartPing() {
+      important_ping_requested_ = false;
+      return ping_callbacks_.StartPing(SharedBitGen());
+    }
+    bool PingRequested() const { return ping_callbacks_.ping_requested(); }
+    bool ImportantPingRequested() const { return important_ping_requested_; }
+    bool AckPing(uint64_t id) {
+      return ping_callbacks_.AckPing(id, event_engine_.get());
+    }
+    size_t CountPingInflight() const {
+      return ping_callbacks_.pings_inflight();
+    }
+
+    // Arms the ping timeout timer and registers the ack callback for the most
+    // recently started ping. Returns std::nullopt if there is no inflight ping
+    // present (e.g. its ack has already been received), in which case there is
+    // nothing to wait for.
+    std::optional<PingTimeoutArgs> ArmPingTimeout(uint64_t opaque_data,
+                                                  Duration ping_timeout);
+
+   private:
+    Chttp2PingCallbacks ping_callbacks_;
+    std::shared_ptr<grpc_event_engine::experimental::EventEngine> event_engine_;
+    // Return true if an "important" ping request needs to be started. This can
+    // be used to determine if a ping should be sent as soon as possible. If
+    // there are no outstanding ping requests, this is guaranteed to be false.
+    // If there is at least one outstanding ping request, this may be true or
+    // false.
+    bool important_ping_requested_ = false;
+  };
+
+  Http2Frame GetHttp2PingFrame(bool ack, uint64_t opaque_data) {
+    return Http2PingFrame{ack, opaque_data};
+  }
+
+  PingPromiseCallbacks ping_callbacks_;
+  Chttp2PingAbusePolicy ping_abuse_policy_;
+  Chttp2PingRatePolicy ping_rate_policy_;
+  bool delayed_ping_spawned_ = false;
+  std::optional<uint64_t> opaque_data_;
+  std::unique_ptr<PingInterface> ping_interface_;
+  std::vector<uint64_t> pending_ping_acks_;
+  // Duration to wait before triggering a ping timeout.
+  Duration ping_timeout_;
+
+  TriggerPingArgs NeedToPing(Duration next_allowed_ping_interval);
+
+  void SentPing() { ping_rate_policy_.SentPing(); }
+
+ public:
+  PingManager(const ChannelArgs& channel_args, bool is_client,
+              Duration ping_timeout,
               std::unique_ptr<PingInterface> ping_interface,
               std::shared_ptr<grpc_event_engine::experimental::EventEngine>
                   event_engine);
 
   // If there are any pending ping requests or ping acks, populates the output
-  // buffer with the serialized ping frames.
-  void MaybeGetSerializedPingFrames(SliceBuffer& output_buf,
-                                    Duration next_allowed_ping_interval);
+  // buffer with the serialized ping frames. Returns the arguments for
+  // scheduling the delayed ping.
+  std::optional<Duration> MaybeGetSerializedPingFrames(
+      FrameSender& frame_sender, Duration next_allowed_ping_interval);
 
-  // Notify the ping system that a ping has been sent. This will spawn a ping
-  // timeout promise.
-  void NotifyPingSent(Duration ping_timeout);
+  // Notify the ping system that a ping has been sent. If a new ping was sent,
+  // this arms the ping timeout timer and registers the ping ack callback for
+  // it, and returns latches for both. The caller must spawn the promise using
+  // TimeoutPromise() with the returned latches.
+  //
+  // Returns std::nullopt if no new ping was sent, or if there is no inflight
+  // ping to wait on (e.g. its ack has already been received).
+  //
+  // Arming happens here, synchronously with the ping send, because:
+  //  - Chttp2PingCallbacks::OnPingTimeout binds the timer to the most recently
+  //    started ping and GRPC_CHECKs that exactly one timeout is armed per
+  //    StartPing(). Arming late may attach the timer to the wrong ping.
+  //  - OnPingAck must be registered before the ack can arrive, otherwise the
+  //    ack is missed and the ping can only ever resolve via timeout.
+  GRPC_MUST_USE_RESULT std::optional<PingTimeoutArgs> NotifyPingSent();
 
   // Ping Rate policy wrapper
   void ReceivedDataFrame() { ping_rate_policy_.ReceivedDataFrame(); }
@@ -92,6 +215,19 @@ class PingManager {
   // Ping abuse policy wrapper
   bool NotifyPingAbusePolicy(const bool transport_idle) {
     return ping_abuse_policy_.ReceivedOnePing(transport_idle);
+  }
+
+  std::string GetDebugString(const bool transport_idle) const {
+    return absl::StrCat(
+        "delayed_ping_spawned: ", delayed_ping_spawned_, ", opaque_data: ",
+        opaque_data_.has_value() ? absl::StrCat(opaque_data_.value()) : "none",
+        ", pending_ping_acks: ", pending_ping_acks_.size(),
+        ", ping_timeout: ", ping_timeout_.ToString(),
+        ", ping_requested: ", PingRequested(),
+        ", important_ping_requested: ", ImportantPingRequested(),
+        ", pings_inflight: ", CountPingInflight(), ", ping_rate_policy: { ",
+        ping_rate_policy_.GetDebugString(), " }, ping_abuse_policy: { ",
+        ping_abuse_policy_.GetDebugString(transport_idle), " }");
   }
 
   void ResetPingClock(bool is_client) {
@@ -120,113 +256,49 @@ class PingManager {
   void CancelCallbacks() { ping_callbacks_.CancelCallbacks(); }
 
   uint64_t StartPing() { return ping_callbacks_.StartPing(); }
-  bool PingRequested() { return ping_callbacks_.PingRequested(); }
+  bool PingRequested() const { return ping_callbacks_.PingRequested(); }
   bool ImportantPingRequested() const {
     return ping_callbacks_.ImportantPingRequested();
   }
   bool AckPing(uint64_t id) { return ping_callbacks_.AckPing(id); }
-  size_t CountPingInflight() { return ping_callbacks_.CountPingInflight(); }
+  size_t CountPingInflight() const {
+    return ping_callbacks_.CountPingInflight();
+  }
 
   Http2Frame GetHttp2PingFrame(uint64_t opaque_data) {
     return Http2PingFrame{/*ack=*/false, opaque_data};
   }
 
-  std::optional<uint64_t> TestOnlyMaybeGetSerializedPingFrames(
-      SliceBuffer& output_buffer, Duration next_allowed_ping_interval) {
-    GRPC_DCHECK(!opaque_data_.has_value());
-    if (NeedToPing(next_allowed_ping_interval)) {
-      uint64_t opaque_data = ping_callbacks_.StartPing();
-      Http2Frame frame = GetHttp2PingFrame(/*ack*/ false, opaque_data);
-      Serialize(absl::Span<Http2Frame>(&frame, 1), output_buffer);
-      opaque_data_ = opaque_data;
-      return opaque_data;
-    }
-
-    return std::nullopt;
-  }
-
   void AddPendingPingAck(uint64_t opaque_data);
 
- private:
-  class PingPromiseCallbacks {
-   public:
-    explicit PingPromiseCallbacks(
-        std::shared_ptr<grpc_event_engine::experimental::EventEngine>
-            event_engine)
-        : event_engine_(event_engine) {}
-    Promise<absl::Status> RequestPing(absl::AnyInvocable<void()> on_initiate,
-                                      bool important);
-    Promise<absl::Status> WaitForPingAck();
-    void CancelCallbacks() {
-      important_ping_requested_ = false;
-      ping_callbacks_.CancelAll(event_engine_.get());
-    }
-    uint64_t StartPing() {
-      important_ping_requested_ = false;
-      return ping_callbacks_.StartPing(SharedBitGen());
-    }
-    bool PingRequested() { return ping_callbacks_.ping_requested(); }
-    bool ImportantPingRequested() const { return important_ping_requested_; }
-    bool AckPing(uint64_t id) {
-      return ping_callbacks_.AckPing(id, event_engine_.get());
-    }
-    size_t CountPingInflight() { return ping_callbacks_.pings_inflight(); }
-
-    auto PingTimeout(Duration ping_timeout) {
-      std::shared_ptr<InterActivityLatch<void>> latch =
-          std::make_shared<InterActivityLatch<void>>();
-      auto timeout_cb = [latch]() { latch->Set(); };
-      std::optional<uint64_t> id = ping_callbacks_.OnPingTimeout(
-          ping_timeout, event_engine_.get(), std::move(timeout_cb));
-
-      return AssertResultType<bool>(If(
-          // The scenario where OnPingTimeout returns an invalid id is when
-          // the ping ack is received before spawning the ping timeout.
-          // In such a case, we don't wait for the ping timeout.
-          id.has_value(),
-          [latch, id, ping_timeout]() {
-            VLOG(2) << "Ping timeout of duration: " << ping_timeout
-                    << " initiated for ping id: " << *id;
-            return Map(latch->Wait(), [latch](Empty) {
-              return /*trigger_ping_timeout*/ true;
-            });
-          },
-          []() {
-            // This happens if for some reason the ping ack is received before
-            // the timeout timer is spawned.
-            VLOG(2) << "Ping ack received. Not waiting for ping timeout.";
-            return /*trigger_ping_timeout*/ false;
-          }));
-    }
-
-   private:
-    Chttp2PingCallbacks ping_callbacks_;
-    std::shared_ptr<grpc_event_engine::experimental::EventEngine> event_engine_;
-    // Return true if an "important" ping request needs to be started. This can
-    // be used to determine if a ping should be sent as soon as possible. If
-    // there are no outstanding ping requests, this is guaranteed to be false.
-    // If there is at least one outstanding ping request, this may be true or
-    // false.
-    bool important_ping_requested_ = false;
-  };
-
-  Http2Frame GetHttp2PingFrame(bool ack, uint64_t opaque_data) {
-    return Http2PingFrame{ack, opaque_data};
+  // Returns a promise that resolves when either the ping ack arrives or the
+  // ping timeout fires, triggering PingInterface::PingTimeout() in the latter
+  // case.
+  auto TimeoutPromise(PingTimeoutArgs args) {
+    InterActivityLatch<void>* const timeout_latch = args.timeout.get();
+    Latch<void>* const ack_latch = args.ack.get();
+    return AssertResultType<absl::Status>(Race(
+        Seq(timeout_latch->Wait(),
+            [this, timeout = std::move(args.timeout),
+             opaque_data = args.opaque_data](Empty) {
+              GRPC_HTTP2_PING_LOG
+                  << " Ping ack not received for id=" << opaque_data
+                  << ". Ping timeout triggered.";
+              return ping_interface_->PingTimeout();
+            }),
+        Map(ack_latch->Wait(),
+            [ack = std::move(args.ack)](Empty) { return absl::OkStatus(); })));
   }
 
-  PingPromiseCallbacks ping_callbacks_;
-  Chttp2PingAbusePolicy ping_abuse_policy_;
-  Chttp2PingRatePolicy ping_rate_policy_;
-  bool delayed_ping_spawned_ = false;
-  std::optional<uint64_t> opaque_data_;
-  std::unique_ptr<PingInterface> ping_interface_;
-  std::vector<uint64_t> pending_ping_acks_;
-
-  void TriggerDelayedPing(Duration wait);
-  bool NeedToPing(Duration next_allowed_ping_interval);
-  void SpawnTimeout(Duration ping_timeout, uint64_t opaque_data);
-
-  void SentPing() { ping_rate_policy_.SentPing(); }
+  auto DelayedPingPromise(const Duration wait) {
+    return TrySeq(
+        Sleep(wait),
+        [this]() mutable { return ping_interface_->TriggerWrite(); },
+        [this]() {
+          delayed_ping_spawned_ = false;
+          return absl::OkStatus();
+        });
+  }
 };
 }  // namespace http2
 }  // namespace grpc_core

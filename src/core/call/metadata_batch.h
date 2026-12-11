@@ -47,6 +47,7 @@
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/meta/type_traits.h"
+#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/string_view.h"
 
@@ -73,6 +74,7 @@ size_t EncodedSizeOfKey(Key, const typename Key::ValueType& value) {
 // to name this in MetadataMap, but ultimately once the transition is done we
 // should not need to.
 struct GrpcTimeoutMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using ValueType = Timestamp;
@@ -90,6 +92,7 @@ struct GrpcTimeoutMetadata {
 
 // TE metadata trait.
 struct TeMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   // HTTP2 says that TE can either be empty or "trailers".
@@ -120,6 +123,7 @@ inline size_t EncodedSizeOfKey(TeMetadata, TeMetadata::ValueType x) {
 
 // content-type metadata trait.
 struct ContentTypeMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = true;
   // gRPC says that content-type can be application/grpc[;something]
@@ -149,6 +153,7 @@ struct ContentTypeMetadata {
 
 // scheme metadata trait.
 struct HttpSchemeMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   enum ValueType : uint8_t {
@@ -179,6 +184,7 @@ size_t EncodedSizeOfKey(HttpSchemeMetadata, HttpSchemeMetadata::ValueType x);
 
 // method metadata trait.
 struct HttpMethodMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   enum ValueType : uint8_t {
@@ -228,6 +234,7 @@ struct CompressionAlgorithmBasedMetadata {
 
 // grpc-encoding metadata trait.
 struct GrpcEncodingMetadata : public CompressionAlgorithmBasedMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits =
@@ -237,6 +244,7 @@ struct GrpcEncodingMetadata : public CompressionAlgorithmBasedMetadata {
 
 // grpc-internal-encoding-request metadata trait.
 struct GrpcInternalEncodingRequest : public CompressionAlgorithmBasedMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits = NoCompressionCompressor;
@@ -245,6 +253,7 @@ struct GrpcInternalEncodingRequest : public CompressionAlgorithmBasedMetadata {
 
 // grpc-accept-encoding metadata trait.
 struct GrpcAcceptEncodingMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   static absl::string_view key() { return "grpc-accept-encoding"; }
@@ -264,6 +273,7 @@ struct GrpcAcceptEncodingMetadata {
 
 // user-agent metadata trait.
 struct UserAgentMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = true;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits = StableValueCompressor;
@@ -272,6 +282,7 @@ struct UserAgentMetadata : public SimpleSliceBasedMetadata {
 
 // grpc-message metadata trait.
 struct GrpcMessageMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits = NoCompressionCompressor;
@@ -280,6 +291,7 @@ struct GrpcMessageMetadata : public SimpleSliceBasedMetadata {
 
 // host metadata trait.
 struct HostMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = true;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits = NoCompressionCompressor;
@@ -288,6 +300,7 @@ struct HostMetadata : public SimpleSliceBasedMetadata {
 
 // endpoint-load-metrics-bin metadata trait.
 struct EndpointLoadMetricsBinMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits = NoCompressionCompressor;
@@ -296,6 +309,7 @@ struct EndpointLoadMetricsBinMetadata : public SimpleSliceBasedMetadata {
 
 // grpc-server-stats-bin metadata trait.
 struct GrpcServerStatsBinMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits = NoCompressionCompressor;
@@ -304,6 +318,7 @@ struct GrpcServerStatsBinMetadata : public SimpleSliceBasedMetadata {
 
 // grpc-trace-bin metadata trait.
 struct GrpcTraceBinMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits = FrequentKeyWithNoValueCompressionCompressor;
@@ -312,6 +327,7 @@ struct GrpcTraceBinMetadata : public SimpleSliceBasedMetadata {
 
 // grpc-tags-bin metadata trait.
 struct GrpcTagsBinMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits = FrequentKeyWithNoValueCompressionCompressor;
@@ -320,22 +336,60 @@ struct GrpcTagsBinMetadata : public SimpleSliceBasedMetadata {
 
 // XEnvoyPeerMetadata
 struct XEnvoyPeerMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = true;
   using CompressionTraits = StableValueCompressor;
   static absl::string_view key() { return "x-envoy-peer-metadata"; }
 };
 
+// x-envoy-auth-failure-mode-allowed metadata trait for ext_authz failure mode
+// allow.
+struct XEnvoyAuthFailureModeAllowedMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = true;
+  static constexpr bool kRepeatable = false;
+  static constexpr bool kTransferOnTrailersOnly = false;
+  using CompressionTraits = StableValueCompressor;
+  static absl::string_view key() { return "x-envoy-auth-failure-mode-allowed"; }
+};
+
+// x-forwarded-for metadata trait for HTTP connect.
+struct XForwardedForMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = true;
+  static constexpr bool kRepeatable = false;
+  static constexpr bool kTransferOnTrailersOnly = false;
+  using CompressionTraits = StableValueCompressor;
+  static absl::string_view key() { return "x-forwarded-for"; }
+};
+
+// x-forwarded-host metadata trait for HTTP connect.
+struct XForwardedHostMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = true;
+  static constexpr bool kRepeatable = false;
+  static constexpr bool kTransferOnTrailersOnly = false;
+  using CompressionTraits = StableValueCompressor;
+  static absl::string_view key() { return "x-forwarded-host"; }
+};
+
 // :authority metadata trait.
 struct HttpAuthorityMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits = SmallSetOfValuesCompressor;
   static absl::string_view key() { return ":authority"; }
 };
 
+// Returns true if `name` refers to the request authority, i.e. ":authority"
+// or the legacy "host" header. Header names are compared case-insensitively.
+inline bool IsAuthorityHeaderName(absl::string_view name) {
+  return absl::EqualsIgnoreCase(name, HttpAuthorityMetadata::key()) ||
+         absl::EqualsIgnoreCase(name, HostMetadata::key());
+}
+
 // :path metadata trait.
 struct HttpPathMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits = SmallSetOfValuesCompressor;
@@ -415,6 +469,7 @@ struct GrpcStatusMetadata {
     }
   }
   static auto DisplayMemento(MementoType x) { return DisplayValue(x); }
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits = SmallIntegralValuesCompressor<16>;
@@ -441,6 +496,7 @@ struct GrpcStatusMetadata {
 // grpc-previous-rpc-attempts metadata trait.
 struct GrpcPreviousRpcAttemptsMetadata
     : public SimpleIntBasedMetadata<uint32_t, 0> {
+  static constexpr bool kPublishToApp = true;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits = NoCompressionCompressor;
@@ -449,6 +505,7 @@ struct GrpcPreviousRpcAttemptsMetadata
 
 // grpc-retry-pushback-ms metadata trait.
 struct GrpcRetryPushbackMsMetadata {
+  static constexpr bool kPublishToApp = true;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   static absl::string_view key() { return "grpc-retry-pushback-ms"; }
@@ -467,6 +524,7 @@ struct GrpcRetryPushbackMsMetadata {
 // :status metadata trait.
 // TODO(ctiller): consider moving to uint16_t
 struct HttpStatusMetadata : public SimpleIntBasedMetadata<uint32_t, 0> {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = true;
   using CompressionTraits = HttpStatusCompressor;
@@ -478,6 +536,7 @@ struct HttpStatusMetadata : public SimpleIntBasedMetadata<uint32_t, 0> {
 class GrpcLbClientStats;
 
 struct GrpcLbClientStatsMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   static absl::string_view key() { return "grpclb_client_stats"; }
@@ -503,6 +562,7 @@ inline size_t EncodedSizeOfKey(GrpcLbClientStatsMetadata,
 
 // lb-token metadata
 struct LbTokenMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = true;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits = NoCompressionCompressor;
@@ -511,6 +571,7 @@ struct LbTokenMetadata : public SimpleSliceBasedMetadata {
 
 // lb-cost-bin metadata
 struct LbCostBinMetadata {
+  static constexpr bool kPublishToApp = false;
   static constexpr bool kRepeatable = true;
   static constexpr bool kTransferOnTrailersOnly = false;
   static absl::string_view key() { return "lb-cost-bin"; }
@@ -531,6 +592,7 @@ struct LbCostBinMetadata {
 
 // traceparent metadata
 struct W3CTraceParentMetadata : public SimpleSliceBasedMetadata {
+  static constexpr bool kPublishToApp = true;
   static constexpr bool kRepeatable = false;
   static constexpr bool kTransferOnTrailersOnly = false;
   using CompressionTraits = NoCompressionCompressor;
@@ -550,9 +612,26 @@ struct GrpcStreamNetworkState {
   static std::string DisplayValue(ValueType x);
 };
 
+// Annotation added to indicate that the LB policy dropped the call.
+struct LbPolicyDrop {
+  static absl::string_view DebugKey() { return "LbPolicyDrop"; }
+  static constexpr bool kRepeatable = false;
+  using ValueType = bool;
+  static absl::string_view DisplayValue(bool x) { return x ? "true" : "false"; }
+};
+
 // Annotation added by a server transport to note the peer making a request.
 struct PeerString {
   static absl::string_view DebugKey() { return "PeerString"; }
+  static constexpr bool kRepeatable = false;
+  using ValueType = Slice;
+  static std::string DisplayValue(const ValueType& x);
+};
+
+// Annotation added by a server transport to note the local address of the
+// connection.
+struct LocalAddressString {
+  static absl::string_view DebugKey() { return "LocalAddressString"; }
   static constexpr bool kRepeatable = false;
   using ValueType = Slice;
   static std::string DisplayValue(const ValueType& x);
@@ -630,6 +709,8 @@ struct GrpcTarPit {
   static absl::string_view DisplayValue(Empty) { return "tarpit"; }
 };
 
+bool IsMetadataKeyAllowedInDebugOutput(absl::string_view key);
+
 namespace metadata_detail {
 
 // Build a key/value formatted debug string.
@@ -646,7 +727,6 @@ class DebugStringBuilder {
   std::string TakeOutput() { return std::move(out_); }
 
  private:
-  bool IsAllowListed(absl::string_view key) const;
   void Add(absl::string_view key, absl::string_view value);
   std::string out_;
 };
@@ -661,7 +741,7 @@ struct IsEncodableTrait {
 };
 
 template <typename Trait>
-struct IsEncodableTrait<Trait, absl::void_t<decltype(Trait::key())>> {
+struct IsEncodableTrait<Trait, std::void_t<decltype(Trait::key())>> {
   static const bool value = true;
 };
 
@@ -669,7 +749,7 @@ template <typename MustBeVoid, typename... Traits>
 struct EncodableTraits;
 
 template <typename Trait, typename... Traits>
-struct EncodableTraits<absl::enable_if_t<IsEncodableTrait<Trait>::value, void>,
+struct EncodableTraits<std::enable_if_t<IsEncodableTrait<Trait>::value, void>,
                        Trait, Traits...> {
   using List =
       typename EncodableTraits<void,
@@ -677,7 +757,7 @@ struct EncodableTraits<absl::enable_if_t<IsEncodableTrait<Trait>::value, void>,
 };
 
 template <typename Trait, typename... Traits>
-struct EncodableTraits<absl::enable_if_t<!IsEncodableTrait<Trait>::value, void>,
+struct EncodableTraits<std::enable_if_t<!IsEncodableTrait<Trait>::value, void>,
                        Trait, Traits...> {
   using List = typename EncodableTraits<void, Traits...>::List;
 };
@@ -830,7 +910,7 @@ class GetStringValueHelper {
       : container_(container), backing_(backing) {}
 
   template <typename Trait>
-  GPR_ATTRIBUTE_NOINLINE absl::enable_if_t<
+  GPR_ATTRIBUTE_NOINLINE std::enable_if_t<
       Trait::kRepeatable == false &&
           std::is_same<Slice, typename Trait::ValueType>::value,
       std::optional<absl::string_view>>
@@ -841,7 +921,23 @@ class GetStringValueHelper {
   }
 
   template <typename Trait>
-  GPR_ATTRIBUTE_NOINLINE absl::enable_if_t<
+  GPR_ATTRIBUTE_NOINLINE std::enable_if_t<
+      Trait::kRepeatable == true &&
+          std::is_same<Slice, typename Trait::ValueType>::value,
+      std::optional<absl::string_view>>
+  Found(Trait) {
+    const auto* value = container_->get_pointer(Trait());
+    if (value == nullptr) return std::nullopt;
+    backing_->clear();
+    for (const auto& v : *value) {
+      if (!backing_->empty()) backing_->push_back(',');
+      backing_->append(v.as_string_view());
+    }
+    return *backing_;
+  }
+
+  template <typename Trait>
+  GPR_ATTRIBUTE_NOINLINE std::enable_if_t<
       Trait::kRepeatable == true &&
           !std::is_same<Slice, typename Trait::ValueType>::value,
       std::optional<absl::string_view>>
@@ -858,7 +954,7 @@ class GetStringValueHelper {
   }
 
   template <typename Trait>
-  GPR_ATTRIBUTE_NOINLINE absl::enable_if_t<
+  GPR_ATTRIBUTE_NOINLINE std::enable_if_t<
       Trait::kRepeatable == false &&
           !std::is_same<Slice, typename Trait::ValueType>::value,
       std::optional<absl::string_view>>
@@ -934,9 +1030,9 @@ template <typename Which, typename Ignored = void>
 struct Value;
 
 template <typename Which>
-struct Value<Which, absl::enable_if_t<Which::kRepeatable == false &&
-                                          IsEncodableTrait<Which>::value,
-                                      void>> {
+struct Value<Which, std::enable_if_t<Which::kRepeatable == false &&
+                                         IsEncodableTrait<Which>::value,
+                                     void>> {
   Value() = default;
   explicit Value(const typename Which::ValueType& value) : value(value) {}
   explicit Value(typename Which::ValueType&& value)
@@ -959,14 +1055,15 @@ struct Value<Which, absl::enable_if_t<Which::kRepeatable == false &&
   void LogTo(LogFn log_fn) const {
     LogKeyValueTo(Which::key(), value, Which::DisplayValue, log_fn);
   }
+  using Trait = Which;
   using StorageType = typename Which::ValueType;
   GPR_NO_UNIQUE_ADDRESS StorageType value;
 };
 
 template <typename Which>
-struct Value<Which, absl::enable_if_t<Which::kRepeatable == false &&
-                                          !IsEncodableTrait<Which>::value,
-                                      void>> {
+struct Value<Which, std::enable_if_t<Which::kRepeatable == false &&
+                                         !IsEncodableTrait<Which>::value,
+                                     void>> {
   Value() = default;
   explicit Value(const typename Which::ValueType& value) : value(value) {}
   explicit Value(typename Which::ValueType&& value)
@@ -987,14 +1084,15 @@ struct Value<Which, absl::enable_if_t<Which::kRepeatable == false &&
   void LogTo(LogFn log_fn) const {
     LogKeyValueTo(Which::DebugKey(), value, Which::DisplayValue, log_fn);
   }
+  using Trait = Which;
   using StorageType = typename Which::ValueType;
   GPR_NO_UNIQUE_ADDRESS StorageType value;
 };
 
 template <typename Which>
-struct Value<Which, absl::enable_if_t<Which::kRepeatable == true &&
-                                          IsEncodableTrait<Which>::value,
-                                      void>> {
+struct Value<Which, std::enable_if_t<Which::kRepeatable == true &&
+                                         IsEncodableTrait<Which>::value,
+                                     void>> {
   Value() = default;
   explicit Value(const typename Which::ValueType& value) {
     this->value.push_back(value);
@@ -1024,14 +1122,15 @@ struct Value<Which, absl::enable_if_t<Which::kRepeatable == true &&
       LogKeyValueTo(Which::key(), v, Which::Encode, log_fn);
     }
   }
+  using Trait = Which;
   using StorageType = absl::InlinedVector<typename Which::ValueType, 1>;
   StorageType value;
 };
 
 template <typename Which>
-struct Value<Which, absl::enable_if_t<Which::kRepeatable == true &&
-                                          !IsEncodableTrait<Which>::value,
-                                      void>> {
+struct Value<Which, std::enable_if_t<Which::kRepeatable == true &&
+                                         !IsEncodableTrait<Which>::value,
+                                     void>> {
   Value() = default;
   explicit Value(const typename Which::ValueType& value) {
     this->value.push_back(value);
@@ -1059,6 +1158,7 @@ struct Value<Which, absl::enable_if_t<Which::kRepeatable == true &&
       LogKeyValueTo(Which::DebugKey(), v, Which::DisplayValue, log_fn);
     }
   }
+  using Trait = Which;
   using StorageType = absl::InlinedVector<typename Which::ValueType, 1>;
   StorageType value;
 };
@@ -1126,13 +1226,13 @@ struct FilterWrapper {
   Filterer filter_fn;
 
   template <typename Which,
-            absl::enable_if_t<IsEncodableTrait<Which>::value, bool> = true>
+            std::enable_if_t<IsEncodableTrait<Which>::value, bool> = true>
   bool operator()(const Value<Which>& /*which*/) {
     return filter_fn(Which());
   }
 
   template <typename Which,
-            absl::enable_if_t<!IsEncodableTrait<Which>::value, bool> = true>
+            std::enable_if_t<!IsEncodableTrait<Which>::value, bool> = true>
   bool operator()(const Value<Which>& /*which*/) {
     return true;
   }
@@ -1233,14 +1333,14 @@ struct StatefulCompressor<Factory> {};
 // Helper function for encoders
 // Given a metadata trait, convert the value to a slice.
 template <typename Which>
-absl::enable_if_t<std::is_same<typename Which::ValueType, Slice>::value,
-                  const Slice&>
+std::enable_if_t<std::is_same<typename Which::ValueType, Slice>::value,
+                 const Slice&>
 MetadataValueAsSlice(const Slice& slice) {
   return slice;
 }
 
 template <typename Which>
-absl::enable_if_t<!std::is_same<typename Which::ValueType, Slice>::value, Slice>
+std::enable_if_t<!std::is_same<typename Which::ValueType, Slice>::value, Slice>
 MetadataValueAsSlice(typename Which::ValueType value) {
   return Slice(Which::Encode(value));
 }
@@ -1277,6 +1377,8 @@ MetadataValueAsSlice(typename Which::ValueType value) {
 // Encodable traits have the following signature:
 // // Traits for the "grpc-xyz" metadata field:
 // struct GrpcXyzMetadata {
+//   // Should this metadata be published to the application?
+//   static constexpr bool kPublishToApp = ...;
 //   // Can this metadata field be repeated?
 //   static constexpr bool kRepeatable = ...;
 //   // Should this metadata be transferred from server headers to trailers on
@@ -1392,10 +1494,32 @@ class MetadataMap {
     }
   }
 
+  template <typename T, typename Enable = void>
+  struct IsColonPrefixed {
+    static bool Check() { return false; }
+  };
+
+  template <typename T>
+  struct IsColonPrefixed<T, absl::void_t<decltype(T::key())>> {
+    static bool Check() {
+      auto k = T::key();
+      return !k.empty() && k[0] == ':';
+    }
+  };
+
   // Like Encode, but also visit the non-encodable fields.
   template <typename Encoder>
   void ForEach(Encoder* encoder) const {
-    table_.ForEach(metadata_detail::ForEachWrapper<Encoder>{encoder});
+    table_.ForEach([encoder](const auto& which) {
+      if (IsColonPrefixed<typename std::decay_t<decltype(which)>>::Check()) {
+        which.VisitWith(encoder);
+      }
+    });
+    table_.ForEach([encoder](const auto& which) {
+      if (!IsColonPrefixed<typename std::decay_t<decltype(which)>>::Check()) {
+        which.VisitWith(encoder);
+      }
+    });
     for (const auto& unk : unknown_) {
       encoder->Encode(unk.first, unk.second);
     }
@@ -1404,7 +1528,16 @@ class MetadataMap {
   // Similar to Encode, but targeted at logging: for each metadatum,
   // call f(key, value) as absl::string_views.
   void Log(metadata_detail::LogFn log_fn) const {
-    table_.ForEach(metadata_detail::LogWrapper{log_fn});
+    table_.ForEach([log_fn](const auto& which) {
+      if (IsColonPrefixed<typename std::decay_t<decltype(which)>>::Check()) {
+        which.LogTo(log_fn);
+      }
+    });
+    table_.ForEach([log_fn](const auto& which) {
+      if (!IsColonPrefixed<typename std::decay_t<decltype(which)>>::Check()) {
+        which.LogTo(log_fn);
+      }
+    });
     for (const auto& unk : unknown_) {
       log_fn(unk.first.as_string_view(), unk.second.as_string_view());
     }
@@ -1474,13 +1607,13 @@ class MetadataMap {
   // Set the value of some known metadata.
   // Returns a pointer to the new value.
   template <typename Which, typename... Args>
-  absl::enable_if_t<Which::kRepeatable == false, void> Set(Which,
-                                                           Args&&... args) {
+  std::enable_if_t<Which::kRepeatable == false, void> Set(Which,
+                                                          Args&&... args) {
     table_.template set<Value<Which>>(std::forward<Args>(args)...);
   }
   template <typename Which, typename... Args>
-  absl::enable_if_t<Which::kRepeatable == true, void> Set(Which,
-                                                          Args&&... args) {
+  std::enable_if_t<Which::kRepeatable == true, void> Set(Which,
+                                                         Args&&... args) {
     GetOrCreatePointer(Which())->emplace_back(std::forward<Args>(args)...);
   }
 
@@ -1512,8 +1645,8 @@ class MetadataMap {
   //  auto value = m.get(T());
   //  m.Remove(T());
   template <typename Which>
-  absl::enable_if_t<Which::kRepeatable == false,
-                    std::optional<typename Which::ValueType>>
+  std::enable_if_t<Which::kRepeatable == false,
+                   std::optional<typename Which::ValueType>>
   Take(Which which) {
     if (auto* p = get_pointer(which)) {
       std::optional<typename Which::ValueType> value(std::move(*p));
@@ -1526,8 +1659,8 @@ class MetadataMap {
   // Extract repeated known metadata.
   // Returns an empty vector if the metadata was not present.
   template <typename Which>
-  absl::enable_if_t<Which::kRepeatable == true,
-                    typename metadata_detail::Value<Which>::StorageType>
+  std::enable_if_t<Which::kRepeatable == true,
+                   typename metadata_detail::Value<Which>::StorageType>
   Take(Which which) {
     if (auto* p = get_pointer(which)) {
       typename Value<Which>::StorageType value = std::move(*p);
@@ -1630,6 +1763,19 @@ Derived MetadataMap<Derived, Traits...>::Copy() const {
   return out;
 }
 
+// Returns the request authority: ":authority" if present, otherwise the
+// legacy "host" header, otherwise nullptr. Header matchers that look up the
+// authority (xDS route header matchers, RBAC, and xDS matcher contexts) use
+// this so that they all agree on the authority even if a request carries both
+// headers with different values.
+template <typename Derived, typename... Traits>
+const Slice* GetAuthorityOrHost(const MetadataMap<Derived, Traits...>& md) {
+  if (const Slice* authority = md.get_pointer(HttpAuthorityMetadata())) {
+    return authority;
+  }
+  return md.get_pointer(HostMetadata());
+}
+
 }  // namespace grpc_core
 
 struct grpc_metadata_batch;
@@ -1651,10 +1797,14 @@ using grpc_metadata_batch_base = grpc_core::MetadataMap<
     grpc_core::GrpcServerStatsBinMetadata, grpc_core::GrpcTraceBinMetadata,
     grpc_core::GrpcTagsBinMetadata, grpc_core::GrpcLbClientStatsMetadata,
     grpc_core::LbCostBinMetadata, grpc_core::LbTokenMetadata,
-    grpc_core::XEnvoyPeerMetadata, grpc_core::W3CTraceParentMetadata,
+    grpc_core::XEnvoyPeerMetadata,
+    grpc_core::XEnvoyAuthFailureModeAllowedMetadata,
+    grpc_core::XForwardedForMetadata, grpc_core::XForwardedHostMetadata,
+    grpc_core::W3CTraceParentMetadata,
     // Non-encodable things
-    grpc_core::GrpcStreamNetworkState, grpc_core::PeerString,
-    grpc_core::GrpcStatusContext, grpc_core::GrpcStatusFromWire,
+    grpc_core::GrpcStreamNetworkState, grpc_core::LbPolicyDrop,
+    grpc_core::PeerString, grpc_core::GrpcStatusContext,
+    grpc_core::LocalAddressString, grpc_core::GrpcStatusFromWire,
     grpc_core::GrpcCallWasCancelled, grpc_core::WaitForReady,
     grpc_core::IsTransparentRetry, grpc_core::GrpcTrailersOnly,
     grpc_core::GrpcTarPit,

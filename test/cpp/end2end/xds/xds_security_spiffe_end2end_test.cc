@@ -25,6 +25,7 @@
 #include <grpcpp/security/tls_certificate_provider.h>
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
+#include <grpcpp/support/status.h>
 #include <grpcpp/xds_server_builder.h>
 
 #include <map>
@@ -48,8 +49,10 @@
 #include "src/core/credentials/transport/fake/fake_credentials.h"
 #include "src/core/credentials/transport/tls/certificate_provider_registry.h"
 #include "src/core/credentials/transport/tls/grpc_tls_certificate_provider.h"
+#include "src/core/credentials/transport/tls/spiffe_utils.h"
 #include "src/core/ext/filters/http/client/http_client_filter.h"
 #include "src/core/lib/security/authorization/audit_logging.h"
+#include "src/core/util/debug_location.h"
 #include "src/core/util/env.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/string.h"
@@ -73,9 +76,11 @@
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 
 namespace grpc {
@@ -110,12 +115,12 @@ class FakeCertificateProvider final : public grpc_tls_certificate_provider {
   class CertDataMapWrapper {
    public:
     CertDataMap Get() {
-      grpc_core::MutexLock lock(&mu_);
+      grpc_core::MutexLock lock(mu_);
       return cert_data_map_;
     }
 
     void Set(CertDataMap data) {
-      grpc_core::MutexLock lock(&mu_);
+      grpc_core::MutexLock lock(mu_);
       cert_data_map_ = std::move(data);
     }
 
@@ -138,15 +143,15 @@ class FakeCertificateProvider final : public grpc_tls_certificate_provider {
             "No certificates available for cert_name \"", cert_name, "\""));
         distributor_->SetErrorForCert(cert_name, error, error);
       } else {
-        std::shared_ptr<RootCertInfo> root_cert_info;
+        std::shared_ptr<tsi::RootCertInfo> root_cert_info;
         std::optional<grpc_core::PemKeyCertPairList> pem_key_cert_pairs;
         if (root_being_watched) {
           if (it->second.spiffe_bundle_map.size() != 0) {
-            root_cert_info =
-                std::make_shared<RootCertInfo>(it->second.spiffe_bundle_map);
+            root_cert_info = std::make_shared<tsi::RootCertInfo>(
+                it->second.spiffe_bundle_map);
           } else {
-            root_cert_info =
-                std::make_shared<RootCertInfo>(it->second.root_certificate);
+            root_cert_info = std::make_shared<tsi::RootCertInfo>(
+                it->second.root_certificate);
           }
         }
         if (identity_being_watched) {
@@ -343,7 +348,8 @@ class XdsSecurityTest : public XdsEnd2endTest {
       absl::string_view identity_certificate_name,
       const std::vector<StringMatcher>& san_matchers,
       const std::vector<std::string>& expected_authenticated_identity,
-      bool test_expects_failure = false) {
+      bool test_expects_failure = false,
+      absl::string_view expected_error_message_regex = "") {
     // Change the backend and use a unique service name to use so that we know
     // that the CDS update was applied.
     std::string service_name = absl::StrCat(
@@ -364,11 +370,12 @@ class XdsSecurityTest : public XdsEnd2endTest {
     balancer_->ads_service()->SetCdsResource(cluster);
     // The updates might take time to have an effect, so use a retry loop.
     if (test_expects_failure) {
-      SendRpcsUntilFailure(DEBUG_LOCATION, StatusCode::UNAVAILABLE,
-                           // TODO(yashkt): Change individual test cases to
-                           // expect the exact error message here.
-                           ".*", /*timeout_ms=*/20 * 1000,
-                           RpcOptions().set_timeout_ms(5000));
+      backends_[backend_index_]->backend_service()->ResetCounters();
+      SendRpcsUntilFailure(
+          DEBUG_LOCATION, StatusCode::UNAVAILABLE, expected_error_message_regex,
+          /*timeout_ms=*/20 * 1000, RpcOptions().set_timeout_ms(5000));
+      EXPECT_EQ(backends_[backend_index_]->backend_service()->request_count(),
+                0);
     } else {
       backends_[backend_index_]->backend_service()->ResetCounters();
       SendRpcsUntil(
@@ -395,6 +402,16 @@ class XdsSecurityTest : public XdsEnd2endTest {
           /* timeout_ms= */ 20 * 1000, RpcOptions().set_timeout_ms(5000));
     }
   }
+
+  void InitFakePlugin1SpiffeCertData() {
+    absl::StatusOr<grpc_core::SpiffeBundleMap> map =
+        grpc_core::SpiffeBundleMap::FromFile(kClientSpiffeBundleMapPath);
+    ASSERT_TRUE(map.ok()) << map.status();
+    g_fake1_cert_data_map->Set({{"", {"", identity_pair_, *map}}});
+  }
+
+  static constexpr absl::string_view kSanMismatchError =
+      ".*SANs from certificate did not match SANs from xDS control plane.*";
 
   std::string root_cert_;
   std::string bad_root_cert_;
@@ -428,12 +445,51 @@ TEST_P(XdsSecurityTest, TestMtlsConfigurationWithRootPluginUpdateSpiffe) {
   UpdateAndVerifyXdsSecurityConfiguration("fake_plugin1", "", "fake_plugin1",
                                           "", {server_san_exact_},
                                           authenticated_identity_);
-  UpdateAndVerifyXdsSecurityConfiguration("fake_plugin2" /* bad root */, "",
-                                          "fake_plugin1", "", {}, {},
-                                          true /* failure */);
+  UpdateAndVerifyXdsSecurityConfiguration(
+      "fake_plugin2" /* bad root */, "", "fake_plugin1", "", {}, {},
+      true /* failure */, MakeTlsHandshakeFailureRegex(".*"));
   UpdateAndVerifyXdsSecurityConfiguration("fake_plugin1", "", "fake_plugin1",
                                           "", {server_san_exact_},
                                           authenticated_identity_);
+}
+
+TEST_P(XdsSecurityTest, TestMtlsExactUriSanMatchSpiffe) {
+  InitFakePlugin1SpiffeCertData();
+  StringMatcher uri_san_exact;
+  uri_san_exact.set_exact("spiffe://example.com/workload/9eebccd2");
+  UpdateAndVerifyXdsSecurityConfiguration("fake_plugin1", "", "fake_plugin1",
+                                          "", {uri_san_exact},
+                                          authenticated_identity_,
+                                          /*test_expects_failure=*/false);
+}
+
+TEST_P(XdsSecurityTest, TestMtlsExactUriSanCaseMismatchSpiffe) {
+  InitFakePlugin1SpiffeCertData();
+  StringMatcher uri_san_wrong_case;
+  uri_san_wrong_case.set_exact("spiffe://example.com/WORKLOAD/9eebccd2");
+  UpdateAndVerifyXdsSecurityConfiguration(
+      "fake_plugin1", "", "fake_plugin1", "", {uri_san_wrong_case}, {},
+      /*test_expects_failure=*/true, kSanMismatchError);
+}
+
+TEST_P(XdsSecurityTest, TestMtlsExactUriSanIgnoreCaseSpiffe) {
+  InitFakePlugin1SpiffeCertData();
+  StringMatcher uri_san_ignore_case;
+  uri_san_ignore_case.set_exact("spiffe://example.com/WORKLOAD/9eebccd2");
+  uri_san_ignore_case.set_ignore_case(true);
+  UpdateAndVerifyXdsSecurityConfiguration("fake_plugin1", "", "fake_plugin1",
+                                          "", {uri_san_ignore_case},
+                                          authenticated_identity_,
+                                          /*test_expects_failure=*/false);
+}
+
+TEST_P(XdsSecurityTest, TestMtlsExactUriSanTrailingDotMismatchSpiffe) {
+  InitFakePlugin1SpiffeCertData();
+  StringMatcher uri_san_trailing_dot;
+  uri_san_trailing_dot.set_exact("spiffe://example.com/workload/9eebccd2.");
+  UpdateAndVerifyXdsSecurityConfiguration(
+      "fake_plugin1", "", "fake_plugin1", "", {uri_san_trailing_dot}, {},
+      /*test_expects_failure=*/true, kSanMismatchError);
 }
 
 }  // namespace
@@ -451,10 +507,6 @@ int main(int argc, char** argv) {
       "call,channel,client_channel,client_channel_call,client_channel_lb_call,"
       "handshaker";
   grpc_core::ConfigVars::SetOverrides(overrides);
-#if TARGET_OS_IPHONE
-  // Workaround Apple CFStream bug
-  grpc_core::SetEnv("grpc_cfstream", "0");
-#endif
   grpc::testing::FakeCertificateProvider::CertDataMapWrapper cert_data_map_1;
   grpc::testing::g_fake1_cert_data_map = &cert_data_map_1;
   grpc::testing::FakeCertificateProvider::CertDataMapWrapper cert_data_map_2;

@@ -15,16 +15,23 @@
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <utility>
+#include <variant>
+#include <vector>
 
+#include "src/core/call/message.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
+#include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 
 namespace grpc_core {
 namespace {
@@ -54,7 +61,7 @@ std::vector<uint8_t> Serialize(Frames... f) {
   DoTheseThings({(frames.emplace_back(std::move(f)), 1)...});
   SliceBuffer temp;
   Serialize(absl::Span<Http2Frame>(frames), temp);
-  auto slice = temp.JoinIntoSlice();
+  Slice slice = temp.JoinIntoSlice();
   return std::vector<uint8_t>(slice.begin(), slice.end());
 }
 
@@ -88,10 +95,11 @@ Http2Frame ParseFrame(I... i) {
   buffer.Append(Slice::FromCopiedBuffer(ByteVec(i...)));
   uint8_t hdr[9];
   buffer.MoveFirstNBytesIntoBuffer(9, hdr);
-  auto frame_hdr = Http2FrameHeader::Parse(hdr);
+  Http2FrameHeader frame_hdr = Http2FrameHeader::Parse(hdr);
   EXPECT_EQ(frame_hdr.length, buffer.Length())
       << "frame_hdr=" << frame_hdr.ToString();
-  auto r = ParseFramePayload(frame_hdr, std::move(buffer));
+  ValueOrHttp2Status<Http2Frame> r =
+      ParseFramePayload(frame_hdr, std::move(buffer));
   EXPECT_TRUE(r.IsOk()) << r.DebugString();
   return std::move(r.value());
 }
@@ -102,11 +110,12 @@ Http2Status ValidateFrame(I... i) {
   buffer.Append(Slice::FromCopiedBuffer(ByteVec(i...)));
   uint8_t hdr[9];
   buffer.MoveFirstNBytesIntoBuffer(9, hdr);
-  auto frame_hdr = Http2FrameHeader::Parse(hdr);
+  Http2FrameHeader frame_hdr = Http2FrameHeader::Parse(hdr);
   EXPECT_EQ(frame_hdr.length, buffer.Length())
       << "frame_hdr=" << frame_hdr.ToString();
 
-  auto frame = ParseFramePayload(frame_hdr, std::move(buffer));
+  ValueOrHttp2Status<Http2Frame> frame =
+      ParseFramePayload(frame_hdr, std::move(buffer));
   return (frame.IsOk()
               ? Http2Status::Ok()
               : ValueOrHttp2Status<Http2Frame>::TakeStatus(std::move(frame)));
@@ -131,6 +140,9 @@ TEST(Header, ToString) {
             "{DATA: flags=0, stream_id=0, length=0}");
   EXPECT_EQ((Http2FrameHeader{0x123456, 0x9a, 0xbc, 0x12345678}).ToString(),
             "{UNKNOWN(154): flags=188, stream_id=305419896, length=1193046}");
+  // Verifies custom security frame header string formatting.
+  EXPECT_EQ((Http2FrameHeader{0u, 200u, 0u, 0u}).ToString(),
+            "{SECURITY: flags=0, stream_id=0, length=0}");
 }
 
 TEST(Frame, Http2DataFrameSerialization) {
@@ -220,6 +232,77 @@ TEST(Frame, Http2GoawayFrameSerialization) {
               /* Additional Debug Data (..) */ 'h', 'e', 'l', 'l', 'o'));
 }
 
+void VerifyGoawayDebugDataSerialization(const size_t input_length,
+                                        const size_t expected_length) {
+  ASSERT_GT(expected_length, 0u);
+  ASSERT_LE(expected_length, input_length);
+  constexpr uint32_t kLastStreamId = 0x12345678u;
+  constexpr uint32_t kErrorCode =
+      static_cast<uint32_t>(Http2ErrorCode::kProtocolError);
+
+  // Build debug data with distinct start, end, and overflow bytes.
+  MutableSlice mutable_debug_data =
+      MutableSlice::CreateUninitialized(input_length);
+  std::fill(mutable_debug_data.begin(), mutable_debug_data.end(), 'a');
+  mutable_debug_data[0u] = 'b';
+  mutable_debug_data[expected_length - 1u] = 'c';
+  if (input_length > expected_length) {
+    mutable_debug_data[expected_length] = 'd';
+  }
+  Slice debug_data(std::move(mutable_debug_data));
+  const Slice expected_debug_data = debug_data.RefSubSlice(0u, expected_length);
+
+  // Serialize the GOAWAY frame.
+  std::vector<Http2Frame> frames;
+  frames.emplace_back(
+      Http2GoawayFrame{kLastStreamId, kErrorCode, std::move(debug_data)});
+  SliceBuffer out;
+  Serialize(absl::Span<Http2Frame>(frames), out);
+
+  // Verify serialized wire size and frame header fields.
+  const size_t expected_payload_length = 8u + expected_length;
+  ASSERT_EQ(out.Length(), kFrameHeaderSize + expected_payload_length);
+  uint8_t header_bytes[kFrameHeaderSize];
+  out.MoveFirstNBytesIntoBuffer(kFrameHeaderSize, header_bytes);
+  const Http2FrameHeader header = Http2FrameHeader::Parse(header_bytes);
+  EXPECT_EQ(header.length, expected_payload_length);
+  EXPECT_EQ(header.type, 7u);
+  EXPECT_EQ(header.flags, 0u);
+  EXPECT_EQ(header.stream_id, 0u);
+
+  // Parse the serialized payload and verify fields and debug data bytes.
+  ValueOrHttp2Status<Http2Frame> parsed =
+      ParseFramePayload(header, std::move(out));
+  ASSERT_TRUE(parsed.IsOk()) << parsed.DebugString();
+  ASSERT_TRUE(std::holds_alternative<Http2GoawayFrame>(parsed.value()));
+  const Http2GoawayFrame& parsed_goaway =
+      std::get<Http2GoawayFrame>(parsed.value());
+  EXPECT_EQ(parsed_goaway.last_stream_id, kLastStreamId);
+  EXPECT_EQ(parsed_goaway.error_code, kErrorCode);
+  EXPECT_EQ(parsed_goaway.debug_data.length(), expected_length);
+  EXPECT_TRUE(parsed_goaway.debug_data == expected_debug_data);
+}
+
+TEST(Frame, Http2GoawayFrameSerializationDebugDataLengthBounds) {
+  // Verify no truncation below or at kMaxGoawayDebugDataLength.
+  // Verify truncation occurs at kMaxGoawayDebugDataLength + 1.
+  {
+    SCOPED_TRACE("length < kMaxGoawayDebugDataLength");
+    VerifyGoawayDebugDataSerialization(RFC9113::kMaxGoawayDebugDataLength - 1u,
+                                       RFC9113::kMaxGoawayDebugDataLength - 1u);
+  }
+  {
+    SCOPED_TRACE("length == kMaxGoawayDebugDataLength");
+    VerifyGoawayDebugDataSerialization(RFC9113::kMaxGoawayDebugDataLength,
+                                       RFC9113::kMaxGoawayDebugDataLength);
+  }
+  {
+    SCOPED_TRACE("length == kMaxGoawayDebugDataLength + 1");
+    VerifyGoawayDebugDataSerialization(RFC9113::kMaxGoawayDebugDataLength + 1u,
+                                       RFC9113::kMaxGoawayDebugDataLength);
+  }
+}
+
 TEST(Frame, Http2WindowUpdateFrameSerialization) {
   EXPECT_EQ(Serialize(Http2WindowUpdateFrame{1, 0x12345678}),
             ByteVec(/* Length (24) */ 0, 0, 4,
@@ -242,6 +325,17 @@ TEST(Frame, Http2WindowUpdateFrameSerialization) {
 TEST(Frame, Http2SecurityFrameSerialization) {
   EXPECT_EQ(Serialize(Http2SecurityFrame{SliceBufferFromString("hello")}),
             ByteVec(0, 0, 5, 200, 0, 0, 0, 0, 0, 'h', 'e', 'l', 'l', 'o'));
+}
+
+TEST(Frame, Http2EmptyFrameSerialization) {
+  // Verifies no-op serialization behavior of Http2EmptyFrame.
+  std::vector<Http2Frame> frames;
+  frames.emplace_back(Http2EmptyFrame{});
+  SliceBuffer output;
+  const SerializeReturn result =
+      Serialize(absl::Span<Http2Frame>(frames), output);
+  EXPECT_FALSE(result.should_reset_ping_clock);
+  EXPECT_EQ(output.Length(), 0u);
 }
 
 constexpr uint8_t kFlagPadded = 8;
@@ -730,6 +824,16 @@ TEST(Frame, ParseRejectsDataFrame) {
                     Http2ErrorCode::kProtocolError,
                     absl::StrCat(RFC9113::kPaddingLengthLargerThanFrameLength,
                                  "{DATA: flags=9, stream_id=1, length=9}")));
+  // Verifies that a zero-length padded DATA frame fails padding extraction.
+  EXPECT_THAT(
+      ValidateFrame(/* Length (3 octets) */ 0, 0, 0,
+                    /* Type (1 octet) */ 0,
+                    /* Flags: PADDED */ kFlagPadded,
+                    /* Stream Identifier (31 bits) */ 0, 0, 0, 1),
+      Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
+                    Http2ErrorCode::kProtocolError,
+                    absl::StrCat(RFC9113::kFrameParserIncorrectPadding,
+                                 "{DATA: flags=8, stream_id=1, length=0}")));
 }
 
 TEST(Frame, ParseRejectsHeaderFrame) {
@@ -755,6 +859,30 @@ TEST(Frame, ParseRejectsHeaderFrame) {
                     Http2ErrorCode::kProtocolError,
                     absl::StrCat(RFC9113::kStreamIdMustBeOdd,
                                  "{HEADER: flags=0, stream_id=2, length=0}")));
+
+  // Verifies that a padded HEADERS frame with excessive padding is rejected.
+  EXPECT_THAT(
+      ValidateFrame(/* Length (3 octets) */ 0, 0, 5,
+                    /* Type (1 octet) */ 1,
+                    /* Flags: PADDED */ kFlagPadded,
+                    /* Stream Identifier (31 bits) */ 0, 0, 0, 1,
+                    /* Pad Length */ 5,
+                    /* Field Block Fragment */ 'k', 'i', 'd', 's'),
+      Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
+                    Http2ErrorCode::kProtocolError,
+                    absl::StrCat(RFC9113::kPaddingLengthLargerThanFrameLength,
+                                 "{HEADER: flags=8, stream_id=1, length=5}")));
+  // Verifies that a priority HEADERS frame shorter than five bytes is rejected.
+  EXPECT_THAT(
+      ValidateFrame(/* Length (3 octets) */ 0, 0, 4,
+                    /* Type (1 octet) */ 1,
+                    /* Flags: PRIORITY */ kFlagPriority,
+                    /* Stream Identifier (31 bits) */ 0, 0, 0, 1,
+                    /* Truncated Priority Fields */ 1, 2, 3, 4),
+      Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
+                    Http2ErrorCode::kProtocolError,
+                    absl::StrCat(RFC9113::kIncorrectFrame,
+                                 "{HEADER: flags=32, stream_id=1, length=4}")));
 
   // TODO(tjagtap) : [PH2][P5] : Add more test cases. The parser has a lot of
   // cases.
@@ -1113,19 +1241,61 @@ TEST(Frame, ParseRejectsWindowUpdateFrameZeroIncrement) {
 }
 
 TEST(Frame, GrpcHeaderTest) {
-  constexpr uint8_t kFlags = 15;
   constexpr uint32_t kLength = 1111111;
 
-  SliceBuffer payload;
-  EXPECT_EQ(payload.Length(), 0);
+  auto verify_header = [](const uint32_t flags, const uint32_t expected_flags,
+                          const uint32_t length) {
+    SliceBuffer payload;
+    EXPECT_EQ(payload.Length(), 0);
+    AppendGrpcHeaderToSliceBuffer(payload, flags, length);
+    EXPECT_EQ(payload.Length(), kGrpcHeaderSizeInBytes);
 
-  AppendGrpcHeaderToSliceBuffer(payload, kFlags, kLength);
-  EXPECT_EQ(payload.Length(), kGrpcHeaderSizeInBytes);
+    ValueOrHttp2Status<GrpcMessageHeader> header = ExtractGrpcHeader(payload);
+    EXPECT_TRUE(header.IsOk());
+    EXPECT_EQ(payload.Length(), kGrpcHeaderSizeInBytes);
+    EXPECT_EQ(header.value().flags, expected_flags);
+    EXPECT_EQ(header.value().length, length);
+  };
 
-  GrpcMessageHeader header = ExtractGrpcHeader(payload);
-  EXPECT_EQ(payload.Length(), kGrpcHeaderSizeInBytes);
-  EXPECT_EQ(header.flags, kFlags);
-  EXPECT_EQ(header.length, kLength);
+  verify_header(/*flags=*/0, /*expected_flags=*/0, kLength);
+  verify_header(/*flags=*/GRPC_WRITE_INTERNAL_COMPRESS,
+                /*expected_flags=*/GRPC_WRITE_INTERNAL_COMPRESS, kLength);
+  verify_header(/*flags=*/10, /*expected_flags=*/0, kLength);
+
+  // Verifies that ExtractGrpcHeader rejects an unknown flags byte without
+  // consuming the header.
+  SliceBuffer invalid_payload;
+  uint8_t* const header = invalid_payload.AddTiny(kGrpcHeaderSizeInBytes);
+  header[0] = 2u;
+  std::fill(header + 1, header + kGrpcHeaderSizeInBytes, 0u);
+  ValueOrHttp2Status<GrpcMessageHeader> invalid_header =
+      ExtractGrpcHeader(invalid_payload);
+  ASSERT_FALSE(invalid_header.IsOk());
+  EXPECT_EQ(invalid_payload.Length(), kGrpcHeaderSizeInBytes);
+  EXPECT_THAT(ValueOrHttp2Status<GrpcMessageHeader>::TakeStatus(
+                  std::move(invalid_header)),
+              Http2StatusIs(Http2Status::Http2ErrorType::kStreamError,
+                            Http2ErrorCode::kInternalError,
+                            "Invalid gRPC header flags: 2"));
+}
+
+TEST(Frame, ErrorCodeConversions) {
+  // Verifies round-trip error code conversions for valid HTTP/2 error codes.
+  EXPECT_EQ(FrameErrorCodeToHttp2ErrorCode(0u), Http2ErrorCode::kNoError);
+  EXPECT_EQ(Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError), 0u);
+  // 0xd is HTTP_1_1_REQUIRED, the highest RFC 9113 error code.
+  EXPECT_EQ(FrameErrorCodeToHttp2ErrorCode(0xdu),
+            Http2ErrorCode::kHTTP11Required);
+  EXPECT_EQ(Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kHTTP11Required),
+            0xdu);
+
+  // Verifies that out-of-range wire error codes map to kInternalError.
+  EXPECT_EQ(FrameErrorCodeToHttp2ErrorCode(0xeu),
+            Http2ErrorCode::kInternalError);
+  EXPECT_EQ(FrameErrorCodeToHttp2ErrorCode(0x100u),
+            Http2ErrorCode::kInternalError);
+  EXPECT_EQ(FrameErrorCodeToHttp2ErrorCode(0xffffffffu),
+            Http2ErrorCode::kInternalError);
 }
 
 TEST(Frame, ValidateSettingsValuesInvalidInitialWindowSize) {
@@ -1182,8 +1352,12 @@ TEST(Frame, ValidateSettingsValuesValidSettings) {
   EXPECT_TRUE(ValidateSettingsValues(settings).IsOk());
 }
 
-TEST(Frame, ValidateFrameHeaderTest) {
+class ValidateFrameHeaderTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(ValidateFrameHeaderTest, ValidateFrameHeader) {
+  const bool is_client = GetParam();
   constexpr uint32_t kLastStreamId = 1;
+  Http2FrameCountTracker tracker;
 
   // Valid frame header
   Http2FrameHeader header{/*length=*/10, /*type=kData */ 0, /*flags=*/0,
@@ -1191,7 +1365,9 @@ TEST(Frame, ValidateFrameHeaderTest) {
   EXPECT_TRUE(ValidateFrameHeader(/*max_frame_size_setting=*/100,
                                   /*incoming_header_in_progress=*/false,
                                   /*incoming_header_stream_id=*/0, header,
-                                  kLastStreamId, /*is_client=*/true)
+                                  kLastStreamId, is_client,
+                                  /*is_first_settings_processed=*/true, tracker,
+                                  GrpcErrors::kMaxSecurityFrameSize)
                   .IsOk());
 
   // Frame size larger than max frame size setting
@@ -1199,19 +1375,45 @@ TEST(Frame, ValidateFrameHeaderTest) {
   EXPECT_THAT(ValidateFrameHeader(/*max_frame_size_setting=*/100,
                                   /*incoming_header_in_progress=*/false,
                                   /*incoming_header_stream_id=*/0, header,
-                                  kLastStreamId, /*is_client=*/true),
+                                  kLastStreamId, is_client,
+                                  /*is_first_settings_processed=*/true, tracker,
+                                  GrpcErrors::kMaxSecurityFrameSize),
               Http2StatusIs(
                   Http2Status::Http2ErrorType::kConnectionError,
                   Http2ErrorCode::kFrameSizeError,
                   absl::StrCat(RFC9113::kFrameSizeLargerThanMaxFrameSizeSetting,
                                ", Current Size = 101, Max Size = 100")));
 
+  // Step: Test frame size exactly equal to max frame size setting.
+  // Expected outcome: Validation should succeed because it's within the limit.
+  header = {/*length=*/100u, /*type=kData*/ 0u, /*flags=*/0u, /*stream_id=*/1u};
+  EXPECT_TRUE(ValidateFrameHeader(/*max_frame_size_setting=*/100u,
+                                  /*incoming_header_in_progress=*/false,
+                                  /*incoming_header_stream_id=*/0u, header,
+                                  kLastStreamId, is_client,
+                                  /*is_first_settings_processed=*/true, tracker,
+                                  GrpcErrors::kMaxSecurityFrameSize)
+                  .IsOk());
+
+  // Step: Test frame size exactly one less than max frame size setting.
+  // Expected outcome: Validation should succeed because it's within the limit.
+  header = {/*length=*/99u, /*type=kData*/ 0u, /*flags=*/0u, /*stream_id=*/1u};
+  EXPECT_TRUE(ValidateFrameHeader(/*max_frame_size_setting=*/100u,
+                                  /*incoming_header_in_progress=*/false,
+                                  /*incoming_header_stream_id=*/0u, header,
+                                  kLastStreamId, is_client,
+                                  /*is_first_settings_processed=*/true, tracker,
+                                  GrpcErrors::kMaxSecurityFrameSize)
+                  .IsOk());
+
   // Header in progress, but current frame is not continuation
   header = {/*length=*/10, /*type=kData */ 0, /*flags=*/0, /*stream_id=*/1};
   EXPECT_THAT(ValidateFrameHeader(/*max_frame_size_setting=*/100,
                                   /*incoming_header_in_progress=*/true,
                                   /*incoming_header_stream_id=*/1, header,
-                                  kLastStreamId, /*is_client=*/true),
+                                  kLastStreamId, is_client,
+                                  /*is_first_settings_processed=*/true, tracker,
+                                  GrpcErrors::kMaxSecurityFrameSize),
               Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
                             Http2ErrorCode::kProtocolError,
                             RFC9113::kAssemblerContiguousSequenceError));
@@ -1222,7 +1424,9 @@ TEST(Frame, ValidateFrameHeaderTest) {
   EXPECT_THAT(ValidateFrameHeader(/*max_frame_size_setting=*/100,
                                   /*incoming_header_in_progress=*/true,
                                   /*incoming_header_stream_id=*/1, header,
-                                  kLastStreamId, /*is_client=*/true),
+                                  kLastStreamId, is_client,
+                                  /*is_first_settings_processed=*/true, tracker,
+                                  GrpcErrors::kMaxSecurityFrameSize),
               Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
                             Http2ErrorCode::kProtocolError,
                             RFC9113::kAssemblerContiguousSequenceError));
@@ -1233,19 +1437,215 @@ TEST(Frame, ValidateFrameHeaderTest) {
   EXPECT_TRUE(ValidateFrameHeader(/*max_frame_size_setting=*/100,
                                   /*incoming_header_in_progress=*/true,
                                   /*incoming_header_stream_id=*/1, header,
-                                  kLastStreamId, /*is_client=*/true)
+                                  kLastStreamId, is_client,
+                                  /*is_first_settings_processed=*/true, tracker,
+                                  GrpcErrors::kMaxSecurityFrameSize)
                   .IsOk());
 
-  // Received a data frame with a stream id larger than the last stream id sent
-  header = {/*length=*/10, /*type=kData*/ 0, /*flags=*/0, /*stream_id=*/5};
-  EXPECT_THAT(
-      ValidateFrameHeader(/*max_frame_size_setting=*/100,
-                          /*incoming_header_in_progress=*/false,
-                          /*incoming_header_stream_id=*/0, header,
-                          kLastStreamId, /*is_client=*/true),
-      Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
-                    Http2ErrorCode::kProtocolError, RFC9113::kUnknownStreamId));
+  if (is_client) {
+    // Received a data frame with a stream id larger than the last stream id
+    // sent
+    header = {/*length=*/10, /*type=kData*/ 0, /*flags=*/0, /*stream_id=*/5};
+    EXPECT_THAT(ValidateFrameHeader(/*max_frame_size_setting=*/100,
+                                    /*incoming_header_in_progress=*/false,
+                                    /*incoming_header_stream_id=*/0, header,
+                                    kLastStreamId, is_client,
+                                    /*is_first_settings_processed=*/true,
+                                    tracker, GrpcErrors::kMaxSecurityFrameSize),
+                Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
+                              Http2ErrorCode::kProtocolError,
+                              RFC9113::kUnknownStreamId));
+
+    // Step: Received a data frame to client with stream id exactly equal to the
+    // last stream id. Expected outcome: Validation should succeed because it's
+    // not larger than the last stream id.
+    header = {/*length=*/10u, /*type=kData*/ 0u, /*flags=*/0u,
+              /*stream_id=*/1u};
+    EXPECT_TRUE(ValidateFrameHeader(/*max_frame_size_setting=*/100u,
+                                    /*incoming_header_in_progress=*/false,
+                                    /*incoming_header_stream_id=*/0u, header,
+                                    kLastStreamId, is_client,
+                                    /*is_first_settings_processed=*/true,
+                                    tracker, GrpcErrors::kMaxSecurityFrameSize)
+                    .IsOk());
+
+    // Step: Received a data frame to client with stream id less than the last
+    // stream id. Expected outcome: Validation should succeed because it's not
+    // larger than the last stream id.
+    header = {/*length=*/10u, /*type=kData*/ 0u, /*flags=*/0u,
+              /*stream_id=*/1u};
+    EXPECT_TRUE(ValidateFrameHeader(/*max_frame_size_setting=*/100u,
+                                    /*incoming_header_in_progress=*/false,
+                                    /*incoming_header_stream_id=*/0u, header,
+                                    /*last_stream_id=*/3u, is_client,
+                                    /*is_first_settings_processed=*/true,
+                                    tracker, GrpcErrors::kMaxSecurityFrameSize)
+                    .IsOk());
+  } else {
+    // Verifies that a server rejects non-metadata frames on an idle stream.
+    header = {/*length=*/10u, /*type=kData*/ 0u, /*flags=*/0u,
+              /*stream_id=*/5u};
+    EXPECT_THAT(ValidateFrameHeader(/*max_frame_size_setting=*/100u,
+                                    /*incoming_header_in_progress=*/false,
+                                    /*incoming_header_stream_id=*/0u, header,
+                                    kLastStreamId, is_client,
+                                    /*is_first_settings_processed=*/true,
+                                    tracker, GrpcErrors::kMaxSecurityFrameSize),
+                Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
+                              Http2ErrorCode::kProtocolError,
+                              RFC9113::kIdleStreamError));
+
+    // Verifies that a server accepts a HEADERS frame initiating a new stream.
+    header = {/*length=*/10u, /*type=kHeader*/ 1u, /*flags=*/4u,
+              /*stream_id=*/5u};
+    EXPECT_TRUE(ValidateFrameHeader(/*max_frame_size_setting=*/100u,
+                                    /*incoming_header_in_progress=*/false,
+                                    /*incoming_header_stream_id=*/0u, header,
+                                    kLastStreamId, is_client,
+                                    /*is_first_settings_processed=*/true,
+                                    tracker, GrpcErrors::kMaxSecurityFrameSize)
+                    .IsOk());
+  }
+
+  // If first settings frame is not received, and we receive a data frame,
+  // it is a protocol error.
+  header = {/*length=*/10, /*type=kData*/ 0, /*flags=*/0, /*stream_id=*/1};
+  EXPECT_THAT(ValidateFrameHeader(/*max_frame_size_setting=*/100,
+                                  /*incoming_header_in_progress=*/false,
+                                  /*incoming_header_stream_id=*/0, header,
+                                  kLastStreamId, is_client,
+                                  /*is_first_settings_processed=*/false,
+                                  tracker, GrpcErrors::kMaxSecurityFrameSize),
+              Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
+                            Http2ErrorCode::kProtocolError,
+                            is_client ? RFC9113::kFirstSettingsFrameClient
+                                      : RFC9113::kFirstSettingsFrameServer));
+
+  // If first settings frame is not processed, and we receive a SETTINGS frame,
+  // it is valid.
+  header = {/*length=*/0, /*type=kSettings*/ 4, /*flags=*/0, /*stream_id=*/0};
+  EXPECT_TRUE(ValidateFrameHeader(/*max_frame_size_setting=*/100,
+                                  /*incoming_header_in_progress=*/false,
+                                  /*incoming_header_stream_id=*/0, header,
+                                  kLastStreamId, is_client,
+                                  /*is_first_settings_processed=*/false,
+                                  tracker, GrpcErrors::kMaxSecurityFrameSize)
+                  .IsOk());
+  // If first settings frame is not processed, and we receive a SETTINGS ACK
+  // frame, it is NOT valid.
+  header = {/*length=*/0, /*type=kSettings*/ 4, /*flags=*/1, /*stream_id=*/0};
+  EXPECT_THAT(ValidateFrameHeader(/*max_frame_size_setting=*/100,
+                                  /*incoming_header_in_progress=*/false,
+                                  /*incoming_header_stream_id=*/0, header,
+                                  kLastStreamId, is_client,
+                                  /*is_first_settings_processed=*/false,
+                                  tracker, GrpcErrors::kMaxSecurityFrameSize),
+              Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
+                            Http2ErrorCode::kProtocolError,
+                            is_client ? RFC9113::kFirstSettingsFrameClient
+                                      : RFC9113::kFirstSettingsFrameServer));
+
+  // Step: Test security frame size exactly equal to 16KB maximum limit.
+  // Also test that all flags are set to 1. These flags should be ignored.
+  // Expected outcome: Validation should succeed because it is within the limit.
+  header = {/*length=*/16384u, /*type=kCustomSecurity*/ 200u, /*flags=*/0xffu,
+            /*stream_id=*/0u};
+  EXPECT_TRUE(ValidateFrameHeader(/*max_frame_size_setting=*/65535u,
+                                  /*incoming_header_in_progress=*/false,
+                                  /*incoming_header_stream_id=*/0u, header,
+                                  kLastStreamId, is_client,
+                                  /*is_first_settings_processed=*/true, tracker,
+                                  GrpcErrors::kMaxSecurityFrameSize)
+                  .IsOk());
+
+  // Step: Test security frame size exceeding 16KB by 1 byte.
+  // Expected outcome: Validation should fail with kFrameSizeError.
+  header = {/*length=*/16385u, /*type=kCustomSecurity*/ 200u, /*flags=*/0u,
+            /*stream_id=*/0u};
+  EXPECT_THAT(ValidateFrameHeader(/*max_frame_size_setting=*/65535u,
+                                  /*incoming_header_in_progress=*/false,
+                                  /*incoming_header_stream_id=*/0u, header,
+                                  kLastStreamId, is_client,
+                                  /*is_first_settings_processed=*/true, tracker,
+                                  GrpcErrors::kMaxSecurityFrameSize),
+              Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
+                            Http2ErrorCode::kFrameSizeError,
+                            absl::StrCat(GrpcErrors::kSecurityFrameTooLarge,
+                                         GrpcErrors::kMaxSecurityFrameSize,
+                                         ", Received size : 16385")));
 }
+
+// Validates that exceeding maximum limits for empty DATA frames, empty
+// CONTINUATION frames, and SETTINGS frames correctly returns an InternalError.
+TEST_P(ValidateFrameHeaderTest, Http2FrameCountTrackerLimits) {
+  const bool is_client = GetParam();
+  constexpr uint32_t kLastStreamId = 1;
+
+  // Step 1: Test too many zero-length data frames limit.
+  // Checks that a flood of zero-length data frames triggers an InternalError.
+  {
+    Http2FrameCountTracker data_tracker;
+    data_tracker.noop_data_frames = kMaxNoopDataFrames - 5;
+    Http2FrameHeader data_header{/*length=*/0, /*type=kData*/ 0, /*flags=*/0,
+                                 /*stream_id=*/1};
+    for (int i = data_tracker.noop_data_frames;
+         i < static_cast<int>(kMaxNoopDataFrames) - 1; ++i) {
+      EXPECT_TRUE(ValidateFrameHeader(/*max_frame_size_setting=*/100,
+                                      /*incoming_header_in_progress=*/false,
+                                      /*incoming_header_stream_id=*/0,
+                                      data_header, kLastStreamId, is_client,
+                                      /*is_first_settings_processed=*/true,
+                                      data_tracker,
+                                      GrpcErrors::kMaxSecurityFrameSize)
+                      .IsOk());
+    }
+    Http2Status status = ValidateFrameHeader(
+        /*max_frame_size_setting=*/100,
+        /*incoming_header_in_progress=*/false,
+        /*incoming_header_stream_id=*/0, data_header, kLastStreamId, is_client,
+        /*is_first_settings_processed=*/true, data_tracker,
+        GrpcErrors::kMaxSecurityFrameSize);
+    EXPECT_THAT(status,
+                Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
+                              Http2ErrorCode::kInternalError,
+                              GrpcErrors::kTooManyZeroLengthDataFrames));
+  }
+
+  // Step 2: Test too many zero-length continuation frames limit.
+  // Checks that a flood of empty continuation frames triggers an InternalError.
+  {
+    Http2FrameCountTracker continuation_tracker;
+    Http2FrameHeader continuation_header{/*length=*/0, /*type=kContinuation*/ 9,
+                                         /*flags=*/0, /*stream_id=*/1};
+    for (int i = 0; i < 127; ++i) {
+      EXPECT_TRUE(ValidateFrameHeader(
+                      /*max_frame_size_setting=*/100,
+                      /*incoming_header_in_progress=*/true,
+                      /*incoming_header_stream_id=*/1, continuation_header,
+                      kLastStreamId, is_client,
+                      /*is_first_settings_processed=*/true,
+                      continuation_tracker, GrpcErrors::kMaxSecurityFrameSize)
+                      .IsOk());
+    }
+    Http2Status status = ValidateFrameHeader(
+        /*max_frame_size_setting=*/100,
+        /*incoming_header_in_progress=*/true,
+        /*incoming_header_stream_id=*/1, continuation_header, kLastStreamId,
+        is_client,
+        /*is_first_settings_processed=*/true, continuation_tracker,
+        GrpcErrors::kMaxSecurityFrameSize);
+    EXPECT_THAT(status, Http2StatusIs(
+                            Http2Status::Http2ErrorType::kConnectionError,
+                            Http2ErrorCode::kInternalError,
+                            GrpcErrors::kTooManyZeroLengthContinuationFrames));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(ValidateFrameHeader, ValidateFrameHeaderTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Client" : "Server";
+                         });
 
 TEST(FrameSize, Http2FrameSizeTest) {
   constexpr absl::string_view kPayload = "hello";

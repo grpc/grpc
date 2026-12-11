@@ -207,7 +207,6 @@ class OrcaProducer::OrcaStreamEventHandler final
 
 void OrcaProducer::Start(WeakRefCountedPtr<Subchannel> subchannel) {
   subchannel_ = std::move(subchannel);
-  connected_subchannel_ = subchannel_->connected_subchannel();
   auto connectivity_watcher =
       MakeRefCounted<ConnectivityWatcher>(WeakRefAsSubclass<OrcaProducer>());
   connectivity_watcher_ = connectivity_watcher.get();
@@ -216,7 +215,7 @@ void OrcaProducer::Start(WeakRefCountedPtr<Subchannel> subchannel) {
 
 void OrcaProducer::Orphaned() {
   {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     stream_client_.reset();
   }
   GRPC_CHECK(subchannel_ != nullptr);  // Should not be called before Start().
@@ -225,7 +224,7 @@ void OrcaProducer::Orphaned() {
 }
 
 void OrcaProducer::AddWatcher(OrcaWatcher* watcher) {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   watchers_.insert(watcher);
   Duration watcher_interval = watcher->report_interval();
   if (watcher_interval < report_interval_) {
@@ -236,7 +235,7 @@ void OrcaProducer::AddWatcher(OrcaWatcher* watcher) {
 }
 
 void OrcaProducer::RemoveWatcher(OrcaWatcher* watcher) {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   watchers_.erase(watcher);
   if (watchers_.empty()) {
     stream_client_.reset();
@@ -260,9 +259,8 @@ Duration OrcaProducer::GetMinIntervalLocked() const {
 }
 
 void OrcaProducer::MaybeStartStreamLocked() {
-  if (connected_subchannel_ == nullptr) return;
   stream_client_ = MakeOrphanable<SubchannelStreamClient>(
-      connected_subchannel_, subchannel_->pollset_set(),
+      subchannel_,
       std::make_unique<OrcaStreamEventHandler>(
           WeakRefAsSubclass<OrcaProducer>(), report_interval_),
       GRPC_TRACE_FLAG_ENABLED(orca_client) ? "OrcaClient" : nullptr);
@@ -272,19 +270,17 @@ void OrcaProducer::NotifyWatchers(
     const BackendMetricData& backend_metric_data) {
   GRPC_TRACE_LOG(orca_client, INFO)
       << "OrcaProducer " << this << ": reporting backend metrics to watchers";
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   for (OrcaWatcher* watcher : watchers_) {
     watcher->watcher()->OnBackendMetricReport(backend_metric_data);
   }
 }
 
 void OrcaProducer::OnConnectivityStateChange(grpc_connectivity_state state) {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   if (state == GRPC_CHANNEL_READY) {
-    connected_subchannel_ = subchannel_->connected_subchannel();
     if (!watchers_.empty()) MaybeStartStreamLocked();
   } else {
-    connected_subchannel_.reset();
     stream_client_.reset();
   }
 }

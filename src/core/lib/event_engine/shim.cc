@@ -21,29 +21,10 @@
 
 namespace grpc_event_engine::experimental {
 
-bool UseEventEngineClient() {
-  return !EventEngineExperimentDisabledForPython() &&
-         grpc_core::IsEventEngineClientEnabled();
-}
-
-bool UseEventEngineListener() {
-  return !EventEngineExperimentDisabledForPython() &&
-         grpc_core::IsEventEngineListenerEnabled();
-}
+bool UseEventEngineClient() { return grpc_core::IsEventEngineClientEnabled(); }
 
 bool UsePollsetAlternative() {
-  return UseEventEngineClient() && UseEventEngineListener() &&
-         grpc_core::IsPollsetAlternativeEnabled();
-}
-
-// Returns true if the poller is disabled by build configuration or experiment
-// flags.
-bool EventEngineExperimentDisabledForPython() {
-#ifdef GRPC_PYTHON_BUILD
-  return !grpc_core::IsEventEnginePollerForPythonEnabled();
-#else
-  return false;
-#endif
+  return UseEventEngineClient() && grpc_core::IsPollsetAlternativeEnabled();
 }
 
 }  // namespace grpc_event_engine::experimental

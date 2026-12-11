@@ -17,7 +17,9 @@
 #include <grpc/grpc.h>
 
 #include <atomic>
+#include <functional>
 #include <memory>
+#include <optional>
 
 #include "src/core/config/core_configuration.h"
 #include "src/core/lib/address_utils/parse_address.h"
@@ -65,6 +67,16 @@ class ClientChannelTest : public YodelTest {
 
   CallHandler TickUntilCallStarted() {
     return TickUntil<CallHandler>([this]() -> Poll<CallHandler> {
+      auto handler = call_destination_->PopHandler();
+      if (handler.has_value()) return std::move(*handler);
+      return Pending();
+    });
+  }
+
+  // Like TickUntilCallStarted(), but gives up after `timeout`.
+  std::optional<CallHandler> TryTickUntilCallStarted(
+      EventEngine::Duration timeout) {
+    return TryTickUntil<CallHandler>(timeout, [this]() -> Poll<CallHandler> {
       auto handler = call_destination_->PopHandler();
       if (handler.has_value()) return std::move(*handler);
       return Pending();
@@ -279,7 +291,7 @@ CLIENT_CHANNEL_TEST(StartCall) {
 }
 
 // A filter that adds metadata foo=bar.
-class TestFilter {
+class TestFilter : public ImplementChannelFilter<TestFilter> {
  public:
   class Call {
    public:
@@ -296,7 +308,14 @@ class TestFilter {
     static const NoInterceptor OnServerToClientMessage;
     static const NoInterceptor OnServerTrailingMetadata;
     static const NoInterceptor OnFinalize;
+    channelz::PropertyList ChannelzProperties() {
+      return channelz::PropertyList();
+    }
   };
+
+  static const grpc_channel_filter kFilterVtable;
+
+  static absl::string_view TypeName() { return "test_filter"; }
 
   static absl::StatusOr<std::unique_ptr<TestFilter>> Create(
       const ChannelArgs& /*args*/, ChannelFilter::Args /*filter_args*/) {
@@ -311,6 +330,9 @@ const NoInterceptor TestFilter::Call::OnServerToClientMessage;
 const NoInterceptor TestFilter::Call::OnServerTrailingMetadata;
 const NoInterceptor TestFilter::Call::OnFinalize;
 
+const grpc_channel_filter TestFilter::kFilterVtable =
+    MakePromiseBasedFilter<TestFilter, FilterEndpoint::kClient, 0>();
+
 // A config selector that adds TestFilter as a dynamic filter.
 class TestConfigSelector : public ConfigSelector {
  public:
@@ -319,19 +341,22 @@ class TestConfigSelector : public ConfigSelector {
     return kFactory.Create();
   }
 
-  void AddFilters(InterceptionChainBuilder& builder,
-                  const Blackboard* /*old_blackboard*/,
-                  Blackboard* /*new_blackboard*/) override {
-    builder.Add<TestFilter>(nullptr);
+  void BuildFilterChains(FilterChainBuilder& builder) override {
+    builder.AddFilter<TestFilter>(nullptr);
+    filter_chain_ = builder.Build();
   }
 
-  absl::Status GetCallConfig(GetCallConfigArgs /*args*/) override {
-    return absl::OkStatus();
+  absl::StatusOr<RefCountedPtr<const FilterChain>> GetCallConfig(
+      GetCallConfigArgs /*args*/) override {
+    return filter_chain_;
   }
 
   // Any instance of this class will behave the same, so all comparisons
   // are true.
   bool Equals(const ConfigSelector* /*other*/) const override { return true; }
+
+ private:
+  absl::StatusOr<RefCountedPtr<const FilterChain>> filter_chain_;
 };
 
 CLIENT_CHANNEL_TEST(ConfigSelectorWithDynamicFilters) {
@@ -363,6 +388,94 @@ CLIENT_CHANNEL_TEST(ConfigSelectorWithDynamicFilters) {
   SpawnTestSeq(
       call.initiator, "cancel",
       [call_initiator = call.initiator]() mutable { call_initiator.Cancel(); });
+  WaitForAllPendingWork();
+}
+
+// A config selector without filters that runs a callback when destroyed.
+class OnDestroyConfigSelector final : public ConfigSelector {
+ public:
+  explicit OnDestroyConfigSelector(std::function<void()> on_destroy)
+      : on_destroy_(std::move(on_destroy)) {}
+  ~OnDestroyConfigSelector() override { on_destroy_(); }
+
+  UniqueTypeName name() const override {
+    static UniqueTypeName::Factory kFactory("on_destroy");
+    return kFactory.Create();
+  }
+
+  void BuildFilterChains(FilterChainBuilder& builder) override {
+    filter_chain_ = builder.Build();
+  }
+
+  absl::StatusOr<RefCountedPtr<const FilterChain>> GetCallConfig(
+      GetCallConfigArgs /*args*/) override {
+    return filter_chain_;
+  }
+
+  bool Equals(const ConfigSelector* /*other*/) const override { return true; }
+
+ private:
+  const std::function<void()> on_destroy_;
+  absl::StatusOr<RefCountedPtr<const FilterChain>> filter_chain_;
+};
+
+// Why: when the channel enters IDLE, it clears its resolver result before it
+// reports IDLE.  A call that starts in between sees the old state, so it does
+// not ask to reconnect, and used to wait for a resolver result forever.  The
+// channel drops its last ref to the config selector in exactly that window, so
+// the selector's destructor starts the call there.
+// What: the channel reconnects for the call, and the call starts.
+CLIENT_CHANNEL_TEST(CallStartedWhileEnteringIdleIsNotStranded) {
+  // Setup: a channel with a short idle timeout.  Call B is started by the
+  // config selector's destructor, together with a resolver result for the
+  // resolver that the reconnect will create (the current one is gone by then).
+  auto& channel =
+      InitChannel(ChannelArgs().Set(GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS, 1000));
+  auto make_call = [&channel, this]() {
+    auto arena = channel.call_arena_allocator()->MakeArena();
+    arena->SetContext<EventEngine>(channel.event_engine());
+    return MakeCallPair(MakeClientInitialMetadata(), std::move(arena));
+  };
+  auto call_b = make_call();
+  auto call_b_started = std::make_shared<bool>(false);
+  auto on_destroy = [this, weak_channel = channel.WeakRef(), call_b_started,
+                     handler = call_b.handler]() mutable {
+    RefCountedPtr<UnstartedCallDestination> strong =
+        weak_channel->RefIfNonZero();
+    if (strong == nullptr) return;  // Channel is being destroyed.
+    *call_b_started = true;
+    QueueNameResolutionResult(
+        MakeSuccessfulResolutionResult("ipv4:127.0.0.1:1234"));
+    strong->StartCall(std::move(handler));
+  };
+  auto service_config = ServiceConfigImpl::Create(ChannelArgs(), "{}");
+  ASSERT_TRUE(service_config.ok());
+  QueueNameResolutionResult(MakeSuccessfulResolutionResult(
+      "ipv4:127.0.0.1:1234", std::move(service_config),
+      MakeRefCounted<OnDestroyConfigSelector>(std::move(on_destroy))));
+  // Call A completes, which starts the idle timer.
+  auto call_a = make_call();
+  channel.StartCall(std::move(call_a.handler));
+  CallHandler handler_a = TickUntilCallStarted();
+  handler_a.SpawnPushServerTrailingMetadata(
+      ServerMetadataFromStatus(absl::OkStatus()));
+  SpawnTestSeq(
+      call_a.initiator, "pull_trailing_metadata_a",
+      [initiator = call_a.initiator]() mutable {
+        return initiator.PullServerTrailingMetadata();
+      },
+      [](ServerMetadataHandle) {});
+  WaitForAllPendingWork();
+  // Execution: the idle timer fires and the channel enters IDLE.
+  ASSERT_TRUE(TryTickUntilTrue(std::chrono::seconds(10),
+                               [&]() { return *call_b_started; }));
+  // Verification.
+  std::optional<CallHandler> handler_b =
+      TryTickUntilCallStarted(std::chrono::minutes(10));
+  EXPECT_TRUE(handler_b.has_value()) << "call B was stranded";
+  SpawnTestSeq(
+      call_b.initiator, "cancel_b",
+      [initiator = call_b.initiator]() mutable { initiator.Cancel(); });
   WaitForAllPendingWork();
 }
 

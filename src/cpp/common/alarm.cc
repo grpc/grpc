@@ -17,14 +17,12 @@
 
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/grpc.h>
-#include <grpc/support/port_platform.h>
 #include <grpc/support/sync.h>
 #include <grpc/support/time.h>
 #include <grpcpp/alarm.h>
 #include <grpcpp/completion_queue.h>
 #include <grpcpp/impl/completion_queue_tag.h>
 
-#include <atomic>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -34,7 +32,9 @@
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/surface/completion_queue.h"
 #include "src/core/util/grpc_check.h"
+#include "src/core/util/sync.h"
 #include "src/core/util/time.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 
 namespace grpc {
@@ -55,46 +55,78 @@ class AlarmImpl : public grpc::internal::CompletionQueueTag {
   }
   ~AlarmImpl() override {}
   bool FinalizeResult(void** tag, bool* /*status*/) override {
-    *tag = tag_;
+    {
+      grpc_core::MutexLock lock(mu_);
+      *tag = tag_;
+    }
     Unref();
     return true;
   }
   void Set(grpc::CompletionQueue* cq, gpr_timespec deadline, void* tag) {
     grpc_core::ExecCtx exec_ctx;
     GRPC_CQ_INTERNAL_REF(cq->cq(), "alarm");
-    cq_ = cq->cq();
-    tag_ = tag;
-    GRPC_CHECK(grpc_cq_begin_op(cq_, this));
     Ref();
-    GRPC_CHECK(cq_armed_.exchange(true) == false);
-    GRPC_CHECK(!callback_armed_.load());
-    cq_timer_handle_ = event_engine_->RunAfter(
-        grpc_core::Timestamp::FromTimespecRoundUp(deadline) -
-            grpc_core::ExecCtx::Get()->Now(),
-        [this] { OnCQAlarm(absl::OkStatus()); });
+    {
+      grpc_core::MutexLock lock(mu_);
+      GRPC_CHECK(!cq_armed_);
+      GRPC_CHECK(!callback_armed_);
+      cq_ = cq->cq();
+      tag_ = tag;
+      GRPC_CHECK(grpc_cq_begin_op(cq_, this));
+      Ref();
+      cq_armed_ = true;
+      cq_timer_handle_ = event_engine_->RunAfter(
+          grpc_core::Timestamp::FromTimespecRoundUp(deadline) -
+              grpc_core::ExecCtx::Get()->Now(),
+          [this] { OnCQAlarm(absl::OkStatus()); });
+    }
+    Unref();
   }
   void Set(gpr_timespec deadline, std::function<void(bool)> f) {
     grpc_core::ExecCtx exec_ctx;
     // Don't use any CQ at all. Instead just use the timer to fire the function
-    callback_ = std::move(f);
     Ref();
-    GRPC_CHECK(callback_armed_.exchange(true) == false);
-    GRPC_CHECK(!cq_armed_.load());
-    callback_timer_handle_ = event_engine_->RunAfter(
-        grpc_core::Timestamp::FromTimespecRoundUp(deadline) -
-            grpc_core::ExecCtx::Get()->Now(),
-        [this] { OnCallbackAlarm(true); });
+    {
+      grpc_core::MutexLock lock(mu_);
+      GRPC_CHECK(!callback_armed_);
+      GRPC_CHECK(!cq_armed_);
+      callback_ = std::move(f);
+      Ref();
+      callback_armed_ = true;
+      callback_timer_handle_ = event_engine_->RunAfter(
+          grpc_core::Timestamp::FromTimespecRoundUp(deadline) -
+              grpc_core::ExecCtx::Get()->Now(),
+          [this] { OnCallbackAlarm(true); });
+    }
+    Unref();
   }
   void Cancel() {
     grpc_core::ExecCtx exec_ctx;
-    if (callback_armed_.load() &&
-        event_engine_->Cancel(callback_timer_handle_)) {
+    Ref();
+    bool cancel_callback = false;
+    bool cancel_cq = false;
+    {
+      grpc_core::MutexLock lock(mu_);
+      if (callback_armed_ &&
+          callback_timer_handle_ != EventEngine::TaskHandle::kInvalid) {
+        const EventEngine::TaskHandle handle = std::exchange(
+            callback_timer_handle_, EventEngine::TaskHandle::kInvalid);
+        cancel_callback = event_engine_->Cancel(handle);
+      }
+      if (cq_armed_ && cq_timer_handle_ != EventEngine::TaskHandle::kInvalid) {
+        const EventEngine::TaskHandle handle =
+            std::exchange(cq_timer_handle_, EventEngine::TaskHandle::kInvalid);
+        cancel_cq = event_engine_->Cancel(handle);
+      }
+    }
+    if (cancel_callback) {
       event_engine_->Run([this] { OnCallbackAlarm(/*is_ok=*/false); });
     }
-    if (cq_armed_.load() && event_engine_->Cancel(cq_timer_handle_)) {
+    if (cancel_cq) {
       event_engine_->Run(
           [this] { OnCQAlarm(absl::CancelledError("cancelled")); });
     }
+    Unref();
   }
   void Destroy() {
     Cancel();
@@ -103,12 +135,17 @@ class AlarmImpl : public grpc::internal::CompletionQueueTag {
 
  private:
   void OnCQAlarm(grpc_error_handle error) {
-    cq_armed_.store(false);
     grpc_core::ExecCtx exec_ctx;
-    // Preserve the cq and reset the cq_ so that the alarm
-    // can be reset when the alarm tag is delivered.
-    grpc_completion_queue* cq = cq_;
-    cq_ = nullptr;
+    grpc_completion_queue* cq = nullptr;
+    {
+      grpc_core::MutexLock lock(mu_);
+      cq_armed_ = false;
+      cq_timer_handle_ = EventEngine::TaskHandle::kInvalid;
+      // Preserve the cq and reset the cq_ so that the alarm
+      // can be reset when the alarm tag is delivered.
+      cq = cq_;
+      cq_ = nullptr;
+    }
     grpc_cq_end_op(
         cq, this, error,
         [](void* /*arg*/, grpc_cq_completion* /*completion*/) {}, nullptr,
@@ -117,9 +154,15 @@ class AlarmImpl : public grpc::internal::CompletionQueueTag {
   }
 
   void OnCallbackAlarm(bool is_ok) {
-    callback_armed_.store(false);
     grpc_core::ExecCtx exec_ctx;
-    callback_(is_ok);
+    std::function<void(bool)> callback;
+    {
+      grpc_core::MutexLock lock(mu_);
+      callback_armed_ = false;
+      callback_timer_handle_ = EventEngine::TaskHandle::kInvalid;
+      callback = std::exchange(callback_, nullptr);
+    }
+    callback(is_ok);
     Unref();
   }
 
@@ -130,18 +173,20 @@ class AlarmImpl : public grpc::internal::CompletionQueueTag {
     }
   }
 
+  grpc_core::Mutex mu_;
   std::shared_ptr<grpc_event_engine::experimental::EventEngine> event_engine_;
-  std::atomic<bool> cq_armed_{false};
-  EventEngine::TaskHandle cq_timer_handle_ = EventEngine::TaskHandle::kInvalid;
-  std::atomic<bool> callback_armed_{false};
-  EventEngine::TaskHandle callback_timer_handle_ =
+  bool cq_armed_ ABSL_GUARDED_BY(mu_) = false;
+  EventEngine::TaskHandle cq_timer_handle_ ABSL_GUARDED_BY(mu_) =
+      EventEngine::TaskHandle::kInvalid;
+  bool callback_armed_ ABSL_GUARDED_BY(mu_) = false;
+  EventEngine::TaskHandle callback_timer_handle_ ABSL_GUARDED_BY(mu_) =
       EventEngine::TaskHandle::kInvalid;
   gpr_refcount refs_;
   grpc_cq_completion completion_;
   // completion queue where events about this alarm will be posted
-  grpc_completion_queue* cq_;
-  void* tag_;
-  std::function<void(bool)> callback_;
+  grpc_completion_queue* cq_ ABSL_GUARDED_BY(mu_);
+  void* tag_ ABSL_GUARDED_BY(mu_);
+  std::function<void(bool)> callback_ ABSL_GUARDED_BY(mu_);
 };
 }  // namespace internal
 

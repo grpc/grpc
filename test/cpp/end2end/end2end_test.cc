@@ -22,6 +22,7 @@
 #include <grpcpp/channel.h>
 #include <grpcpp/client_context.h>
 #include <grpcpp/create_channel.h>
+#include <grpcpp/generic/generic_stub_callback.h>
 #include <grpcpp/resource_quota.h>
 #include <grpcpp/security/auth_metadata_processor.h>
 #include <grpcpp/security/credentials.h>
@@ -29,10 +30,15 @@
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
 #include <grpcpp/server_context.h>
+#include <grpcpp/support/slice.h>
+#include <grpcpp/support/status.h>
 #include <grpcpp/support/string_ref.h>
+#include <grpcpp/support/stub_options.h>
 #include <grpcpp/test/channel_test_peer.h>
 
+#include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 
 #include "src/core/client_channel/backup_poller.h"
@@ -47,6 +53,7 @@
 #include "src/proto/grpc/testing/echo.grpc.pb.h"
 #include "test/core/test_util/port.h"
 #include "test/core/test_util/test_config.h"
+#include "test/cpp/end2end/end2end_test_utils.h"
 #include "test/cpp/end2end/interceptors_util.h"
 #include "test/cpp/end2end/test_service_impl.h"
 #include "test/cpp/util/string_ref_helper.h"
@@ -55,7 +62,9 @@
 #include "absl/memory/memory.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/synchronization/notification.h"
 
 #ifdef GRPC_POSIX_SOCKET_EV
 #include "src/core/lib/iomgr/ev_posix.h"
@@ -224,9 +233,9 @@ class TestAuthMetadataProcessor : public AuthMetadataProcessor {
     EXPECT_TRUE(consumed_auth_metadata != nullptr);
     EXPECT_TRUE(context != nullptr);
     EXPECT_TRUE(response_metadata != nullptr);
-    auto auth_md =
-        auth_metadata.find(TestMetadataCredentialsPlugin::kGoodMetadataKey);
-    EXPECT_NE(auth_md, auth_metadata.end());
+    auto [auth_md, auth_md_end] = auth_metadata.equal_range(
+        TestMetadataCredentialsPlugin::kGoodMetadataKey);
+    EXPECT_NE(auth_md, auth_md_end);
     string_ref auth_md_value = auth_md->second;
     if (auth_md_value == kGoodGuy) {
       context->AddProperty(kIdentityPropName, kGoodGuy);
@@ -257,8 +266,23 @@ class Proxy : public grpc::testing::EchoTestService::Service {
 
   Status Echo(ServerContext* server_context, const EchoRequest* request,
               EchoResponse* response) override {
+    const gpr_timespec deadline = server_context->raw_deadline();
+    LOG(INFO) << "Proxy::Echo server_context deadline: " << deadline.tv_sec
+              << "." << deadline.tv_nsec
+              << " clock_type: " << deadline.clock_type;
+    if (gpr_time_cmp(deadline, gpr_inf_future(deadline.clock_type)) == 0) {
+      LOG(INFO) << "Proxy::Echo server_context has INFINITE deadline";
+    }
     std::unique_ptr<ClientContext> client_context =
         ClientContext::FromServerContext(*server_context);
+    const gpr_timespec client_deadline = client_context->raw_deadline();
+    LOG(INFO) << "Proxy::Echo client_context deadline: "
+              << client_deadline.tv_sec << "." << client_deadline.tv_nsec
+              << " clock_type: " << client_deadline.clock_type;
+    if (gpr_time_cmp(client_deadline,
+                     gpr_inf_future(client_deadline.clock_type)) == 0) {
+      LOG(INFO) << "Proxy::Echo client_context has INFINITE deadline";
+    }
     return stub_->Echo(client_context.get(), *request, response);
   }
 
@@ -413,7 +437,7 @@ class End2endTest : public ::testing::TestWithParam<TestScenario> {
       args.SetUserAgentPrefix(user_agent_prefix_);
     }
     args.SetString(GRPC_ARG_SECONDARY_USER_AGENT_STRING, "end2end_test");
-
+    ApplyCommonChannelArguments(args);
     if (!GetParam().inproc()) {
       if (!GetParam().use_interceptors()) {
         channel_ = grpc::CreateCustomChannel(server_address_.str(),
@@ -461,12 +485,14 @@ class End2endTest : public ::testing::TestWithParam<TestScenario> {
     }
 
     stub_ = grpc::testing::EchoTestService::NewStub(channel_);
+    generic_stub_ = std::make_unique<grpc::GenericStubCallback>(channel_);
     PhonyInterceptor::Reset();
   }
 
   bool is_server_started_;
   std::shared_ptr<Channel> channel_;
   std::unique_ptr<grpc::testing::EchoTestService::Stub> stub_;
+  std::unique_ptr<grpc::GenericStubCallback> generic_stub_;
   std::unique_ptr<Server> server_;
   std::unique_ptr<Server> proxy_server_;
   std::unique_ptr<Proxy> proxy_service_;
@@ -769,6 +795,7 @@ TEST_P(End2endServerTryCancelTest, RequestStreamServerCancelBeforeReads) {
 
 // Server to cancel while reading a request from the stream in parallel
 TEST_P(End2endServerTryCancelTest, RequestStreamServerCancelDuringRead) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   TestRequestStreamServerCancel(CANCEL_DURING_PROCESSING, 10);
 }
 
@@ -802,6 +829,7 @@ TEST_P(End2endServerTryCancelTest, BidiStreamServerCancelBefore) {
 // Server to cancel while reading/writing requests/responses on the stream in
 // parallel
 TEST_P(End2endServerTryCancelTest, BidiStreamServerCancelDuring) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   TestBidiStreamServerCancel(CANCEL_DURING_PROCESSING, 10);
 }
 
@@ -828,8 +856,8 @@ TEST_P(End2endTest, SimpleRpcWithCustomUserAgentPrefix) {
   EXPECT_EQ(response.message(), request.message());
   EXPECT_TRUE(s.ok());
   const auto& trailing_metadata = context.GetServerTrailingMetadata();
-  auto iter = trailing_metadata.find("user-agent");
-  EXPECT_TRUE(iter != trailing_metadata.end());
+  auto [iter, end] = trailing_metadata.equal_range("user-agent");
+  EXPECT_TRUE(iter != end);
   std::string expected_prefix = user_agent_prefix_ + " grpc-c++/";
   EXPECT_TRUE(iter->second.starts_with(expected_prefix)) << iter->second;
 }
@@ -901,6 +929,7 @@ TEST_P(End2endTest, AuthoritySeenOnServerSide) {
 }
 
 TEST_P(End2endTest, ReconnectChannel) {
+  // This is flaky for PH2 Server.
   if (GetParam().inproc()) {
     return;
   }
@@ -1090,6 +1119,7 @@ TEST_P(End2endTest, BidiStream) {
 }
 
 TEST_P(End2endTest, BidiStreamWithCoalescingApi) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(ritulb) [PH2][P1] Fix bug");
   ResetStub();
   EchoRequest request;
   EchoResponse response;
@@ -1125,6 +1155,7 @@ TEST_P(End2endTest, BidiStreamWithCoalescingApi) {
 // This was added to prevent regression from issue:
 // https://github.com/grpc/grpc/issues/11546
 TEST_P(End2endTest, BidiStreamWithEverythingCoalesced) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(ritulb) [PH2][P1] Fix bug");
   ResetStub();
   EchoRequest request;
   EchoResponse response;
@@ -1193,6 +1224,7 @@ TEST_P(End2endTest, CancelRpcBeforeStart) {
 }
 
 TEST_P(End2endTest, CancelRpcAfterStart) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix bug");
   for (int i = 0; i < 10; i++) {
     ResetStub();
     EchoRequest request;
@@ -1239,6 +1271,7 @@ TEST_P(End2endTest, CancelRpcAfterStart) {
 
 // Client cancels request stream after sending two messages
 TEST_P(End2endTest, ClientCancelsRequestStream) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix bug");
   ResetStub();
   EchoRequest request;
   EchoResponse response;
@@ -1297,6 +1330,7 @@ TEST_P(End2endTest, ClientCancelsResponseStream) {
 
 // Client cancels bidi stream after sending some messages
 TEST_P(End2endTest, ClientCancelsBidi) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix bug");
   ResetStub();
   EchoRequest request;
   EchoResponse response;
@@ -1474,7 +1508,8 @@ TEST_P(End2endTest, BinaryTrailerTest) {
   EXPECT_FALSE(s.ok());
   auto trailers = context.GetServerTrailingMetadata();
   EXPECT_EQ(1u, trailers.count(kDebugInfoTrailerKey));
-  auto iter = trailers.find(kDebugInfoTrailerKey);
+  auto [iter, end] = trailers.equal_range(kDebugInfoTrailerKey);
+  EXPECT_TRUE(iter != end);
   EXPECT_EQ(expected_string, iter->second);
   // Parse the returned trailer into a DebugInfo proto.
   DebugInfo returned_info;
@@ -1516,13 +1551,7 @@ TEST_P(End2endTest, ExpectErrorTest) {
     EXPECT_EQ(iter->code(), s.error_code());
     EXPECT_EQ(iter->error_message(), s.error_message());
     EXPECT_EQ(iter->binary_error_details(), s.error_details());
-    if (grpc_core::IsErrorFlattenEnabled()) {
-      EXPECT_THAT(context.debug_error_string(),
-                  ::testing::HasSubstr("INTERNAL"));
-    } else {
-      EXPECT_TRUE(absl::StrContains(context.debug_error_string(), "status"));
-      EXPECT_TRUE(absl::StrContains(context.debug_error_string(), "13"));
-    }
+    EXPECT_THAT(context.debug_error_string(), ::testing::HasSubstr("INTERNAL"));
   }
 }
 
@@ -1533,11 +1562,13 @@ class ProxyEnd2endTest : public End2endTest {
 };
 
 TEST_P(ProxyEnd2endTest, SimpleRpc) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   ResetStub();
   SendRpc(stub_.get(), 1, false);
 }
 
 TEST_P(ProxyEnd2endTest, SimpleRpcWithEmptyMessages) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   ResetStub();
   EchoRequest request;
   EchoResponse response;
@@ -1548,6 +1579,7 @@ TEST_P(ProxyEnd2endTest, SimpleRpcWithEmptyMessages) {
 }
 
 TEST_P(ProxyEnd2endTest, MultipleRpcs) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   ResetStub();
   std::vector<std::thread> threads;
   threads.reserve(10);
@@ -1561,6 +1593,8 @@ TEST_P(ProxyEnd2endTest, MultipleRpcs) {
 
 // Set a 10us deadline and make sure proper error is returned.
 TEST_P(ProxyEnd2endTest, RpcDeadlineExpires) {
+  SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix flake");
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix flake");
   ResetStub();
   EchoRequest request;
   EchoResponse response;
@@ -1586,6 +1620,7 @@ TEST_P(ProxyEnd2endTest, RpcDeadlineExpires) {
 
 // Set a long but finite deadline.
 TEST_P(ProxyEnd2endTest, RpcLongDeadline) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   ResetStub();
   EchoRequest request;
   EchoResponse response;
@@ -1602,6 +1637,8 @@ TEST_P(ProxyEnd2endTest, RpcLongDeadline) {
 
 // Ask server to echo back the deadline it sees.
 TEST_P(ProxyEnd2endTest, EchoDeadline) {
+  SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix bug");
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   ResetStub();
   EchoRequest request;
   EchoResponse response;
@@ -1612,11 +1649,16 @@ TEST_P(ProxyEnd2endTest, EchoDeadline) {
   std::chrono::system_clock::time_point deadline =
       std::chrono::system_clock::now() + std::chrono::seconds(100);
   context.set_deadline(deadline);
-  Status s = stub_->Echo(&context, request, &response);
-  EXPECT_EQ(response.message(), request.message());
-  EXPECT_TRUE(s.ok());
   gpr_timespec sent_deadline;
   Timepoint2Timespec(deadline, &sent_deadline);
+  LOG(INFO) << "Test EchoDeadline sent_deadline: " << sent_deadline.tv_sec
+            << "." << sent_deadline.tv_nsec;
+  Status s = stub_->Echo(&context, request, &response);
+  LOG(INFO)
+      << "Test EchoDeadline received response.param().request_deadline(): "
+      << response.param().request_deadline();
+  EXPECT_EQ(response.message(), request.message());
+  EXPECT_TRUE(s.ok());
   // We want to allow some reasonable error given:
   // - request_deadline() only has 1sec resolution so the best we can do is +-1
   // - if sent_deadline.tv_nsec is very close to the next second's boundary we
@@ -1627,6 +1669,7 @@ TEST_P(ProxyEnd2endTest, EchoDeadline) {
 
 // Ask server to echo back the deadline it sees. The rpc has no deadline.
 TEST_P(ProxyEnd2endTest, EchoDeadlineForNoDeadlineRpc) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   ResetStub();
   EchoRequest request;
   EchoResponse response;
@@ -1657,6 +1700,7 @@ TEST_P(ProxyEnd2endTest, UnimplementedRpc) {
 
 // Client cancels rpc after 10ms
 TEST_P(ProxyEnd2endTest, ClientCancelsRpc) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   ResetStub();
   EchoRequest request;
   EchoResponse response;
@@ -1691,6 +1735,7 @@ TEST_P(ProxyEnd2endTest, ClientCancelsRpc) {
 
 // Server cancels rpc after 1ms
 TEST_P(ProxyEnd2endTest, ServerCancelsRpc) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   ResetStub();
   EchoRequest request;
   EchoResponse response;
@@ -1705,6 +1750,7 @@ TEST_P(ProxyEnd2endTest, ServerCancelsRpc) {
 
 // Make the response larger than the flow control window.
 TEST_P(ProxyEnd2endTest, HugeResponse) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   ResetStub();
   EchoRequest request;
   EchoResponse response;
@@ -1722,6 +1768,7 @@ TEST_P(ProxyEnd2endTest, HugeResponse) {
 }
 
 TEST_P(ProxyEnd2endTest, Peer) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   // Peer is not meaningful for inproc
   if (GetParam().inproc()) {
     return;
@@ -1738,6 +1785,40 @@ TEST_P(ProxyEnd2endTest, Peer) {
   EXPECT_TRUE(s.ok());
   EXPECT_TRUE(CheckIsLocalhost(response.param().peer()));
   EXPECT_TRUE(CheckIsLocalhost(context.peer()));
+}
+
+TEST_P(ProxyEnd2endTest, LocalAddress) {
+  // The proxy creates its backend call with the incoming server call as the
+  // parent (ClientContext::FromServerContext), which the PH2 server does not
+  // support yet (ServerCall::Completed() is unimplemented).
+  if (GetParam().use_proxy()) {
+    SKIP_TEST_FOR_PH2_SERVER(
+        "TODO(ritulb) [PH2][P1] Proxy call propagation is not supported by "
+        "PH2");
+  }
+  ResetStub();
+  EchoRequest request;
+  EchoResponse response;
+  request.set_message("hello");
+  request.mutable_param()->set_echo_local_address(true);
+
+  ClientContext context;
+  Status s = stub_->Echo(&context, request, &response);
+  EXPECT_EQ(response.message(), request.message());
+  EXPECT_TRUE(s.ok());
+  const std::string& local_address = response.param().local_address();
+  // The inproc transport does not report a local address.
+  if (GetParam().inproc()) {
+    EXPECT_EQ(local_address, "unknown");
+    return;
+  }
+  EXPECT_TRUE(CheckIsLocalhost(local_address)) << local_address;
+  // The backend server listens on first_picked_port_ (the proxy, if any,
+  // listens on a different port), so this verifies that the value is the
+  // server's own address rather than the peer's or the proxy's.
+  EXPECT_TRUE(
+      absl::EndsWith(local_address, absl::StrCat(":", first_picked_port_)))
+      << local_address;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -2244,6 +2325,34 @@ TEST_P(ResourceQuotaEnd2endTest, SimpleRequest) {
   EXPECT_TRUE(s.ok());
 }
 
+TEST_P(End2endTest, DeserializationFailure) {
+  ResetStub();
+  const std::string kMethodName("/grpc.testing.EchoTestService/Echo");
+  const char kMessage[] = "Invalid message that will not deserialize";
+  grpc::Slice slice(kMessage, sizeof(kMessage));
+  ByteBuffer send_buf(&slice, 1);
+  ByteBuffer recv_buf;
+  ClientContext cli_ctx;
+
+  absl::Notification notify;
+  Status status;
+  StubOptions options;
+  generic_stub_->UnaryCall(&cli_ctx, kMethodName, options, &send_buf, &recv_buf,
+                           [&notify, &status](Status s) {
+                             status = s;
+                             notify.Notify();
+                           });
+
+  notify.WaitForNotification();
+
+  if (!GetParam().callback_server() ||
+      grpc_core::IsReturnPreexistingErrorsEnabled()) {
+    EXPECT_EQ(StatusCode::INTERNAL, status.error_code());
+  } else {
+    EXPECT_EQ(StatusCode::UNIMPLEMENTED, status.error_code());
+  }
+}
+
 // TODO(vjpai): refactor arguments into a struct if it makes sense
 std::vector<TestScenario> CreateTestScenarios(bool use_proxy,
                                               bool test_insecure,
@@ -2257,10 +2366,6 @@ std::vector<TestScenario> CreateTestScenarios(bool use_proxy,
   overrides.client_channel_backup_poll_interval_ms =
       kClientChannelBackupPollIntervalMs;
   grpc_core::ConfigVars::SetOverrides(overrides);
-#if TARGET_OS_IPHONE
-  // Workaround Apple CFStream bug
-  grpc_core::SetEnv("grpc_cfstream", "0");
-#endif
 
   if (test_secure) {
     credentials_types =

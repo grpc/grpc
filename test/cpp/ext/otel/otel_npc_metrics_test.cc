@@ -35,6 +35,7 @@
 #include "src/core/config/core_configuration.h"
 #include "src/core/lib/event_engine/channel_args_endpoint_config.h"
 #include "src/core/telemetry/call_tracer.h"
+#include "src/core/telemetry/histogram.h"
 #include "src/core/telemetry/instrument.h"
 #include "src/cpp/ext/otel/otel_plugin.h"
 #include "test/core/test_util/fake_stats_plugin.h"
@@ -57,7 +58,7 @@ class OpenTelemetryIntegrationTestInstrumentDomain final
           OpenTelemetryIntegrationTestInstrumentDomain> {
  public:
   using Backend = grpc_core::LowContentionBackend;
-  static constexpr auto kLabels = Labels("test_label.1", "test_optional.2");
+  GRPC_INSTRUMENT_DOMAIN_LABELS("test_label.1", "test_optional.2");
   static constexpr auto kName = "open_telemetry_test_instrument_domain";
 
   static inline const auto kTestMetric = RegisterCounter(
@@ -66,77 +67,67 @@ class OpenTelemetryIntegrationTestInstrumentDomain final
   static inline const auto kTestUpDownCounter =
       RegisterUpDownCounter("test.otel_int64_up_down_counter",
                             "A simple int64 up down counter.", "unit");
+
+  static inline const auto kTestInt64Histogram =
+      RegisterInt64Histogram<grpc_core::ExponentialInt64HistogramShape>(
+          "test.otel_int64_histogram", "A simple int64 histogram.", "unit",
+          1024, 20);
+
+  static inline const auto kTestDoubleHistogram =
+      RegisterDoubleHistogram<grpc_core::ExponentialDoubleHistogramShape>(
+          "test.otel_double_histogram", "A simple double histogram.", "unit",
+          1000.0, 10, 1.0);
 };
 
 template <typename T>
 std::vector<absl::string_view> RequiredLabelKeys() {
   std::vector<absl::string_view> result;
-  std::apply(
-      [&](auto&&... args) {
-        auto maybe_add_label = [&](absl::string_view label_key) {
-          if (!grpc::internal::IsOpenTelemetryLabelOptional(label_key)) {
-            result.push_back(label_key);
-          }
-        };
-        (maybe_add_label(args), ...);
-      },
-      T::kLabels);
+  for (const auto& label : T::Domain()->label_names()) {
+    if (!grpc::internal::IsOpenTelemetryLabelOptional(label.label())) {
+      result.push_back(label.label());
+    }
+  }
   return result;
 }
 
 template <typename T>
 std::vector<absl::string_view> OptionalLabelKeys() {
   std::vector<absl::string_view> result;
-  std::apply(
-      [&](auto&&... args) {
-        auto maybe_add_label = [&](absl::string_view label_key) {
-          if (grpc::internal::IsOpenTelemetryLabelOptional(label_key)) {
-            result.push_back(label_key);
-          }
-        };
-        (maybe_add_label(args), ...);
-      },
-      T::kLabels);
+  for (const auto& label : T::Domain()->label_names()) {
+    if (grpc::internal::IsOpenTelemetryLabelOptional(label.label())) {
+      result.push_back(label.label());
+    }
+  }
   return result;
 }
 
 template <typename T>
 std::vector<absl::string_view> RequiredLabelValues(
     const grpc_core::InstrumentStorage<T>& storage) {
-  auto label = storage.label();
+  auto labels = storage.label();
   std::vector<absl::string_view> result;
-  std::apply(
-      [&](auto&&... args) {
-        int n = 0;
-        auto maybe_add_label = [&](absl::string_view label_key) {
-          if (!grpc::internal::IsOpenTelemetryLabelOptional(label_key)) {
-            result.push_back(label[n]);
-          }
-          ++n;
-        };
-        (maybe_add_label(args), ...);
-      },
-      T::kLabels);
+  int i = 0;
+  for (const auto& label : T::Domain()->label_names()) {
+    if (!grpc::internal::IsOpenTelemetryLabelOptional(label.label())) {
+      result.push_back(labels[i]);
+    }
+    i++;
+  }
   return result;
 }
 
 template <typename T>
 std::vector<absl::string_view> OptionalLabelValues(
     const grpc_core::InstrumentStorage<T>& storage) {
-  auto label = storage.label();
+  auto labels = storage.label();
   std::vector<absl::string_view> result;
-  std::apply(
-      [&](auto&&... args) {
-        int n = 0;
-        auto maybe_add_label = [&](absl::string_view label_key) {
-          if (grpc::internal::IsOpenTelemetryLabelOptional(label_key)) {
-            result.push_back(label[n]);
-          }
-          ++n;
-        };
-        (maybe_add_label(args), ...);
-      },
-      T::kLabels);
+  int i = 0;
+  for (const auto& label : T::Domain()->label_names()) {
+    if (grpc::internal::IsOpenTelemetryLabelOptional(label.label())) {
+      result.push_back(labels[i]);
+    }
+    i++;
+  }
   return result;
 }
 
@@ -307,6 +298,125 @@ TEST_F(OpenTelemetryPluginNPCMetricsTest, RecordExportedInt64UpDownCounter) {
                   OptionalLabelValues<
                       OpenTelemetryIntegrationTestInstrumentDomain>(*storage)),
               CounterResultEq(::testing::Eq(kFinalCounterResult)))))));
+}
+
+TEST_F(OpenTelemetryPluginNPCMetricsTest, RecordExportedInt64Histogram) {
+  if (!grpc_core::IsOtelExportTelemetryDomainsEnabled()) {
+    GTEST_SKIP() << "Test requires otel_export_telemetry_domains to be enabled";
+  }
+  constexpr int64_t kHistogramValues[] = {1, 1, 2, 3, 4, 4, 5, 6};
+  constexpr int64_t kSum = 26;
+  constexpr int64_t kMin = 1;
+  constexpr int64_t kMax = 6;
+  constexpr int64_t kCount = 8;
+  Init(std::move(
+      Options()
+          .set_metric_names(
+              {OpenTelemetryIntegrationTestInstrumentDomain::kTestInt64Histogram
+                   .name()})
+          .set_channel_scope_filter(
+              [](const OpenTelemetryPluginBuilder::ChannelScope&
+                     channel_scope) {
+                return absl::StartsWith(channel_scope.target(), "dns:///");
+              })
+          .add_optional_label("test_optional.2")));
+  auto stats_plugins =
+      grpc_core::GlobalStatsPluginRegistry::GetStatsPluginsForChannel(
+          grpc_core::experimental::StatsPluginChannelScope(
+              "dns:///localhost:8080", "", endpoint_config_));
+  auto storage = OpenTelemetryIntegrationTestInstrumentDomain::GetStorage(
+      stats_plugins->GetCollectionScope(), "label_value_1", "label_value_2");
+  for (auto v : kHistogramValues) {
+    storage->Increment(
+        OpenTelemetryIntegrationTestInstrumentDomain::kTestInt64Histogram, v,
+        stats_plugins->GetInstrumentRecorder());
+  }
+  auto data = ReadCurrentMetricsData(
+      [&](const absl::flat_hash_map<
+          std::string,
+          std::vector<opentelemetry::sdk::metrics::PointDataAttributes>>&
+              data) {
+        return !data.contains(
+            OpenTelemetryIntegrationTestInstrumentDomain::kTestInt64Histogram
+                .name());
+      });
+  EXPECT_THAT(
+      data,
+      ::testing::ElementsAre(::testing::Pair(
+          OpenTelemetryIntegrationTestInstrumentDomain::kTestInt64Histogram
+              .name(),
+          ::testing::ElementsAre(::testing::AllOf(
+              AttributesEq(
+                  RequiredLabelKeys<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(),
+                  RequiredLabelValues<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(*storage),
+                  OptionalLabelKeys<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(),
+                  OptionalLabelValues<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(*storage)),
+              HistogramResultEq(::testing::Eq(kSum), ::testing::Eq(kMin),
+                                ::testing::Eq(kMax), kCount))))));
+}
+
+TEST_F(OpenTelemetryPluginNPCMetricsTest, RecordExportedDoubleHistogram) {
+  if (!grpc_core::IsOtelExportTelemetryDomainsEnabled()) {
+    GTEST_SKIP() << "Test requires otel_export_telemetry_domains to be enabled";
+  }
+  constexpr double kHistogramValues[] = {1.1, 1.2, 2.2, 3.3,
+                                         4.4, 4.5, 5.5, 6.6};
+  constexpr double kSum = 28.8;
+  constexpr double kMin = 1.1;
+  constexpr double kMax = 6.6;
+  constexpr int64_t kCount = 8;
+  Init(std::move(
+      Options()
+          .set_metric_names({OpenTelemetryIntegrationTestInstrumentDomain::
+                                 kTestDoubleHistogram.name()})
+          .set_channel_scope_filter(
+              [](const OpenTelemetryPluginBuilder::ChannelScope&
+                     channel_scope) {
+                return absl::StartsWith(channel_scope.target(), "dns:///");
+              })
+          .add_optional_label("test_optional.2")));
+  auto stats_plugins =
+      grpc_core::GlobalStatsPluginRegistry::GetStatsPluginsForChannel(
+          grpc_core::experimental::StatsPluginChannelScope(
+              "dns:///localhost:8080", "", endpoint_config_));
+  auto storage = OpenTelemetryIntegrationTestInstrumentDomain::GetStorage(
+      stats_plugins->GetCollectionScope(), "label_value_1", "label_value_2");
+  for (auto v : kHistogramValues) {
+    storage->Increment(
+        OpenTelemetryIntegrationTestInstrumentDomain::kTestDoubleHistogram, v,
+        stats_plugins->GetInstrumentRecorder());
+  }
+  auto data = ReadCurrentMetricsData(
+      [&](const absl::flat_hash_map<
+          std::string,
+          std::vector<opentelemetry::sdk::metrics::PointDataAttributes>>&
+              data) {
+        return !data.contains(
+            OpenTelemetryIntegrationTestInstrumentDomain::kTestDoubleHistogram
+                .name());
+      });
+  EXPECT_THAT(
+      data,
+      ::testing::ElementsAre(::testing::Pair(
+          OpenTelemetryIntegrationTestInstrumentDomain::kTestDoubleHistogram
+              .name(),
+          ::testing::ElementsAre(::testing::AllOf(
+              AttributesEq(
+                  RequiredLabelKeys<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(),
+                  RequiredLabelValues<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(*storage),
+                  OptionalLabelKeys<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(),
+                  OptionalLabelValues<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(*storage)),
+              HistogramResultEq(::testing::DoubleEq(kSum),
+                                ::testing::DoubleEq(kMin),
+                                ::testing::DoubleEq(kMax), kCount))))));
 }
 
 TEST_F(OpenTelemetryPluginNPCMetricsTest, RecordUInt64Counter) {

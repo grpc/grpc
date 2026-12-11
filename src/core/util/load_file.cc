@@ -26,15 +26,18 @@
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 
+#ifdef GPR_POSIX_STAT
+#include <sys/stat.h>  // IWYU pragma: keep
+// IWYU pragma: no_include <bits/struct_stat.h>
+#endif
+
 namespace grpc_core {
 
-// Loads the content of a file into a slice. add_null_terminator will add a NULL
-// terminator if true.
+// Loads the content of a file into a slice.
 // This API is NOT thread-safe and requires proper synchronization when used by
 // multiple threads, especially when they can happen to be reading from the same
 // file.
-absl::StatusOr<Slice> LoadFile(const std::string& filename,
-                               bool add_null_terminator) {
+absl::StatusOr<Slice> LoadFile(const std::string& filename) {
   unsigned char* contents = nullptr;
   long contents_size = 0;
   FILE* file;
@@ -51,6 +54,19 @@ absl::StatusOr<Slice> LoadFile(const std::string& filename,
         absl::StrCat("Failed to load file: ", filename,
                      " due to error(fdopen): ", StrError(errno)));
   }
+#ifdef GPR_POSIX_STAT
+  struct stat file_stat;
+  if (fstat(fileno(file), &file_stat) != 0) {
+    return absl::InternalError(
+        absl::StrCat("Failed to load file: ", filename,
+                     " due to error(fstat): ", StrError(errno)));
+  }
+  if (S_ISDIR(file_stat.st_mode)) {
+    return absl::InternalError(
+        absl::StrCat("Failed to load file: ", filename,
+                     " due to error(fstat): ", StrError(EISDIR)));
+  }
+#endif
   if (fseek(file, 0, SEEK_END) < 0) {
     return absl::InternalError(
         absl::StrCat("Failed to load file: ", filename,
@@ -66,8 +82,7 @@ absl::StatusOr<Slice> LoadFile(const std::string& filename,
         absl::StrCat("Failed to load file: ", filename,
                      " due to error(fseek): ", StrError(errno)));
   }
-  contents = static_cast<unsigned char*>(
-      gpr_malloc(contents_size + (add_null_terminator ? 1 : 0)));
+  contents = static_cast<unsigned char*>(gpr_malloc(contents_size));
   bytes_read = fread(contents, 1, contents_size, file);
   static_assert(LONG_MAX <= SIZE_MAX,
                 "size_t max should be more than long max");
@@ -76,9 +91,6 @@ absl::StatusOr<Slice> LoadFile(const std::string& filename,
     return absl::InternalError(
         absl::StrCat("Failed to load file: ", filename,
                      " due to error(fread): ", StrError(errno)));
-  }
-  if (add_null_terminator) {
-    contents[contents_size++] = 0;
   }
   return Slice(
       grpc_slice_new(contents, static_cast<size_t>(contents_size), gpr_free));

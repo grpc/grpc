@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "src/core/client_channel/client_channel_internal.h"
+#include "src/core/client_channel/subchannel.h"
 #include "src/core/client_channel/subchannel_interface_internal.h"
 #include "src/core/client_channel/subchannel_pool_interface.h"
 #include "src/core/config/core_configuration.h"
@@ -81,19 +82,54 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 
 namespace grpc_core {
 namespace testing {
 
 class LoadBalancingPolicyTest : public ::testing::Test {
+ public:
+  // Converts an address URI into a grpc_resolved_address.
+  static grpc_resolved_address MakeAddress(absl::string_view address_uri) {
+    auto uri = URI::Parse(address_uri);
+    GRPC_CHECK(uri.ok());
+    grpc_resolved_address address;
+    GRPC_CHECK(grpc_parse_uri(*uri, &address));
+    return address;
+  }
+
+  static std::vector<grpc_resolved_address> MakeAddressList(
+      absl::Span<const absl::string_view> addresses) {
+    std::vector<grpc_resolved_address> addrs;
+    for (const absl::string_view& address : addresses) {
+      addrs.emplace_back(MakeAddress(address));
+    }
+    return addrs;
+  }
+
+  static EndpointAddresses MakeEndpointAddresses(
+      absl::Span<const absl::string_view> addresses,
+      const ChannelArgs& args = ChannelArgs()) {
+    return EndpointAddresses(MakeAddressList(addresses), args);
+  }
+
+  static std::vector<EndpointAddresses>
+  MakeEndpointAddressesListFromAddressList(
+      absl::Span<const absl::string_view> addresses) {
+    std::vector<EndpointAddresses> endpoints;
+    for (const absl::string_view address : addresses) {
+      endpoints.emplace_back(MakeAddress(address), ChannelArgs());
+    }
+    return endpoints;
+  }
+
  protected:
   using EventEngine = grpc_event_engine::experimental::EventEngine;
   using FuzzingEventEngine =
@@ -141,31 +177,33 @@ class LoadBalancingPolicyTest : public ::testing::Test {
       class WatcherWrapper : public AsyncConnectivityStateWatcherInterface {
        public:
         WatcherWrapper(
-            std::shared_ptr<WorkSerializer> work_serializer,
+            SubchannelState* state,
             std::unique_ptr<
                 SubchannelInterface::ConnectivityStateWatcherInterface>
                 watcher)
-            : AsyncConnectivityStateWatcherInterface(
-                  std::move(work_serializer)),
+            : AsyncConnectivityStateWatcherInterface(state->work_serializer()),
+              state_(state),
               watcher_(std::move(watcher)) {}
 
         WatcherWrapper(
-            std::shared_ptr<WorkSerializer> work_serializer,
+            SubchannelState* state,
             std::shared_ptr<
                 SubchannelInterface::ConnectivityStateWatcherInterface>
                 watcher)
-            : AsyncConnectivityStateWatcherInterface(
-                  std::move(work_serializer)),
+            : AsyncConnectivityStateWatcherInterface(state->work_serializer()),
+              state_(state),
               watcher_(std::move(watcher)) {}
 
         void OnConnectivityStateChange(grpc_connectivity_state new_state,
                                        const absl::Status& status) override {
-          LOG(INFO) << "notifying watcher: state="
-                    << ConnectivityStateName(new_state) << " status=" << status;
+          LOG(INFO) << "notifying watcher for " << state_->address_
+                    << ": state=" << ConnectivityStateName(new_state)
+                    << " status=" << status;
           watcher_->OnConnectivityStateChange(new_state, status);
         }
 
        private:
+        SubchannelState* state_;
         std::shared_ptr<SubchannelInterface::ConnectivityStateWatcherInterface>
             watcher_;
       };
@@ -175,8 +213,8 @@ class LoadBalancingPolicyTest : public ::testing::Test {
               SubchannelInterface::ConnectivityStateWatcherInterface>
               watcher) override {
         auto* watcher_ptr = watcher.get();
-        auto watcher_wrapper = MakeOrphanable<WatcherWrapper>(
-            state_->work_serializer(), std::move(watcher));
+        auto watcher_wrapper =
+            MakeOrphanable<WatcherWrapper>(state_, std::move(watcher));
         watcher_map_[watcher_ptr] = watcher_wrapper.get();
         state_->state_tracker_.AddWatcher(GRPC_CHANNEL_SHUTDOWN,
                                           std::move(watcher_wrapper));
@@ -215,7 +253,7 @@ class LoadBalancingPolicyTest : public ::testing::Test {
           auto connectivity_watcher = health_watcher_->TakeWatcher();
           auto* connectivity_watcher_ptr = connectivity_watcher.get();
           auto watcher_wrapper = MakeOrphanable<WatcherWrapper>(
-              state_->work_serializer(), std::move(connectivity_watcher));
+              state_, std::move(connectivity_watcher));
           health_watcher_wrapper_ = watcher_wrapper.get();
           state_->state_tracker_.AddWatcher(GRPC_CHANNEL_SHUTDOWN,
                                             std::move(watcher_wrapper));
@@ -283,7 +321,9 @@ class LoadBalancingPolicyTest : public ::testing::Test {
               << location.file() << ":" << location.line();
           break;
         case GRPC_CHANNEL_READY:
-          ASSERT_EQ(to_state, GRPC_CHANNEL_IDLE)
+          ASSERT_THAT(to_state, ::testing::AnyOf(
+                                    GRPC_CHANNEL_IDLE, GRPC_CHANNEL_CONNECTING,
+                                    GRPC_CHANNEL_TRANSIENT_FAILURE))
               << ConnectivityStateName(from_state) << "=>"
               << ConnectivityStateName(to_state) << "\n"
               << location.file() << ":" << location.line();
@@ -304,12 +344,10 @@ class LoadBalancingPolicyTest : public ::testing::Test {
 
     // Sets the connectivity state for this subchannel.  The updated state
     // will be reported to all associated SubchannelInterface objects.
-    void SetConnectivityState(
-        grpc_connectivity_state state,
-        const absl::Status& status = absl::OkStatus(),
-        bool validate_state_transition = true,
-        absl::AnyInvocable<void()> run_before_flush = nullptr,
-        SourceLocation location = SourceLocation()) {
+    void SetConnectivityState(grpc_connectivity_state state,
+                              const absl::Status& status = absl::OkStatus(),
+                              bool validate_state_transition = true,
+                              SourceLocation location = SourceLocation()) {
       LOG(INFO) << "Setting connectivity state of " << address_ << " to "
                 << ConnectivityStateName(state) << " (" << status << ")";
       ExecCtx exec_ctx;
@@ -321,51 +359,29 @@ class LoadBalancingPolicyTest : public ::testing::Test {
             << "bug in test: " << ConnectivityStateName(state)
             << " must have OK status: " << status;
       }
-      // Updating the state in the state tracker will enqueue
-      // notifications to watchers on the WorkSerializer.  If any
-      // subchannel reports READY, the pick_first leaf policy will then
-      // start a health watch, whose initial notification will also be
-      // scheduled on the WorkSerializer.  We don't want to return until
-      // all of those notifications have been delivered.
-      absl::Notification notification;
-      test_->work_serializer_->Run([&]() {
-        if (validate_state_transition) {
-          AssertValidConnectivityStateTransition(state_tracker_.state(), state,
-                                                 location);
-        }
-        LOG(INFO) << "Setting state on tracker";
-        state_tracker_.SetState(state, status, "set from test");
-        // SetState() enqueued the connectivity state notifications for
-        // the subchannel, so we add another callback to the queue to be
-        // executed after that state notifications has been delivered.
-        if (run_before_flush != nullptr) run_before_flush();
-        LOG(INFO) << "Waiting for state notifications to be delivered";
-        test_->work_serializer_->Run([&]() {
-          LOG(INFO) << "State notifications delivered, waiting for "
-                       "health notifications";
-          // Now the connectivity state notifications has been
-          // delivered. If the state reported was READY, then the
-          // pick_first leaf policy will have started a health watch, so
-          // we add another callback to the queue to be executed after
-          // the initial health watch notification has been delivered.
-          test_->work_serializer_->Run([&]() { notification.Notify(); });
-        });
-      });
-      while (!notification.HasBeenNotified()) {
-        test_->fuzzing_ee_->Tick();
+      if (validate_state_transition) {
+        AssertValidConnectivityStateTransition(state_tracker_.state(), state,
+                                               location);
       }
-      LOG(INFO) << "Health notifications delivered";
+      LOG(INFO) << "Setting state on tracker";
+      state_tracker_.SetState(state, status, "set from test");
     }
 
     // Indicates if any of the associated SubchannelInterface objects
     // have requested a connection attempt since the last time this
     // method was called.
     bool ConnectionRequested() {
+      test_->TickUntil([&]() { return requested_connection_; });
       return std::exchange(requested_connection_, false);
+    }
+
+    void set_fail_creation(bool fail_creation) {
+      fail_creation_ = fail_creation;
     }
 
     // To be invoked by FakeHelper.
     RefCountedPtr<SubchannelInterface> CreateSubchannel() {
+      if (fail_creation_) return nullptr;
       return MakeRefCounted<FakeSubchannel>(this);
     }
 
@@ -379,6 +395,7 @@ class LoadBalancingPolicyTest : public ::testing::Test {
     // Checks that all OOB watchers have the expected reporting period.
     void CheckOobReportingPeriod(Duration expected,
                                  SourceLocation location = SourceLocation()) {
+      test_->DrainPendingWork();
       for (const auto* watcher : orca_watchers_) {
         EXPECT_EQ(watcher->report_interval(), expected)
             << location.file() << ":" << location.line();
@@ -386,16 +403,8 @@ class LoadBalancingPolicyTest : public ::testing::Test {
     }
 
     size_t NumWatchers() const {
-      size_t num_watchers;
-      absl::Notification notification;
-      work_serializer()->Run([&]() {
-        num_watchers = state_tracker_.NumWatchers();
-        notification.Notify();
-      });
-      while (!notification.HasBeenNotified()) {
-        test_->fuzzing_ee_->Tick();
-      }
-      return num_watchers;
+      test_->DrainPendingWork();
+      return state_tracker_.NumWatchers();
     }
 
     std::shared_ptr<WorkSerializer> work_serializer() const {
@@ -410,6 +419,8 @@ class LoadBalancingPolicyTest : public ::testing::Test {
     ConnectivityStateTracker state_tracker_;
 
     bool requested_connection_ = false;
+
+    bool fail_creation_ = false;
 
     std::set<OrcaWatcher*> orca_watchers_;
   };
@@ -437,12 +448,20 @@ class LoadBalancingPolicyTest : public ::testing::Test {
 
     explicit FakeHelper(LoadBalancingPolicyTest* test) : test_(test) {}
 
-    bool QueueEmpty() { return queue_.empty(); }
+    ~FakeHelper() override {
+      if (test_->helper_ == this) test_->helper_ = nullptr;
+    }
+
+    bool QueueEmpty() {
+      return !test_->TickUntil([&]() { return !queue_.empty(); });
+    }
+
+    void ClearQueue() { queue_.clear(); }
 
     // Called at test tear-down time to ensure that we have not left any
     // unexpected events in the queue.
     void ExpectQueueEmpty(SourceLocation location = SourceLocation()) {
-      EXPECT_TRUE(queue_.empty())
+      EXPECT_TRUE(QueueEmpty())
           << location.file() << ":" << location.line() << "\n"
           << QueueString();
     }
@@ -453,6 +472,7 @@ class LoadBalancingPolicyTest : public ::testing::Test {
     // the queue.
     std::optional<StateUpdate> GetNextStateUpdate(
         SourceLocation location = SourceLocation()) {
+      test_->TickUntil([&]() { return !queue_.empty(); });
       EXPECT_FALSE(queue_.empty()) << location.file() << ":" << location.line();
       if (queue_.empty()) return std::nullopt;
       Event& event = queue_.front();
@@ -473,6 +493,7 @@ class LoadBalancingPolicyTest : public ::testing::Test {
     // from the queue.
     std::optional<ReresolutionRequested> GetNextReresolution(
         SourceLocation location = SourceLocation()) {
+      test_->TickUntil([&]() { return !queue_.empty(); });
       EXPECT_FALSE(queue_.empty()) << location.file() << ":" << location.line();
       if (queue_.empty()) return std::nullopt;
       Event& event = queue_.front();
@@ -509,11 +530,8 @@ class LoadBalancingPolicyTest : public ::testing::Test {
 
     RefCountedPtr<SubchannelInterface> CreateSubchannel(
         const grpc_resolved_address& address,
-        const ChannelArgs& /*per_address_args*/,
-        const ChannelArgs& args) override {
-      // TODO(roth): Need to use per_address_args here.
-      SubchannelKey key(
-          address, args.RemoveAllKeysWithPrefix(GRPC_ARG_NO_SUBCHANNEL_PREFIX));
+        const ChannelArgs& per_address_args, const ChannelArgs& args) override {
+      SubchannelKey key(address, MakeSubchannelArgs(args, per_address_args));
       auto it = test_->subchannel_pool_.find(key);
       if (it == test_->subchannel_pool_.end()) {
         auto address_uri = grpc_sockaddr_to_uri(&address);
@@ -665,11 +683,7 @@ class LoadBalancingPolicyTest : public ::testing::Test {
   void TearDown() override {
     ExecCtx exec_ctx;
     fuzzing_ee_->FuzzingDone();
-    // Make sure pickers (and transitively, subchannels) are unreffed before
-    // destroying the fixture.
-    WaitForWorkSerializerToFlush();
-    work_serializer_.reset();
-    exec_ctx.Flush();
+    DrainPendingWork();
     if (lb_policy_ != nullptr) {
       // Note: Can't safely trigger this from inside the FakeHelper dtor,
       // because if there is a picker in the queue that is holding a ref
@@ -678,8 +692,11 @@ class LoadBalancingPolicyTest : public ::testing::Test {
       // (This will cause an ASAN failure, but it will not display the
       // queued events, so the failure will be harder to diagnose.)
       helper_->ExpectQueueEmpty();
+      helper_->ClearQueue();
       lb_policy_.reset();
     }
+    work_serializer_.reset();
+    exec_ctx.Flush();
     fuzzing_ee_->TickUntilIdle();
     WaitForSingleOwner(std::move(fuzzing_ee_));
     grpc_shutdown_blocking();
@@ -702,30 +719,6 @@ class LoadBalancingPolicyTest : public ::testing::Test {
     return status_or_config.value();
   }
 
-  // Converts an address URI into a grpc_resolved_address.
-  static grpc_resolved_address MakeAddress(absl::string_view address_uri) {
-    auto uri = URI::Parse(address_uri);
-    GRPC_CHECK(uri.ok());
-    grpc_resolved_address address;
-    GRPC_CHECK(grpc_parse_uri(*uri, &address));
-    return address;
-  }
-
-  std::vector<grpc_resolved_address> MakeAddressList(
-      absl::Span<const absl::string_view> addresses) {
-    std::vector<grpc_resolved_address> addrs;
-    for (const absl::string_view& address : addresses) {
-      addrs.emplace_back(MakeAddress(address));
-    }
-    return addrs;
-  }
-
-  EndpointAddresses MakeEndpointAddresses(
-      absl::Span<const absl::string_view> addresses,
-      const ChannelArgs& args = ChannelArgs()) {
-    return EndpointAddresses(MakeAddressList(addresses), args);
-  }
-
   // Constructs an update containing a list of endpoints.
   LoadBalancingPolicy::UpdateArgs BuildUpdate(
       absl::Span<const EndpointAddresses> endpoints,
@@ -737,15 +730,6 @@ class LoadBalancingPolicyTest : public ::testing::Test {
     update.config = std::move(config);
     update.args = std::move(args);
     return update;
-  }
-
-  std::vector<EndpointAddresses> MakeEndpointAddressesListFromAddressList(
-      absl::Span<const absl::string_view> addresses) {
-    std::vector<EndpointAddresses> endpoints;
-    for (const absl::string_view address : addresses) {
-      endpoints.emplace_back(MakeAddress(address), ChannelArgs());
-    }
-    return endpoints;
   }
 
   // Convenient overload that takes a flat address list.
@@ -761,54 +745,13 @@ class LoadBalancingPolicyTest : public ::testing::Test {
   absl::Status ApplyUpdate(LoadBalancingPolicy::UpdateArgs update_args,
                            LoadBalancingPolicy* lb_policy) {
     ExecCtx exec_ctx;
-    absl::Status status;
-    // When the LB policy gets the update, it will create new
-    // subchannels, and it will register connectivity state watchers and
-    // optionally health watchers for each one.  We don't want to return
-    // until all the initial notifications for all of those watchers
-    // have been delivered to the LB policy.
-    absl::Notification notification;
-    work_serializer_->Run([&]() {
-      status = lb_policy->UpdateLocked(std::move(update_args));
-      // UpdateLocked() enqueued the initial connectivity state
-      // notifications for the subchannels, so we add another
-      // callback to the queue to be executed after those initial
-      // state notifications have been delivered.
-      LOG(INFO) << "Applied update, waiting for initial connectivity state "
-                   "notifications";
-      work_serializer_->Run([&]() {
-        LOG(INFO) << "Initial connectivity state notifications "
-                     "delivered; waiting for health notifications";
-        // Now that the initial state notifications have been
-        // delivered, the queue will contain the health watch
-        // notifications for any subchannels in state READY,
-        // so we add another callback to the queue to be
-        // executed after those health watch notifications have
-        // been delivered.
-        work_serializer_->Run([&]() { notification.Notify(); });
-      });
-    });
-    while (!notification.HasBeenNotified()) {
-      fuzzing_ee_->Tick();
-    }
-    LOG(INFO) << "health notifications delivered";
-    return status;
+    return lb_policy->UpdateLocked(std::move(update_args));
   }
 
   // Invoke ExitIdle on the LB policy
   void ExitIdle() {
     ExecCtx exec_ctx;
-    absl::Notification notification;
-    // Note: ExitIdle() will enqueue a bunch of connectivity state
-    // notifications on the WorkSerializer, and we want to wait until
-    // those are delivered to the LB policy.
-    work_serializer_->Run([&]() {
-      lb_policy_->ExitIdleLocked();
-      work_serializer_->Run([&]() { notification.Notify(); });
-    });
-    while (!notification.HasBeenNotified()) {
-      fuzzing_ee_->Tick();
-    }
+    lb_policy_->ExitIdleLocked();
   }
 
   void ExpectQueueEmpty(SourceLocation location = SourceLocation()) {
@@ -900,7 +843,7 @@ class LoadBalancingPolicyTest : public ::testing::Test {
           EXPECT_EQ(status, expected_status)
               << location.file() << ":" << location.line();
         },
-        location);
+        {}, {}, location);
   }
 
   // Waits for the LB policy to fail a connection attempt.  There can be
@@ -926,7 +869,7 @@ class LoadBalancingPolicyTest : public ::testing::Test {
               << ConnectivityStateName(update.state) << " at "
               << location.file() << ":" << location.line();
           check_status(update.status);
-          ExpectPickFail(update.picker.get(), check_status, location);
+          ExpectPickFail(update.picker.get(), check_status, {}, {}, location);
           retval = update.state == GRPC_CHANNEL_TRANSIENT_FAILURE;
           return false;  // Stop.
         },
@@ -939,15 +882,16 @@ class LoadBalancingPolicyTest : public ::testing::Test {
   bool ExpectStateAndQueuingPicker(
       grpc_connectivity_state expected_state,
       absl::Status expected_status = absl::OkStatus(),
+      const std::map<std::string, std::string>& metadata = {},
       SourceLocation location = SourceLocation()) {
     auto picker = ExpectState(expected_state, expected_status, location);
-    return ExpectPickQueued(picker.get(), {}, {}, location);
+    return ExpectPickQueued(picker.get(), {}, metadata, location);
   }
 
   // Convenient frontend to ExpectStateAndQueuingPicker() for CONNECTING.
   bool ExpectConnectingUpdate(SourceLocation location = SourceLocation()) {
     return ExpectStateAndQueuingPicker(GRPC_CHANNEL_CONNECTING,
-                                       absl::OkStatus(), location);
+                                       absl::OkStatus(), {}, location);
   }
 
   static std::unique_ptr<LoadBalancingPolicy::MetadataInterface> MakeMetadata(
@@ -961,6 +905,7 @@ class LoadBalancingPolicyTest : public ::testing::Test {
       const CallAttributes& call_attributes = {},
       const std::map<std::string, std::string>& metadata = {}) {
     ExecCtx exec_ctx;
+    DrainPendingWork();
     FakeMetadata md(metadata);
     FakeCallState call_state(call_attributes);
     return picker->Pick({"/service/method", &md, &call_state});
@@ -1026,7 +971,6 @@ class LoadBalancingPolicyTest : public ::testing::Test {
       std::unique_ptr<LoadBalancingPolicy::SubchannelCallTrackerInterface>
           subchannel_call_tracker,
       absl::string_view address, absl::Status status = absl::OkStatus()) {
-    subchannel_call_tracker->Start();
     FakeMetadata metadata({});
     FakeBackendMetricAccessor backend_metric_accessor({});
     LoadBalancingPolicy::SubchannelCallTrackerInterface::FinishArgs args = {
@@ -1314,17 +1258,34 @@ class LoadBalancingPolicyTest : public ::testing::Test {
     LOG(INFO) << "Done with endpoint address change";
   }
 
-  // Requests a picker on picker and expects a Fail result.
+  // Requests a pick on picker and expects a Fail result.
   // The failing status is passed to check_status.
   void ExpectPickFail(LoadBalancingPolicy::SubchannelPicker* picker,
                       std::function<void(const absl::Status&)> check_status,
+                      const CallAttributes& call_attributes = {},
+                      const std::map<std::string, std::string>& metadata = {},
                       SourceLocation location = SourceLocation()) {
-    auto pick_result = DoPick(picker);
+    auto pick_result = DoPick(picker, call_attributes, metadata);
     auto* fail =
         std::get_if<LoadBalancingPolicy::PickResult::Fail>(&pick_result.result);
     ASSERT_NE(fail, nullptr) << PickResultString(pick_result) << " at "
                              << location.file() << ":" << location.line();
     check_status(fail->status);
+  }
+
+  // Requests a pick on picker and expects a Drop result.
+  // The failing status is passed to check_status.
+  void ExpectPickDrop(LoadBalancingPolicy::SubchannelPicker* picker,
+                      std::function<void(const absl::Status&)> check_status,
+                      const CallAttributes& call_attributes = {},
+                      const std::map<std::string, std::string>& metadata = {},
+                      SourceLocation location = SourceLocation()) {
+    auto pick_result = DoPick(picker, call_attributes, metadata);
+    auto* drop =
+        std::get_if<LoadBalancingPolicy::PickResult::Drop>(&pick_result.result);
+    ASSERT_NE(drop, nullptr) << PickResultString(pick_result) << " at "
+                             << location.file() << ":" << location.line();
+    check_status(drop->status);
   }
 
   // Returns a human-readable string for a pick result.
@@ -1351,13 +1312,28 @@ class LoadBalancingPolicyTest : public ::testing::Test {
         });
   }
 
+  // Returns the args of the subchannel that the channel creates for
+  // channel_args and per_address_args.
+  static ChannelArgs MakeSubchannelArgs(const ChannelArgs& channel_args,
+                                        const ChannelArgs& per_address_args) {
+    return Subchannel::MakeSubchannelArgs(channel_args, per_address_args,
+                                          /*subchannel_pool=*/nullptr,
+                                          /*channel_default_authority=*/"");
+  }
+
   // Returns the entry in the subchannel pool, or null if not present.
   SubchannelState* FindSubchannel(absl::string_view address,
                                   const ChannelArgs& args = ChannelArgs()) {
-    SubchannelKey key(MakeAddress(address), args);
-    auto it = subchannel_pool_.find(key);
-    if (it == subchannel_pool_.end()) return nullptr;
-    return &it->second;
+    SubchannelKey key(MakeAddress(address),
+                      MakeSubchannelArgs(args, ChannelArgs()));
+    SubchannelState* subchannel = nullptr;
+    TickUntil([&]() {
+      auto it = subchannel_pool_.find(key);
+      if (it == subchannel_pool_.end()) return false;
+      subchannel = &it->second;
+      return true;
+    });
+    return subchannel;
   }
 
   // Creates and returns an entry in the subchannel pool.
@@ -1367,7 +1343,8 @@ class LoadBalancingPolicyTest : public ::testing::Test {
   // pool, or by being created by another LB policy in this channel).
   SubchannelState* CreateSubchannel(absl::string_view address,
                                     const ChannelArgs& args = ChannelArgs()) {
-    SubchannelKey key(MakeAddress(address), args);
+    SubchannelKey key(MakeAddress(address),
+                      MakeSubchannelArgs(args, ChannelArgs()));
     auto it = subchannel_pool_
                   .emplace(std::piecewise_construct, std::forward_as_tuple(key),
                            std::forward_as_tuple(address, this))
@@ -1375,24 +1352,29 @@ class LoadBalancingPolicyTest : public ::testing::Test {
     return &it->second;
   }
 
-  void WaitForWorkSerializerToFlush() {
+  // Ticks fuzzing_ee_ until either predicate() returns true or fuzzing_ee_
+  // has no more immediate callbacks to execute.  Returns true if predicate()
+  // was satisfied, or false if fuzzing_ee_ became idle first.
+  bool TickUntil(absl::FunctionRef<bool()> predicate) {
     ExecCtx exec_ctx;
-    LOG(INFO) << "waiting for WorkSerializer to flush...";
-    absl::Notification notification;
-    work_serializer_->Run([&]() { notification.Notify(); });
-    while (!notification.HasBeenNotified()) {
+    while (true) {
+      if (predicate()) return true;
+      exec_ctx.Flush();
+      if (fuzzing_ee_->IsIdleIgnoringTimers()) return false;
       fuzzing_ee_->Tick();
+      exec_ctx.Flush();
     }
-    LOG(INFO) << "WorkSerializer flush complete";
   }
 
-  void IncrementTimeBy(Duration duration, bool flush_work_serializer = true) {
+  void DrainPendingWork() {
+    TickUntil([]() { return false; });
+  }
+
+  void IncrementTimeBy(Duration duration) {
     ExecCtx exec_ctx;
     LOG(INFO) << "Incrementing time by " << duration;
     fuzzing_ee_->TickForDuration(duration);
     LOG(INFO) << "Done incrementing time";
-    // Flush WorkSerializer, in case the timer callback enqueued anything.
-    if (flush_work_serializer) WaitForWorkSerializerToFlush();
   }
 
   void SetExpectedTimerDuration(std::optional<EventEngine::Duration> duration,

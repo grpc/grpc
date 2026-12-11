@@ -20,6 +20,8 @@
 #include "src/core/lib/event_engine/tcp_socket_utils.h"
 #include "src/core/lib/promise/loop.h"
 #include "src/core/lib/promise/try_seq.h"
+#include "absl/log/log.h"
+#include "absl/status/status.h"
 
 namespace grpc_core {
 namespace chaotic_good {
@@ -28,7 +30,7 @@ auto ControlEndpoint::Buffer::Pull() {
   return [this]() -> Poll<SliceBuffer> {
     Waker waker;
     auto cleanup = absl::MakeCleanup([&waker]() { waker.Wakeup(); });
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     if (queued_output_.Length() == 0) {
       flush_waker_ = GetContext<Activity>()->MakeNonOwningWaker();
       return Pending{};
@@ -93,7 +95,17 @@ ControlEndpoint::ControlEndpoint(
                     // Then repeat
                     []() -> LoopCtl<absl::Status> { return Continue{}; }));
           })),
-      [](absl::Status) {});
+      // The flush loop only ends when a control channel write fails (a
+      // cancelled party skips this callback). Close the buffer so the
+      // transport sees the error and shuts down, rather than leaving frames
+      // stuck in the buffer while reads carry on.
+      [buffer = buffer_,
+       peer = ResolvedAddressToString(endpoint_->GetPeerAddress())
+                  .value_or("<<unknown peer address>>")](absl::Status status) {
+        LOG(ERROR) << "CHAOTIC_GOOD: control channel write to " << peer
+                   << " failed; closing transport: " << status;
+        buffer->Close(std::move(status));
+      });
 }
 
 }  // namespace chaotic_good

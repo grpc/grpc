@@ -42,12 +42,12 @@
 #include "src/core/util/work_serializer.h"
 #include "test/core/load_balancing/lb_policy_test_lib.h"
 #include "test/core/test_util/fake_stats_plugin.h"
+#include "test/core/test_util/scoped_env_var.h"
 #include "test/core/test_util/test_config.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 
 namespace grpc_core {
@@ -459,27 +459,10 @@ TEST_F(PickFirstTest, ResolverUpdateBeforeLeavingIdle) {
   // can get the initial connectivity state notifications for those
   // subchannels (i.e., before it can transition from IDLE to CONNECTING),
   // we send a new update.
-  absl::Notification notification;
-  work_serializer_->Run([&]() {
-    // Inject second update into WorkSerializer queue before we
-    // exit idle, so that the second update gets run before the initial
-    // subchannel connectivity state notifications from the first update
-    // are delivered.
-    work_serializer_->Run([&]() {
-      // Second update.
-      absl::Status status = lb_policy()->UpdateLocked(
-          BuildUpdate(kNewAddresses, MakePickFirstConfig(false)));
-      EXPECT_TRUE(status.ok()) << status;
-      // Trigger notification once all connectivity state
-      // notifications have been delivered.
-      work_serializer_->Run([&]() { notification.Notify(); });
-    });
-    // Exit idle.
-    lb_policy()->ExitIdleLocked();
-  });
-  while (!notification.HasBeenNotified()) {
-    fuzzing_ee_->Tick();
-  }
+  ExitIdle();
+  status = ApplyUpdate(BuildUpdate(kNewAddresses, MakePickFirstConfig(false)),
+                       lb_policy());
+  EXPECT_TRUE(status.ok()) << status;
   // The LB policy should have created subchannels for the new addresses.
   auto* subchannel3 = FindSubchannel(kNewAddresses[0]);
   ASSERT_NE(subchannel3, nullptr);
@@ -1033,13 +1016,6 @@ TEST_F(PickFirstTest, GoesIdleWhenConnectionFailsThenCanReconnect) {
   // By checking the picker, we told the LB policy to trigger a new
   // connection attempt, so it should start over with the first
   // subchannel.
-  // Note that the picker will have enqueued the ExitIdle() call in the
-  // WorkSerializer, so the first flush will execute that call.  But
-  // executing that call will result in enqueueing subchannel
-  // connectivity state notifications, so we need to flush again to make
-  // sure all of that work is done before we continue.
-  WaitForWorkSerializerToFlush();
-  WaitForWorkSerializerToFlush();
   EXPECT_TRUE(subchannel->ConnectionRequested());
   // The subchannel starts connecting.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
@@ -1053,6 +1029,141 @@ TEST_F(PickFirstTest, GoesIdleWhenConnectionFailsThenCanReconnect) {
   // Picker should return the same subchannel repeatedly.
   for (size_t i = 0; i < 3; ++i) {
     EXPECT_EQ(ExpectPickComplete(picker.get()), kAddresses[0]);
+  }
+}
+
+TEST_F(PickFirstTest, GoesConnectingWhenSelectedSubchannelGoesConnecting) {
+  // Send an update containing two addresses.
+  constexpr std::array<absl::string_view, 2> kAddresses = {
+      "ipv4:127.0.0.1:443", "ipv4:127.0.0.1:444"};
+  absl::Status status = ApplyUpdate(
+      BuildUpdate(kAddresses, MakePickFirstConfig(false)), lb_policy());
+  EXPECT_TRUE(status.ok()) << status;
+  // LB policy should have created a subchannel for both addresses.
+  auto* subchannel = FindSubchannel(kAddresses[0]);
+  ASSERT_NE(subchannel, nullptr);
+  auto* subchannel2 = FindSubchannel(kAddresses[1]);
+  ASSERT_NE(subchannel2, nullptr);
+  // When the LB policy receives the first subchannel's initial connectivity
+  // state notification (IDLE), it will request a connection.
+  EXPECT_TRUE(subchannel->ConnectionRequested());
+  // This causes the subchannel to start to connect, so it reports CONNECTING.
+  subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  // LB policy should have reported CONNECTING state.
+  ExpectConnectingUpdate();
+  // The second subchannel should not be connecting.
+  EXPECT_FALSE(subchannel2->ConnectionRequested());
+  // Subchannel fails to connect.
+  subchannel->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                                   absl::UnavailableError("failed"));
+  // LB policy asks the second subchannel to connect.
+  EXPECT_TRUE(subchannel2->ConnectionRequested());
+  // Second subchannel reports CONNECTING.
+  subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  // When the subchannel becomes connected, it reports READY.
+  subchannel2->SetConnectivityState(GRPC_CHANNEL_READY);
+  // The LB policy will report CONNECTING some number of times (doesn't
+  // matter how many) and then report READY.
+  auto picker = WaitForConnected();
+  ASSERT_NE(picker, nullptr);
+  // Picker should return the same subchannel repeatedly.
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(ExpectPickComplete(picker.get()), kAddresses[1]);
+  }
+  // First subchannel finishes backoff.
+  subchannel->SetConnectivityState(GRPC_CHANNEL_IDLE);
+  // The selected subchannel goes from READY to CONNECTING.
+  subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  // We should see a re-resolution request.
+  ExpectReresolutionRequest();
+  // LB policy reports CONNECTNG with a queueing picker.
+  ExpectConnectingUpdate();
+  // LB policy asks the first subchannel to connect.
+  EXPECT_TRUE(subchannel->ConnectionRequested());
+  // First subchannel reports CONNECTING.
+  subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  // Second subchannel gets connected while the first is still trying.
+  subchannel2->SetConnectivityState(GRPC_CHANNEL_READY);
+  // Subchannel succeeds in connecting.
+  subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
+  // LB policy reports READY.
+  picker = WaitForConnected();
+  ASSERT_NE(picker, nullptr);
+  // Picker should return the same subchannel repeatedly.
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(ExpectPickComplete(picker.get()), kAddresses[1]);
+  }
+}
+
+TEST_F(PickFirstTest,
+       GoesConnectingWhenSelectedSubchannelGoesTransientFailure) {
+  // Send an update containing two addresses.
+  constexpr std::array<absl::string_view, 2> kAddresses = {
+      "ipv4:127.0.0.1:443", "ipv4:127.0.0.1:444"};
+  absl::Status status = ApplyUpdate(
+      BuildUpdate(kAddresses, MakePickFirstConfig(false)), lb_policy());
+  EXPECT_TRUE(status.ok()) << status;
+  // LB policy should have created a subchannel for both addresses.
+  auto* subchannel = FindSubchannel(kAddresses[0]);
+  ASSERT_NE(subchannel, nullptr);
+  auto* subchannel2 = FindSubchannel(kAddresses[1]);
+  ASSERT_NE(subchannel2, nullptr);
+  // When the LB policy receives the first subchannel's initial connectivity
+  // state notification (IDLE), it will request a connection.
+  EXPECT_TRUE(subchannel->ConnectionRequested());
+  // This causes the subchannel to start to connect, so it reports CONNECTING.
+  subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  // LB policy should have reported CONNECTING state.
+  ExpectConnectingUpdate();
+  // The second subchannel should not be connecting.
+  EXPECT_FALSE(subchannel2->ConnectionRequested());
+  // Subchannel fails to connect.
+  subchannel->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                                   absl::UnavailableError("failed"));
+  // LB policy asks the second subchannel to connect.
+  EXPECT_TRUE(subchannel2->ConnectionRequested());
+  // Second subchannel reports CONNECTING.
+  subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  // When the subchannel becomes connected, it reports READY.
+  subchannel2->SetConnectivityState(GRPC_CHANNEL_READY);
+  // The LB policy will report CONNECTING some number of times (doesn't
+  // matter how many) and then report READY.
+  auto picker = WaitForConnected();
+  ASSERT_NE(picker, nullptr);
+  // Picker should return the same subchannel repeatedly.
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(ExpectPickComplete(picker.get()), kAddresses[1]);
+  }
+  // First subchannel finishes backoff.
+  subchannel->SetConnectivityState(GRPC_CHANNEL_IDLE);
+  // The selected subchannel goes from READY to TRANSIENT_FAILURE.
+  subchannel2->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                                    absl::UnavailableError("failed"));
+  // We should see a re-resolution request.
+  ExpectReresolutionRequest();
+  // LB policy reports CONNECTNG with a queueing picker.
+  ExpectConnectingUpdate();
+  // LB policy asks the first subchannel to connect.
+  EXPECT_TRUE(subchannel->ConnectionRequested());
+  // First subchannel reports CONNECTING.
+  subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  // Second subchannel finishes backoff while the first is still trying.
+  subchannel2->SetConnectivityState(GRPC_CHANNEL_IDLE);
+  // First subchannel fails to connect.
+  subchannel->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                                   absl::UnavailableError("failed"));
+  // LB policy asks the second subchannel to connect.
+  EXPECT_TRUE(subchannel2->ConnectionRequested());
+  // Second subchannel reports CONNECTING.
+  subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  // Subchannel succeeds in connecting.
+  subchannel2->SetConnectivityState(GRPC_CHANNEL_READY);
+  // LB policy reports READY.
+  picker = WaitForConnected();
+  ASSERT_NE(picker, nullptr);
+  // Picker should return the same subchannel repeatedly.
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(ExpectPickComplete(picker.get()), kAddresses[1]);
   }
 }
 
@@ -1091,20 +1202,11 @@ TEST_F(PickFirstTest, AddressUpdateRemovedSelectedAddress) {
   status = ApplyUpdate(BuildUpdate({kAddresses[1]}, MakePickFirstConfig(false)),
                        lb_policy());
   EXPECT_TRUE(status.ok()) << status;
-  // We should see a re-resolution request.
-  ExpectReresolutionRequest();
   // LB policy reports IDLE with a queueing picker.
   ExpectStateAndQueuingPicker(GRPC_CHANNEL_IDLE);
   // By checking the picker, we told the LB policy to trigger a new
   // connection attempt, so it should start one on the subchannel for
   // the remaining address.
-  // Note that the picker will have enqueued the ExitIdle() call in the
-  // WorkSerializer, so the first flush will execute that call.  But
-  // executing that call will result in enqueueing subchannel
-  // connectivity state notifications, so we need to flush again to make
-  // sure all of that work is done before we continue.
-  WaitForWorkSerializerToFlush();
-  WaitForWorkSerializerToFlush();
   EXPECT_TRUE(subchannel2->ConnectionRequested());
   // The subchannel starts connecting.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
@@ -1206,20 +1308,22 @@ TEST_F(PickFirstTest, SubchannelNotificationAfterShutdown) {
   //    is a no-op, because the LB policy has already been shut down,
   //    but it will release the last ref to the subchannel list.
   //
-  // To get the ordering right here, we need to do steps 2 and 3
-  // inside the WorkSerializer, after the READY notification has been
-  // enqueued but before we drain the WorkSerializer queue.
-  subchannel->SetConnectivityState(
-      GRPC_CHANNEL_READY, /*status=*/absl::OkStatus(),
-      /*validate_state_transition=*/true,
-      /*run_before_flush=*/[&]() {
-        // Step 2: Trigger the timer.  The callback will be enqueued in
-        // the WorkSerializer, but we don't drain it yet.
-        IncrementTimeBy(Duration::Milliseconds(250),
-                        /*flush_work_serializer=*/false);
-        // Step 3: Shut down the LB policy.
-        lb_policy_.reset();
-      });
+  // To get the ordering right here, we enqueue steps 1, 2, and 3 from
+  // inside a WorkSerializer callback so that neither the READY
+  // notification nor the Happy Eyeballs timer callback runs until after
+  // the LB policy has been shut down.
+  work_serializer_->Run([&]() {
+    // Step 1: Enqueue READY notification for the subchannel in the
+    // WorkSerializer.
+    subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
+    // Step 2: Trigger the timer.  The callback will be enqueued in
+    // the WorkSerializer behind the READY notification.
+    IncrementTimeBy(Duration::Milliseconds(250));
+    // Step 3: Shut down the LB policy.
+    lb_policy_.reset();
+  });
+  // Steps 4 & 5: Drain the WorkSerializer queue.
+  DrainPendingWork();
   // Now the subchannel reports IDLE.  Before the bug fix, this
   // triggered a crash.
   subchannel->SetConnectivityState(GRPC_CHANNEL_IDLE);
@@ -1370,6 +1474,32 @@ TEST_F(PickFirstTest, WithShuffle) {
   EXPECT_EQ(addresses_on_another_try, addresses_after_update);
 }
 
+TEST_F(PickFirstTest, WithWeightedShuffle) {
+  ScopedExperimentalEnvVar env_var("GRPC_EXPERIMENTAL_PF_WEIGHTED_SHUFFLING");
+  constexpr std::array<absl::string_view, 3> kAddresses = {
+      "ipv4:127.0.0.1:443", "ipv4:127.0.0.1:444", "ipv4:127.0.0.1:445"};
+  std::vector<EndpointAddresses> endpoints;
+  endpoints.push_back(MakeEndpointAddresses(
+      {kAddresses[0]}, ChannelArgs().Set(GRPC_ARG_ADDRESS_WEIGHT, 10000)));
+  endpoints.push_back(MakeEndpointAddresses(
+      {kAddresses[1]}, ChannelArgs().Set(GRPC_ARG_ADDRESS_WEIGHT, 1)));
+  endpoints.push_back(MakeEndpointAddresses(
+      {kAddresses[2]}, ChannelArgs().Set(GRPC_ARG_ADDRESS_WEIGHT, 1)));
+  size_t first_address_picked_count = 0;
+  constexpr size_t kRuns = 100;
+  for (size_t i = 0; i < kRuns; ++i) {
+    absl::Status status = ApplyUpdate(
+        BuildUpdate(endpoints, MakePickFirstConfig(true)), lb_policy());
+    EXPECT_TRUE(status.ok()) << status;
+    std::vector<absl::string_view> addresses_after_update;
+    GetOrderAddressesArePicked(kAddresses, &addresses_after_update);
+    if (addresses_after_update.front() == kAddresses[0]) {
+      ++first_address_picked_count;
+    }
+  }
+  EXPECT_GE(first_address_picked_count, 95);
+}
+
 TEST_F(PickFirstTest, ShufflingDisabled) {
   constexpr std::array<absl::string_view, 6> kAddresses = {
       "ipv4:127.0.0.1:443", "ipv4:127.0.0.1:444", "ipv4:127.0.0.1:445",
@@ -1475,23 +1605,23 @@ TEST_F(PickFirstTest, MetricValues) {
   // The first subchannel's connection attempt fails.
   subchannel->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
                                    absl::UnavailableError("failed to connect"));
+  // The LB policy will start a connection attempt on the second subchannel.
+  EXPECT_TRUE(subchannel2->ConnectionRequested());
   EXPECT_THAT(stats_plugin->GetUInt64CounterValue(kConnectionAttemptsFailed,
                                                   kLabelValues, {}),
               ::testing::Optional(1));
-  // The LB policy will start a connection attempt on the second subchannel.
-  EXPECT_TRUE(subchannel2->ConnectionRequested());
   // This causes the subchannel to start to connect, so it reports
   // CONNECTING.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // The connection attempt succeeds.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_READY);
-  EXPECT_THAT(stats_plugin->GetUInt64CounterValue(kConnectionAttemptsSucceeded,
-                                                  kLabelValues, {}),
-              ::testing::Optional(1));
   // The LB policy will report CONNECTING some number of times (doesn't
   // matter how many) and then report READY.
   auto picker = WaitForConnected();
   ASSERT_NE(picker, nullptr);
+  EXPECT_THAT(stats_plugin->GetUInt64CounterValue(kConnectionAttemptsSucceeded,
+                                                  kLabelValues, {}),
+              ::testing::Optional(1));
   // Picker should return the same subchannel repeatedly.
   for (size_t i = 0; i < 3; ++i) {
     EXPECT_EQ(ExpectPickComplete(picker.get()), kAddresses[1]);

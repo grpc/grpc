@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <regex>
@@ -38,6 +39,8 @@
 #include <vector>
 
 #include "src/core/lib/debug/trace.h"
+#include "src/core/lib/event_engine/extensions/receive_coalescing_extension.h"
+#include "src/core/lib/event_engine/query_extensions.h"
 #include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/closure.h"
 #include "src/core/lib/iomgr/endpoint.h"
@@ -71,7 +74,13 @@ static void on_write(void* user_data, grpc_error_handle error);
 
 namespace grpc_core {
 namespace {
-class FrameProtector : public RefCounted<FrameProtector> {
+
+grpc_slice AllocSlice(size_t size, void* user_data) {
+  auto* owner = static_cast<MemoryOwner*>(user_data);
+  return owner->MakeSlice(MemoryRequest(size));
+}
+
+class FrameProtector : public InternallyRefCounted<FrameProtector> {
  public:
   FrameProtector(tsi_frame_protector* protector,
                  tsi_zero_copy_grpc_protector* zero_copy_protector,
@@ -83,6 +92,13 @@ class FrameProtector : public RefCounted<FrameProtector> {
                           ->memory_quota()
                           ->CreateMemoryOwner()),
         self_reservation_(memory_owner_.MakeReservation(sizeof(*this))) {
+    auto* factory = args.GetPointer<
+        grpc_event_engine::experimental::MemoryAllocatorFactory>(
+        GRPC_ARG_EVENT_ENGINE_USE_MEMORY_ALLOCATOR_FACTORY);
+    if (factory != nullptr) {
+      user_facing_allocator_ = factory->CreateMemoryAllocator(
+          absl::StrFormat("secure_endpoint-%p", this));
+    }
     GRPC_TRACE_LOG(secure_endpoint, INFO)
         << "FrameProtector: " << this << " protector: " << protector_
         << " zero_copy_protector: " << zero_copy_protector_
@@ -94,11 +110,16 @@ class FrameProtector : public RefCounted<FrameProtector> {
       }
     }
     if (zero_copy_protector_ != nullptr) {
+      tsi_zero_copy_grpc_protector_set_allocator(zero_copy_protector_,
+                                                 &AllocSlice, &memory_owner_);
       read_staging_buffer_ = grpc_empty_slice();
       write_staging_buffer_ = grpc_empty_slice();
-    } else {
-      read_staging_buffer_ =
+    } else if (IsSecureEndpointReadCoalescingEnabled()) {
+      read_staging_buffer_ = grpc_empty_slice();
+      write_staging_buffer_ =
           memory_owner_.MakeSlice(MemoryRequest(STAGING_BUFFER_SIZE));
+    } else {
+      read_staging_buffer_ = AllocateReadBuffer(STAGING_BUFFER_SIZE);
       write_staging_buffer_ =
           memory_owner_.MakeSlice(MemoryRequest(STAGING_BUFFER_SIZE));
     }
@@ -110,6 +131,11 @@ class FrameProtector : public RefCounted<FrameProtector> {
     tsi_zero_copy_grpc_protector_destroy(zero_copy_protector_);
     CSliceUnref(read_staging_buffer_);
     CSliceUnref(write_staging_buffer_);
+  }
+
+  void Orphan() override {
+    GRPC_DCHECK(shutdown_);
+    Unref();
   }
 
   Mutex* read_mu() ABSL_LOCK_RETURNED(read_mu_) { return &read_mu_; }
@@ -137,6 +163,13 @@ class FrameProtector : public RefCounted<FrameProtector> {
     }
   }
 
+  grpc_slice AllocateReadBuffer(size_t size) {
+    if (user_facing_allocator_.has_value()) {
+      return user_facing_allocator_->MakeSlice(MemoryRequest(size));
+    }
+    return memory_owner_.MakeSlice(MemoryRequest(size));
+  }
+
   void MaybePostReclaimer() {
     if (!has_posted_reclaimer_.exchange(true, std::memory_order_relaxed)) {
       memory_owner_.PostReclaimer(
@@ -148,15 +181,15 @@ class FrameProtector : public RefCounted<FrameProtector> {
               grpc_slice temp_read_slice;
               grpc_slice temp_write_slice;
 
-              self->read_mu_.Lock();
+              self->read_mu_.lock();
               temp_read_slice =
                   std::exchange(self->read_staging_buffer_, grpc_empty_slice());
-              self->read_mu_.Unlock();
+              self->read_mu_.unlock();
 
-              self->write_mu_.Lock();
+              self->write_mu_.lock();
               temp_write_slice = std::exchange(self->write_staging_buffer_,
                                                grpc_empty_slice());
-              self->write_mu_.Unlock();
+              self->write_mu_.unlock();
 
               CSliceUnref(temp_read_slice);
               CSliceUnref(temp_write_slice);
@@ -169,9 +202,16 @@ class FrameProtector : public RefCounted<FrameProtector> {
 
   void FlushReadStagingBuffer(uint8_t** cur, uint8_t** end)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(read_mu_) {
-    grpc_slice_buffer_add_indexed(read_buffer_, read_staging_buffer_);
-    read_staging_buffer_ =
-        memory_owner_.MakeSlice(MemoryRequest(STAGING_BUFFER_SIZE));
+    grpc_slice_buffer_add(read_buffer_, read_staging_buffer_);
+    if (required_read_bytes_ > 0) {
+      read_staging_buffer_ = grpc_empty_slice();
+
+      // If we had set a read hint, we must have read at least that many
+      // bytes when we do a FlushReadStagingBuffer.
+      GRPC_CHECK(read_buffer_->length >= required_read_bytes_);
+    } else {
+      read_staging_buffer_ = AllocateReadBuffer(STAGING_BUFFER_SIZE);
+    }
     *cur = GRPC_SLICE_START_PTR(read_staging_buffer_);
     *end = GRPC_SLICE_END_PTR(read_staging_buffer_);
   }
@@ -185,6 +225,85 @@ class FrameProtector : public RefCounted<FrameProtector> {
     read_buffer_ = nullptr;
   }
 
+  // Unprotects data from the protected buffer and drains the unprotected data
+  // into the read buffer. It exits early if the read hint is satisfied or if
+  // there's an error.
+  // protected_buffer: The ciphertext to unprotect.
+  // protected_buffer_size: The length of the protected buffer.
+  // cur: Pointer to the current position in the staging buffer.
+  // end: Pointer to the end of the staging buffer.
+  // encrypted_bytes_processed: The number of ciphertext bytes that were
+  // successfully unprotected.
+  // hint_satisfied: Set to true if the read hint was satisfied.
+  tsi_result UnprotectAndDrain(const uint8_t* protected_buffer,
+                               size_t protected_buffer_size, uint8_t** cur,
+                               uint8_t** end, size_t& encrypted_bytes_processed,
+                               bool& hint_satisfied)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(read_mu_) {
+    tsi_result result = TSI_OK;
+
+    // 1. If read_hint_bytes_ is 0, we need to keep looping until we have
+    // drained all the ciphertext bytes from the protector. We will exit
+    // from the inner loop if we have processed all the ciphertext bytes
+    // i.e, protected_buffer_size == 0 && unprotected_buffer_size_written == 0.
+    //
+    // 2. If read_hint_bytes_ is greater than 0, we will exit from the
+    // inner loop if we have satisfied the read hint or if we have
+    // processed all the ciphertext bytes. i.e,
+    //    a) read_buffer->length >= read_hint_bytes_ (hint_satisfied), or
+    //    b) protected_buffer_size == 0 && unprotected_buffer_size_written == 0.
+    //
+    // 3. We will also exit from the inner loop if the protector returns
+    // an error.
+    while (true) {
+      size_t unprotected_buffer_size_written = static_cast<size_t>(*end - *cur);
+      size_t processed_message_size = protected_buffer_size;
+
+      if (IsTsiFrameProtectorWithoutLocksEnabled()) {
+        result = tsi_frame_protector_unprotect(
+            protector_, protected_buffer, &processed_message_size, *cur,
+            &unprotected_buffer_size_written);
+      } else {
+        protector_mu_.lock();
+        result = tsi_frame_protector_unprotect(
+            protector_, protected_buffer, &processed_message_size, *cur,
+            &unprotected_buffer_size_written);
+        protector_mu_.unlock();
+      }
+      if (result != TSI_OK) {
+        LOG(ERROR) << "Decryption error: " << tsi_result_to_string(result);
+        break;
+      }
+      protected_buffer += processed_message_size;
+      protected_buffer_size -= processed_message_size;
+      encrypted_bytes_processed += processed_message_size;
+      *cur += unprotected_buffer_size_written;
+
+      // Staging buffer is full, flush it.
+      if (*cur == *end) {
+        FlushReadStagingBuffer(cur, end);
+      }
+
+      // If we have processed all the ciphertext bytes, and the protector
+      // is drained, exit the loop.
+      if (protected_buffer_size == 0 && unprotected_buffer_size_written == 0) {
+        break;
+      }
+
+      // If the read hint is satisfied, exit the loop early.
+      if (required_read_bytes_ > 0 &&
+          read_buffer_->length +
+                  (*cur - GRPC_SLICE_START_PTR(read_staging_buffer_)) >=
+              required_read_bytes_) {
+        // TODO(aananthv): Maybe change the above condition to ==.
+        GRPC_DCHECK(read_buffer_->length == required_read_bytes_);
+        hint_satisfied = true;
+        break;
+      }
+    }
+    return result;
+  }
+
   absl::Status Unprotect(absl::Status read_status)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(read_mu_) {
     GRPC_LATENT_SEE_ALWAYS_ON_SCOPE("unprotect");
@@ -194,11 +313,7 @@ class FrameProtector : public RefCounted<FrameProtector> {
     }
 
     GRPC_TRACE_LOG(secure_endpoint, INFO) << "Starting unprotect for " << this;
-    bool keep_looping = false;
     tsi_result result = TSI_OK;
-
-    uint8_t* cur = GRPC_SLICE_START_PTR(read_staging_buffer_);
-    uint8_t* end = GRPC_SLICE_END_PTR(read_staging_buffer_);
 
     if (!read_status.ok()) {
       grpc_slice_buffer_reset_and_unref(read_buffer_);
@@ -219,52 +334,72 @@ class FrameProtector : public RefCounted<FrameProtector> {
       min_progress_size_ = result != TSI_OK ? 1 : min_progress_size;
     } else {
       // Use frame protector to unprotect.
-      // TODO(yangg) check error, maybe bail out early
-      for (size_t i = 0; i < source_buffer_.Count(); i++) {
-        grpc_slice encrypted = source_buffer_.c_slice_buffer()->slices[i];
-        uint8_t* message_bytes = GRPC_SLICE_START_PTR(encrypted);
-        size_t message_size = GRPC_SLICE_LENGTH(encrypted);
+      size_t read_buffer_len = read_buffer_ ? read_buffer_->length : 0;
+      bool hint_satisfied = false;
 
-        while (message_size > 0 || keep_looping) {
-          size_t unprotected_buffer_size_written =
-              static_cast<size_t>(end - cur);
-          size_t processed_message_size = message_size;
-          if (IsTsiFrameProtectorWithoutLocksEnabled()) {
-            result = tsi_frame_protector_unprotect(
-                protector_, message_bytes, &processed_message_size, cur,
-                &unprotected_buffer_size_written);
-          } else {
-            protector_mu_.Lock();
-            result = tsi_frame_protector_unprotect(
-                protector_, message_bytes, &processed_message_size, cur,
-                &unprotected_buffer_size_written);
-            protector_mu_.Unlock();
-          }
-          if (result != TSI_OK) {
-            LOG(ERROR) << "Decryption error: " << tsi_result_to_string(result);
+      if (required_read_bytes_ > 0) {
+        if (required_read_bytes_ >
+            read_buffer_len + GRPC_SLICE_LENGTH(read_staging_buffer_)) {
+          CSliceUnref(read_staging_buffer_);
+          size_t size_to_request = required_read_bytes_ - read_buffer_len;
+          read_staging_buffer_ = AllocateReadBuffer(size_to_request);
+        }
+      } else if (required_read_bytes_ == 0) {
+        if (GRPC_SLICE_IS_EMPTY(read_staging_buffer_)) {
+          CSliceUnref(read_staging_buffer_);
+          read_staging_buffer_ = AllocateReadBuffer(STAGING_BUFFER_SIZE);
+        }
+      }
+      uint8_t* cur = GRPC_SLICE_START_PTR(read_staging_buffer_);
+      uint8_t* end = GRPC_SLICE_END_PTR(read_staging_buffer_);
+
+      // Extract any buffered bytes in the protector before processing new
+      // slices. The frame_protector will decrypt one TLS record at a time. If
+      // we requested a read hint less than the size of a decrypted TLS record,
+      // the remaining bytes will be buffered in the frame protector.
+      uint8_t kEmptyBuffer[] = {0};
+      size_t encrypted_bytes_processed = 0;
+      result = UnprotectAndDrain(kEmptyBuffer, 0, &cur, &end,
+                                 encrypted_bytes_processed, hint_satisfied);
+      GRPC_DCHECK(encrypted_bytes_processed == 0);
+
+      // This is the main block where we call the protector to unprotect the
+      // newly read ciphertext bytes in the source buffer.
+      if (result == TSI_OK && !hint_satisfied && source_buffer_.Count() > 0) {
+        for (size_t i = 0; i < source_buffer_.Count(); i++) {
+          grpc_slice encrypted = source_buffer_.c_slice_buffer()->slices[i];
+          result = UnprotectAndDrain(GRPC_SLICE_START_PTR(encrypted),
+                                     GRPC_SLICE_LENGTH(encrypted), &cur, &end,
+                                     encrypted_bytes_processed, hint_satisfied);
+          if (result != TSI_OK || hint_satisfied) {
             break;
           }
-          message_bytes += processed_message_size;
-          message_size -= processed_message_size;
-          cur += unprotected_buffer_size_written;
-
-          if (cur == end) {
-            FlushReadStagingBuffer(&cur, &end);
-            // Force to enter the loop again to extract buffered bytes in
-            // protector. The bytes could be buffered because of running out
-            // of staging_buffer. If this happens at the end of all slices,
-            // doing another unprotect avoids leaving data in the protector.
-            keep_looping = true;
-          } else if (unprotected_buffer_size_written > 0) {
-            keep_looping = true;
-          } else {
-            keep_looping = false;
-          }
         }
-        if (result != TSI_OK) break;
       }
 
-      if (cur != GRPC_SLICE_START_PTR(read_staging_buffer_)) {
+      // If the read hint is satisfied, move the remaining encrypted bytes from
+      // the source buffer to the leftover bytes buffer.
+      if (result == TSI_OK &&
+          encrypted_bytes_processed < source_buffer_.Length()) {
+        GRPC_CHECK(hint_satisfied)
+            << "We should not be here unless the read hint is satisfied.";
+
+        if (leftover_bytes_ == nullptr) {
+          leftover_bytes_ = std::make_unique<SliceBuffer>();
+        }
+
+        grpc_event_engine::experimental::SliceBuffer temp;
+        source_buffer_.MoveFirstNBytesIntoSliceBuffer(encrypted_bytes_processed,
+                                                      temp);
+        temp.Clear();
+        grpc_slice_buffer_swap(source_buffer_.c_slice_buffer(),
+                               leftover_bytes_->c_slice_buffer());
+      }
+
+      // If the staging buffer is not flushed, move the unprotected bytes in the
+      // staging buffer to the read buffer.
+      if (result == TSI_OK &&
+          cur != GRPC_SLICE_START_PTR(read_staging_buffer_)) {
         grpc_slice_buffer_add(
             read_buffer_,
             grpc_slice_split_head(
@@ -272,6 +407,11 @@ class FrameProtector : public RefCounted<FrameProtector> {
                 static_cast<size_t>(
                     cur - GRPC_SLICE_START_PTR(read_staging_buffer_))));
       }
+      source_buffer_.Clear();
+    }
+
+    if (result != TSI_OK || !read_status.ok()) {
+      leftover_bytes_.reset();
     }
 
     if (read_status.ok() && result != TSI_OK) {
@@ -285,16 +425,17 @@ class FrameProtector : public RefCounted<FrameProtector> {
     return read_status;
   }
 
-  void BeginRead(grpc_slice_buffer* slices) {
+  void BeginRead(grpc_slice_buffer* slices, size_t required_read_bytes) {
     read_buffer_ = slices;
     grpc_slice_buffer_reset_and_unref(read_buffer_);
+    required_read_bytes_ = required_read_bytes;
   }
 
   bool IsZeroCopyProtector() const { return is_zero_copy_protector_; }
 
-  bool MaybeCompleteReadImmediately() {
+  bool ConsumeLeftovers() {
     GRPC_TRACE_LOG(secure_endpoint, INFO)
-        << "MaybeCompleteReadImmediately: " << this
+        << "ConsumeLeftovers: " << this
         << " leftover_bytes_: " << leftover_bytes_.get();
     if (leftover_bytes_ != nullptr) {
       grpc_slice_buffer_swap(leftover_bytes_->c_slice_buffer(),
@@ -370,11 +511,11 @@ class FrameProtector : public RefCounted<FrameProtector> {
                 protector_, message_bytes, &processed_message_size, cur,
                 &protected_buffer_size_to_send);
           } else {
-            protector_mu_.Lock();
+            protector_mu_.lock();
             result = tsi_frame_protector_protect(
                 protector_, message_bytes, &processed_message_size, cur,
                 &protected_buffer_size_to_send);
-            protector_mu_.Unlock();
+            protector_mu_.unlock();
           }
           if (result != TSI_OK) {
             LOG(ERROR) << "Encryption error: " << tsi_result_to_string(result);
@@ -399,11 +540,11 @@ class FrameProtector : public RefCounted<FrameProtector> {
                 protector_, cur, &protected_buffer_size_to_send,
                 &still_pending_size);
           } else {
-            protector_mu_.Lock();
+            protector_mu_.lock();
             result = tsi_frame_protector_protect_flush(
                 protector_, cur, &protected_buffer_size_to_send,
                 &still_pending_size);
-            protector_mu_.Unlock();
+            protector_mu_.unlock();
           }
           if (result != TSI_OK) break;
           cur += protected_buffer_size_to_send;
@@ -436,6 +577,20 @@ class FrameProtector : public RefCounted<FrameProtector> {
   void Shutdown() {
     shutdown_ = true;
     memory_owner_.Reset();
+    if (user_facing_allocator_.has_value()) {
+      user_facing_allocator_->Reset();
+    }
+  }
+
+  // Resets the read staging buffer.
+  // Per the contract of EnableRpcReceiveCoalescing(), this is only
+  // called when there are no outstanding Read() operations on the endpoint.
+  // Therefore, any valid plaintext has already been fully delivered, and
+  // read_staging_buffer_ contains only unused, leftover memory capacity.
+  void ResetReadStagingBuffer() {
+    MutexLock lock(read_mu_);
+    CSliceUnref(read_staging_buffer_);
+    read_staging_buffer_ = grpc_empty_slice();
   }
 
  private:
@@ -454,12 +609,16 @@ class FrameProtector : public RefCounted<FrameProtector> {
   grpc_slice write_staging_buffer_ ABSL_GUARDED_BY(write_mu_);
   grpc_event_engine::experimental::SliceBuffer output_buffer_;
   MemoryOwner memory_owner_;
+  // Allocator for memory that is eventually returned to the user (e.g. read
+  // buffers).
+  std::optional<MemoryAllocator> user_facing_allocator_ = std::nullopt;
   MemoryAllocator::Reservation self_reservation_;
   std::atomic<bool> has_posted_reclaimer_{false};
   int min_progress_size_ = 1;
   SliceBuffer protector_staging_buffer_;
   bool shutdown_ = false;
   bool is_zero_copy_protector_ = false;
+  size_t required_read_bytes_ = 0;
 };
 }  // namespace
 }  // namespace grpc_core
@@ -473,8 +632,9 @@ struct secure_endpoint : public grpc_endpoint {
                   grpc_slice* leftover_slices, size_t leftover_nslices,
                   const grpc_core::ChannelArgs& args)
       : wrapped_ep(std::move(endpoint)),
-        frame_protector(protector, zero_copy_protector, leftover_slices,
-                        leftover_nslices, args) {
+        frame_protector(grpc_core::MakeOrphanable<grpc_core::FrameProtector>(
+            protector, zero_copy_protector, leftover_slices, leftover_nslices,
+            args)) {
     this->vtable = vtbl;
     GRPC_CLOSURE_INIT(&on_read, ::on_read, this, grpc_schedule_on_exec_ctx);
     GRPC_CLOSURE_INIT(&on_write, ::on_write, this, grpc_schedule_on_exec_ctx);
@@ -484,7 +644,7 @@ struct secure_endpoint : public grpc_endpoint {
   ~secure_endpoint() {}
 
   grpc_core::OrphanablePtr<grpc_endpoint> wrapped_ep;
-  grpc_core::FrameProtector frame_protector;
+  grpc_core::OrphanablePtr<grpc_core::FrameProtector> frame_protector;
   // saved upper level callbacks and user_data.
   grpc_closure* read_cb = nullptr;
   grpc_closure* write_cb = nullptr;
@@ -535,7 +695,7 @@ static void secure_endpoint_ref(secure_endpoint* ep) { gpr_ref(&ep->ref); }
 #endif
 
 static void call_read_cb(secure_endpoint* ep, grpc_error_handle error) {
-  ep->frame_protector.FinishRead(error.ok());
+  ep->frame_protector->FinishRead(error.ok());
   grpc_core::ExecCtx::Run(DEBUG_LOCATION, ep->read_cb, error);
   SECURE_ENDPOINT_UNREF(ep, "read");
 }
@@ -544,13 +704,13 @@ static void on_read(void* user_data, grpc_error_handle error) {
   secure_endpoint* ep = reinterpret_cast<secure_endpoint*>(user_data);
 
   {
-    grpc_core::MutexLock lock(ep->frame_protector.read_mu());
+    grpc_core::MutexLock lock(*ep->frame_protector->read_mu());
     // If we were shut down after this callback was scheduled with OK
     // status but before it was invoked, we need to treat that as an error.
     if (ep->wrapped_ep == nullptr && error.ok()) {
       error = absl::CancelledError("secure endpoint shutdown");
     }
-    error = ep->frame_protector.Unprotect(std::move(error));
+    error = ep->frame_protector->Unprotect(std::move(error));
   }
 
   if (!error.ok()) {
@@ -567,18 +727,18 @@ static void endpoint_read(grpc_endpoint* secure_ep, grpc_slice_buffer* slices,
                           int /*min_progress_size*/) {
   secure_endpoint* ep = reinterpret_cast<secure_endpoint*>(secure_ep);
   ep->read_cb = cb;
-  ep->frame_protector.BeginRead(slices);
+  ep->frame_protector->BeginRead(slices, /*required_read_bytes=*/0);
 
   SECURE_ENDPOINT_REF(ep, "read");
-  if (ep->frame_protector.MaybeCompleteReadImmediately()) {
+  if (ep->frame_protector->ConsumeLeftovers()) {
     on_read(ep, absl::OkStatus());
     return;
   }
 
   grpc_endpoint_read(ep->wrapped_ep.get(),
-                     ep->frame_protector.source_buffer()->c_slice_buffer(),
+                     ep->frame_protector->source_buffer()->c_slice_buffer(),
                      &ep->on_read, urgent,
-                     ep->frame_protector.min_progress_size());
+                     ep->frame_protector->min_progress_size());
 }
 
 static void on_write(void* user_data, grpc_error_handle error) {
@@ -598,8 +758,8 @@ static void endpoint_write(
   secure_endpoint* ep = reinterpret_cast<secure_endpoint*>(secure_ep);
   tsi_result result;
   {
-    grpc_core::MutexLock lock(ep->frame_protector.write_mu());
-    result = ep->frame_protector.Protect(slices, args.max_frame_size());
+    grpc_core::MutexLock lock(*ep->frame_protector->write_mu());
+    result = ep->frame_protector->Protect(slices, args.max_frame_size());
   }
 
   if (result != TSI_OK) {
@@ -615,16 +775,16 @@ static void endpoint_write(
   SECURE_ENDPOINT_REF(ep, "write");
   ep->write_cb = cb;
   grpc_endpoint_write(ep->wrapped_ep.get(),
-                      ep->frame_protector.output_buffer()->c_slice_buffer(),
+                      ep->frame_protector->output_buffer()->c_slice_buffer(),
                       &ep->on_write, std::move(args));
 }
 
 static void endpoint_destroy(grpc_endpoint* secure_ep) {
   secure_endpoint* ep = reinterpret_cast<secure_endpoint*>(secure_ep);
-  ep->frame_protector.read_mu()->Lock();
+  ep->frame_protector->read_mu()->lock();
   ep->wrapped_ep.reset();
-  ep->frame_protector.Shutdown();
-  ep->frame_protector.read_mu()->Unlock();
+  ep->frame_protector->Shutdown();
+  ep->frame_protector->read_mu()->unlock();
   SECURE_ENDPOINT_UNREF(ep, "destroy");
 }
 
@@ -680,7 +840,8 @@ static const grpc_endpoint_vtable vtable = {endpoint_read,
 namespace grpc_event_engine::experimental {
 namespace {
 
-class SecureEndpoint final : public EventEngine::Endpoint {
+class SecureEndpoint final : public EventEngine::Endpoint,
+                             public ReceiveCoalescingExtension {
  public:
   SecureEndpoint(
       std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
@@ -697,7 +858,7 @@ class SecureEndpoint final : public EventEngine::Endpoint {
 
   bool Read(absl::AnyInvocable<void(absl::Status)> on_read, SliceBuffer* buffer,
             ReadArgs in_args) override {
-    return impl_->Read(std::move(on_read), buffer, std::move(in_args));
+    return impl_->Read(std::move(on_read), buffer, in_args);
   }
 
   bool Write(absl::AnyInvocable<void(absl::Status)> on_writable,
@@ -714,7 +875,18 @@ class SecureEndpoint final : public EventEngine::Endpoint {
   }
 
   void* QueryExtension(absl::string_view id) override {
+    if (id == ReceiveCoalescingExtension::EndpointExtensionName()) {
+      return static_cast<ReceiveCoalescingExtension*>(this);
+    }
     return impl_->QueryExtension(id);
+  }
+
+  void EnableRpcReceiveCoalescing() override {
+    impl_->EnableRpcReceiveCoalescing();
+  }
+
+  void DisableRpcReceiveCoalescing() override {
+    impl_->DisableRpcReceiveCoalescing();
   }
 
   std::shared_ptr<TelemetryInfo> GetTelemetryInfo() const override {
@@ -776,8 +948,9 @@ class SecureEndpoint final : public EventEngine::Endpoint {
          struct tsi_zero_copy_grpc_protector* zero_copy_protector,
          grpc_slice* leftover_slices, size_t leftover_nslices,
          const grpc_core::ChannelArgs& channel_args)
-        : frame_protector_(protector, zero_copy_protector, leftover_slices,
-                           leftover_nslices, channel_args),
+        : frame_protector_(grpc_core::MakeOrphanable<grpc_core::FrameProtector>(
+              protector, zero_copy_protector, leftover_slices, leftover_nslices,
+              channel_args)),
           wrapped_ep_(std::move(wrapped_ep)),
           event_engine_(channel_args.GetObjectRef<
                         grpc_event_engine::experimental::EventEngine>()),
@@ -795,19 +968,47 @@ class SecureEndpoint final : public EventEngine::Endpoint {
     bool Read(absl::AnyInvocable<void(absl::Status)> on_read,
               SliceBuffer* buffer, ReadArgs args) {
       on_read_ = std::move(on_read);
-      frame_protector_.BeginRead(buffer->c_slice_buffer());
-      if (frame_protector_.MaybeCompleteReadImmediately()) {
+
+      // TODO(aananthv): Evaluate if we need to add a channel_arg to enable this
+      // selectively.
+      if (grpc_core::IsSecureEndpointReadCoalescingEnabled()) {
+        {
+          // This mutex should not have any contention since we can only have
+          // one outstanding Read() at a time.
+          grpc_core::MutexLock lock(read_settings_mu_);
+          if (rpc_receive_coalescing_enabled_) {
+            // TODO(aananthv): Make required_read_bytes_ a separate field in
+            // ReadArgs to avoid confusion between min_progress_size and
+            // read_hint_bytes, especially if we enable coalescing by default.
+            required_read_bytes_ = std::max<int64_t>(0, args.read_hint_bytes());
+          } else {
+            required_read_bytes_ = 0;
+          }
+        }
+        read_buffer_ = buffer;
+        read_args_ = args;
+        frame_protector_->BeginRead(buffer->c_slice_buffer(),
+                                    required_read_bytes_);
+        frame_protector_->ConsumeLeftovers();
+        return ContinueRead(/*is_initial_call=*/true,
+                            /*status=*/absl::OkStatus());
+      }
+
+      frame_protector_->BeginRead(buffer->c_slice_buffer(),
+                                  /*required_read_bytes=*/0);
+      if (frame_protector_->ConsumeLeftovers()) {
         return MaybeFinishReadImmediately();
       }
-      if (frame_protector_.IsZeroCopyProtector()) {
-        args.set_read_hint_bytes(frame_protector_.min_progress_size());
-      }
+      // min_progress_size is always 1 for non-zero copy frame protectors. This
+      // effectively disables read coalescing, but this is necessary since it
+      // is not trivial to determine the encrypted payload size in advance.
+      args.set_read_hint_bytes(frame_protector_->min_progress_size());
       bool read_completed_immediately = wrapped_ep_->Read(
           [impl = Ref()](absl::Status status) mutable {
             grpc_core::ExecCtx exec_ctx;
             FinishAsyncRead(std::move(impl), std::move(status));
           },
-          frame_protector_.source_buffer(), std::move(args));
+          frame_protector_->source_buffer(), args);
       if (read_completed_immediately) return MaybeFinishReadImmediately();
       return false;
     }
@@ -816,12 +1017,12 @@ class SecureEndpoint final : public EventEngine::Endpoint {
                SliceBuffer* data, WriteArgs args) {
       GRPC_LATENT_SEE_ALWAYS_ON_SCOPE("secure_endpoint write");
       tsi_result result;
-      frame_protector_.TraceOp("Write", data->c_slice_buffer());
+      frame_protector_->TraceOp("Write", data->c_slice_buffer());
       if (grpc_core::IsSecureEndpointOffloadLargeWritesEnabled()) {
         // If we get a zero length frame, just complete without looking at
         // anything further
         if (data->Length() == 0) return true;
-        grpc_core::MutexLock lock(&write_queue_mu_);
+        grpc_core::MutexLock lock(write_queue_mu_);
         // If there's been a failure observed asynchronously, then fail out with
         // that error.
         if (!writing_.ok()) {
@@ -841,8 +1042,8 @@ class SecureEndpoint final : public EventEngine::Endpoint {
           // call here with a non-null pending_writes_.
           GRPC_CHECK(pending_writes_ == nullptr);
           pending_writes_ = std::make_unique<SliceBuffer>(std::move(*data));
-          frame_protector_.TraceOp("Pending",
-                                   pending_writes_->c_slice_buffer());
+          frame_protector_->TraceOp("Pending",
+                                    pending_writes_->c_slice_buffer());
           // Wait for the previous write to finish before considering this one.
           // Note that since EventEngine::Endpoint allows only one outstanding
           // write, this will pause sending until the callback is invoked.
@@ -860,9 +1061,9 @@ class SecureEndpoint final : public EventEngine::Endpoint {
       }
       // A small write: encrypt inline and write to the socket.
       {
-        grpc_core::MutexLock lock(frame_protector_.write_mu());
-        result = frame_protector_.Protect(data->c_slice_buffer(),
-                                          args.max_frame_size());
+        grpc_core::MutexLock lock(*frame_protector_->write_mu());
+        result = frame_protector_->Protect(data->c_slice_buffer(),
+                                           args.max_frame_size());
       }
       if (result != TSI_OK) {
         event_engine_->Run(
@@ -873,15 +1074,15 @@ class SecureEndpoint final : public EventEngine::Endpoint {
         return false;
       }
       on_write_ = std::move(on_writable);
-      frame_protector_.TraceOp(
-          "Write", frame_protector_.output_buffer()->c_slice_buffer());
+      frame_protector_->TraceOp(
+          "Write", frame_protector_->output_buffer()->c_slice_buffer());
       return wrapped_ep_->Write(
           [impl = Ref()](absl::Status status) mutable {
             auto on_write = std::move(impl->on_write_);
             impl.reset();
             on_write(status);
           },
-          frame_protector_.output_buffer(), std::move(args));
+          frame_protector_->output_buffer(), std::move(args));
     }
 
     const EventEngine::ResolvedAddress& GetPeerAddress() const {
@@ -892,16 +1093,34 @@ class SecureEndpoint final : public EventEngine::Endpoint {
       return wrapped_ep_->GetLocalAddress();
     }
 
+    void EnableRpcReceiveCoalescing() {
+      {
+        grpc_core::MutexLock lock(read_settings_mu_);
+        rpc_receive_coalescing_enabled_ = true;
+      }
+      frame_protector_->ResetReadStagingBuffer();
+      // We do not need to enable this in the underlying endpoint since we only
+      // benefit from coalescing the user-facing buffer.
+      // TODO(aananthv): Should we disable it explicitly?
+    }
+
+    void DisableRpcReceiveCoalescing() {
+      {
+        grpc_core::MutexLock lock(read_settings_mu_);
+        rpc_receive_coalescing_enabled_ = false;
+      }
+    }
+
     void* QueryExtension(absl::string_view id) {
       return wrapped_ep_->QueryExtension(id);
     }
 
     void Shutdown() {
       std::unique_ptr<EventEngine::Endpoint> wrapped_ep;
-      grpc_core::MutexLock write_lock(frame_protector_.write_mu());
-      grpc_core::MutexLock read_lock(frame_protector_.read_mu());
+      grpc_core::MutexLock write_lock(*frame_protector_->write_mu());
+      grpc_core::MutexLock read_lock(*frame_protector_->read_mu());
       wrapped_ep = std::move(wrapped_ep_);
-      frame_protector_.Shutdown();
+      frame_protector_->Shutdown();
       GRPC_TRACE_LOG(secure_endpoint, INFO)
           << "Shutdown for secure endpoint: " << this;
     }
@@ -914,7 +1133,7 @@ class SecureEndpoint final : public EventEngine::Endpoint {
    private:
     bool MaybeFinishReadImmediately() {
       GRPC_LATENT_SEE_ALWAYS_ON_SCOPE("secure_endpoint maybe finish read");
-      grpc_core::MutexLock lock(frame_protector_.read_mu());
+      grpc_core::MutexLock lock(*frame_protector_->read_mu());
       // If the read is large, since we got the bytes whilst still calling read,
       // offload the decryption to event engine.
       // That way we can do the decryption off this thread (which is usually
@@ -923,17 +1142,17 @@ class SecureEndpoint final : public EventEngine::Endpoint {
       // (remember there's at most one outstanding read and write on an
       // EventEngine::Endpoint allowed, so this doesn't risk ordering issues.)
       if (grpc_core::IsSecureEndpointOffloadLargeReadsEnabled() &&
-          frame_protector_.source_buffer()->Length() > large_read_threshold_) {
+          frame_protector_->source_buffer()->Length() > large_read_threshold_) {
         event_engine_->Run([impl = Ref()]() mutable {
           grpc_core::ExecCtx exec_ctx;
           FinishAsyncRead(std::move(impl), absl::OkStatus());
         });
         return false;
       }
-      frame_protector_.TraceOp(
-          "Read(Imm)", frame_protector_.source_buffer()->c_slice_buffer());
-      auto status = frame_protector_.Unprotect(absl::OkStatus());
-      frame_protector_.FinishRead(status.ok());
+      frame_protector_->TraceOp(
+          "Read(Imm)", frame_protector_->source_buffer()->c_slice_buffer());
+      auto status = frame_protector_->Unprotect(absl::OkStatus());
+      frame_protector_->FinishRead(status.ok());
       if (status.ok()) return true;
       event_engine_->Run([impl = Ref(), status = std::move(status)]() mutable {
         auto on_read = std::move(impl->on_read_);
@@ -947,20 +1166,102 @@ class SecureEndpoint final : public EventEngine::Endpoint {
                                 absl::Status status) {
       GRPC_LATENT_SEE_ALWAYS_ON_SCOPE("secure endpoint finish async read");
       {
-        grpc_core::MutexLock lock(impl->frame_protector_.read_mu());
+        grpc_core::MutexLock lock(*impl->frame_protector_->read_mu());
         if (status.ok() && impl->wrapped_ep_ == nullptr) {
           status = absl::CancelledError("secure endpoint shutdown");
         }
-        status = impl->frame_protector_.Unprotect(std::move(status));
+        status = impl->frame_protector_->Unprotect(std::move(status));
       }
       if (status.ok()) {
-        impl->frame_protector_.TraceOp(
-            "Read", impl->frame_protector_.source_buffer()->c_slice_buffer());
+        impl->frame_protector_->TraceOp(
+            "Read", impl->frame_protector_->source_buffer()->c_slice_buffer());
       }
       auto on_read = std::move(impl->on_read_);
-      impl->frame_protector_.FinishRead(status.ok());
+      impl->frame_protector_->FinishRead(status.ok());
       impl.reset();
       on_read(status);
+    }
+
+    bool ContinueRead(bool is_initial_call, absl::Status status) {
+      while (true) {
+        if (is_initial_call && status.ok() &&
+            grpc_core::IsSecureEndpointOffloadLargeReadsEnabled() &&
+            frame_protector_->source_buffer()->Length() >
+                large_read_threshold_) {
+          event_engine_->Run([impl = Ref()]() mutable {
+            grpc_core::ExecCtx exec_ctx;
+            impl->ContinueRead(/*is_initial_call=*/false,
+                               /*status=*/absl::OkStatus());
+          });
+          return false;
+        }
+
+        bool had_source_data = false;
+        {
+          grpc_core::MutexLock lock(*frame_protector_->read_mu());
+          if (status.ok() && wrapped_ep_ == nullptr) {
+            status = absl::CancelledError("secure endpoint shutdown");
+          } else {
+            had_source_data = frame_protector_->source_buffer()->Length() > 0;
+            if (had_source_data || is_initial_call) {
+              status = frame_protector_->Unprotect(status);
+            }
+          }
+        }
+
+        if (!status.ok()) {
+          // If status is not OK, abort the read.
+          auto on_read = std::move(on_read_);
+          frame_protector_->FinishRead(false);
+          if (is_initial_call) {
+            // Failures on the initial call are still async.
+            event_engine_->Run(
+                [impl = Ref(), status = std::move(status)]() mutable {
+                  auto on_read = std::move(impl->on_read_);
+                  impl.reset();
+                  on_read(status);
+                });
+            return false;
+          }
+          on_read(status);
+          return false;
+        }
+
+        // If status is OK and we are not in the initial call, we must have
+        // source data (since we would have returned above otherwise).
+        GRPC_DCHECK(had_source_data || is_initial_call);
+
+        // Do not perform an additional read if:
+        // 1. We are in coalescing mode and have accumulated sufficient data
+        //    (i.e. required_read_bytes_ bytes).
+        // 2. We are not in coalescing mode, and we have any some data in the
+        //    read buffer.
+        bool coalescing_active = required_read_bytes_ > 0;
+        if ((coalescing_active &&
+             read_buffer_->Length() >= required_read_bytes_) ||
+            (!coalescing_active && had_source_data)) {
+          frame_protector_->TraceOp(
+              is_initial_call ? "Read(Imm)" : "Read",
+              frame_protector_->source_buffer()->c_slice_buffer());
+          frame_protector_->FinishRead(true);
+          auto on_read = std::move(on_read_);
+          if (is_initial_call) return true;
+          on_read(absl::OkStatus());
+          return false;
+        }
+
+        // Otherwise, we need to read more data from the underlying endpoint.
+        ReadArgs args = read_args_;
+        args.set_read_hint_bytes(frame_protector_->min_progress_size());
+        bool read_completed_immediately = wrapped_ep_->Read(
+            [impl = Ref()](absl::Status status) mutable {
+              grpc_core::ExecCtx exec_ctx;
+              impl->ContinueRead(/*is_initial_call=*/false,
+                                 /*status=*/std::move(status));
+            },
+            frame_protector_->source_buffer(), args);
+        if (!read_completed_immediately) return false;
+      }
     }
 
     std::string WritingString() ABSL_EXCLUSIVE_LOCKS_REQUIRED(write_queue_mu_) {
@@ -970,11 +1271,11 @@ class SecureEndpoint final : public EventEngine::Endpoint {
 
     static void FailWrites(grpc_core::RefCountedPtr<Impl> impl,
                            absl::Status status)
-        ABSL_LOCKS_EXCLUDED(frame_protector_.write_mu(), write_queue_mu_) {
-      impl->write_queue_mu_.Lock();
+        ABSL_LOCKS_EXCLUDED(frame_protector_->write_mu(), write_queue_mu_) {
+      impl->write_queue_mu_.lock();
       impl->writing_ = status;
       auto on_write = std::move(impl->on_write_);
-      impl->write_queue_mu_.Unlock();
+      impl->write_queue_mu_.unlock();
       impl.reset();
       if (on_write != nullptr) on_write(status);
     };
@@ -988,7 +1289,7 @@ class SecureEndpoint final : public EventEngine::Endpoint {
       while (true) {
         {
           // Check to see if we've written all the bytes.
-          grpc_core::ReleasableMutexLock lock(&impl->write_queue_mu_);
+          grpc_core::ReleasableMutexLock lock(impl->write_queue_mu_);
           if (impl->pending_writes_ == nullptr) {
             impl->writing_ = false;
             GRPC_DCHECK(impl->on_write_ == nullptr);
@@ -997,7 +1298,7 @@ class SecureEndpoint final : public EventEngine::Endpoint {
           }
           // There's more data - grab it under the queue lock.
           data = std::move(impl->pending_writes_);
-          impl->frame_protector_.TraceOp("data", data->c_slice_buffer());
+          impl->frame_protector_->TraceOp("data", data->c_slice_buffer());
           args = std::move(impl->last_write_args_);
           GRPC_DCHECK(impl->on_write_ != nullptr);
         }
@@ -1008,7 +1309,8 @@ class SecureEndpoint final : public EventEngine::Endpoint {
         // Now grab the frame protector write mutex - this is held for some
         // time (we do the encryption inside of it) - so it's a different
         // mutex to the queue mutex above.
-        grpc_core::ReleasableMutexLock lock(impl->frame_protector_.write_mu());
+        grpc_core::ReleasableMutexLock lock(
+            *impl->frame_protector_->write_mu());
         // If the endpoint closed whilst waiting for this callback, then fail
         // out the write and we're done.
         if (impl->wrapped_ep_ == nullptr) {
@@ -1017,8 +1319,8 @@ class SecureEndpoint final : public EventEngine::Endpoint {
                      absl::CancelledError("secure endpoint shutdown"));
           return;
         }
-        result = impl->frame_protector_.Protect(data->c_slice_buffer(),
-                                                args.max_frame_size());
+        result = impl->frame_protector_->Protect(data->c_slice_buffer(),
+                                                 args.max_frame_size());
         if (result != TSI_OK) {
           lock.Release();
           // Protection failed... fail the write and we're done.
@@ -1043,7 +1345,7 @@ class SecureEndpoint final : public EventEngine::Endpoint {
               // there.
               FailWrites(std::move(impl), status);
             },
-            impl->frame_protector_.output_buffer(), std::move(args));
+            impl->frame_protector_->output_buffer(), std::move(args));
         if (!write_finished_immediately) break;
       }
     }
@@ -1053,14 +1355,20 @@ class SecureEndpoint final : public EventEngine::Endpoint {
     WriteArgs last_write_args_ ABSL_GUARDED_BY(write_queue_mu_);
     std::unique_ptr<SliceBuffer> pending_writes_
         ABSL_GUARDED_BY(write_queue_mu_);
-    grpc_core::FrameProtector frame_protector_;
+    grpc_core::OrphanablePtr<grpc_core::FrameProtector> frame_protector_;
     absl::AnyInvocable<void(absl::Status)> on_read_;
+    SliceBuffer* read_buffer_ = nullptr;
+    size_t required_read_bytes_ = 0;
+    ReadArgs read_args_;
     absl::AnyInvocable<void(absl::Status)> on_write_;
     std::unique_ptr<EventEngine::Endpoint> wrapped_ep_;
     std::shared_ptr<EventEngine> event_engine_;
     const size_t large_read_threshold_;
     const size_t large_write_threshold_;
     const size_t max_buffered_writes_;
+    grpc_core::Mutex read_settings_mu_;
+    bool rpc_receive_coalescing_enabled_ ABSL_GUARDED_BY(read_settings_mu_) =
+        false;
   };
 
   grpc_core::RefCountedPtr<Impl> impl_;
@@ -1075,11 +1383,6 @@ grpc_core::OrphanablePtr<grpc_endpoint> grpc_secure_endpoint_create(
     grpc_core::OrphanablePtr<grpc_endpoint> to_wrap,
     grpc_slice* leftover_slices, size_t leftover_nslices,
     const grpc_core::ChannelArgs& channel_args) {
-  if (!grpc_core::IsEventEngineSecureEndpointEnabled()) {
-    return grpc_legacy_secure_endpoint_create(
-        protector, zero_copy_protector, std::move(to_wrap), leftover_slices,
-        channel_args.ToC().get(), leftover_nslices);
-  }
   if (grpc_event_engine::experimental::grpc_get_wrapped_event_engine_endpoint(
           to_wrap.get()) != nullptr) {
     std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>

@@ -49,7 +49,11 @@ class StringMatcher {
   StringMatcher& operator=(const StringMatcher& other);
   StringMatcher(StringMatcher&& other) noexcept;
   StringMatcher& operator=(StringMatcher&& other) noexcept;
+
   bool operator==(const StringMatcher& other) const;
+  bool operator!=(const StringMatcher& other) const {
+    return !(*this == other);
+  }
 
   bool Match(absl::string_view value) const;
 
@@ -101,7 +105,9 @@ class HeaderMatcher {
   static_assert(static_cast<StringMatcher::Type>(Type::kContains) ==
                 StringMatcher::Type::kContains);
 
-  // Creates HeaderMatcher instance. Returns error status on failure.
+  // Creates a HeaderMatcher instance. Returns an error status on failure.
+  // `name` is normalized to ASCII lowercase (matching HTTP/2 header names).
+  // `case_sensitive` applies only to the header value matcher, not `name`.
   static absl::StatusOr<HeaderMatcher> Create(absl::string_view name, Type type,
                                               absl::string_view matcher,
                                               int64_t range_start = 0,
@@ -120,7 +126,11 @@ class HeaderMatcher {
   HeaderMatcher& operator=(const HeaderMatcher& other);
   HeaderMatcher(HeaderMatcher&& other) noexcept;
   HeaderMatcher& operator=(HeaderMatcher&& other) noexcept;
+
   bool operator==(const HeaderMatcher& other) const;
+  bool operator!=(const HeaderMatcher& other) const {
+    return !(*this == other);
+  }
 
   const std::string& name() const { return name_; }
 

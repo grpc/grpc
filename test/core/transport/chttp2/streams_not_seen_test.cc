@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "src/core/call/metadata_batch.h"
+#include "src/core/client_channel/subchannel.h"
 #include "src/core/config/core_configuration.h"
 #include "src/core/ext/transport/chttp2/transport/chttp2_transport.h"
 #include "src/core/ext/transport/chttp2/transport/frame_goaway.h"
@@ -354,7 +355,7 @@ class StreamsNotSeenTest : public ::testing::Test {
     GRPC_CLOSURE_INIT(&on_write_done_, OnWriteDone,
                       &on_write_done_notification_, nullptr);
     {
-      MutexLock lock(&tcp_destroy_mu_);
+      MutexLock lock(tcp_destroy_mu_);
       if (tcp_ != nullptr) {
         grpc_endpoint_write(tcp_, buffer, &on_write_done_,
                             grpc_event_engine::experimental::EventEngine::
@@ -376,14 +377,14 @@ class StreamsNotSeenTest : public ::testing::Test {
     StreamsNotSeenTest* self = static_cast<StreamsNotSeenTest*>(arg);
     if (error.ok()) {
       {
-        MutexLock lock(&self->mu_);
+        MutexLock lock(self->mu_);
         for (size_t i = 0; i < self->read_buffer_.count; ++i) {
           absl::StrAppend(&self->read_bytes_,
                           StringViewFromSlice(self->read_buffer_.slices[i]));
         }
         self->read_cv_.SignalAll();
       }
-      MutexLock lock(&self->tcp_destroy_mu_);
+      MutexLock lock(self->tcp_destroy_mu_);
       if (self->tcp_ != nullptr) {
         grpc_slice_buffer_reset_and_unref(&self->read_buffer_);
         grpc_endpoint_read(self->tcp_, &self->read_buffer_,
@@ -404,7 +405,7 @@ class StreamsNotSeenTest : public ::testing::Test {
   }
 
   void CloseServerConnection() {
-    MutexLock lock(&tcp_destroy_mu_);
+    MutexLock lock(tcp_destroy_mu_);
     grpc_endpoint_destroy(tcp_);
     tcp_ = nullptr;
   }
@@ -420,7 +421,7 @@ class StreamsNotSeenTest : public ::testing::Test {
       }
     });
     {
-      MutexLock lock(&mu_);
+      MutexLock lock(mu_);
       while (!absl::StrContains(read_bytes_, bytes)) {
         read_cv_.WaitWithTimeout(&mu_, absl::Seconds(5));
       }
@@ -516,10 +517,8 @@ TEST_F(StreamsNotSeenTest, StartStreamBeforeGoaway) {
   cqv_->Verify();
   // Verify status and metadata
   EXPECT_EQ(status, GRPC_STATUS_UNAVAILABLE);
-  ASSERT_TRUE(TrailingMetadataRecordingFilter::trailing_metadata_available());
-  ASSERT_TRUE(
-      TrailingMetadataRecordingFilter::stream_network_state().has_value());
-  EXPECT_EQ(TrailingMetadataRecordingFilter::stream_network_state().value(),
+  EXPECT_TRUE(TrailingMetadataRecordingFilter::trailing_metadata_available());
+  EXPECT_EQ(TrailingMetadataRecordingFilter::stream_network_state(),
             GrpcStreamNetworkState::kNotSeenByServer);
   grpc_slice_unref(details);
   gpr_free(const_cast<char*>(error_string));
@@ -654,10 +653,8 @@ TEST_F(StreamsNotSeenTest, StartStreamAfterGoaway) {
   cqv_->Verify();
   // Verify status and metadata
   EXPECT_EQ(status, GRPC_STATUS_UNAVAILABLE);
-  ASSERT_TRUE(TrailingMetadataRecordingFilter::trailing_metadata_available());
-  ASSERT_TRUE(
-      TrailingMetadataRecordingFilter::stream_network_state().has_value());
-  EXPECT_EQ(TrailingMetadataRecordingFilter::stream_network_state().value(),
+  EXPECT_TRUE(TrailingMetadataRecordingFilter::trailing_metadata_available());
+  EXPECT_EQ(TrailingMetadataRecordingFilter::stream_network_state(),
             GrpcStreamNetworkState::kNotSentOnWire);
   grpc_slice_unref(details);
   gpr_free(const_cast<char*>(error_string));
@@ -731,11 +728,9 @@ TEST_F(ZeroConcurrencyTest, StartStreamBeforeGoaway) {
   cqv_->Expect(Tag(101), true);
   cqv_->Verify();
   // Verify status and metadata
-  EXPECT_EQ(status, GRPC_STATUS_UNAVAILABLE);
-  ASSERT_TRUE(TrailingMetadataRecordingFilter::trailing_metadata_available());
-  ASSERT_TRUE(
-      TrailingMetadataRecordingFilter::stream_network_state().has_value());
-  EXPECT_EQ(TrailingMetadataRecordingFilter::stream_network_state().value(),
+  EXPECT_EQ(status, GRPC_STATUS_RESOURCE_EXHAUSTED);
+  EXPECT_TRUE(TrailingMetadataRecordingFilter::trailing_metadata_available());
+  EXPECT_EQ(TrailingMetadataRecordingFilter::stream_network_state(),
             GrpcStreamNetworkState::kNotSentOnWire);
   grpc_slice_unref(details);
   gpr_free(const_cast<char*>(error_string));
@@ -796,11 +791,9 @@ TEST_F(ZeroConcurrencyTest, TransportDestroyed) {
   cqv_->Expect(Tag(101), true);
   cqv_->Verify();
   // Verify status and metadata
-  EXPECT_EQ(status, GRPC_STATUS_UNAVAILABLE);
-  ASSERT_TRUE(TrailingMetadataRecordingFilter::trailing_metadata_available());
-  ASSERT_TRUE(
-      TrailingMetadataRecordingFilter::stream_network_state().has_value());
-  EXPECT_EQ(TrailingMetadataRecordingFilter::stream_network_state().value(),
+  EXPECT_EQ(status, GRPC_STATUS_RESOURCE_EXHAUSTED);
+  EXPECT_TRUE(TrailingMetadataRecordingFilter::trailing_metadata_available());
+  EXPECT_EQ(TrailingMetadataRecordingFilter::stream_network_state(),
             GrpcStreamNetworkState::kNotSentOnWire);
   grpc_slice_unref(details);
   gpr_free(const_cast<char*>(error_string));
@@ -828,6 +821,7 @@ int main(int argc, char** argv) {
         grpc_core::
             TestOnlyGlobalHttp2TransportDisableTransientFailureStateNotification(
                 true);
+        grpc_core::TestOnlySetSubchannelAlwaysSendCallsToTransport(true);
         grpc_init();
         {
           grpc_core::ExecCtx exec_ctx;

@@ -17,7 +17,13 @@ load("//test/cpp/microbenchmarks:grpc_benchmark_config.bzl", "HISTORY", "grpc_cc
 
 licenses(["notice"])
 
-grpc_package(name = "test/cpp/microbenchmarks")
+grpc_package(
+    name = "test/cpp/microbenchmarks",
+    features = [
+        "layering_check",
+        "parse_headers",
+    ],
+)
 
 grpc_cc_benchmark(
     name = "noop-benchmark",
@@ -609,6 +615,9 @@ grpc_cc_benchmark(
     deps = [
         ":helpers",
         "//src/core:channel_args_endpoint_config",
+        "//src/core:experiments",
+        "//src/core:histogram",
+        "//src/core:instrument",
         "//src/core:metrics",
         "//src/cpp/ext/otel:otel_plugin",
         "//test/core/test_util:fake_stats_plugin",

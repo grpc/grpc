@@ -26,6 +26,7 @@
 #include "fuzztest/fuzztest.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/telemetry/stats_data.h"
+#include "src/core/util/per_cpu.h"
 #include "test/core/test_util/test_config.h"
 #include "gtest/gtest.h"
 
@@ -83,6 +84,21 @@ void CheckViewMatchesExpected(GlobalStats::Histogram histogram, int value) {
 }
 FUZZ_TEST(StatsTest, CheckViewMatchesExpected)
     .WithDomains(AnyHistogram(), fuzztest::Arbitrary<int>());
+
+TEST(PerCpuTest, AllocatesShardsOnFirstUse) {
+  PerCpu<int> per_cpu{PerCpuOptions()};
+  auto allocated_shards = [&per_cpu] {
+    int count = 0;
+    for (int shard : per_cpu) {
+      EXPECT_EQ(shard, 42);
+      ++count;
+    }
+    return count;
+  };
+  EXPECT_EQ(allocated_shards(), 0);
+  per_cpu.this_cpu() = 42;
+  EXPECT_EQ(allocated_shards(), 1);
+}
 
 }  // namespace testing
 }  // namespace grpc_core

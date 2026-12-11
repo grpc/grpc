@@ -22,8 +22,7 @@
 #include <memory>
 
 #include "src/core/call/metadata_batch.h"
-#include "src/core/service_config/service_config.h"
-#include "src/core/service_config/service_config_parser.h"
+#include "src/core/filter/filter_chain.h"
 #include "src/core/util/dual_ref_counted.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/ref_counted_ptr.h"
@@ -37,17 +36,22 @@ namespace grpc_core {
 // server-side call based on the received initial metadata.
 class ServerConfigSelector : public RefCounted<ServerConfigSelector> {
  public:
-  // Configuration to apply to an incoming call
-  struct CallConfig {
-    const ServiceConfigParser::ParsedConfigVector* method_configs = nullptr;
-    RefCountedPtr<ServiceConfig> service_config;
+  // A base class for connection state.
+  class ConnectionState {
+   public:
+    virtual ~ConnectionState() = default;
   };
 
-  ~ServerConfigSelector() override = default;
+  // The server will call this when the provider returns a new
+  // ServerConfigSelector to initialize the filter chains that the
+  // ServerConfigSelector may need.
+  virtual std::unique_ptr<ConnectionState> BuildFilterChains(
+      FilterChainBuilder& builder) = 0;
 
-  // Returns the CallConfig to apply to a call based on the incoming \a metadata
-  virtual absl::StatusOr<CallConfig> GetCallConfig(
-      grpc_metadata_batch* metadata) = 0;
+  // Returns the filter chain to use for a call based on the incoming
+  // metadata.
+  virtual absl::StatusOr<RefCountedPtr<const FilterChain>> GetCallConfig(
+      const ConnectionState* state, grpc_metadata_batch* metadata) = 0;
 };
 
 // ServerConfigSelectorProvider allows for subscribers to watch for updates on
@@ -62,11 +66,9 @@ class ServerConfigSelectorProvider
         absl::StatusOr<RefCountedPtr<ServerConfigSelector>> update) = 0;
   };
 
-  ~ServerConfigSelectorProvider() override = default;
-  // Only a single watcher is allowed at present
-  virtual absl::StatusOr<RefCountedPtr<ServerConfigSelector>> Watch(
-      std::unique_ptr<ServerConfigSelectorWatcher> watcher) = 0;
-  virtual void CancelWatch() = 0;
+  virtual void Watch(std::shared_ptr<ServerConfigSelectorWatcher> watcher) = 0;
+  virtual void CancelWatch(
+      std::shared_ptr<ServerConfigSelectorWatcher> watcher) = 0;
 
   static absl::string_view ChannelArgName() {
     return "grpc.internal.server_config_selector_provider";

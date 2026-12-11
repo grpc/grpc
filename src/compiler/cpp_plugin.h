@@ -45,7 +45,15 @@ class CppGrpcGenerator : public grpc::protobuf::compiler::CodeGenerator {
     return grpc::protobuf::Edition::EDITION_PROTO2;
   }
   grpc::protobuf::Edition GetMaximumEdition() const override {
+    // Match the maximum edition supported by the protobuf C++ generator of the
+    // protobuf version gRPC is built against.
+#if !defined(GOOGLE_PROTOBUF_VERSION) || GOOGLE_PROTOBUF_VERSION >= 7036000
+    return grpc::protobuf::Edition::EDITION_2026;
+#elif GOOGLE_PROTOBUF_VERSION >= 6032000
     return grpc::protobuf::Edition::EDITION_2024;
+#else
+    return grpc::protobuf::Edition::EDITION_2023;
+#endif
   }
 #endif
 

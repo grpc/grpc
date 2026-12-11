@@ -84,7 +84,9 @@ FilterStackCall::FilterStackCall(RefCountedPtr<Arena> arena,
            std::move(arena)),
       channel_(args.channel->RefAsSubclass<Channel>()),
       cq_(args.cq),
-      stream_op_payload_{} {}
+      stream_op_payload_{} {
+  SourceConstructed();
+}
 
 grpc_error_handle FilterStackCall::Create(grpc_call_create_args* args,
                                           grpc_call** out_call) {
@@ -109,6 +111,9 @@ grpc_error_handle FilterStackCall::Create(grpc_call_create_args* args,
   RefCountedPtr<Arena> arena = channel->call_arena_allocator()->MakeArena();
   arena->SetContext<grpc_event_engine::experimental::EventEngine>(
       args->channel->event_engine());
+  if (args->arena_init_function.has_value()) {
+    (*args->arena_init_function)(arena.get());
+  }
   call = new (arena->Alloc(call_alloc_size)) FilterStackCall(arena, *args);
   GRPC_DCHECK(FromC(call->c_ptr()) == call);
   GRPC_DCHECK(FromCallStack(call->call_stack()) == call);
@@ -132,8 +137,7 @@ grpc_error_handle FilterStackCall::Create(grpc_call_create_args* args,
         GrpcRegisteredMethod(), reinterpret_cast<void*>(static_cast<uintptr_t>(
                                     args->registered_method)));
     if (parent != nullptr) {
-      add_init_error(&error, absl_status_to_grpc_error(call->InitParent(
-                                 parent, args->propagation_mask)));
+      add_init_error(&error, call->InitParent(parent, args->propagation_mask));
     }
     // Client call tracers should be created after propagating relevant
     // properties (tracing included) from the parent.
@@ -231,6 +235,7 @@ void FilterStackCall::ReleaseCall(void* call, grpc_error_handle /*error*/) {
 
 void FilterStackCall::DestroyCall(void* call, grpc_error_handle /*error*/) {
   auto* c = static_cast<FilterStackCall*>(call);
+  c->SourceDestructing();
   c->recv_initial_metadata_.Clear();
   c->recv_trailing_metadata_.Clear();
   c->receiving_slice_buffer_.reset();
@@ -329,6 +334,7 @@ void FilterStackCall::CancelWithError(grpc_error_handle error) {
       << StatusToString(error);
   if (!IsSkipClearPeerOnCancellationEnabled()) {
     ClearPeerString();
+    ClearLocalAddressString();
   }
   InternalRef("termination");
   ResetDeadline();
@@ -355,15 +361,23 @@ void FilterStackCall::SetFinalStatus(grpc_error_handle error) {
   ResetDeadline();
   if (is_client()) {
     std::string status_details;
-    grpc_error_get_status(error, send_deadline(), final_op_.client.status,
-                          &status_details, nullptr,
-                          final_op_.client.error_string);
+    grpc_status_code status = GRPC_STATUS_UNKNOWN;
+    grpc_error_get_status(error, send_deadline(), &status, &status_details,
+                          nullptr, final_op_.client.error_string);
+    if (final_op_.client.status != nullptr) {
+      *final_op_.client.status = status;
+    }
+    auto* call_tracer = arena()->GetContext<ClientCallTracer>();
+    if (call_tracer != nullptr) {
+      call_tracer->RecordEnd(
+          absl::Status(static_cast<absl::StatusCode>(status), status_details));
+    }
     *final_op_.client.status_details =
         grpc_slice_from_cpp_string(std::move(status_details));
     status_error_.set(error);
     channelz::ChannelNode* channelz_channel = channel()->channelz_node();
     if (channelz_channel != nullptr) {
-      if (*final_op_.client.status != GRPC_STATUS_OK) {
+      if (status != GRPC_STATUS_OK) {
         channelz_channel->RecordCallFailed();
       } else {
         channelz_channel->RecordCallSucceeded();
@@ -455,40 +469,16 @@ void FilterStackCall::RecvTrailingFilter(grpc_metadata_batch* b,
   } else {
     std::optional<grpc_status_code> grpc_status = b->Take(GrpcStatusMetadata());
     if (grpc_status.has_value()) {
-      grpc_error_handle error;
-      if (IsErrorFlattenEnabled()) {
-        auto grpc_message = b->Take(GrpcMessageMetadata());
-        absl::string_view message;
-        if (grpc_message.has_value()) message = grpc_message->as_string_view();
-        error =
-            absl::Status(static_cast<absl::StatusCode>(*grpc_status), message);
-      } else {
-        grpc_status_code status_code = *grpc_status;
-        if (status_code != GRPC_STATUS_OK) {
-          Slice peer = GetPeerString();
-          error = grpc_error_set_int(
-              GRPC_ERROR_CREATE(absl::StrCat("Error received from peer ",
-                                             peer.as_string_view())),
-              StatusIntProperty::kRpcStatus,
-              static_cast<intptr_t>(status_code));
-        }
-        auto grpc_message = b->Take(GrpcMessageMetadata());
-        if (grpc_message.has_value()) {
-          error = grpc_error_set_str(error, StatusStrProperty::kGrpcMessage,
-                                     grpc_message->as_string_view());
-        } else if (!error.ok()) {
-          error =
-              grpc_error_set_str(error, StatusStrProperty::kGrpcMessage, "");
-        }
-      }
+      auto grpc_message = b->Take(GrpcMessageMetadata());
+      absl::string_view message;
+      if (grpc_message.has_value()) message = grpc_message->as_string_view();
+      absl::Status error(static_cast<absl::StatusCode>(*grpc_status), message);
       SetFinalStatus(error);
     } else if (!is_client()) {
       SetFinalStatus(absl::OkStatus());
     } else {
       VLOG(2) << "Received trailing metadata with no error and no status";
-      SetFinalStatus(grpc_error_set_int(GRPC_ERROR_CREATE("No status received"),
-                                        StatusIntProperty::kRpcStatus,
-                                        GRPC_STATUS_UNKNOWN));
+      SetFinalStatus(absl::UnknownError("No status received"));
     }
   }
   PublishAppMetadata(b, true);
@@ -915,21 +905,19 @@ grpc_call_error FilterStackCall::StartBatch(const grpc_op* ops, size_t nops,
         grpc_error_handle status_error =
             op->data.send_status_from_server.status == GRPC_STATUS_OK
                 ? absl::OkStatus()
-                : grpc_error_set_int(
-                      GRPC_ERROR_CREATE("Server returned error"),
-                      StatusIntProperty::kRpcStatus,
-                      static_cast<intptr_t>(
-                          op->data.send_status_from_server.status));
+                : absl::Status(static_cast<absl::StatusCode>(
+                                   op->data.send_status_from_server.status),
+                               "Server returned error");
         if (op->data.send_status_from_server.status_details != nullptr) {
           send_trailing_metadata_.Set(
               GrpcMessageMetadata(),
               Slice(grpc_slice_copy(
                   *op->data.send_status_from_server.status_details)));
           if (!status_error.ok()) {
-            status_error = grpc_error_set_str(
-                status_error, StatusStrProperty::kGrpcMessage,
+            status_error = AddMessageDetail(
                 StringViewFromSlice(
-                    *op->data.send_status_from_server.status_details));
+                    *op->data.send_status_from_server.status_details),
+                status_error);
           }
         }
 
@@ -1152,6 +1140,21 @@ char* FilterStackCall::GetPeer() {
   }
   char* peer_string = grpc_channel_get_target(channel_->c_ptr());
   if (peer_string != nullptr) return peer_string;
+  return gpr_strdup("unknown");
+}
+
+char* FilterStackCall::GetLocalAddress() {
+  Slice local_address_slice = GetLocalAddressString();
+  if (!local_address_slice.empty()) {
+    absl::string_view local_address_string_view =
+        local_address_slice.as_string_view();
+    char* local_address_string =
+        static_cast<char*>(gpr_malloc(local_address_string_view.size() + 1));
+    memcpy(local_address_string, local_address_string_view.data(),
+           local_address_string_view.size());
+    local_address_string[local_address_string_view.size()] = '\0';
+    return local_address_string;
+  }
   return gpr_strdup("unknown");
 }
 

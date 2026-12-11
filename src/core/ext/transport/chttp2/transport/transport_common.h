@@ -21,6 +21,7 @@
 
 #include <cstdint>
 
+#include "src/core/lib/channel/channel_args.h"
 #include "src/core/util/time.h"
 
 // For an HTTP2 connection, this must be sent before the settings frame is sent.
@@ -39,16 +40,42 @@
 #define GRPC_ARG_MAX_CONCURRENT_STREAMS_OVERLOAD_PROTECTION \
   "grpc.http.overload_protection"
 
-// EXPERIMENTAL: Fail requests at the client if the client is over max
-// concurrent streams, so they may be retried elsewhere.
-#define GRPC_ARG_MAX_CONCURRENT_STREAMS_REJECT_ON_CLIENT \
-  "grpc.http.max_concurrent_streams_reject_on_client"
-
 #define KEEPALIVE_TIME_BACKOFF_MULTIPLIER 2
+
+#define GRPC_CHTTP2_PING_TIMEOUT_STR "ping timeout"
+#define GRPC_CHTTP2_KEEPALIVE_TIMEOUT_STR "keepalive timeout"
 
 namespace grpc_core {
 
 Duration TarpitDuration(int min_tarpit_duration_ms, int max_tarpit_duration_ms);
+
+// Default keepalive settings for HTTP/2 transports, used when the corresponding
+// keepalive channel args (GRPC_ARG_KEEPALIVE_TIME_MS,
+// GRPC_ARG_KEEPALIVE_TIMEOUT_MS, GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS) are
+// not set on a channel. Separate defaults are maintained for client and server
+// transports. See https://github.com/grpc/grpc/blob/master/doc/keepalive.md for
+// more details.
+struct Http2KeepaliveDefaults {
+  Duration keepalive_time;
+  Duration keepalive_timeout;
+  bool keepalive_permit_without_calls = false;
+};
+
+Http2KeepaliveDefaults GetHttp2KeepaliveDefaults(bool is_client);
+
+// Overwrites the default keepalive settings for client or server transports.
+// For use in tests to restore saved defaults.
+void TestOnlySetHttp2KeepaliveDefaults(const Http2KeepaliveDefaults& defaults,
+                                       bool is_client);
+
+// Updates the default keepalive settings for client or server transports from
+// `new_default_args`. Only the keepalive args present in `new_default_args` are
+// updated; any unset arg keeps its current default value. Must be called from
+// InitGRPC.
+// Note: Despite the `ChannelArgs` type, `new_default_args` is not bound to a
+// specific channel; its values set the process-wide gRPC defaults.
+void SetHttp2KeepaliveDefaultsFromChannelArgs(
+    const ChannelArgs& new_default_args, bool is_client);
 
 namespace http2 {
 enum class WritableStreamPriority : uint8_t {

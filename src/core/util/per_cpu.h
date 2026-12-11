@@ -20,9 +20,12 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <limits>
 #include <memory>
+
+#include "absl/numeric/bits.h"
 
 // Sharded collections of objects
 // This used to be per-cpu, now it's much less so - but still a way to limit
@@ -87,21 +90,82 @@ class PerCpuShardingHelper {
 template <typename T>
 class PerCpu {
  public:
+  // Iterates over the shards that have been allocated so far.
+  template <typename U>
+  class Iterator {
+   public:
+    Iterator(const std::atomic<T*>* slot, const std::atomic<T*>* end)
+        : slot_(slot), end_(end) {
+      SkipUnallocated();
+    }
+    U& operator*() const { return *slot_->load(std::memory_order_acquire); }
+    Iterator& operator++() {
+      ++slot_;
+      SkipUnallocated();
+      return *this;
+    }
+    bool operator!=(const Iterator& other) const {
+      return slot_ != other.slot_;
+    }
+
+   private:
+    void SkipUnallocated() {
+      while (slot_ != end_ &&
+             slot_->load(std::memory_order_acquire) == nullptr) {
+        ++slot_;
+      }
+    }
+
+    const std::atomic<T*>* slot_;
+    const std::atomic<T*>* end_;
+  };
+
   // Options are not defaulted to try and force consideration of what the
   // options specify.
-  explicit PerCpu(PerCpuOptions options) : shards_(options.Shards()) {}
+  // Shard and group sizes are rounded down to powers of two so that indexing
+  // is a shift and a mask.
+  explicit PerCpu(PerCpuOptions options)
+      : shards_(absl::bit_floor(options.Shards())),
+        shift_(absl::bit_width(options.cpus_per_shard()) - 1) {}
 
-  T& this_cpu() { return data_[sharding_helper_.GetShardingBits() % shards_]; }
+  ~PerCpu() {
+    for (T& shard : *this) delete &shard;
+  }
 
-  T* begin() { return data_.get(); }
-  T* end() { return data_.get() + shards_; }
-  const T* begin() const { return data_.get(); }
-  const T* end() const { return data_.get() + shards_; }
+  T& this_cpu() {
+    const size_t cpu = sharding_helper_.GetShardingBits();
+    std::atomic<T*>& slot = data_[(cpu >> shift_) & (shards_ - 1)];
+    T* shard = slot.load(std::memory_order_acquire);
+    if (GPR_UNLIKELY(shard == nullptr)) shard = Allocate(slot);
+    return *shard;
+  }
+
+  Iterator<T> begin() { return {data_.get(), data_.get() + shards_}; }
+  Iterator<T> end() { return {data_.get() + shards_, data_.get() + shards_}; }
+  Iterator<const T> begin() const {
+    return {data_.get(), data_.get() + shards_};
+  }
+  Iterator<const T> end() const {
+    return {data_.get() + shards_, data_.get() + shards_};
+  }
 
  private:
+  // Out of line to keep T's constructor off the this_cpu() fast path.
+  GPR_ATTRIBUTE_NOINLINE T* Allocate(std::atomic<T*>& slot) {
+    T* shard = new T();
+    T* existing = nullptr;
+    if (slot.compare_exchange_strong(existing, shard,
+                                     std::memory_order_acq_rel)) {
+      return shard;
+    }
+    delete shard;
+    return existing;
+  }
+
   PerCpuShardingHelper sharding_helper_;
-  const size_t shards_;
-  std::unique_ptr<T[]> data_{new T[shards_]};
+  const uint32_t shards_;
+  const uint32_t shift_;
+  std::unique_ptr<std::atomic<T*>[]> data_{new std::atomic<T*>[shards_]()};
 };
 
 }  // namespace grpc_core

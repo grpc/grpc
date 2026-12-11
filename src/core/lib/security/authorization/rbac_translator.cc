@@ -173,7 +173,8 @@ absl::StatusOr<Rbac::Permission> ParseHeaders(const Json& json) {
         return absl::InvalidArgumentError("\"key\" is not a string.");
       }
       key = object.second.string();
-      if (absl::StartsWith(key, ":") || absl::StartsWith(key, "grpc-") ||
+      if (absl::StartsWith(key, ":") ||
+          absl::StartsWithIgnoreCase(key, "grpc-") ||
           IsUnsupportedHeader(key)) {
         return absl::InvalidArgumentError(
             absl::StrFormat("Unsupported \"key\" %s.", key));
@@ -354,7 +355,7 @@ absl::StatusOr<Rbac> ParseAllowRulesArray(const Json& json,
               std::move(policies_or.value()));
 }
 
-absl::StatusOr<std::unique_ptr<experimental::AuditLoggerFactory::Config>>
+absl::StatusOr<std::shared_ptr<const experimental::AuditLoggerFactory::Config>>
 ParseAuditLogger(const Json& json, size_t pos) {
   if (json.type() != Json::Type::kObject) {
     return absl::InvalidArgumentError(
@@ -460,12 +461,11 @@ absl::Status ParseAuditLoggingOptions(const Json& json, RbacPolicies* rbacs) {
         }
         // Check the value since the unsupported logger config can also
         // return ok when marked as optional.
-        if (result.value() != nullptr) {
+        if (*result != nullptr) {
           // Only move the logger config over if audit condition is not NONE.
           if (rbacs->allow_policy.audit_condition !=
               Rbac::AuditCondition::kNone) {
-            rbacs->allow_policy.logger_configs.push_back(
-                std::move(result.value()));
+            rbacs->allow_policy.logger_configs.push_back(std::move(*result));
           }
           if (rbacs->deny_policy.has_value() &&
               rbacs->deny_policy->audit_condition !=
@@ -474,8 +474,7 @@ absl::Status ParseAuditLoggingOptions(const Json& json, RbacPolicies* rbacs) {
             // this time.
             auto result = ParseAuditLogger(loggers.at(i), i);
             GRPC_CHECK(result.ok());
-            rbacs->deny_policy->logger_configs.push_back(
-                std::move(result.value()));
+            rbacs->deny_policy->logger_configs.push_back(std::move(*result));
           }
         }
       }

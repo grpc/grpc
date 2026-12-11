@@ -20,175 +20,235 @@
 #include <grpc/byte_buffer_reader.h>
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/grpc.h>
-#include <grpc/impl/channel_arg_names.h>
 #include <grpc/impl/connectivity_state.h>
 #include <grpc/impl/propagation_bits.h>
 #include <grpc/slice.h>
+#include <grpc/status.h>
 #include <string.h>
 
-#include <functional>
 #include <memory>
-#include <string_view>
+#include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
-#include "src/core/client_channel/client_channel_filter.h"
-#include "src/core/config/core_configuration.h"
-#include "src/core/credentials/call/composite/composite_call_credentials.h"
-#include "src/core/credentials/transport/channel_creds_registry.h"
-#include "src/core/credentials/transport/composite/composite_channel_credentials.h"
-#include "src/core/credentials/transport/transport_credentials.h"
-#include "src/core/lib/channel/channel_args.h"
-#include "src/core/lib/channel/channel_fwd.h"
-#include "src/core/lib/channel/channel_stack.h"
+#include "src/core/credentials/call/call_credentials.h"
 #include "src/core/lib/debug/trace.h"
 #include "src/core/lib/event_engine/default_event_engine.h"
 #include "src/core/lib/iomgr/closure.h"
+#include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
-#include "src/core/lib/iomgr/pollset_set.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_internal.h"
 #include "src/core/lib/surface/call.h"
 #include "src/core/lib/surface/channel.h"
-#include "src/core/lib/surface/init_internally.h"
-#include "src/core/lib/surface/lame_client.h"
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/util/debug_location.h"
-#include "src/core/util/down_cast.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted_ptr.h"
+#include "src/core/util/sync.h"
 #include "src/core/util/time.h"
-#include "src/core/xds/grpc/xds_server_grpc_interface.h"
-#include "src/core/xds/xds_client/xds_bootstrap.h"
+#include "src/core/xds/xds_client/xds_transport.h"
+#include "absl/container/inlined_vector.h"
+#include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 
 namespace grpc_core {
 
 //
-// GrpcXdsTransportFactory::GrpcXdsTransport::GrpcStreamingCall
+// GrpcXdsTransport::GrpcStreamingCall
 //
 
-GrpcXdsTransportFactory::GrpcXdsTransport::GrpcStreamingCall::GrpcStreamingCall(
-    WeakRefCountedPtr<GrpcXdsTransportFactory> factory, Channel* channel,
-    const char* method,
-    std::unique_ptr<StreamingCall::EventHandler> event_handler)
-    : factory_(std::move(factory)), event_handler_(std::move(event_handler)) {
-  // Create call.
-  call_ = channel->CreateCall(
+GrpcXdsTransport::GrpcStreamingCall::GrpcStreamingCall(
+    RefCountedPtr<SharedChannel> channel, const char* method,
+    std::unique_ptr<StreamingCall::EventHandler> event_handler,
+    grpc_call_credentials* call_creds,
+    const std::vector<std::pair<std::string, std::string>>& initial_metadata,
+    Duration timeout, CallOptions options)
+    : channel_(std::move(channel)),
+      event_handler_(std::move(event_handler)),
+      options_(options) {
+  Timestamp deadline = (timeout == Duration::Infinity())
+                           ? Timestamp::InfFuture()
+                           : Timestamp::Now() + timeout;
+  // Create call.  The parent tracing context, if any, is set on the new
+  // call's arena before the call's tracers are created, so that they see it
+  // as their parent.
+  call_ = channel_->channel()->CreateCall(
       /*parent_call=*/nullptr, GRPC_PROPAGATE_DEFAULTS, /*cq=*/nullptr,
-      factory_->interested_parties(), Slice::FromStaticString(method),
-      /*authority=*/std::nullopt, Timestamp::InfFuture(),
-      /*registered_method=*/true);
+      channel_->interested_parties(), Slice::FromStaticString(method),
+      /*authority=*/std::nullopt, deadline,
+      /*registered_method=*/true, [&](Arena* arena) {
+        if (options_.parent_census_context != nullptr) {
+          arena->SetContext<census_context>(options_.parent_census_context);
+        }
+      });
   GRPC_CHECK_NE(call_, nullptr);
+  // Set call creds, if any.
+  if (call_creds != nullptr) grpc_call_set_credentials(call_, call_creds);
   // Init data associated with the call.
   grpc_metadata_array_init(&initial_metadata_recv_);
   grpc_metadata_array_init(&trailing_metadata_recv_);
-  // Initialize closure to be used for sending messages.
+  send_initial_metadata_.resize(initial_metadata.size());
+  for (size_t i = 0; i < initial_metadata.size(); ++i) {
+    send_initial_metadata_[i].key =
+        grpc_slice_from_cpp_string(initial_metadata[i].first);
+    send_initial_metadata_[i].value =
+        grpc_slice_from_cpp_string(initial_metadata[i].second);
+  }
+  // Initialize closures.
+  GRPC_CLOSURE_INIT(&on_recv_initial_metadata_, OnRecvInitialMetadata, this,
+                    nullptr);
   GRPC_CLOSURE_INIT(&on_request_sent_, OnRequestSent, this, nullptr);
-  // Start ops on the call.
-  grpc_call_error call_error;
-  grpc_op ops[2];
-  memset(ops, 0, sizeof(ops));
-  // Send initial metadata.
-  grpc_op* op = ops;
-  op->op = GRPC_OP_SEND_INITIAL_METADATA;
-  op->data.send_initial_metadata.count = 0;
-  op->flags = GRPC_INITIAL_METADATA_WAIT_FOR_READY |
-              GRPC_INITIAL_METADATA_WAIT_FOR_READY_EXPLICITLY_SET;
-  op->reserved = nullptr;
-  ++op;
-  op->op = GRPC_OP_RECV_INITIAL_METADATA;
-  op->data.recv_initial_metadata.recv_initial_metadata =
-      &initial_metadata_recv_;
-  op->flags = 0;
-  op->reserved = nullptr;
-  ++op;
-  // Ref will be released in the callback
-  GRPC_CLOSURE_INIT(
-      &on_recv_initial_metadata_, OnRecvInitialMetadata,
-      this->Ref(DEBUG_LOCATION, "OnRecvInitialMetadata").release(), nullptr);
-  call_error = grpc_call_start_batch_and_execute(
-      call_, ops, static_cast<size_t>(op - ops), &on_recv_initial_metadata_);
-  GRPC_CHECK_EQ(call_error, GRPC_CALL_OK);
-  // Start a batch for recv_trailing_metadata.
-  memset(ops, 0, sizeof(ops));
-  op = ops;
-  op->op = GRPC_OP_RECV_STATUS_ON_CLIENT;
-  op->data.recv_status_on_client.trailing_metadata = &trailing_metadata_recv_;
-  op->data.recv_status_on_client.status = &status_code_;
-  op->data.recv_status_on_client.status_details = &status_details_;
-  op->flags = 0;
-  op->reserved = nullptr;
-  ++op;
-  // This callback signals the end of the call, so it relies on the initial
-  // ref instead of a new ref. When it's invoked, it's the initial ref that is
-  // unreffed.
-  GRPC_CLOSURE_INIT(&on_status_received_, OnStatusReceived, this, nullptr);
-  call_error = grpc_call_start_batch_and_execute(
-      call_, ops, static_cast<size_t>(op - ops), &on_status_received_);
-  GRPC_CHECK_EQ(call_error, GRPC_CALL_OK);
+  GRPC_CLOSURE_INIT(&on_half_closed_, OnHalfClosed, this, nullptr);
   GRPC_CLOSURE_INIT(&on_response_received_, OnResponseReceived, this, nullptr);
+  GRPC_CLOSURE_INIT(&on_status_received_, OnStatusReceived, this, nullptr);
+  // Start batch for recv_initial_metadata (and send_initial_metadata, unless
+  // the caller asked us to wait until the first message is sent).
+  OpList op_list;
+  if (!options_.start_upon_send_message) {
+    sent_initial_metadata_ = true;
+    AddSendInitialMetadataOp(op_list);
+  }
+  AddRecvInitialMetadataOp(op_list);
+  StartBatch(op_list, "OnRecvInitialMetadata", &on_recv_initial_metadata_);
+  // Start batch for recv_trailing_metadata.
+  op_list.clear();
+  AddRecvTrailingMetadataOp(op_list);
+  StartBatch(op_list, "OnStatusReceived", &on_status_received_);
 }
 
-GrpcXdsTransportFactory::GrpcXdsTransport::GrpcStreamingCall::
-    ~GrpcStreamingCall() {
+void GrpcXdsTransport::GrpcStreamingCall::AddSendInitialMetadataOp(
+    OpList& op_list) {
+  grpc_op& op = op_list.emplace_back();
+  memset(&op, 0, sizeof(op));
+  op.op = GRPC_OP_SEND_INITIAL_METADATA;
+  op.data.send_initial_metadata.count = send_initial_metadata_.size();
+  op.data.send_initial_metadata.metadata =
+      send_initial_metadata_.empty() ? nullptr : send_initial_metadata_.data();
+  op.flags = options_.wait_for_ready
+                 ? GRPC_INITIAL_METADATA_WAIT_FOR_READY |
+                       GRPC_INITIAL_METADATA_WAIT_FOR_READY_EXPLICITLY_SET
+                 : 0;
+  op.reserved = nullptr;
+}
+
+void GrpcXdsTransport::GrpcStreamingCall::AddRecvInitialMetadataOp(
+    OpList& op_list) {
+  grpc_op& op = op_list.emplace_back();
+  memset(&op, 0, sizeof(op));
+  op.op = GRPC_OP_RECV_INITIAL_METADATA;
+  op.data.recv_initial_metadata.recv_initial_metadata = &initial_metadata_recv_;
+  op.flags = 0;
+  op.reserved = nullptr;
+}
+
+void GrpcXdsTransport::GrpcStreamingCall::AddRecvTrailingMetadataOp(
+    OpList& op_list) {
+  grpc_op& op = op_list.emplace_back();
+  memset(&op, 0, sizeof(op));
+  op.op = GRPC_OP_RECV_STATUS_ON_CLIENT;
+  op.data.recv_status_on_client.trailing_metadata = &trailing_metadata_recv_;
+  op.data.recv_status_on_client.status = &status_code_;
+  op.data.recv_status_on_client.status_details = &status_details_;
+  op.flags = 0;
+  op.reserved = nullptr;
+}
+
+void GrpcXdsTransport::GrpcStreamingCall::AddSendCloseFromClientOp(
+    OpList& op_list) {
+  grpc_op& op = op_list.emplace_back();
+  memset(&op, 0, sizeof(op));
+  op.op = GRPC_OP_SEND_CLOSE_FROM_CLIENT;
+  op.flags = 0;
+  op.reserved = nullptr;
+}
+
+void GrpcXdsTransport::GrpcStreamingCall::AddSendMessageOp(std::string payload,
+                                                           OpList& op_list) {
+  grpc_slice slice = grpc_slice_from_cpp_string(std::move(payload));
+  send_message_payload_ = grpc_raw_byte_buffer_create(&slice, 1);
+  CSliceUnref(slice);
+  grpc_op& op = op_list.emplace_back();
+  memset(&op, 0, sizeof(op));
+  op.op = GRPC_OP_SEND_MESSAGE;
+  op.data.send_message.send_message = send_message_payload_;
+  op.flags = 0;
+  op.reserved = nullptr;
+}
+
+void GrpcXdsTransport::GrpcStreamingCall::StartBatch(const OpList& op_list,
+                                                     const char* ref_reason,
+                                                     grpc_closure* closure) {
+  Ref(DEBUG_LOCATION, ref_reason).release();
+  grpc_call_error call_error = grpc_call_start_batch_and_execute(
+      call_, op_list.data(), op_list.size(), closure);
+  GRPC_CHECK_EQ(call_error, GRPC_CALL_OK);
+}
+
+GrpcXdsTransport::GrpcStreamingCall::~GrpcStreamingCall() {
   grpc_metadata_array_destroy(&trailing_metadata_recv_);
   grpc_byte_buffer_destroy(send_message_payload_);
   grpc_byte_buffer_destroy(recv_message_payload_);
   CSliceUnref(status_details_);
+  for (auto& md : send_initial_metadata_) {
+    CSliceUnref(md.key);
+    CSliceUnref(md.value);
+  }
   GRPC_CHECK_NE(call_, nullptr);
   grpc_call_unref(call_);
 }
 
-void GrpcXdsTransportFactory::GrpcXdsTransport::GrpcStreamingCall::Orphan() {
+void GrpcXdsTransport::GrpcStreamingCall::Orphan() {
   GRPC_CHECK_NE(call_, nullptr);
   // If we are here because xds_client wants to cancel the call,
   // OnStatusReceived() will complete the cancellation and clean up.
   // Otherwise, we are here because xds_client has to orphan a failed call,
   // in which case the following cancellation will be a no-op.
   grpc_call_cancel_internal(call_);
-  // Note that the initial ref is held by OnStatusReceived(), so the
-  // corresponding unref happens there instead of here.
+  Unref(DEBUG_LOCATION, "Orphan");
 }
 
-void GrpcXdsTransportFactory::GrpcXdsTransport::GrpcStreamingCall::SendMessage(
-    std::string payload) {
-  // Create payload.
-  grpc_slice slice = grpc_slice_from_cpp_string(std::move(payload));
-  send_message_payload_ = grpc_raw_byte_buffer_create(&slice, 1);
-  CSliceUnref(slice);
-  // Send the message.
-  grpc_op op;
-  memset(&op, 0, sizeof(op));
-  op.op = GRPC_OP_SEND_MESSAGE;
-  op.data.send_message.send_message = send_message_payload_;
-  Ref(DEBUG_LOCATION, "OnRequestSent").release();
-  grpc_call_error call_error =
-      grpc_call_start_batch_and_execute(call_, &op, 1, &on_request_sent_);
-  GRPC_CHECK_EQ(call_error, GRPC_CALL_OK);
+void GrpcXdsTransport::GrpcStreamingCall::SendMessage(std::string payload,
+                                                      bool send_half_close) {
+  OpList op_list;
+  if (!sent_initial_metadata_) {
+    sent_initial_metadata_ = true;
+    AddSendInitialMetadataOp(op_list);
+  }
+  AddSendMessageOp(std::move(payload), op_list);
+  if (send_half_close) {
+    AddSendCloseFromClientOp(op_list);
+  }
+  StartBatch(op_list, "OnRequestSent", &on_request_sent_);
 }
 
-void GrpcXdsTransportFactory::GrpcXdsTransport::GrpcStreamingCall::
-    StartRecvMessage() {
-  Ref(DEBUG_LOCATION, "StartRecvMessage").release();
-  grpc_op op;
+void GrpcXdsTransport::GrpcStreamingCall::StartRecvMessage() {
+  OpList op_list;
+  grpc_op& op = op_list.emplace_back();
   memset(&op, 0, sizeof(op));
   op.op = GRPC_OP_RECV_MESSAGE;
   op.data.recv_message.recv_message = &recv_message_payload_;
-  GRPC_CHECK_NE(call_, nullptr);
-  const grpc_call_error call_error =
-      grpc_call_start_batch_and_execute(call_, &op, 1, &on_response_received_);
-  GRPC_CHECK_EQ(call_error, GRPC_CALL_OK);
+  op.flags = 0;
+  op.reserved = nullptr;
+  StartBatch(op_list, "StartRecvMessage", &on_response_received_);
 }
 
-void GrpcXdsTransportFactory::GrpcXdsTransport::GrpcStreamingCall::
-    OnRecvInitialMetadata(void* arg, grpc_error_handle /*error*/) {
+void GrpcXdsTransport::GrpcStreamingCall::SendHalfClose() {
+  OpList op_list;
+  AddSendCloseFromClientOp(op_list);
+  StartBatch(op_list, "SendHalfClose", &on_half_closed_);
+}
+
+void GrpcXdsTransport::GrpcStreamingCall::OnRecvInitialMetadata(
+    void* arg, grpc_error_handle /*error*/) {
   RefCountedPtr<GrpcStreamingCall> self(static_cast<GrpcStreamingCall*>(arg));
   grpc_metadata_array_destroy(&self->initial_metadata_recv_);
 }
 
-void GrpcXdsTransportFactory::GrpcXdsTransport::GrpcStreamingCall::
-    OnRequestSent(void* arg, grpc_error_handle error) {
+void GrpcXdsTransport::GrpcStreamingCall::OnRequestSent(
+    void* arg, grpc_error_handle error) {
   RefCountedPtr<GrpcStreamingCall> self(static_cast<GrpcStreamingCall*>(arg));
   // Clean up the sent message.
   grpc_byte_buffer_destroy(self->send_message_payload_);
@@ -197,8 +257,13 @@ void GrpcXdsTransportFactory::GrpcXdsTransport::GrpcStreamingCall::
   self->event_handler_->OnRequestSent(error.ok());
 }
 
-void GrpcXdsTransportFactory::GrpcXdsTransport::GrpcStreamingCall::
-    OnResponseReceived(void* arg, grpc_error_handle /*error*/) {
+void GrpcXdsTransport::GrpcStreamingCall::OnHalfClosed(
+    void* arg, grpc_error_handle /*error*/) {
+  RefCountedPtr<GrpcStreamingCall> self(static_cast<GrpcStreamingCall*>(arg));
+}
+
+void GrpcXdsTransport::GrpcStreamingCall::OnResponseReceived(
+    void* arg, grpc_error_handle /*error*/) {
   RefCountedPtr<GrpcStreamingCall> self(static_cast<GrpcStreamingCall*>(arg));
   // If there was no payload, then we received status before we received
   // another message, so we stop reading.
@@ -215,8 +280,8 @@ void GrpcXdsTransportFactory::GrpcXdsTransport::GrpcStreamingCall::
   }
 }
 
-void GrpcXdsTransportFactory::GrpcXdsTransport::GrpcStreamingCall::
-    OnStatusReceived(void* arg, grpc_error_handle /*error*/) {
+void GrpcXdsTransport::GrpcStreamingCall::OnStatusReceived(
+    void* arg, grpc_error_handle /*error*/) {
   RefCountedPtr<GrpcStreamingCall> self(static_cast<GrpcStreamingCall*>(arg));
   self->event_handler_->OnStatusReceived(
       absl::Status(static_cast<absl::StatusCode>(self->status_code_),
@@ -224,13 +289,15 @@ void GrpcXdsTransportFactory::GrpcXdsTransport::GrpcStreamingCall::
 }
 
 //
-// GrpcXdsTransportFactory::GrpcXdsTransport::StateWatcher
+// StateWatcher
 //
 
-class GrpcXdsTransportFactory::GrpcXdsTransport::StateWatcher final
-    : public AsyncConnectivityStateWatcherInterface {
+namespace {
+
+class StateWatcher final : public AsyncConnectivityStateWatcherInterface {
  public:
-  explicit StateWatcher(RefCountedPtr<ConnectivityFailureWatcher> watcher)
+  explicit StateWatcher(
+      RefCountedPtr<XdsTransport::ConnectivityFailureWatcher> watcher)
       : watcher_(std::move(watcher)) {}
 
  private:
@@ -243,75 +310,41 @@ class GrpcXdsTransportFactory::GrpcXdsTransport::StateWatcher final
     }
   }
 
-  RefCountedPtr<ConnectivityFailureWatcher> watcher_;
+  RefCountedPtr<XdsTransport::ConnectivityFailureWatcher> watcher_;
 };
-
-//
-// GrpcXdsTransportFactory::GrpcXdsTransport
-//
-
-namespace {
-
-RefCountedPtr<Channel> CreateXdsChannel(const ChannelArgs& args,
-                                        const GrpcXdsServerInterface& server) {
-  RefCountedPtr<grpc_channel_credentials> channel_creds =
-      CoreConfiguration::Get().channel_creds_registry().CreateChannelCreds(
-          server.channel_creds_config());
-  RefCountedPtr<grpc_call_credentials> call_creds;
-  for (const auto& call_creds_config : server.call_creds_configs()) {
-    RefCountedPtr<grpc_call_credentials> creds =
-        CoreConfiguration::Get().call_creds_registry().CreateCallCreds(
-            call_creds_config);
-    if (call_creds == nullptr) {
-      call_creds = std::move(creds);
-    } else {
-      call_creds = MakeRefCounted<grpc_composite_call_credentials>(
-          std::move(call_creds), std::move(creds));
-    }
-  }
-  if (call_creds != nullptr) {
-    channel_creds = MakeRefCounted<grpc_composite_channel_credentials>(
-        std::move(channel_creds), std::move(call_creds));
-  }
-  return RefCountedPtr<Channel>(Channel::FromC(grpc_channel_create(
-      server.server_uri().c_str(), channel_creds.get(), args.ToC().get())));
-}
 
 }  // namespace
 
-GrpcXdsTransportFactory::GrpcXdsTransport::GrpcXdsTransport(
-    WeakRefCountedPtr<GrpcXdsTransportFactory> factory,
-    const XdsBootstrap::XdsServerTarget& server, absl::Status* status)
+//
+// GrpcXdsTransport
+//
+
+GrpcXdsTransport::GrpcXdsTransport(
+    std::string key, RefCountedPtr<SharedChannel> channel,
+    RefCountedPtr<grpc_call_credentials> call_creds,
+    std::vector<std::pair<std::string, std::string>> initial_metadata,
+    Duration timeout)
     : XdsTransport(GRPC_TRACE_FLAG_ENABLED(xds_client_refcount)
                        ? "GrpcXdsTransport"
                        : nullptr),
-      factory_(std::move(factory)),
-      key_(server.Key()) {
+      key_(std::move(key)),
+      channel_(std::move(channel)),
+      call_creds_(std::move(call_creds)),
+      initial_metadata_(std::move(initial_metadata)),
+      timeout_(timeout) {
   GRPC_TRACE_LOG(xds_client, INFO)
       << "[GrpcXdsTransport " << this << "] created";
-  channel_ = CreateXdsChannel(factory_->args_,
-                              DownCast<const GrpcXdsServerInterface&>(server));
-  GRPC_CHECK(channel_ != nullptr);
-  if (channel_->IsLame()) {
-    *status = absl::UnavailableError("xds client has a lame channel");
-  }
 }
 
-GrpcXdsTransportFactory::GrpcXdsTransport::~GrpcXdsTransport() {
+GrpcXdsTransport::~GrpcXdsTransport() {
   GRPC_TRACE_LOG(xds_client, INFO)
       << "[GrpcXdsTransport " << this << "] destroying";
 }
 
-void GrpcXdsTransportFactory::GrpcXdsTransport::Orphaned() {
+void GrpcXdsTransport::Orphaned() {
   GRPC_TRACE_LOG(xds_client, INFO)
       << "[GrpcXdsTransport " << this << "] orphaned";
-  {
-    MutexLock lock(&factory_->mu_);
-    auto it = factory_->transports_.find(key_);
-    if (it != factory_->transports_.end() && it->second == this) {
-      factory_->transports_.erase(it);
-    }
-  }
+  channel_->OnTransportOrphaned(key_, this);
   // Do an async hop before unreffing.  This avoids a deadlock upon
   // shutdown in the case where the xDS channel is itself an xDS channel
   // (e.g., when using one control plane to find another control plane).
@@ -322,89 +355,47 @@ void GrpcXdsTransportFactory::GrpcXdsTransport::Orphaned() {
       });
 }
 
-void GrpcXdsTransportFactory::GrpcXdsTransport::StartConnectivityFailureWatch(
+void GrpcXdsTransport::StartConnectivityFailureWatch(
     RefCountedPtr<ConnectivityFailureWatcher> watcher) {
-  if (channel_->IsLame()) return;
+  if (channel_->channel()->IsLame()) return;
   auto* state_watcher = new StateWatcher(watcher);
   {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     watchers_.emplace(watcher, state_watcher);
   }
-  channel_->AddConnectivityWatcher(
+  channel_->channel()->AddConnectivityWatcher(
       GRPC_CHANNEL_IDLE,
       OrphanablePtr<AsyncConnectivityStateWatcherInterface>(state_watcher));
 }
 
-void GrpcXdsTransportFactory::GrpcXdsTransport::StopConnectivityFailureWatch(
+void GrpcXdsTransport::StopConnectivityFailureWatch(
     const RefCountedPtr<ConnectivityFailureWatcher>& watcher) {
-  if (channel_->IsLame()) return;
-  StateWatcher* state_watcher = nullptr;
+  if (channel_->channel()->IsLame()) return;
+  AsyncConnectivityStateWatcherInterface* state_watcher = nullptr;
   {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     auto it = watchers_.find(watcher);
     if (it == watchers_.end()) return;
     state_watcher = it->second;
     watchers_.erase(it);
   }
-  channel_->RemoveConnectivityWatcher(state_watcher);
+  channel_->channel()->RemoveConnectivityWatcher(state_watcher);
 }
 
-OrphanablePtr<XdsTransportFactory::XdsTransport::StreamingCall>
-GrpcXdsTransportFactory::GrpcXdsTransport::CreateStreamingCall(
+OrphanablePtr<XdsTransport::StreamingCall>
+GrpcXdsTransport::CreateStreamingCall(
     const char* method,
-    std::unique_ptr<StreamingCall::EventHandler> event_handler) {
+    std::unique_ptr<StreamingCall::EventHandler> event_handler,
+    CallOptions options) {
   return MakeOrphanable<GrpcStreamingCall>(
-      factory_.WeakRef(DEBUG_LOCATION, "StreamingCall"), channel_.get(), method,
-      std::move(event_handler));
+      channel_, method, std::move(event_handler), call_creds_.get(),
+      initial_metadata_, timeout_, options);
 }
 
-void GrpcXdsTransportFactory::GrpcXdsTransport::ResetBackoff() {
-  channel_->ResetConnectionBackoff();
+void GrpcXdsTransport::ResetBackoff() {
+  channel_->channel()->ResetConnectionBackoff();
 }
 
-//
-// GrpcXdsTransportFactory
-//
-
-namespace {
-
-ChannelArgs ModifyChannelArgs(const ChannelArgs& args) {
-  return args.Set(GRPC_ARG_KEEPALIVE_TIME_MS, Duration::Minutes(5).millis());
-}
-
-}  // namespace
-
-GrpcXdsTransportFactory::GrpcXdsTransportFactory(const ChannelArgs& args)
-    : args_(ModifyChannelArgs(args)),
-      interested_parties_(grpc_pollset_set_create()) {
-  // Calling grpc_init to ensure gRPC does not shut down until the XdsClient is
-  // destroyed.
-  InitInternally();
-}
-
-GrpcXdsTransportFactory::~GrpcXdsTransportFactory() {
-  grpc_pollset_set_destroy(interested_parties_);
-  // Calling grpc_shutdown to ensure gRPC does not shut down until the XdsClient
-  // is destroyed.
-  ShutdownInternally();
-}
-
-RefCountedPtr<XdsTransportFactory::XdsTransport>
-GrpcXdsTransportFactory::GetTransport(
-    const XdsBootstrap::XdsServerTarget& server, absl::Status* status) {
-  std::string key = server.Key();
-  RefCountedPtr<GrpcXdsTransport> transport;
-  MutexLock lock(&mu_);
-  auto it = transports_.find(key);
-  if (it != transports_.end()) {
-    transport = it->second->RefIfNonZero().TakeAsSubclass<GrpcXdsTransport>();
-  }
-  if (transport == nullptr) {
-    transport = MakeRefCounted<GrpcXdsTransport>(
-        WeakRefAsSubclass<GrpcXdsTransportFactory>(), server, status);
-    transports_.emplace(std::move(key), transport.get());
-  }
-  return transport;
-}
+Channel* GrpcXdsTransport::channel() const { return channel_->channel(); }
 
 }  // namespace grpc_core

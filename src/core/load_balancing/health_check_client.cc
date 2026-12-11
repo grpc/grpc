@@ -30,6 +30,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "grpc/health/v1/health.upb.h"
 #include "src/core/channelz/channel_trace.h"
 #include "src/core/client_channel/client_channel_internal.h"
 #include "src/core/client_channel/subchannel.h"
@@ -52,7 +53,6 @@
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/sync.h"
 #include "src/core/util/work_serializer.h"
-#include "src/proto/grpc/health/v1/health.upb.h"
 #include "upb/base/string_view.h"
 #include "upb/mem/arena.hpp"
 #include "absl/log/log.h"
@@ -123,7 +123,7 @@ void HealthProducer::HealthChecker::NotifyWatchersLocked(
       << "HealthProducer " << producer_.get() << " HealthChecker " << this
       << ": reporting state " << ConnectivityStateName(state) << " to watchers";
   work_serializer_->Run([self = Ref(), state, status = std::move(status)]() {
-    MutexLock lock(&self->producer_->mu_);
+    MutexLock lock(self->producer_->mu_);
     for (HealthWatcher* watcher : self->watchers_) {
       watcher->Notify(state, status);
     }
@@ -142,7 +142,7 @@ void HealthProducer::HealthChecker::OnHealthWatchStatusChange(
   }
   work_serializer_->Run(
       [self = Ref(), state, status = std::move(use_status)]() mutable {
-        MutexLock lock(&self->producer_->mu_);
+        MutexLock lock(self->producer_->mu_);
         if (self->stream_client_ != nullptr) {
           self->state_ = state;
           self->status_ = std::move(status);
@@ -263,8 +263,7 @@ void HealthProducer::HealthChecker::StartHealthStreamLocked() {
       << "HealthProducer " << producer_.get() << " HealthChecker " << this
       << ": creating HealthClient for \"" << health_check_service_name_ << "\"";
   stream_client_ = MakeOrphanable<SubchannelStreamClient>(
-      producer_->connected_subchannel_, producer_->subchannel_->pollset_set(),
-      std::make_unique<HealthStreamEventHandler>(Ref()),
+      producer_->subchannel_, std::make_unique<HealthStreamEventHandler>(Ref()),
       GRPC_TRACE_FLAG_ENABLED(health_check_client) ? "HealthClient" : nullptr);
 }
 
@@ -304,10 +303,6 @@ void HealthProducer::Start(WeakRefCountedPtr<Subchannel> subchannel) {
       << "HealthProducer " << this << ": starting with subchannel "
       << subchannel.get();
   subchannel_ = std::move(subchannel);
-  {
-    MutexLock lock(&mu_);
-    connected_subchannel_ = subchannel_->connected_subchannel();
-  }
   auto connectivity_watcher =
       MakeRefCounted<ConnectivityWatcher>(WeakRefAsSubclass<HealthProducer>());
   connectivity_watcher_ = connectivity_watcher.get();
@@ -318,7 +313,7 @@ void HealthProducer::Orphaned() {
   GRPC_TRACE_LOG(health_check_client, INFO)
       << "HealthProducer " << this << ": shutting down";
   {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     health_checkers_.clear();
   }
   subchannel_->CancelConnectivityStateWatch(connectivity_watcher_);
@@ -328,7 +323,7 @@ void HealthProducer::Orphaned() {
 void HealthProducer::AddWatcher(
     HealthWatcher* watcher,
     const std::optional<std::string>& health_check_service_name) {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   grpc_pollset_set_add_pollset_set(interested_parties_,
                                    watcher->interested_parties());
   if (!health_check_service_name.has_value()) {
@@ -349,7 +344,7 @@ void HealthProducer::AddWatcher(
 void HealthProducer::RemoveWatcher(
     HealthWatcher* watcher,
     const std::optional<std::string>& health_check_service_name) {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   grpc_pollset_set_del_pollset_set(interested_parties_,
                                    watcher->interested_parties());
   if (!health_check_service_name.has_value()) {
@@ -368,16 +363,7 @@ void HealthProducer::OnConnectivityStateChange(grpc_connectivity_state state,
       << "HealthProducer " << this
       << ": subchannel state update: state=" << ConnectivityStateName(state)
       << " status=" << status;
-  MutexLock lock(&mu_);
-  if (state == GRPC_CHANNEL_READY) {
-    connected_subchannel_ = subchannel_->connected_subchannel();
-    // If the subchannel became disconnected again before we got this
-    // notification, then just ignore the READY notification.  We should
-    // get another notification shortly indicating a different state.
-    if (connected_subchannel_ == nullptr) return;
-  } else {
-    connected_subchannel_.reset();
-  }
+  MutexLock lock(mu_);
   state_ = state;
   status_ = status;
   for (const auto& [_, health_checker] : health_checkers_) {

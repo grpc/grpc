@@ -42,6 +42,7 @@
 #include "src/core/telemetry/instrument.h"
 #include "src/core/telemetry/metrics.h"
 #include "src/core/util/down_cast.h"
+#include "src/core/util/match.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
@@ -92,7 +93,9 @@ class LabelsInjector {
   // false when callback returns false.
   virtual bool AddOptionalLabels(
       bool is_client,
-      absl::Span<const grpc_core::RefCountedStringValue> optional_labels,
+      absl::Span<const std::variant<grpc_core::RefCountedStringValue,
+                                    absl::string_view>>
+          optional_labels,
       opentelemetry::nostd::function_ref<
           bool(opentelemetry::nostd::string_view,
                opentelemetry::common::AttributeValue)>
@@ -102,8 +105,9 @@ class LabelsInjector {
   // produce through the AddOptionalLabels method.
   virtual size_t GetOptionalLabelsSize(
       bool is_client,
-      absl::Span<const grpc_core::RefCountedStringValue> optional_labels)
-      const = 0;
+      absl::Span<const std::variant<grpc_core::RefCountedStringValue,
+                                    absl::string_view>>
+          optional_labels) const = 0;
 };
 
 class InternalOpenTelemetryPluginOption
@@ -122,6 +126,7 @@ class InternalOpenTelemetryPluginOption
 absl::string_view OpenTelemetryMethodKey();
 absl::string_view OpenTelemetryStatusKey();
 absl::string_view OpenTelemetryTargetKey();
+absl::string_view OpenTelemetryCustomLabelKey();
 
 class OpenTelemetryPluginBuilderImpl {
  public:
@@ -136,6 +141,7 @@ class OpenTelemetryPluginBuilderImpl {
   // grpc.client.attempt.duration
   // grpc.client.attempt.sent_total_compressed_message_size
   // grpc.client.attempt.rcvd_total_compressed_message_size
+  // grpc.client.call.duration
   // grpc.server.call.started
   // grpc.server.call.duration
   // grpc.server.call.sent_total_compressed_message_size
@@ -246,6 +252,17 @@ class OpenTelemetryPluginImpl
   grpc_core::RefCountedPtr<grpc_core::CollectionScope> GetCollectionScope()
       const override {
     return collection_scope_;
+  }
+
+  static absl::string_view GetOptionalLabelValue(
+      const std::variant<grpc_core::RefCountedStringValue, absl::string_view>&
+          v) {
+    return grpc_core::Match(
+        v,
+        [](const grpc_core::RefCountedStringValue& value) {
+          return value.as_string_view();
+        },
+        [](absl::string_view value) { return value; });
   }
 
  private:
@@ -374,6 +391,7 @@ class OpenTelemetryPluginImpl
       std::unique_ptr<opentelemetry::metrics::Histogram<uint64_t>>
           transparent_retries;
       std::unique_ptr<opentelemetry::metrics::Histogram<double>> retry_delay;
+      std::unique_ptr<opentelemetry::metrics::Histogram<double>> duration;
     } call;
     struct Attempt {
       std::unique_ptr<opentelemetry::metrics::Counter<uint64_t>> started;
@@ -468,6 +486,7 @@ class OpenTelemetryPluginImpl
       grpc_core::GlobalInstrumentsRegistry::GlobalInstrumentHandle handle,
       double value, absl::Span<const absl::string_view> label_values,
       absl::Span<const absl::string_view> optional_values) override;
+
   void RecordHistogram(
       grpc_core::GlobalInstrumentsRegistry::GlobalInstrumentHandle handle,
       uint64_t value, absl::Span<const absl::string_view> label_values,
@@ -476,6 +495,15 @@ class OpenTelemetryPluginImpl
       grpc_core::GlobalInstrumentsRegistry::GlobalInstrumentHandle handle,
       double value, absl::Span<const absl::string_view> label_values,
       absl::Span<const absl::string_view> optional_values) override;
+  void RecordHistogram(
+      const grpc_core::InstrumentMetadata::Description* description,
+      int64_t value, absl::Span<const std::string> label_values) override;
+  void RecordHistogram(
+      const grpc_core::InstrumentMetadata::Description* description,
+      double value, absl::Span<const std::string> label_values) override;
+  bool UsesPushBasedInstruments() const override {
+    return !uint64_histograms_.empty() || !double_histograms_.empty();
+  }
   void AddCallback(grpc_core::RegisteredMetricCallback* callback)
       ABSL_LOCKS_EXCLUDED(mu_) override;
   void RemoveCallback(grpc_core::RegisteredMetricCallback* callback)
@@ -581,8 +609,15 @@ class OpenTelemetryPluginImpl
   absl::AnyInvocable<bool(
       const OpenTelemetryPluginBuilder::ChannelScope& /*scope*/) const>
       channel_scope_filter_;
-  std::vector<std::string> collapse_labels_;  // const after init
   std::vector<std::unique_ptr<ExporterCallback>> exporter_callbacks_;
+  absl::flat_hash_map<
+      const grpc_core::InstrumentMetadata::Description*,
+      std::unique_ptr<opentelemetry::metrics::Histogram<uint64_t>>>
+      uint64_histograms_;
+  absl::flat_hash_map<
+      const grpc_core::InstrumentMetadata::Description*,
+      std::unique_ptr<opentelemetry::metrics::Histogram<double>>>
+      double_histograms_;
   grpc_core::RefCountedPtr<grpc_core::CollectionScope> collection_scope_;
 };
 

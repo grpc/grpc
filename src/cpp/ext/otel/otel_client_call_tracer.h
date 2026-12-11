@@ -24,6 +24,7 @@
 #include <stdint.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "opentelemetry/trace/span.h"
@@ -75,7 +76,15 @@ class OpenTelemetryPluginImpl::ClientCallTracerInterface
 
     void RecordSendInitialMetadata(
         grpc_metadata_batch* send_initial_metadata) override;
+    void MutateSendInitialMetadata(
+        grpc_metadata_batch* send_initial_metadata) override;
     void RecordSendTrailingMetadata(
+        grpc_metadata_batch* send_trailing_metadata) override {
+      GRPC_CHECK(
+          !grpc_core::IsCallTracerSendTrailingMetadataIsAnAnnotationEnabled());
+      MutateSendTrailingMetadata(send_trailing_metadata);
+    }
+    void MutateSendTrailingMetadata(
         grpc_metadata_batch* /*send_trailing_metadata*/) override {}
     void RecordSendMessage(const grpc_core::Message& send_message) override;
     void RecordSendCompressedMessage(
@@ -105,14 +114,19 @@ class OpenTelemetryPluginImpl::ClientCallTracerInterface
     class TcpCallTracer;
 
     void PopulateLabelInjectors(grpc_metadata_batch* metadata);
+    void SetOptionalLabelImpl(
+        OptionalLabelKey key,
+        std::variant<grpc_core::RefCountedStringValue, absl::string_view>
+            value);
 
     ClientCallTracerInterface* const parent_;
     // Start time (for measuring latency).
     absl::Time start_time_;
     std::unique_ptr<LabelsIterable> injected_labels_;
     // Avoid std::map to avoid per-call allocations.
-    std::array<grpc_core::RefCountedStringValue,
-               static_cast<size_t>(OptionalLabelKey::kSize)>
+    std::array<
+        std::variant<grpc_core::RefCountedStringValue, absl::string_view>,
+        static_cast<size_t>(OptionalLabelKey::kSize)>
         optional_labels_;
     std::vector<std::unique_ptr<LabelsIterable>>
         injected_labels_from_plugin_options_;
@@ -148,9 +162,17 @@ class OpenTelemetryPluginImpl::ClientCallTracerInterface
       bool is_transparent_retry) override;
   void RecordAnnotation(absl::string_view annotation) override;
   void RecordAnnotation(const Annotation& /*annotation*/) override;
+  void RecordEnd(const absl::Status& status) override;
 
  private:
+  using AttributeVector =
+      absl::InlinedVector<std::pair<opentelemetry::nostd::string_view,
+                                    opentelemetry::common::AttributeValue>,
+                          4>;
+
   absl::string_view MethodForStats() const;
+  AttributeVector GetAttributes(
+      std::optional<grpc_status_code> status_code = std::nullopt) const;
 
   // Client method.
   grpc_core::Slice path_;
@@ -171,6 +193,7 @@ class OpenTelemetryPluginImpl::ClientCallTracerInterface
   absl::Time time_at_last_attempt_end_ ABSL_GUARDED_BY(&mu_);
   uint64_t num_active_attempts_ ABSL_GUARDED_BY(&mu_) = 0;
   opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> span_;
+  absl::Time start_time_;
 };
 
 }  // namespace internal

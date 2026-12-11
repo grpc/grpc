@@ -23,8 +23,8 @@
 #include <grpc/support/time.h>
 
 #include <memory>
-#include <optional>
 #include <string>
+#include <variant>
 
 #include "src/core/call/message.h"
 #include "src/core/call/metadata_batch.h"
@@ -32,10 +32,10 @@
 #include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/promise/context.h"
 #include "src/core/lib/resource_quota/arena.h"
-#include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/lib/transport/call_final_info.h"
 #include "src/core/telemetry/tcp_tracer.h"
 #include "src/core/util/ref_counted_string.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 
@@ -70,15 +70,21 @@ class CallTracerAnnotationInterface {
   enum class AnnotationType {
     kMetadataSizes,
     kHttpTransport,
+    kSendInitialMetadata,
+    kSendTrailingMetadata,
     kDoNotUse_MustBeLast,
   };
 
   // Base class to define a new type of annotation.
   class Annotation {
    public:
+    using ValueType = std::variant<bool, int64_t, double, absl::string_view>;
+
     explicit Annotation(AnnotationType type) : type_(type) {}
     AnnotationType type() const { return type_; }
     virtual std::string ToString() const = 0;
+    virtual void ForEachKeyValue(
+        absl::FunctionRef<void(absl::string_view, ValueType)>) const = 0;
     virtual ~Annotation() = default;
 
    private:
@@ -100,6 +106,38 @@ class CallTracerAnnotationInterface {
   virtual bool IsDelegatingTracer() { return false; }
 };
 
+class SendInitialMetadataAnnotation final
+    : public CallTracerAnnotationInterface::Annotation {
+ public:
+  explicit SendInitialMetadataAnnotation(grpc_metadata_batch* metadata)
+      : Annotation(CallTracerAnnotationInterface::AnnotationType::
+                       kSendInitialMetadata),
+        metadata_(metadata) {}
+  const grpc_metadata_batch* metadata() const { return metadata_; }
+  std::string ToString() const override;
+  void ForEachKeyValue(
+      absl::FunctionRef<void(absl::string_view, ValueType)> f) const override;
+
+ private:
+  const grpc_metadata_batch* metadata_;
+};
+
+class SendTrailingMetadataAnnotation final
+    : public CallTracerAnnotationInterface::Annotation {
+ public:
+  explicit SendTrailingMetadataAnnotation(grpc_metadata_batch* metadata)
+      : Annotation(CallTracerAnnotationInterface::AnnotationType::
+                       kSendTrailingMetadata),
+        metadata_(metadata) {}
+  const grpc_metadata_batch* metadata() const { return metadata_; }
+  std::string ToString() const override;
+  void ForEachKeyValue(
+      absl::FunctionRef<void(absl::string_view, ValueType)> f) const override;
+
+ private:
+  const grpc_metadata_batch* metadata_;
+};
+
 // The base class for CallAttemptTracer and ServerCallTracer.
 // TODO(yashykt): What's a better name for this?
 class CallTracerInterface : public CallTracerAnnotationInterface {
@@ -109,7 +147,11 @@ class CallTracerInterface : public CallTracerAnnotationInterface {
   // arguments.
   virtual void RecordSendInitialMetadata(
       grpc_metadata_batch* send_initial_metadata) = 0;
+  virtual void MutateSendInitialMetadata(
+      grpc_metadata_batch* send_initial_metadata) = 0;
   virtual void RecordSendTrailingMetadata(
+      grpc_metadata_batch* send_trailing_metadata) = 0;
+  virtual void MutateSendTrailingMetadata(
       grpc_metadata_batch* send_trailing_metadata) = 0;
   virtual void RecordSendMessage(const Message& send_message) = 0;
   // Only invoked if message was actually compressed.
@@ -147,7 +189,7 @@ class CallTracerInterface : public CallTracerAnnotationInterface {
 class ClientCallTracerInterface;
 class ServerCallTracerInterface;
 
-// Interface for a tracer that records activities on a call. Actual attempts for
+// Interface for a tracer that records activities on a call. Attempts for
 // this call are traced with CallAttemptTracer after invoking RecordNewAttempt()
 // on the ClientCallTracer object.
 class ClientCallTracerInterface : public CallTracerAnnotationInterface {
@@ -164,6 +206,7 @@ class ClientCallTracerInterface : public CallTracerAnnotationInterface {
       kXdsServiceNamespace,  // not public
       kLocality,
       kBackendService,
+      kTelemetryLabel,
       kSize  // should be last
     };
 
@@ -199,6 +242,11 @@ class ClientCallTracerInterface : public CallTracerAnnotationInterface {
   // RecordEnd() serves as an indication that the call stack is done with all
   // API calls, and the tracer library is free to destroy it after that.
   virtual CallAttemptTracer* StartNewAttempt(bool is_transparent_retry) = 0;
+  // Records the final status of the call when received by the client.
+  // Note: Unlike CallAttemptTracer::RecordEnd(), the tracer library MUST NOT
+  // destroy this object in RecordEnd(). Its lifetime must remain tied to the
+  // call's Arena.
+  virtual void RecordEnd(const absl::Status& status) = 0;
 };
 
 // Interface for a tracer that records activities on a server call.
@@ -282,12 +330,8 @@ class CallTracer : public CallSpan {
   explicit CallTracer(CallTracerInterface* interface)
       : CallSpan(interface), interface_(interface) {}
 
-  void RecordSendInitialMetadata(grpc_metadata_batch* send_initial_metadata) {
-    interface_->RecordSendInitialMetadata(send_initial_metadata);
-  }
-  void RecordSendTrailingMetadata(grpc_metadata_batch* send_trailing_metadata) {
-    interface_->RecordSendTrailingMetadata(send_trailing_metadata);
-  }
+  void RecordSendInitialMetadata(grpc_metadata_batch* send_initial_metadata);
+  void RecordSendTrailingMetadata(grpc_metadata_batch* send_trailing_metadata);
   void RecordSendMessage(const Message& send_message) {
     interface_->RecordSendMessage(send_message);
   }
@@ -338,6 +382,8 @@ class ClientCallTracer final : public CallSpan {
       bool is_transparent_retry) {
     return interface_->StartNewAttempt(is_transparent_retry);
   }
+
+  void RecordEnd(const absl::Status& status) { interface_->RecordEnd(status); }
 
  private:
   ClientCallTracerInterface* interface_;

@@ -212,17 +212,17 @@ class BaseNode : public DualRefCounted<BaseNode> {
   void Orphaned() override;
 
   bool HasParent(const BaseNode* parent) const {
-    MutexLock lock(&parent_mu_);
+    MutexLock lock(parent_mu_);
     return parents_.find(parent) != parents_.end();
   }
 
   void AddParent(BaseNode* parent) {
-    MutexLock lock(&parent_mu_);
+    MutexLock lock(parent_mu_);
     parents_.insert(parent->WeakRef());
   }
 
   void RemoveParent(BaseNode* parent) {
-    MutexLock lock(&parent_mu_);
+    MutexLock lock(parent_mu_);
     parents_.erase(parent);
   }
 
@@ -253,7 +253,7 @@ class BaseNode : public DualRefCounted<BaseNode> {
       std::shared_ptr<grpc_event_engine::experimental::EventEngine>
           event_engine,
       ZTrace::Callback callback);
-  Json::Object AdditionalInfo();
+  Json::Array AdditionalInfo();
 
   const ChannelTrace& trace() const { return trace_; }
   template <typename... Args>
@@ -331,14 +331,17 @@ class DataSinkImplementation {
   };
 
   void AddData(absl::string_view name, std::unique_ptr<Data> data);
-  Json::Object Finalize(bool timed_out);
+  Json::Array Finalize(bool timed_out);
   void Finalize(bool timed_out, grpc_channelz_v2_Entity* entity,
                 upb_Arena* arena);
 
  private:
   Mutex mu_;
-  std::map<std::string, std::unique_ptr<Data>> additional_info_
-      ABSL_GUARDED_BY(mu_);
+  struct Element {
+    std::string name;
+    std::unique_ptr<Data> data;
+  };
+  std::vector<Element> additional_info_ ABSL_GUARDED_BY(mu_);
 };
 
 // Wrapper around absl::AnyInvocable<void()> that is used to notify when the
@@ -501,7 +504,7 @@ class ChannelNode final : public BaseNode {
   void Orphaned() override {
     ChannelArgs to_destroy;
     {
-      MutexLock lock(&channel_args_mu_);
+      MutexLock lock(channel_args_mu_);
       std::swap(channel_args_, to_destroy);
     }
     BaseNode::Orphaned();
@@ -523,7 +526,7 @@ class ChannelNode final : public BaseNode {
   // proxy methods to composed classes.
   void SetChannelArgs(const ChannelArgs& channel_args) {
     ChannelArgs to_destroy;
-    MutexLock lock(&channel_args_mu_);
+    MutexLock lock(channel_args_mu_);
     std::swap(channel_args_, to_destroy);
     channel_args_ = channel_args;
   }
@@ -539,7 +542,7 @@ class ChannelNode final : public BaseNode {
   std::set<intptr_t> child_channels() const;
   std::set<intptr_t> child_subchannels() const;
   ChannelArgs channel_args() const {
-    MutexLock lock(&channel_args_mu_);
+    MutexLock lock(channel_args_mu_);
     return channel_args_;
   }
 
@@ -568,7 +571,7 @@ class SubchannelNode final : public BaseNode {
   void Orphaned() override {
     ChannelArgs to_destroy;
     {
-      MutexLock lock(&channel_args_mu_);
+      MutexLock lock(channel_args_mu_);
       std::swap(channel_args_, to_destroy);
     }
     BaseNode::Orphaned();
@@ -582,7 +585,7 @@ class SubchannelNode final : public BaseNode {
   // proxy methods to composed classes.
   void SetChannelArgs(const ChannelArgs& channel_args) {
     ChannelArgs to_destroy;
-    MutexLock lock(&channel_args_mu_);
+    MutexLock lock(channel_args_mu_);
     std::swap(channel_args_, to_destroy);
     channel_args_ = channel_args;
   }
@@ -594,7 +597,7 @@ class SubchannelNode final : public BaseNode {
   std::string connectivity_state() const;
   CallCounts GetCallCounts() const { return call_counter_.GetCallCounts(); }
   ChannelArgs channel_args() const {
-    MutexLock lock(&channel_args_mu_);
+    MutexLock lock(channel_args_mu_);
     return channel_args_;
   }
 
@@ -623,7 +626,7 @@ class ServerNode final : public BaseNode {
   void Orphaned() override {
     ChannelArgs to_destroy;
     {
-      MutexLock lock(&channel_args_mu_);
+      MutexLock lock(channel_args_mu_);
       std::swap(channel_args_, to_destroy);
     }
     BaseNode::Orphaned();
@@ -637,7 +640,7 @@ class ServerNode final : public BaseNode {
   // proxy methods to composed classes.
   void SetChannelArgs(const ChannelArgs& channel_args) {
     ChannelArgs to_destroy;
-    MutexLock lock(&channel_args_mu_);
+    MutexLock lock(channel_args_mu_);
     std::swap(channel_args_, to_destroy);
     channel_args_ = channel_args;
   }
@@ -652,7 +655,7 @@ class ServerNode final : public BaseNode {
   std::map<intptr_t, WeakRefCountedPtr<SocketNode>> child_sockets() const;
 
   ChannelArgs channel_args() const {
-    MutexLock lock(&channel_args_mu_);
+    MutexLock lock(channel_args_mu_);
     return channel_args_;
   }
 
@@ -802,8 +805,7 @@ class ListenSocketNode final : public BaseNode {
 
 class CallNode final : public BaseNode {
  public:
-  explicit CallNode(std::string name)
-      : BaseNode(EntityType::kCall, 0, std::move(name)) {
+  explicit CallNode() : BaseNode(EntityType::kCall, 0, std::string()) {
     NodeConstructed();
   }
 

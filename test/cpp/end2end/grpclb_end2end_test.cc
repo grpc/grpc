@@ -16,6 +16,7 @@
 
 #include <grpc/credentials.h>
 #include <grpc/grpc.h>
+#include <grpc/lb/v1/load_balancer.grpc.pb.h>
 #include <grpc/support/alloc.h>
 #include <grpc/support/time.h>
 #include <grpcpp/channel.h>
@@ -50,13 +51,13 @@
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/sync.h"
 #include "src/cpp/server/secure_server_credentials.h"
-#include "src/proto/grpc/lb/v1/load_balancer.grpc.pb.h"
 #include "src/proto/grpc/testing/echo.grpc.pb.h"
 #include "test/core/test_util/port.h"
 #include "test/core/test_util/resolve_localhost_ip46.h"
 #include "test/core/test_util/test_call_creds.h"
 #include "test/core/test_util/test_config.h"
 #include "test/cpp/end2end/counted_service.h"
+#include "test/cpp/end2end/end2end_test_utils.h"
 #include "test/cpp/end2end/test_service_impl.h"
 #include "test/cpp/util/credentials.h"
 #include "test/cpp/util/test_config.h"
@@ -93,6 +94,9 @@ using grpc::lb::v1::LoadBalanceResponse;
 
 using grpc_core::SourceLocation;
 
+// TODO(tjagtap) [PH2][P3][OSS] grpclb is used only by OSS customers. This
+// entire test suite will need to pass before PH2 can be enabled for OSS users.
+
 namespace grpc {
 namespace testing {
 namespace {
@@ -124,15 +128,15 @@ class BackendServiceImpl : public BackendService {
               EchoResponse* response) override {
     // The backend should not see a test user agent configured at the client
     // using GRPC_ARG_GRPCLB_CHANNEL_ARGS.
-    auto it = context->client_metadata().find("user-agent");
-    if (it != context->client_metadata().end()) {
+    auto [it, end] = context->client_metadata().equal_range("user-agent");
+    if (it != end) {
       EXPECT_FALSE(it->second.starts_with(kGrpclbSpecificUserAgentString));
     }
     // Backend should receive the call credentials metadata.
-    auto call_credentials_entry =
-        context->client_metadata().find(kCallCredsMdKey);
-    EXPECT_NE(call_credentials_entry, context->client_metadata().end());
-    if (call_credentials_entry != context->client_metadata().end()) {
+    auto [call_credentials_entry, call_credentials_end] =
+        context->client_metadata().equal_range(kCallCredsMdKey);
+    EXPECT_NE(call_credentials_entry, call_credentials_end);
+    if (call_credentials_entry != call_credentials_end) {
       EXPECT_EQ(call_credentials_entry->second, kCallCredsMdValue);
     }
     IncreaseRequestCount();
@@ -147,13 +151,13 @@ class BackendServiceImpl : public BackendService {
   void Shutdown() {}
 
   std::set<std::string> clients() {
-    grpc_core::MutexLock lock(&clients_mu_);
+    grpc_core::MutexLock lock(clients_mu_);
     return clients_;
   }
 
  private:
   void AddClient(const std::string& client) {
-    grpc_core::MutexLock lock(&clients_mu_);
+    grpc_core::MutexLock lock(clients_mu_);
     clients_.insert(client);
   }
 
@@ -208,19 +212,19 @@ class BalancerServiceImpl : public BalancerService {
 
   void Start() {
     {
-      grpc_core::MutexLock lock(&mu_);
+      grpc_core::MutexLock lock(mu_);
       shutdown_ = false;
       response_queue_.clear();
     }
     {
-      grpc_core::MutexLock lock(&load_report_mu_);
+      grpc_core::MutexLock lock(load_report_mu_);
       load_report_queue_.clear();
     }
   }
 
   void Shutdown() {
     {
-      grpc_core::MutexLock lock(&mu_);
+      grpc_core::MutexLock lock(mu_);
       shutdown_ = true;
     }
     ShutdownStream();
@@ -232,19 +236,19 @@ class BalancerServiceImpl : public BalancerService {
   }
 
   void SendResponse(LoadBalanceResponse response) {
-    grpc_core::MutexLock lock(&mu_);
+    grpc_core::MutexLock lock(mu_);
     response_queue_.emplace_back(std::move(response));
     if (response_cond_ != nullptr) response_cond_->SignalAll();
   }
 
   void ShutdownStream() {
-    grpc_core::MutexLock lock(&mu_);
+    grpc_core::MutexLock lock(mu_);
     response_queue_.emplace_back(std::nullopt);
     if (response_cond_ != nullptr) response_cond_->SignalAll();
   }
 
   std::optional<ClientStats> WaitForLoadReport(absl::Duration timeout) {
-    grpc_core::MutexLock lock(&load_report_mu_);
+    grpc_core::MutexLock lock(load_report_mu_);
     if (load_report_queue_.empty()) {
       grpc_core::CondVar condition;
       load_report_cond_ = &condition;
@@ -260,7 +264,7 @@ class BalancerServiceImpl : public BalancerService {
 
   bool WaitForNewStream(size_t prev_seen_count,
                         absl::Duration timeout = absl::Seconds(5)) {
-    grpc_core::MutexLock lock(&stream_count_mu_);
+    grpc_core::MutexLock lock(stream_count_mu_);
     if (stream_count_ == prev_seen_count) {
       grpc_core::CondVar condition;
       stream_count_cond_ = &condition;
@@ -272,12 +276,12 @@ class BalancerServiceImpl : public BalancerService {
   }
 
   std::vector<std::string> service_names() {
-    grpc_core::MutexLock lock(&mu_);
+    grpc_core::MutexLock lock(mu_);
     return service_names_;
   }
 
   std::set<std::string> clients() {
-    grpc_core::MutexLock lock(&clients_mu_);
+    grpc_core::MutexLock lock(clients_mu_);
     return clients_;
   }
 
@@ -286,7 +290,7 @@ class BalancerServiceImpl : public BalancerService {
   Status BalanceLoad(ServerContext* context, Stream* stream) override {
     LOG(INFO) << "LB[" << this << "]: BalanceLoad";
     {
-      grpc_core::MutexLock lock(&mu_);
+      grpc_core::MutexLock lock(mu_);
       if (shutdown_) {
         LOG(INFO) << "LB[" << this << "]: shutdown at stream start";
         return Status::OK;
@@ -297,15 +301,14 @@ class BalancerServiceImpl : public BalancerService {
     // The loadbalancer should see a test user agent because it was
     // specifically configured at the client using
     // GRPC_ARG_GRPCLB_CHANNEL_ARGS
-    auto it = context->client_metadata().find("user-agent");
-    EXPECT_TRUE(it != context->client_metadata().end());
-    if (it != context->client_metadata().end()) {
+    auto [it, end] = context->client_metadata().equal_range("user-agent");
+    EXPECT_TRUE(it != end);
+    if (it != end) {
       EXPECT_THAT(std::string(it->second.data(), it->second.length()),
                   ::testing::StartsWith(kGrpclbSpecificUserAgentString));
     }
     // Balancer shouldn't receive the call credentials metadata.
-    EXPECT_EQ(context->client_metadata().find(kCallCredsMdKey),
-              context->client_metadata().end());
+    EXPECT_EQ(context->client_metadata().count(kCallCredsMdKey), 0);
     // Read initial request.
     LoadBalanceRequest request;
     if (!stream->Read(&request)) {
@@ -314,7 +317,7 @@ class BalancerServiceImpl : public BalancerService {
     }
     EXPECT_TRUE(request.has_initial_request());
     {
-      grpc_core::MutexLock lock(&mu_);
+      grpc_core::MutexLock lock(mu_);
       service_names_.push_back(request.initial_request().name());
     }
     IncreaseRequestCount();
@@ -380,7 +383,7 @@ class BalancerServiceImpl : public BalancerService {
       }
       // We need to acquire the lock here in order to prevent the notify_one
       // below from firing before its corresponding wait is executed.
-      grpc_core::MutexLock lock(&load_report_mu_);
+      grpc_core::MutexLock lock(load_report_mu_);
       load_report_queue_.emplace_back(std::move(load_report));
       if (load_report_cond_ != nullptr) load_report_cond_->Signal();
     }
@@ -390,7 +393,7 @@ class BalancerServiceImpl : public BalancerService {
   // sent on the stream.  Returns nullopt when the test has requested
   // stream shutdown.
   std::optional<LoadBalanceResponse> GetNextResponse() {
-    grpc_core::MutexLock lock(&mu_);
+    grpc_core::MutexLock lock(mu_);
     if (response_queue_.empty()) {
       grpc_core::CondVar condition;
       response_cond_ = &condition;
@@ -403,12 +406,12 @@ class BalancerServiceImpl : public BalancerService {
   }
 
   void AddClient(const std::string& client) {
-    grpc_core::MutexLock lock(&clients_mu_);
+    grpc_core::MutexLock lock(clients_mu_);
     clients_.insert(client);
   }
 
   void IncrementStreamCount() {
-    grpc_core::MutexLock lock(&stream_count_mu_);
+    grpc_core::MutexLock lock(stream_count_mu_);
     ++stream_count_;
     if (stream_count_cond_ != nullptr) stream_count_cond_->Signal();
   }
@@ -457,7 +460,7 @@ class GrpclbEnd2endTest : public ::testing::Test {
       grpc_core::Mutex mu;
       // We need to acquire the lock here in order to prevent the notify_one
       // by ServerThread::Serve from firing before the wait below is hit.
-      grpc_core::MutexLock lock(&mu);
+      grpc_core::MutexLock lock(mu);
       grpc_core::CondVar cond;
       thread_ = std::make_unique<std::thread>(
           std::bind(&ServerThread::Serve, this, &mu, &cond));
@@ -468,7 +471,7 @@ class GrpclbEnd2endTest : public ::testing::Test {
     void Serve(grpc_core::Mutex* mu, grpc_core::CondVar* cond) {
       // We need to acquire the lock here in order to prevent the notify_one
       // below from firing before its corresponding wait is executed.
-      grpc_core::MutexLock lock(mu);
+      grpc_core::MutexLock lock(*mu);
       ServerBuilder builder;
       std::shared_ptr<ServerCredentials> creds(new SecureServerCredentials(
           grpc_fake_transport_security_server_credentials_create()));
@@ -507,16 +510,15 @@ class GrpclbEnd2endTest : public ::testing::Test {
     grpc_core::ConfigVars::Overrides overrides;
     overrides.client_channel_backup_poll_interval_ms = 1;
     grpc_core::ConfigVars::SetOverrides(overrides);
-#if TARGET_OS_IPHONE
-    // Workaround Apple CFStream bug
-    grpc_core::SetEnv("grpc_cfstream", "0");
-#endif
     grpc_init();
   }
 
   static void TearDownTestSuite() { grpc_shutdown(); }
 
   void SetUp() override {
+    SKIP_TEST_FOR_PH2_CLIENT(
+        "TODO(ritulb) [PH2][P3][Client] A lot of tests are failing and "
+        "flaking in this suite");
     response_generator_ =
         grpc_core::MakeRefCounted<grpc_core::FakeResolverResponseGenerator>();
     balancer_ = CreateAndStartBalancer();
@@ -525,7 +527,9 @@ class GrpclbEnd2endTest : public ::testing::Test {
 
   void TearDown() override {
     ShutdownAllBackends();
-    balancer_->Shutdown();
+    if (balancer_ != nullptr) {
+      balancer_->Shutdown();
+    }
   }
 
   void CreateBackends(size_t num_backends) {
@@ -565,6 +569,7 @@ class GrpclbEnd2endTest : public ::testing::Test {
     grpclb_channel_args = grpclb_channel_args.Set(
         GRPC_ARG_PRIMARY_USER_AGENT_STRING, kGrpclbSpecificUserAgentString);
     ChannelArguments args;
+    ApplyCommonChannelArguments(args);
     if (fallback_timeout_ms > 0) {
       args.SetGrpclbFallbackTimeout(fallback_timeout_ms *
                                     grpc_test_slowdown_factor());

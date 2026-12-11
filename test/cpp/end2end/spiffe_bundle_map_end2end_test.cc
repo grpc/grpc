@@ -38,6 +38,7 @@
 #include "test/core/test_util/port.h"
 #include "test/core/test_util/test_config.h"
 #include "test/core/test_util/tls_utils.h"
+#include "test/cpp/end2end/end2end_test_utils.h"
 #include "test/cpp/end2end/test_service_impl.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -111,9 +112,7 @@ std::string MakeTlsHandshakeFailureRegex(absl::string_view prefix) {
       "(Failed to connect to remote host: )?"
       // Tls handshake failure
       "Tls handshake failed \\(TSI_PROTOCOL_FAILURE\\): SSL_ERROR_SSL: "
-      "error:1000007d:SSL routines:OPENSSL_internal:CERTIFICATE_VERIFY_FAILED"
-      // Detailed reason for certificate verify failure
-      "(: .*)?");
+      ".*(CERTIFICATE_VERIFY_FAILED|certificate verify failed).*");
 }
 
 class SpiffeBundleMapTest : public ::testing::Test {
@@ -185,7 +184,8 @@ void DoRpc(const std::string& server_addr,
     EXPECT_EQ(result.error_code(), failure_code);
 // The expected failure message only matches when building against BoringSSL or
 // OpenSSL < 3.0.
-#if GTEST_USES_POSIX_RE && OPENSSL_VERSION_NUMBER < 0x30000000L
+#if GTEST_USES_POSIX_RE && OPENSSL_VERSION_NUMBER < 0x30000000L && \
+    defined(OPENSSL_IS_BORINGSSL)
     EXPECT_THAT(result.error_message(),
                 ::testing::MatchesRegex(failure_message_regex));
 #endif
@@ -312,6 +312,7 @@ TEST_F(SpiffeBundleMapTest, SpiffeWithCertChain) {
 }
 
 TEST_F(SpiffeBundleMapTest, ServerSpiffeReload) {
+  SKIP_TEST_FOR_PH2_CLIENT("TODO(ritulb) [PH2][P3][Client] Fix bug");
   auto server_bundle_map = grpc_core::testing::GetFileContents(
       std::string(kServerSpiffeBundleMapPath));
   auto client_bundle_map = grpc_core::testing::GetFileContents(
@@ -398,6 +399,7 @@ TEST_F(SpiffeBundleMapTest, ClientSpiffeReload) {
 }
 
 TEST_F(SpiffeBundleMapTest, ServerSideSpiffeVerificationFailure) {
+  SKIP_TEST_FOR_PH2_CLIENT("TODO(ritulb) [PH2][P3][Client] Fix bug");
   server_addr_ = absl::StrCat("localhost:",
                               std::to_string(grpc_pick_unused_port_or_die()));
   absl::Notification notification;

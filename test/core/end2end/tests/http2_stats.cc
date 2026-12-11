@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include <grpc/status.h>
+#include <grpc/support/log.h>
+#include <grpc/support/port_platform.h>
 #include <grpc/support/time.h>
 
 #include <functional>
@@ -75,40 +77,40 @@ class TestState {
   void ResetClientByteSizes(
       CallTracerInterface::TransportByteSize incoming = {},
       CallTracerInterface::TransportByteSize outgoing = {}) {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     client_incoming_bytes_ = incoming;
     client_outgoing_bytes_ = outgoing;
   }
 
   void IncrementClientIncomingBytes(
       CallTracerInterface::TransportByteSize bytes) {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     client_incoming_bytes_ += bytes;
   }
 
   void IncrementClientOutgoingBytes(
       CallTracerInterface::TransportByteSize bytes) {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     client_outgoing_bytes_ += bytes;
   }
 
   void ResetServerByteSizes(
       CallTracerInterface::TransportByteSize incoming = {},
       CallTracerInterface::TransportByteSize outgoing = {}) {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     server_incoming_bytes_ = incoming;
     server_outgoing_bytes_ = outgoing;
   }
 
   void IncrementServerIncomingBytes(
       CallTracerInterface::TransportByteSize bytes) {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     server_incoming_bytes_ += bytes;
   }
 
   void IncrementServerOutgoingBytes(
       CallTracerInterface::TransportByteSize bytes) {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     server_outgoing_bytes_ += bytes;
   }
 
@@ -117,7 +119,7 @@ class TestState {
              CallTracerInterface::TransportByteSize,
              CallTracerInterface::TransportByteSize>
   ByteSizes() {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     return std::tuple(client_incoming_bytes_, client_outgoing_bytes_,
                       server_incoming_bytes_, server_outgoing_bytes_);
   }
@@ -148,8 +150,18 @@ class FakeCallTracer : public ClientCallTracerInterface {
     std::string SpanId() override { return ""; }
     bool IsSampled() override { return false; }
     void RecordSendInitialMetadata(
+        grpc_metadata_batch* send_initial_metadata) override {
+      GRPC_CHECK(!IsCallTracerSendInitialMetadataIsAnAnnotationEnabled());
+      MutateSendInitialMetadata(send_initial_metadata);
+    }
+    void MutateSendInitialMetadata(
         grpc_metadata_batch* /*send_initial_metadata*/) override {}
     void RecordSendTrailingMetadata(
+        grpc_metadata_batch* send_trailing_metadata) override {
+      GRPC_CHECK(!IsCallTracerSendTrailingMetadataIsAnAnnotationEnabled());
+      MutateSendTrailingMetadata(send_trailing_metadata);
+    }
+    void MutateSendTrailingMetadata(
         grpc_metadata_batch* /*send_trailing_metadata*/) override {}
     void RecordSendMessage(const Message& /*send_message*/) override {}
     void RecordSendCompressedMessage(
@@ -219,6 +231,7 @@ class FakeCallTracer : public ClientCallTracerInterface {
 
   void RecordAnnotation(absl::string_view /*annotation*/) override {}
   void RecordAnnotation(const Annotation& /*annotation*/) override {}
+  void RecordEnd(const absl::Status& /*status*/) override {}
 
  private:
   std::shared_ptr<TestState> test_state_;
@@ -232,8 +245,18 @@ class FakeServerCallTracer : public ServerCallTracerInterface {
   }
   ~FakeServerCallTracer() override {}
   void RecordSendInitialMetadata(
+      grpc_metadata_batch* send_initial_metadata) override {
+    GRPC_CHECK(!IsCallTracerSendInitialMetadataIsAnAnnotationEnabled());
+    MutateSendInitialMetadata(send_initial_metadata);
+  }
+  void MutateSendInitialMetadata(
       grpc_metadata_batch* /*send_initial_metadata*/) override {}
   void RecordSendTrailingMetadata(
+      grpc_metadata_batch* send_trailing_metadata) override {
+    GRPC_CHECK(!IsCallTracerSendTrailingMetadataIsAnAnnotationEnabled());
+    MutateSendTrailingMetadata(send_trailing_metadata);
+  }
+  void MutateSendTrailingMetadata(
       grpc_metadata_batch* /*send_trailing_metadata*/) override {}
   void RecordSendMessage(const Message& /*send_message*/) override {}
   void RecordSendCompressedMessage(

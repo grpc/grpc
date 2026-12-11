@@ -42,6 +42,7 @@
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/surface/call.h"
 #include "src/core/lib/surface/call_utils.h"
+#include "src/core/telemetry/metrics.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/ref_counted_ptr.h"
@@ -56,13 +57,16 @@ class ClientCall final
     : public Call,
       public DualRefCounted<ClientCall, NonPolymorphicRefCount,
                             UnrefCallDestroy> {
+  friend class VirtualChannel;
+
  public:
   ClientCall(grpc_call* parent_call, uint32_t propagation_mask,
              grpc_completion_queue* cq, Slice path,
              std::optional<Slice> authority, bool registered_method,
              Timestamp deadline, grpc_compression_options compression_options,
              RefCountedPtr<Arena> arena,
-             RefCountedPtr<UnstartedCallDestination> destination);
+             RefCountedPtr<UnstartedCallDestination> destination,
+             GlobalStatsPluginRegistry::StatsPluginGroup* stats_plugin_group);
 
   void CancelWithError(grpc_error_handle error) override;
   bool is_trailers_only() const override { return is_trailers_only_; }
@@ -71,6 +75,10 @@ class ClientCall final
   }
   grpc_call_error StartBatch(const grpc_op* ops, size_t nops, void* notify_tag,
                              bool is_notify_tag_closure) override;
+  void FailBatchImmediately(void* notify_tag, bool is_notify_tag_closure,
+                            grpc_error_handle error) override {
+    EndOpImmediately(cq_, notify_tag, is_notify_tag_closure, std::move(error));
+  }
 
   void ExternalRef() override { Ref().release(); }
   void ExternalUnref() override { Unref(); }
@@ -78,6 +86,7 @@ class ClientCall final
   void InternalUnref(const char*) override { WeakUnref(); }
 
   void Orphaned() override {
+    SourceDestructing();
     if (!saw_trailing_metadata_.load(std::memory_order_relaxed)) {
       CancelWithError(absl::CancelledError());
     }
@@ -94,6 +103,7 @@ class ClientCall final
   grpc_call_stack* call_stack() override { return nullptr; }
 
   char* GetPeer() override;
+  char* GetLocalAddress() override;
 
   bool Completed() final { Crash("unimplemented"); }
   bool failed_before_recv_message() const final {
@@ -118,16 +128,21 @@ class ClientCall final
     this->~ClientCall();
   }
 
+  void AddData(channelz::DataSink sink) override;
+
  private:
   struct UnorderedStart {
     absl::AnyInvocable<void()> start_pending_batch;
     UnorderedStart* next;
   };
 
+  template <typename T>
+  friend class PrimaryOpsCleanup;
+
   void CommitBatch(const grpc_op* ops, size_t nops, void* notify_tag,
                    bool is_notify_tag_closure);
   template <typename Batch>
-  void ScheduleCommittedBatch(Batch batch);
+  void ScheduleCommittedBatch(Batch&& batch);
   Party::WakeupHold StartCall(const grpc_op& send_initial_metadata_op);
   // Attempt to start the call and send handler down the stack; returns true if
   // state was updated, false otherwise (with cur_state updated to the new
@@ -169,6 +184,7 @@ class ClientCall final
   // otherwise the server trailing metadata from started_call_initiator_ is
   // authoritative.
   SingleSetPtr<absl::Status> cancel_status_;
+  CallOpInvariantsValidator call_op_invariants_validator_;
   MessageReceiver message_receiver_;
   grpc_completion_queue* const cq_;
   const RefCountedPtr<UnstartedCallDestination> call_destination_;
@@ -179,13 +195,13 @@ class ClientCall final
   std::atomic<bool> saw_trailing_metadata_{false};
 };
 
-grpc_call* MakeClientCall(grpc_call* parent_call, uint32_t propagation_mask,
-                          grpc_completion_queue* cq, Slice path,
-                          std::optional<Slice> authority,
-                          bool registered_method, Timestamp deadline,
-                          grpc_compression_options compression_options,
-                          RefCountedPtr<Arena> arena,
-                          RefCountedPtr<UnstartedCallDestination> destination);
+grpc_call* MakeClientCall(
+    grpc_call* parent_call, uint32_t propagation_mask,
+    grpc_completion_queue* cq, Slice path, std::optional<Slice> authority,
+    bool registered_method, Timestamp deadline,
+    grpc_compression_options compression_options, RefCountedPtr<Arena> arena,
+    RefCountedPtr<UnstartedCallDestination> destination,
+    GlobalStatsPluginRegistry::StatsPluginGroup* stats_plugin_group);
 
 }  // namespace grpc_core
 

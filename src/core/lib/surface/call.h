@@ -70,6 +70,8 @@ typedef struct grpc_call_create_args {
 
   grpc_core::Timestamp send_deadline;
   bool registered_method;  // client_only
+
+  std::optional<absl::FunctionRef<void(grpc_core::Arena*)>> arena_init_function;
 } grpc_call_create_args;
 
 namespace grpc_core {
@@ -79,9 +81,22 @@ struct ArenaContextType<census_context> {
   static void Destroy(census_context*) {}
 };
 
+struct ParentCallContext {
+  RefCountedPtr<Arena> arena;
+};
+
+template <>
+struct ArenaContextType<ParentCallContext> {
+  static void Destroy(ParentCallContext* p) { p->~ParentCallContext(); }
+};
+
 class Call : public CppImplOf<Call, grpc_call>,
              public grpc_event_engine::experimental::EventEngine::
-                 Closure /* for deadlines */ {
+                 Closure /* for deadlines */,
+             public channelz::DataSource
+/* for channelz - derived implementations must call
+   SourceConstructed/SourceDestructing */
+{
  public:
   Arena* arena() const { return arena_.get(); }
   bool is_client() const { return is_client_; }
@@ -91,9 +106,16 @@ class Call : public CppImplOf<Call, grpc_call>,
   virtual void CancelWithError(grpc_error_handle error) = 0;
   virtual void SetCompletionQueue(grpc_completion_queue* cq) = 0;
   virtual char* GetPeer() = 0;
+  virtual char* GetLocalAddress() = 0;
   virtual grpc_call_error StartBatch(const grpc_op* ops, size_t nops,
                                      void* notify_tag,
                                      bool is_notify_tag_closure) = 0;
+  // Posts an immediate failed completion for notify_tag without going through
+  // the transport. Used when a batch is rejected before any state is committed
+  // (e.g. invalid metadata), so the caller still receives a CQ event.
+  virtual void FailBatchImmediately(void* notify_tag,
+                                    bool is_notify_tag_closure,
+                                    grpc_error_handle error) = 0;
   virtual bool failed_before_recv_message() const = 0;
   virtual bool is_trailers_only() const = 0;
   virtual absl::string_view GetServerAuthority() const = 0;
@@ -106,7 +128,7 @@ class Call : public CppImplOf<Call, grpc_call>,
       ABSL_LOCKS_EXCLUDED(deadline_mu_);
   void ResetDeadline() ABSL_LOCKS_EXCLUDED(deadline_mu_);
   Timestamp deadline() {
-    MutexLock lock(&deadline_mu_);
+    MutexLock lock(deadline_mu_);
     return deadline_;
   }
 
@@ -173,16 +195,30 @@ class Call : public CppImplOf<Call, grpc_call>,
   }
 
   Slice GetPeerString() const {
-    MutexLock lock(&peer_mu_);
+    MutexLock lock(address_mu_);
     return peer_string_.Ref();
   }
 
   void SetPeerString(Slice peer_string) {
-    MutexLock lock(&peer_mu_);
+    MutexLock lock(address_mu_);
     peer_string_ = std::move(peer_string);
   }
 
+  Slice GetLocalAddressString() const {
+    MutexLock lock(address_mu_);
+    return local_address_string_.Ref();
+  }
+
+  void SetLocalAddressString(Slice local_address_string) {
+    MutexLock lock(address_mu_);
+    local_address_string_ = std::move(local_address_string);
+  }
+
   void ClearPeerString() { SetPeerString(Slice(grpc_empty_slice())); }
+
+  void ClearLocalAddressString() {
+    SetLocalAddressString(Slice(grpc_empty_slice()));
+  }
 
   // TODO(ctiller): cancel_func is for cancellation of the call - filter stack
   // holds no mutexes here, promise stack does, and so locking is different.
@@ -203,6 +239,8 @@ class Call : public CppImplOf<Call, grpc_call>,
   virtual void SetIncomingCompressionAlgorithm(
       grpc_compression_algorithm algorithm) = 0;
 
+  void AddData(channelz::DataSink sink) override;
+
  private:
   const RefCountedPtr<Arena> arena_;
   std::atomic<ParentCall*> parent_call_{nullptr};
@@ -216,11 +254,13 @@ class Call : public CppImplOf<Call, grpc_call>,
   // Supported encodings (compression algorithms), a bitset.
   // Always support no compression.
   CompressionAlgorithmSet encodings_accepted_by_peer_{GRPC_COMPRESS_NONE};
-  // Peer name is protected by a mutex because it can be accessed by the
-  // application at the same moment as it is being set by the completion
-  // of the recv_initial_metadata op.  The mutex should be mostly uncontended.
-  mutable Mutex peer_mu_;
+  // Peer and local address are protected by a mutex because they can be
+  // accessed by the application at the same moment as they are being set by
+  // the completion of the recv_initial_metadata op.  The mutex should be
+  // mostly uncontended.
+  mutable Mutex address_mu_;
   Slice peer_string_;
+  Slice local_address_string_;
   // Current deadline.
   Mutex deadline_mu_;
   Timestamp deadline_ ABSL_GUARDED_BY(deadline_mu_) = Timestamp::InfFuture();

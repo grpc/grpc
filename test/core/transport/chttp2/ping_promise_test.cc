@@ -17,18 +17,24 @@
 //
 #include "src/core/ext/transport/chttp2/transport/ping_promise.h"
 
+#include <cstdint>
+#include <optional>
+#include <utility>
+
 #include "src/core/config/core_configuration.h"
+#include "src/core/ext/transport/chttp2/transport/write_cycle.h"
+#include "src/core/lib/promise/context.h"
 #include "src/core/lib/promise/map.h"
 #include "src/core/lib/promise/party.h"
 #include "src/core/lib/promise/sleep.h"
 #include "src/core/lib/promise/try_seq.h"
-#include "src/core/util/notification.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/time.h"
 #include "test/core/call/yodel/yodel_test.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 
 namespace grpc_core {
 
@@ -37,10 +43,13 @@ using ::grpc_core::http2::PingInterface;
 using ::grpc_core::http2::PingManager;
 using ::testing::MockFunction;
 using ::testing::StrictMock;
+constexpr Duration kInterval = Duration::Seconds(10);
+constexpr Duration kLongInterval = Duration::Hours(1);
+constexpr Duration kShortInterval = Duration::Seconds(1);
 
 class MockPingInterface : public PingInterface {
  public:
-  MOCK_METHOD(Promise<absl::Status>, TriggerWrite, (), (override));
+  MOCK_METHOD(absl::Status, TriggerWrite, (), (override));
   MOCK_METHOD(Promise<absl::Status>, PingTimeout, (), (override));
 
   void ExpectPingTimeout() {
@@ -51,7 +60,7 @@ class MockPingInterface : public PingInterface {
   }
   void ExpectTriggerWrite() {
     EXPECT_CALL(*this, TriggerWrite).WillOnce(([]() {
-      return Immediate(absl::OkStatus());
+      return absl::OkStatus();
     }));
   }
 };
@@ -86,31 +95,87 @@ class PingManagerTest : public YodelTest {
         [](auto) { LOG(INFO) << "Reached PingRequest end"; });
   }
 
+  void MaybeSpawnDelayedPing(PingManager& ping_system,
+                             std::optional<Duration> wait) {
+    if (wait.has_value()) {
+      GetContext<Party>()->Spawn(
+          "DelayedPing",
+          [&ping_system, wait = *wait]() {
+            return ping_system.DelayedPingPromise(wait);
+          },
+          [](auto) {});
+    }
+  }
+
+  void MaybeSpawnTimeout(
+      PingManager& ping_system,
+      std::optional<PingManager::PingTimeoutArgs> ping_timeout_args) {
+    if (!ping_timeout_args.has_value()) {
+      return;
+    }
+    GetContext<Party>()->Spawn(
+        "PingTimeout",
+        [&ping_system,
+         ping_timeout_args = std::move(*ping_timeout_args)]() mutable {
+          return ping_system.TimeoutPromise(std::move(ping_timeout_args));
+        },
+        [](auto) {});
+  }
+
+  void MaybeSendPingAndSpawnTimeout(PingManager& ping_system,
+                                    Duration next_allowed_ping_interval) {
+    http2::FrameSender frame_sender =
+        transport_write_context_.GetWriteCycle().GetFrameSender();
+    std::optional<Duration> delayed_ping_wait =
+        ping_system.MaybeGetSerializedPingFrames(frame_sender,
+                                                 next_allowed_ping_interval);
+    MaybeSpawnDelayedPing(ping_system, delayed_ping_wait);
+    MaybeSpawnTimeout(ping_system, ping_system.NotifyPingSent());
+  }
+
+  // Sends a ping if needed and returns the PingTimeoutArgs from
+  // NotifyPingSent(), without spawning the ping timeout promise.
+  std::optional<PingManager::PingTimeoutArgs>
+  MaybeSendPingWithoutSpawningTimeout(PingManager& ping_system,
+                                      Duration next_allowed_ping_interval) {
+    http2::FrameSender frame_sender =
+        transport_write_context_.GetWriteCycle().GetFrameSender();
+    std::optional<Duration> delayed_ping_wait =
+        ping_system.MaybeGetSerializedPingFrames(frame_sender,
+                                                 next_allowed_ping_interval);
+    MaybeSpawnDelayedPing(ping_system, delayed_ping_wait);
+    return ping_system.NotifyPingSent();
+  }
+
+  // Sends a ping if needed, spawns the ping timeout promise for it, and
+  // returns the opaque data of the ping.
+  std::optional<uint64_t> MaybeSendPingSpawnTimeoutAndReturnID(
+      PingManager& ping_system, Duration next_allowed_ping_interval) {
+    std::optional<PingManager::PingTimeoutArgs> ping_timeout_args =
+        MaybeSendPingWithoutSpawningTimeout(ping_system,
+                                            next_allowed_ping_interval);
+    std::optional<uint64_t> opaque_data;
+    if (ping_timeout_args.has_value()) {
+      opaque_data = ping_timeout_args->opaque_data;
+    }
+    MaybeSpawnTimeout(ping_system, std::move(ping_timeout_args));
+    return opaque_data;
+  }
+
  private:
   void InitCoreConfiguration() override {}
-  void Shutdown() override { party_.reset(); }
+  void InitTest() override {
+    InitParty();
+    transport_write_context_.StartWriteCycle();
+  }
+  void Shutdown() override {
+    party_.reset();
+    transport_write_context_.EndWriteCycle();
+  }
 
   RefCountedPtr<Party> party_;
+  http2::TransportWriteContext transport_write_context_{/*is_client=*/true};
 };
-
-void MaybeSendPing(PingManager& ping_system,
-                   Duration next_allowed_ping_interval, Duration ping_timeout) {
-  SliceBuffer output_buf;
-  ping_system.MaybeGetSerializedPingFrames(output_buf,
-                                           next_allowed_ping_interval);
-  ping_system.NotifyPingSent(ping_timeout);
-}
-
-std::optional<uint64_t> MaybeSendPingAndReturnID(
-    PingManager& ping_system, Duration next_allowed_ping_interval,
-    Duration ping_timeout) {
-  SliceBuffer output_buf;
-  std::optional<uint64_t> opaque_data =
-      ping_system.TestOnlyMaybeGetSerializedPingFrames(
-          output_buf, next_allowed_ping_interval);
-  ping_system.NotifyPingSent(ping_timeout);
-  return opaque_data;
-}
 }  // namespace
 
 #define PING_MANAGER_TEST(name) YODEL_TEST(PingManagerTest, name)
@@ -124,12 +189,12 @@ PING_MANAGER_TEST(TestPingRequest) {
   // 1. Ping request promise is resolved on getting a ping ack with the same
   //    opqaue id.
   // 2. The ping callbacks are executed in the correct order.
-  InitParty();
+
   std::unique_ptr<StrictMock<MockPingInterface>> ping_interface =
       std::make_unique<StrictMock<MockPingInterface>>();
 
-  PingManager ping_system(GetChannelArgs(), std::move(ping_interface),
-                          event_engine());
+  PingManager ping_system(GetChannelArgs(), /*is_client=*/true, kInterval,
+                          std::move(ping_interface), event_engine());
   std::string execution_order;
   StrictMock<MockFunction<void(absl::Status)>> on_done;
 
@@ -179,12 +244,12 @@ PING_MANAGER_TEST(TestPingUnrelatedAck) {
   // following:
   // 1. Ping request promise is resolved by the ack with the same opaque id.
   // 2. The ping callbacks are executed in the correct order.
-  InitParty();
+
   std::unique_ptr<StrictMock<MockPingInterface>> ping_interface =
       std::make_unique<StrictMock<MockPingInterface>>();
 
-  PingManager ping_system(GetChannelArgs(), std::move(ping_interface),
-                          event_engine());
+  PingManager ping_system(GetChannelArgs(), /*is_client=*/true, kInterval,
+                          std::move(ping_interface), event_engine());
   std::string execution_order;
   StrictMock<MockFunction<void(absl::Status)>> on_done;
 
@@ -240,12 +305,12 @@ PING_MANAGER_TEST(TestPingWaitForAck) {
   // 1. Ping request promise is resolved on getting a ping ack with the same
   //    opqaue id.
   // 2. The ping callbacks are executed in the correct order.
-  InitParty();
+
   std::unique_ptr<StrictMock<MockPingInterface>> ping_interface =
       std::make_unique<StrictMock<MockPingInterface>>();
 
-  PingManager ping_system(GetChannelArgs(), std::move(ping_interface),
-                          event_engine());
+  PingManager ping_system(GetChannelArgs(), /*is_client=*/true, kInterval,
+                          std::move(ping_interface), event_engine());
   std::string execution_order;
   StrictMock<MockFunction<void(absl::Status)>> on_done;
 
@@ -287,12 +352,12 @@ PING_MANAGER_TEST(TestPingCancel) {
   // Test to spawn a promise waiting for a ping ack and cancel it. This test
   // asserts the following:
   // 1. There are no outstanding requests for ping.
-  InitParty();
+
   std::unique_ptr<StrictMock<MockPingInterface>> ping_interface =
       std::make_unique<StrictMock<MockPingInterface>>();
 
-  PingManager ping_system(GetChannelArgs(), std::move(ping_interface),
-                          event_engine());
+  PingManager ping_system(GetChannelArgs(), /*is_client=*/true, kInterval,
+                          std::move(ping_interface), event_engine());
 
   auto party = GetParty();
   EXPECT_EQ(ping_system.CountPingInflight(), 0);
@@ -320,14 +385,14 @@ PING_MANAGER_TEST(TestPingManagerNoAck) {
   // Test to trigger a ping request for which no ack is received.
   // This test asserts the following:
   // 1. The ping timeout is triggered after the ping timeout duration.
-  InitParty();
+
   std::unique_ptr<StrictMock<MockPingInterface>> ping_interface =
       std::make_unique<StrictMock<MockPingInterface>>();
 
   ping_interface->ExpectPingTimeout();
 
-  PingManager ping_system(GetChannelArgs(), std::move(ping_interface),
-                          event_engine());
+  PingManager ping_system(GetChannelArgs(), /*is_client=*/true, kInterval,
+                          std::move(ping_interface), event_engine());
   auto party = GetParty();
   party->Spawn(
       "PingRequest",
@@ -342,10 +407,10 @@ PING_MANAGER_TEST(TestPingManagerNoAck) {
 
   party->Spawn(
       "PingManager",
-      [&ping_system] {
-        return MaybeSendPing(ping_system, /*next_allowed_ping_interval=*/
-                             Duration::Seconds(100),
-                             /*ping_timeout=*/Duration::Seconds(10));
+      [&] {
+        MaybeSendPingAndSpawnTimeout(
+            ping_system, /*next_allowed_ping_interval=*/
+            Duration::Seconds(100));
       },
       [](auto) { LOG(INFO) << "Reached PingManager end"; });
 
@@ -364,8 +429,8 @@ PING_MANAGER_TEST(DISABLED_TestPingManagerDelayedPing) {
   //    both pings within next_allowed_ping_interval.
   // 3. The ping timeout is triggered for the first ping.
   // 4. Write cycle is triggered only once even if there are multiple calls to
-  //    MaybeSendPing within the next_allowed_ping_interval.
-  InitParty();
+  //    MaybeSendPingAndSpawnTimeout within the next_allowed_ping_interval.
+
   std::unique_ptr<StrictMock<MockPingInterface>> ping_interface =
       std::make_unique<StrictMock<MockPingInterface>>();
 
@@ -376,8 +441,9 @@ PING_MANAGER_TEST(DISABLED_TestPingManagerDelayedPing) {
 
   auto channel_args =
       GetChannelArgs().Set(GRPC_ARG_HTTP2_MAX_INFLIGHT_PINGS, 2);
-  PingManager ping_system(channel_args, std::move(ping_interface),
-                          event_engine());
+  PingManager ping_system(channel_args, /*is_client=*/true,
+                          /*ping_timeout=*/Duration::Seconds(100),
+                          std::move(ping_interface), event_engine());
   auto party = GetParty();
 
   // Ping 1
@@ -393,10 +459,10 @@ PING_MANAGER_TEST(DISABLED_TestPingManagerDelayedPing) {
 
   party->Spawn(
       "PingManager",
-      [&ping_system] {
-        return MaybeSendPing(ping_system, /*next_allowed_ping_interval=*/
-                             Duration::Hours(1),
-                             /*ping_timeout=*/Duration::Seconds(100));
+      [&] {
+        MaybeSendPingAndSpawnTimeout(
+            ping_system, /*next_allowed_ping_interval=*/
+            kLongInterval);
       },
       [](auto) { LOG(INFO) << "Reached PingManager end"; });
 
@@ -413,18 +479,18 @@ PING_MANAGER_TEST(DISABLED_TestPingManagerDelayedPing) {
 
   party->Spawn(
       "PingManager2",
-      [&ping_system] {
-        return MaybeSendPing(ping_system, /*next_allowed_ping_interval=*/
-                             Duration::Hours(1),
-                             /*ping_timeout=*/Duration::Seconds(100));
+      [&] {
+        MaybeSendPingAndSpawnTimeout(
+            ping_system, /*next_allowed_ping_interval=*/
+            kLongInterval);
       },
       [](auto) { LOG(INFO) << "Reached PingManager end"; });
   party->Spawn(
       "PingManager3",
-      [&ping_system] {
-        return MaybeSendPing(ping_system, /*next_allowed_ping_interval=*/
-                             Duration::Hours(1),
-                             /*ping_timeout=*/Duration::Seconds(100));
+      [&] {
+        MaybeSendPingAndSpawnTimeout(
+            ping_system, /*next_allowed_ping_interval=*/
+            kLongInterval);
       },
       [](auto) { LOG(INFO) << "Reached PingManager end"; });
 
@@ -440,14 +506,15 @@ PING_MANAGER_TEST(TestPingManagerAck) {
   //    opqaue id.
   // 2. The ping timeout is set to 1 hour to ensure that ping ack is processed
   //    first and ping timeout is not triggered.
-  InitParty();
+
   std::unique_ptr<StrictMock<MockPingInterface>> ping_interface =
       std::make_unique<StrictMock<MockPingInterface>>();
   StrictMock<MockFunction<void()>> on_ping_ack_received;
   EXPECT_CALL(on_ping_ack_received, Call());
 
-  PingManager ping_system(GetChannelArgs(), std::move(ping_interface),
-                          event_engine());
+  PingManager ping_system(GetChannelArgs(), /*is_client=*/true,
+                          /*ping_timeout=*/kLongInterval,
+                          std::move(ping_interface), event_engine());
   auto party = GetParty();
   uint64_t opaque_data;
 
@@ -464,12 +531,11 @@ PING_MANAGER_TEST(TestPingManagerAck) {
 
   party->Spawn(
       "PingManager",
-      [&ping_system, &opaque_data] {
-        std::optional<uint64_t> recv_opaque_data = MaybeSendPingAndReturnID(
-            ping_system, /*next_allowed_ping_interval=*/
-            Duration::Seconds(100),
-            /*ping_timeout=*/
-            Duration::Hours(1));
+      [&] {
+        std::optional<uint64_t> recv_opaque_data =
+            MaybeSendPingSpawnTimeoutAndReturnID(
+                ping_system, /*next_allowed_ping_interval=*/
+                Duration::Seconds(100));
         EXPECT_TRUE(recv_opaque_data.has_value());
         opaque_data = recv_opaque_data.value();
       },
@@ -477,7 +543,7 @@ PING_MANAGER_TEST(TestPingManagerAck) {
 
   party->Spawn(
       "PingAckReceived",
-      TrySeq(Sleep(Duration::Seconds(1)),
+      TrySeq(Sleep(kShortInterval),
              Map([&ping_system,
                   &opaque_data] { return ping_system.AckPing(opaque_data); },
                  [](bool result) {
@@ -499,13 +565,14 @@ PING_MANAGER_TEST(TestPingManagerDelayedAck) {
   //    to wait for 1 hour.
   // 2. Note: The ping request promise will be resolved after the ping ack is
   //    received.
-  InitParty();
+
   std::unique_ptr<StrictMock<MockPingInterface>> ping_interface =
       std::make_unique<StrictMock<MockPingInterface>>();
   ping_interface->ExpectPingTimeout();
 
-  PingManager ping_system(GetChannelArgs(), std::move(ping_interface),
-                          event_engine());
+  PingManager ping_system(GetChannelArgs(), /*is_client=*/true,
+                          /*ping_timeout=*/kShortInterval,
+                          std::move(ping_interface), event_engine());
   auto party = GetParty();
   uint64_t opaque_data;
 
@@ -519,11 +586,11 @@ PING_MANAGER_TEST(TestPingManagerDelayedAck) {
 
   party->Spawn(
       "PingManager",
-      [&ping_system, &opaque_data] {
-        std::optional<uint64_t> recv_opaque_data = MaybeSendPingAndReturnID(
-            ping_system, /*next_allowed_ping_interval=*/
-            Duration::Seconds(100),
-            /*ping_timeout=*/Duration::Seconds(2));
+      [&] {
+        std::optional<uint64_t> recv_opaque_data =
+            MaybeSendPingSpawnTimeoutAndReturnID(
+                ping_system, /*next_allowed_ping_interval=*/
+                Duration::Seconds(100));
         EXPECT_TRUE(recv_opaque_data.has_value());
         opaque_data = recv_opaque_data.value();
       },
@@ -531,7 +598,7 @@ PING_MANAGER_TEST(TestPingManagerDelayedAck) {
 
   party->Spawn(
       "DelayedPingAckReceived",
-      TrySeq(Sleep(Duration::Hours(1)),
+      TrySeq(Sleep(kLongInterval),
              Map([&ping_system,
                   &opaque_data] { return ping_system.AckPing(opaque_data); },
                  [](bool) { return absl::OkStatus(); })),
@@ -543,24 +610,25 @@ PING_MANAGER_TEST(TestPingManagerDelayedAck) {
 }
 
 PING_MANAGER_TEST(TestPingManagerNoPingRequest) {
-  // Tests that MaybeSendPing returns immediately if no ping request has been
-  // made.
-  InitParty();
+  // Tests that MaybeSendPingAndSpawnTimeout returns immediately if no ping
+  // request has been made.
+
   StrictMock<MockFunction<void(absl::Status)>> on_done;
   std::unique_ptr<StrictMock<MockPingInterface>> ping_interface =
       std::make_unique<StrictMock<MockPingInterface>>();
 
-  PingManager ping_system(GetChannelArgs(), std::move(ping_interface),
-                          event_engine());
+  PingManager ping_system(GetChannelArgs(), /*is_client=*/true,
+                          /*ping_timeout=*/kShortInterval,
+                          std::move(ping_interface), event_engine());
   auto party = GetParty();
   EXPECT_CALL(on_done, Call(absl::OkStatus()));
 
   party->Spawn(
       "PingManager",
-      [&ping_system] {
-        return MaybeSendPing(ping_system, /*next_allowed_ping_interval=*/
-                             Duration::Seconds(100),
-                             /*ping_timeout=*/Duration::Seconds(2));
+      [&] {
+        MaybeSendPingAndSpawnTimeout(
+            ping_system, /*next_allowed_ping_interval=*/
+            Duration::Seconds(100));
       },
       [&on_done](auto) {
         on_done.Call(absl::OkStatus());
@@ -577,7 +645,6 @@ PING_MANAGER_TEST(TestPingManagerImportantPing) {
   // 1. The important flag is set correctly for the multiple ping requests.
   // 2. Once a ping request is sent out, the important flag is reset.
 
-  InitParty();
   StrictMock<MockFunction<void(absl::Status)>> on_done;
 
   std::unique_ptr<StrictMock<MockPingInterface>> ping_interface =
@@ -586,7 +653,9 @@ PING_MANAGER_TEST(TestPingManagerImportantPing) {
 
   PingManager ping_system(
       GetChannelArgs().Set(GRPC_ARG_HTTP2_MAX_INFLIGHT_PINGS, 1),
-      std::move(ping_interface), event_engine());
+      /*is_client=*/true,
+      /*ping_timeout=*/Duration::Seconds(100), std::move(ping_interface),
+      event_engine());
 
   EXPECT_CALL(on_done, Call(absl::OkStatus()));
   EXPECT_FALSE(ping_system.PingRequested());
@@ -627,10 +696,10 @@ PING_MANAGER_TEST(TestPingManagerImportantPing) {
 
   GetParty()->Spawn(
       "PingManager",
-      [&ping_system] {
-        return MaybeSendPing(ping_system, /*next_allowed_ping_interval=*/
-                             Duration::Seconds(1),
-                             /*ping_timeout=*/Duration::Seconds(100));
+      [&] {
+        MaybeSendPingAndSpawnTimeout(
+            ping_system, /*next_allowed_ping_interval=*/
+            kShortInterval);
       },
       [&on_done, &ping_system](auto) {
         on_done.Call(absl::OkStatus());
@@ -649,7 +718,7 @@ PING_MANAGER_TEST(TestPingManagerPingTimeoutAfterAck) {
   // is received. The test asserts the following:
   // 1. The ping request promise is resolved on getting a ping ack with the same
   //    opqaue id.
-  InitParty();
+
   StrictMock<MockFunction<void()>> on_ping_ack_received;
   EXPECT_CALL(on_ping_ack_received, Call());
   std::unique_ptr<StrictMock<MockPingInterface>> ping_interface =
@@ -657,7 +726,9 @@ PING_MANAGER_TEST(TestPingManagerPingTimeoutAfterAck) {
 
   PingManager ping_system(
       GetChannelArgs().Set(GRPC_ARG_HTTP2_MAX_INFLIGHT_PINGS, 1),
-      std::move(ping_interface), event_engine());
+      /*is_client=*/true,
+      /*ping_timeout=*/Duration::Seconds(100), std::move(ping_interface),
+      event_engine());
   SliceBuffer output_buf;
 
   SpawnPingRequest(
@@ -670,15 +741,20 @@ PING_MANAGER_TEST(TestPingManagerPingTimeoutAfterAck) {
 
   GetParty()->Spawn(
       "PingManager",
-      [&ping_system, &output_buf] {
-        return TrySeq([&ping_system, &output_buf]() {
-          auto recv_opaque_data =
-              ping_system.TestOnlyMaybeGetSerializedPingFrames(
-                  output_buf, Duration::Seconds(1));
-          EXPECT_TRUE(recv_opaque_data.has_value());
-          uint64_t opaque_data = recv_opaque_data.value();
-          EXPECT_TRUE(ping_system.AckPing(opaque_data));
-          ping_system.NotifyPingSent(Duration::Seconds(100));
+      [&] {
+        return TrySeq([&]() {
+          // Send the ping, but do not spawn the ping timeout promise yet.
+          std::optional<PingManager::PingTimeoutArgs> ping_timeout_args =
+              MaybeSendPingWithoutSpawningTimeout(
+                  ping_system, /*next_allowed_ping_interval=*/kShortInterval);
+          EXPECT_TRUE(ping_timeout_args.has_value());
+          if (!ping_timeout_args.has_value()) {
+            return absl::InternalError("Ping was not sent");
+          }
+          EXPECT_TRUE(ping_system.AckPing(ping_timeout_args->opaque_data));
+          // The ping timeout promise must resolve through the already set ack
+          // latch, without triggering PingInterface::PingTimeout().
+          MaybeSpawnTimeout(ping_system, std::move(ping_timeout_args));
           return absl::OkStatus();
         });
       },

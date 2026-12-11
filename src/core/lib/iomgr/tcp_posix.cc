@@ -53,6 +53,7 @@
 #include "src/core/lib/event_engine/shim.h"
 #include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/buffer_list.h"
+#include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/iomgr/ev_posix.h"
 #include "src/core/lib/iomgr/event_engine_shims/endpoint.h"
 #include "src/core/lib/iomgr/socket_utils_posix.h"
@@ -69,6 +70,7 @@
 #include "src/core/util/string.h"
 #include "src/core/util/sync.h"
 #include "src/core/util/time.h"
+#include "src/core/util/useful.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -242,7 +244,7 @@ class TcpZerocopySendCtx {
   void NoteSend(TcpZerocopySendRecord* record) {
     record->Ref();
     {
-      MutexLock guard(&lock_);
+      MutexLock guard(lock_);
       is_in_write_ = true;
       AssociateSeqWithSendRecordLocked(last_send_, record);
     }
@@ -273,7 +275,7 @@ class TcpZerocopySendCtx {
 
   // Get a send record for a send that we wish to do with zerocopy.
   TcpZerocopySendRecord* GetSendRecord() {
-    MutexLock guard(&lock_);
+    MutexLock guard(lock_);
     return TryGetSendRecordLocked();
   }
 
@@ -287,7 +289,7 @@ class TcpZerocopySendCtx {
   // buffers for this sendmsg()) is received from the kernel - or, in case
   // sendmsg() was unsuccessful to begin with.
   TcpZerocopySendRecord* ReleaseSendRecord(uint32_t seq) {
-    MutexLock guard(&lock_);
+    MutexLock guard(lock_);
     return ReleaseSendRecordLocked(seq);
   }
 
@@ -298,7 +300,7 @@ class TcpZerocopySendCtx {
   void PutSendRecord(TcpZerocopySendRecord* record) {
     GRPC_DCHECK(record >= send_records_);
     GRPC_DCHECK(record < send_records_ + max_sends_);
-    MutexLock guard(&lock_);
+    MutexLock guard(lock_);
     PutSendRecordLocked(record);
   }
 
@@ -309,7 +311,7 @@ class TcpZerocopySendCtx {
   // Indicates that there are no inflight tcp_write() instances with zerocopy
   // enabled.
   bool AllSendRecordsEmpty() {
-    MutexLock guard(&lock_);
+    MutexLock guard(lock_);
     return free_send_records_size_ == max_sends_;
   }
 
@@ -349,7 +351,7 @@ class TcpZerocopySendCtx {
   // Please refer to the STATE TRANSITION DIAGRAM below for more details.
   //
   bool UpdateZeroCopyOMemStateAfterFree() {
-    MutexLock guard(&lock_);
+    MutexLock guard(lock_);
     if (is_in_write_) {
       zcopy_enobuf_state_ = OMemState::CHECK;
       return false;
@@ -389,7 +391,7 @@ class TcpZerocopySendCtx {
   // Please refer to the STATE TRANSITION DIAGRAM below for more details.
   //
   bool UpdateZeroCopyOMemStateAfterSend(bool seen_enobuf) {
-    MutexLock guard(&lock_);
+    MutexLock guard(lock_);
     is_in_write_ = false;
     if (seen_enobuf) {
       if (zcopy_enobuf_state_ == OMemState::CHECK) {
@@ -477,6 +479,7 @@ struct grpc_tcp {
   explicit grpc_tcp(const grpc_core::PosixTcpOptions& tcp_options)
       : min_read_chunk_size(tcp_options.tcp_min_read_chunk_size),
         max_read_chunk_size(tcp_options.tcp_max_read_chunk_size),
+        max_read_buffer_size(tcp_options.tcp_max_read_buffer_size),
         tcp_zerocopy_send_ctx(
             tcp_options.tcp_tx_zerocopy_max_simultaneous_sends,
             tcp_options.tcp_tx_zerocopy_send_bytes_threshold) {}
@@ -491,6 +494,7 @@ struct grpc_tcp {
 
   int min_read_chunk_size;
   int max_read_chunk_size;
+  int max_read_buffer_size;
 
   // garbage after the last read
   grpc_slice_buffer last_read_buffer;
@@ -632,19 +636,19 @@ static void run_poller(backup_poller* p) {
       "backup_poller:pollset_work",
       grpc_pollset_work(BACKUP_POLLER_POLLSET(p), nullptr, deadline));
   gpr_mu_unlock(p->pollset_mu);
-  g_backup_poller_mu->Lock();
+  g_backup_poller_mu->lock();
   // last "uncovered" notification is the ref that keeps us polling
   if (g_uncovered_notifications_pending == 1) {
     GRPC_CHECK(g_backup_poller == p);
     g_backup_poller = nullptr;
     g_uncovered_notifications_pending = 0;
-    g_backup_poller_mu->Unlock();
+    g_backup_poller_mu->unlock();
     GRPC_TRACE_LOG(tcp, INFO) << "BACKUP_POLLER:" << p << " shutdown";
     grpc_pollset_shutdown(BACKUP_POLLER_POLLSET(p),
                           GRPC_CLOSURE_INIT(&p->done_poller, done_poller, p,
                                             grpc_schedule_on_exec_ctx));
   } else {
-    g_backup_poller_mu->Unlock();
+    g_backup_poller_mu->unlock();
     GRPC_TRACE_LOG(tcp, INFO) << "BACKUP_POLLER:" << p << " reschedule";
     p->engine->Run([p]() {
       grpc_core::ExecCtx exec_ctx;
@@ -656,10 +660,10 @@ static void run_poller(backup_poller* p) {
 static void drop_uncovered(grpc_tcp* /*tcp*/) {
   int old_count;
   backup_poller* p;
-  g_backup_poller_mu->Lock();
+  g_backup_poller_mu->lock();
   p = g_backup_poller;
   old_count = g_uncovered_notifications_pending--;
-  g_backup_poller_mu->Unlock();
+  g_backup_poller_mu->unlock();
   GRPC_CHECK_GT(old_count, 1);
   GRPC_TRACE_LOG(tcp, INFO) << "BACKUP_POLLER:" << p << " uncover cnt "
                             << old_count << "->" << old_count - 1;
@@ -674,7 +678,7 @@ static void drop_uncovered(grpc_tcp* /*tcp*/) {
 // polling thread and progress is made) and hence add it to a backup poller here
 static void cover_self(grpc_tcp* tcp) {
   backup_poller* p;
-  g_backup_poller_mu->Lock();
+  g_backup_poller_mu->lock();
   int old_count = 0;
   if (g_uncovered_notifications_pending == 0) {
     g_uncovered_notifications_pending = 2;
@@ -683,7 +687,7 @@ static void cover_self(grpc_tcp* tcp) {
     p->engine = grpc_event_engine::experimental::GetDefaultEventEngine();
     g_backup_poller = p;
     grpc_pollset_init(BACKUP_POLLER_POLLSET(p), &p->pollset_mu);
-    g_backup_poller_mu->Unlock();
+    g_backup_poller_mu->unlock();
     GRPC_TRACE_LOG(tcp, INFO) << "BACKUP_POLLER:" << p << " create";
     p->engine->Run([p]() {
       grpc_core::ExecCtx exec_ctx;
@@ -692,7 +696,7 @@ static void cover_self(grpc_tcp* tcp) {
   } else {
     old_count = g_uncovered_notifications_pending++;
     p = g_backup_poller;
-    g_backup_poller_mu->Unlock();
+    g_backup_poller_mu->unlock();
   }
   GRPC_TRACE_LOG(tcp, INFO) << "BACKUP_POLLER:" << p << " add " << tcp
                             << " cnt " << old_count - 1 << "->" << old_count;
@@ -735,15 +739,15 @@ static void finish_estimate(grpc_tcp* tcp) {
     tcp->target_length =
         0.99 * tcp->target_length + 0.01 * tcp->bytes_read_this_round;
   }
+  // Opt-in: if a maximum read buffer size has been configured, clamp the
+  // adaptive target so that occasional large reads do not leave a permanently
+  // high read-buffer high-watermark. When unset (max_read_buffer_size < 0) the
+  // behavior is unchanged.
+  if (tcp->max_read_buffer_size >= 0 &&
+      tcp->target_length > static_cast<double>(tcp->max_read_buffer_size)) {
+    tcp->target_length = static_cast<double>(tcp->max_read_buffer_size);
+  }
   tcp->bytes_read_this_round = 0;
-}
-
-static grpc_error_handle tcp_annotate_error(grpc_error_handle src_error) {
-  return grpc_error_set_int(src_error,
-                            // All tcp errors are marked with UNAVAILABLE so
-                            // that application may choose to retry.
-                            grpc_core::StatusIntProperty::kRpcStatus,
-                            GRPC_STATUS_UNAVAILABLE);
 }
 
 static void tcp_handle_read(void* arg /* grpc_tcp */, grpc_error_handle error);
@@ -753,8 +757,10 @@ static void tcp_free(grpc_tcp* tcp) {
   grpc_fd_orphan(tcp->em_fd, tcp->release_fd_cb, tcp->release_fd,
                  "tcp_unref_orphan");
   grpc_slice_buffer_destroy(&tcp->last_read_buffer);
-  tcp->tb_list.Shutdown(tcp->outgoing_buffer_arg,
-                        GRPC_ERROR_CREATE("endpoint destroyed"));
+  if (!grpc_core::IsBufferListDeletionPrepEnabled()) {
+    tcp->tb_list.Shutdown(tcp->outgoing_buffer_arg,
+                          GRPC_ERROR_CREATE("endpoint destroyed"));
+  }
   tcp->outgoing_buffer_arg = nullptr;
   delete tcp;
 }
@@ -793,9 +799,9 @@ static void tcp_destroy(grpc_endpoint* ep) {
     gpr_atm_no_barrier_store(&tcp->stop_error_notification, true);
     grpc_fd_set_error(tcp->em_fd);
   }
-  tcp->read_mu.Lock();
+  tcp->read_mu.lock();
   tcp->memory_owner.Reset();
-  tcp->read_mu.Unlock();
+  tcp->read_mu.unlock();
   TCP_UNREF(tcp, "destroy");
 }
 
@@ -803,12 +809,12 @@ static void perform_reclamation(grpc_tcp* tcp)
     ABSL_LOCKS_EXCLUDED(tcp->read_mu) {
   GRPC_TRACE_LOG(resource_quota, INFO)
       << "TCP: benign reclamation to free memory";
-  tcp->read_mu.Lock();
+  tcp->read_mu.lock();
   if (tcp->incoming_buffer != nullptr) {
     grpc_slice_buffer_reset_and_unref(tcp->incoming_buffer);
   }
   tcp->has_posted_reclaimer = false;
-  tcp->read_mu.Unlock();
+  tcp->read_mu.unlock();
 }
 
 static void maybe_post_reclaimer(grpc_tcp* tcp)
@@ -968,13 +974,14 @@ static bool tcp_do_read(grpc_tcp* tcp, grpc_error_handle* error)
     }
 
     if (read_bytes <= 0) {
+      int saved_errno = errno;
       // 0 read size ==> end of stream
       grpc_slice_buffer_reset_and_unref(tcp->incoming_buffer);
       if (read_bytes == 0) {
-        *error = tcp_annotate_error(absl::InternalError("Socket closed"));
+        *error = absl::UnavailableError("Socket closed");
       } else {
-        *error = tcp_annotate_error(absl::InternalError(
-            absl::StrCat("recvmsg:", grpc_core::StrError(errno))));
+        *error = absl::UnavailableError(
+            absl::StrCat("recvmsg:", grpc_core::StrError(saved_errno)));
       }
       return true;
     }
@@ -1106,7 +1113,7 @@ static void tcp_handle_read(void* arg /* grpc_tcp */, grpc_error_handle error) {
   grpc_tcp* tcp = static_cast<grpc_tcp*>(arg);
   GRPC_TRACE_LOG(tcp, INFO)
       << "TCP:" << tcp << " got_read: " << grpc_core::StatusToString(error);
-  tcp->read_mu.Lock();
+  tcp->read_mu.lock();
   grpc_error_handle tcp_read_error;
   if (GPR_LIKELY(error.ok()) && tcp->memory_owner.is_valid()) {
     maybe_make_read_slices(tcp);
@@ -1114,7 +1121,7 @@ static void tcp_handle_read(void* arg /* grpc_tcp */, grpc_error_handle error) {
       // Maybe update rcv lowat value based on the number of bytes read in this
       // round.
       update_rcvlowat(tcp);
-      tcp->read_mu.Unlock();
+      tcp->read_mu.unlock();
       // We've consumed the edge, request a new one
       notify_on_read(tcp);
       return;
@@ -1122,7 +1129,7 @@ static void tcp_handle_read(void* arg /* grpc_tcp */, grpc_error_handle error) {
     tcp_trace_read(tcp, tcp_read_error);
   } else {
     if (!tcp->memory_owner.is_valid() && error.ok()) {
-      tcp_read_error = tcp_annotate_error(absl::InternalError("Socket closed"));
+      tcp_read_error = absl::UnavailableError("Socket closed");
     } else {
       tcp_read_error = error;
     }
@@ -1138,7 +1145,7 @@ static void tcp_handle_read(void* arg /* grpc_tcp */, grpc_error_handle error) {
   grpc_closure* cb = tcp->read_cb;
   tcp->read_cb = nullptr;
   tcp->incoming_buffer = nullptr;
-  tcp->read_mu.Unlock();
+  tcp->read_mu.unlock();
   grpc_core::Closure::Run(DEBUG_LOCATION, cb, tcp_read_error);
   TCP_UNREF(tcp, "read");
 }
@@ -1148,7 +1155,7 @@ static void tcp_read(grpc_endpoint* ep, grpc_slice_buffer* incoming_buffer,
   grpc_tcp* tcp = reinterpret_cast<grpc_tcp*>(ep);
   GRPC_CHECK_EQ(tcp->read_cb, nullptr);
   tcp->read_cb = cb;
-  tcp->read_mu.Lock();
+  tcp->read_mu.lock();
   tcp->incoming_buffer = incoming_buffer;
   tcp->min_progress_size = grpc_core::IsTcpFrameSizeTuningEnabled()
                                ? std::max(min_progress_size, 1)
@@ -1157,19 +1164,19 @@ static void tcp_read(grpc_endpoint* ep, grpc_slice_buffer* incoming_buffer,
   grpc_slice_buffer_swap(incoming_buffer, &tcp->last_read_buffer);
   TCP_REF(tcp, "read");
   if (tcp->is_first_read) {
-    tcp->read_mu.Unlock();
+    tcp->read_mu.unlock();
     // Endpoint read called for the very first time. Register read callback with
     // the polling engine
     tcp->is_first_read = false;
     notify_on_read(tcp);
   } else if (!urgent && tcp->inq == 0) {
-    tcp->read_mu.Unlock();
+    tcp->read_mu.unlock();
     // Upper layer asked to read more but we know there is no pending data
     // to read from previous reads. So, wait for POLLIN.
     //
     notify_on_read(tcp);
   } else {
-    tcp->read_mu.Unlock();
+    tcp->read_mu.unlock();
     // Not the first time. We may or may not have more bytes available. In any
     // case call tcp->read_done_closure (i.e tcp_handle_read()) which does the
     // right thing (i.e calls tcp_do_read() which either reads the available
@@ -1278,8 +1285,11 @@ static bool tcp_write_with_timestamps(grpc_tcp* tcp, struct msghdr* msg,
   *sent_length = length;
   // Only save timestamps if all the bytes were taken by sendmsg.
   if (sending_length == static_cast<size_t>(length)) {
-    tcp->tb_list.AddNewEntry(static_cast<uint32_t>(tcp->bytes_counter + length),
-                             tcp->fd, tcp->outgoing_buffer_arg);
+    if (!grpc_core::IsBufferListDeletionPrepEnabled()) {
+      tcp->tb_list.AddNewEntry(
+          static_cast<uint32_t>(tcp->bytes_counter + length), tcp->fd,
+          tcp->outgoing_buffer_arg);
+    }
     tcp->outgoing_buffer_arg = nullptr;
   }
   return true;
@@ -1367,7 +1377,9 @@ struct cmsghdr* process_timestamp(grpc_tcp* tcp, msghdr* msg,
     LOG(ERROR) << "Unexpected control message";
     return cmsg;
   }
-  tcp->tb_list.ProcessTimestamp(serr, opt_stats, tss);
+  if (!grpc_core::IsBufferListDeletionPrepEnabled()) {
+    tcp->tb_list.ProcessTimestamp(serr, opt_stats, tss);
+  }
   return next_cmsg;
 }
 
@@ -1554,6 +1566,11 @@ void TcpZerocopySendRecord::UpdateOffsetForBytesSent(size_t sending_length,
   }
 }
 
+static absl::Status OSError(int err, absl::string_view call_name) {
+  return absl::UnavailableError(
+      absl::StrCat(call_name, ": ", grpc_core::StrError(err), " (", err, ")"));
+}
+
 // returns true if done, false if pending; if returning true, *error is set
 static bool do_tcp_flush_zerocopy(grpc_tcp* tcp, TcpZerocopySendRecord* record,
                                   grpc_error_handle* error) {
@@ -1616,7 +1633,7 @@ static bool do_tcp_flush_zerocopy(grpc_tcp* tcp, TcpZerocopySendRecord* record,
         record->UnwindIfThrottled(unwind_slice_idx, unwind_byte_idx);
         return false;
       } else {
-        *error = tcp_annotate_error(GRPC_OS_ERROR(saved_errno, "sendmsg"));
+        *error = OSError(saved_errno, "sendmsg");
         tcp_shutdown_buffer_list(tcp);
         return true;
       }
@@ -1726,7 +1743,7 @@ static bool tcp_flush(grpc_tcp* tcp, grpc_error_handle* error) {
         }
         return false;
       } else {
-        *error = tcp_annotate_error(GRPC_OS_ERROR(saved_errno, "sendmsg"));
+        *error = OSError(saved_errno, "sendmsg");
         grpc_slice_buffer_reset_and_unref(tcp->outgoing_buffer);
         tcp_shutdown_buffer_list(tcp);
         return true;
@@ -1824,7 +1841,7 @@ static void tcp_write(
   if (buf->length == 0) {
     grpc_core::Closure::Run(DEBUG_LOCATION, cb,
                             grpc_fd_is_shutdown(tcp->em_fd)
-                                ? tcp_annotate_error(GRPC_ERROR_CREATE("EOF"))
+                                ? absl::UnavailableError("EOF")
                                 : absl::OkStatus());
     tcp_shutdown_buffer_list(tcp);
     return;
@@ -1917,9 +1934,7 @@ static const grpc_endpoint_vtable vtable = {tcp_read,
 grpc_endpoint* grpc_tcp_create(
     grpc_fd* fd, const grpc_event_engine::experimental::EndpointConfig& config,
     absl::string_view peer_string) {
-  if (grpc_core::IsEventEngineForAllOtherEndpointsEnabled() &&
-      !grpc_event_engine::experimental::
-          EventEngineExperimentDisabledForPython()) {
+  if (grpc_core::IsEventEngineForAllOtherEndpointsEnabled()) {
     // Create an EventEngine endpoint when creating the transport.
     auto* engine =
         reinterpret_cast<grpc_event_engine::experimental::EventEngine*>(
@@ -1947,9 +1962,7 @@ grpc_endpoint* grpc_tcp_create(grpc_fd* em_fd,
   GRPC_CHECK(!grpc_event_engine::experimental::UsePollsetAlternative())
       << "This function must not be called when the pollset_alternative "
          "experiment is enabled. This is a bug.";
-  GRPC_CHECK(
-      !grpc_core::IsEventEngineForAllOtherEndpointsEnabled() ||
-      grpc_event_engine::experimental::EventEngineExperimentDisabledForPython())
+  GRPC_CHECK(!grpc_core::IsEventEngineForAllOtherEndpointsEnabled())
       << "The event_engine_for_all_other_endpoints experiment should prevent "
          "this method from being called. This is a bug.";
   grpc_tcp* tcp = new grpc_tcp(options);
@@ -2068,9 +2081,9 @@ void grpc_tcp_destroy_and_release_fd(grpc_endpoint* ep, int* fd,
     gpr_atm_no_barrier_store(&tcp->stop_error_notification, true);
     grpc_fd_set_error(tcp->em_fd);
   }
-  tcp->read_mu.Lock();
+  tcp->read_mu.lock();
   tcp->memory_owner.Reset();
-  tcp->read_mu.Unlock();
+  tcp->read_mu.unlock();
   TCP_UNREF(tcp, "destroy");
 }
 

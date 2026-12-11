@@ -33,8 +33,10 @@
 #include "src/core/lib/promise/loop.h"
 #include "src/core/lib/promise/mpsc.h"
 #include "src/core/lib/promise/party.h"
+#include "src/core/lib/promise/race.h"
 #include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/lib/transport/promise_endpoint.h"
+#include "src/core/util/grpc_check.h"
 #include "src/core/util/seq_bit_set.h"
 
 namespace grpc_core {
@@ -101,7 +103,10 @@ class OutputBuffers final
     // Don't call directly: use MakeReader instead.
     explicit Reader(RefCountedPtr<OutputBuffers> output_buffers, uint32_t id)
         : output_buffers_(std::move(output_buffers)), id_(id) {}
-    ~Reader() { CHECK(dropped_); }
+    ~Reader() {
+      MutexLock lock(mu_);
+      GRPC_CHECK(dropped_);
+    }
     Reader(const Reader&) = delete;
     Reader& operator=(const Reader&) = delete;
 
@@ -111,13 +116,11 @@ class OutputBuffers final
         const std::optional<SendRate::NetworkSend>& network_send,
         const SendRate::NetworkMetrics& metrics);
     channelz::PropertyList ChannelzProperties();
-    void Drop() {
-      CHECK(!dropped_);
-      dropped_ = true;
-      output_buffers_->DestroyReader(id_);
-    }
+    // Unregisters this reader. DestroyReader() sets dropped_ under mu_, which
+    // ~Reader() checks.
+    void Drop() { output_buffers_->DestroyReader(id_); }
     void FinishEndpointWrite() {
-      MutexLock lock(&mu_);
+      MutexLock lock(mu_);
       send_rate_.FinishEndpointWrite();
     }
 
@@ -161,7 +164,7 @@ class OutputBuffers final
 
     Mutex mu_;
     bool reading_ ABSL_GUARDED_BY(mu_) = false;
-    bool dropped_{false};
+    bool dropped_ ABSL_GUARDED_BY(mu_) = false;
     SendRate send_rate_ ABSL_GUARDED_BY(mu_);
     Waker waker_ ABSL_GUARDED_BY(mu_);
     std::vector<QueuedFrame> frames_ ABSL_GUARDED_BY(mu_);
@@ -172,14 +175,14 @@ class OutputBuffers final
   void Write(uint64_t payload_tag, MpscQueued<OutgoingFrame> output_buffer);
 
   size_t ReadyEndpoints() const {
-    return num_readers_.load(std::memory_order_relaxed);
+    return num_readers_.load(std::memory_order_acquire);
   }
 
   [[nodiscard]] RefCountedPtr<Reader> MakeReader(uint32_t id)
       ABSL_LOCKS_EXCLUDED(mu_reader_data_);
 
   void SetMpscProbe(MpscProbe<OutgoingFrame> probe) {
-    MutexLock lock(&mu_reader_data_);
+    MutexLock lock(mu_reader_data_);
     mpsc_probe_ = std::move(probe);
   }
 
@@ -276,12 +279,12 @@ class InputQueue final : public RefCounted<InputQueue> {
 
     ~ReadTicket() {
       if (input_queues_ != nullptr) {
-        completion_->mu.Lock();
+        completion_->mu.lock();
         if (!completion_->ready) {
-          completion_->mu.Unlock();
+          completion_->mu.unlock();
           input_queues_->Cancel(completion_.get());
         } else {
-          completion_->mu.Unlock();
+          completion_->mu.unlock();
         }
       }
     }
@@ -296,12 +299,12 @@ class InputQueue final : public RefCounted<InputQueue> {
 
         ~AwaitPromise() {
           if (input_queues_ != nullptr) {
-            completion_->mu.Lock();
+            completion_->mu.lock();
             if (!completion_->ready) {
-              completion_->mu.Unlock();
+              completion_->mu.unlock();
               input_queues_->Cancel(completion_.get());
             } else {
-              completion_->mu.Unlock();
+              completion_->mu.unlock();
             }
           }
         }
@@ -319,15 +322,15 @@ class InputQueue final : public RefCounted<InputQueue> {
 
         Poll<absl::StatusOr<SliceBuffer>> operator()() {
           DCHECK(completion_ != nullptr);
-          completion_->mu.Lock();
+          completion_->mu.lock();
           if (completion_->ready) {
             auto result = std::move(completion_->result);
-            completion_->mu.Unlock();
+            completion_->mu.unlock();
             input_queues_.reset();
             return std::move(result);
           }
           completion_->waker = GetContext<Activity>()->MakeNonOwningWaker();
-          completion_->mu.Unlock();
+          completion_->mu.unlock();
           return Pending{};
         }
 
@@ -357,7 +360,7 @@ class InputQueue final : public RefCounted<InputQueue> {
   void SetClosed(absl::Status status);
   auto AwaitClosed() {
     return [this]() -> Poll<absl::Status> {
-      MutexLock lock(&mu_);
+      MutexLock lock(mu_);
       if (closed_error_.ok()) {
         await_closed_ = GetContext<Activity>()->MakeNonOwningWaker();
         return Pending{};
@@ -388,7 +391,7 @@ class SecureFrameQueue
 
   auto Next() {
     return [this]() -> Poll<SliceBuffer> {
-      MutexLock lock(&mu_);
+      MutexLock lock(mu_);
       if (all_frames_.Length() == 0) {
         read_waker_ = GetContext<Activity>()->MakeNonOwningWaker();
         return Pending{};
@@ -400,7 +403,7 @@ class SecureFrameQueue
   }
 
   size_t InstantaneousQueuedBytes() {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     return all_frames_.Length();
   }
 
@@ -414,7 +417,8 @@ class SecureFrameQueue
 class Endpoint final {
  public:
   Endpoint(uint32_t id, uint32_t encode_alignment, uint32_t decode_alignment,
-           Clock* clock, RefCountedPtr<OutputBuffers> output_buffers,
+           uint32_t max_receive_message_length, Clock* clock,
+           RefCountedPtr<OutputBuffers> output_buffers,
            RefCountedPtr<InputQueue> input_queues,
            PendingConnection pending_connection, bool enable_tracing,
            TransportContextPtr ctx,
@@ -423,10 +427,7 @@ class Endpoint final {
   Endpoint& operator=(const Endpoint&) = delete;
   Endpoint(Endpoint&&) = delete;
   Endpoint& operator=(Endpoint&&) = delete;
-  ~Endpoint() {
-    ctx_->ztrace_collector->Append(EndpointCloseTrace{ctx_->id});
-    ctx_->reader->Drop();
-  }
+  ~Endpoint() { ctx_->ztrace_collector->Append(EndpointCloseTrace{ctx_->id}); }
 
   void AddData(channelz::DataSink sink);
 
@@ -435,6 +436,7 @@ class Endpoint final {
     uint32_t id;
     uint32_t encode_alignment;
     uint32_t decode_alignment;
+    uint32_t max_receive_message_length;
     bool enable_tracing;
     // TODO(ctiller): Inline members into EndpointContext.
     RefCountedPtr<OutputBuffers> output_buffers;
@@ -445,8 +447,10 @@ class Endpoint final {
     TransportContextPtr transport_ctx;
     RefCountedPtr<Arena> arena;
     Clock* clock;
-    RefCountedPtr<OutputBuffers::Reader> reader;
+    SingleSetRefCountedPtr<OutputBuffers::Reader> reader;
     Timestamp last_metrics_update = Timestamp::ProcessEpoch();
+    TcpCallTracer::IpAddress local_addr;
+    TcpCallTracer::IpAddress peer_addr;
   };
 
   static auto PullDataPayload(RefCountedPtr<EndpointContext> ctx);
@@ -468,6 +472,7 @@ class DataEndpoints final : public channelz::DataSource {
   explicit DataEndpoints(std::vector<PendingConnection> endpoints,
                          TransportContextPtr ctx, uint32_t encode_alignment,
                          uint32_t decode_alignment,
+                         uint32_t max_receive_message_length,
                          std::shared_ptr<TcpZTraceCollector> ztrace_collector,
                          bool enable_tracing, std::string scheduler_config,
                          data_endpoints_detail::Clock* clock = DefaultClock());
