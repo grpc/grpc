@@ -29,6 +29,7 @@
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/debug_location.h"
+#include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/time.h"
 #include "test/core/call/batch_builder.h"
 #include "test/core/call/yodel/yodel_test.h"
@@ -119,11 +120,20 @@ class ServerCallTest : public YodelTest {
     cq_verifier_->Verify(timeout.value_or(Duration::Minutes(5)), whence);
   }
 
+  void SetServerChannelzNode(channelz::ServerNode* const channelz_node) {
+    test_server_.SetChannelzNode(channelz_node);
+  }
+
  private:
   class TestServer final : public ServerInterface {
    public:
     const ChannelArgs& channel_args() const override { return channel_args_; }
-    channelz::ServerNode* channelz_node() const override { return nullptr; }
+    channelz::ServerNode* channelz_node() const override {
+      return channelz_node_;
+    }
+    void SetChannelzNode(channelz::ServerNode* const channelz_node) {
+      channelz_node_ = channelz_node;
+    }
     ServerCallTracerFactory* server_call_tracer_factory() const override {
       return nullptr;
     }
@@ -137,6 +147,7 @@ class ServerCallTest : public YodelTest {
 
    private:
     ChannelArgs channel_args_;
+    channelz::ServerNode* channelz_node_ = nullptr;
   };
 
   void InitTest() override {
@@ -202,6 +213,82 @@ SERVER_CALL_TEST(SendStatusFromServerAfterCancelFails) {
   Expect(2, true);
   TickThroughCqExpectations();
   EXPECT_TRUE(close.was_cancelled());
+  WaitForAllPendingWork();
+}
+
+// Verifies that ServerCall records calls_started on creation and
+// calls_succeeded when the server sends GRPC_STATUS_OK without cancellation.
+SERVER_CALL_TEST(ChannelzRecordsCallSucceeded) {
+  RefCountedPtr<channelz::ServerNode> server_node =
+      MakeRefCounted<channelz::ServerNode>(0u);
+  SetServerChannelzNode(server_node.get());
+  InitCall(MakeClientInitialMetadata({}));
+
+  const channelz::CallCounts counts_after_start = server_node->GetCallCounts();
+  EXPECT_EQ(counts_after_start.calls_started, 1);
+  EXPECT_EQ(counts_after_start.calls_succeeded, 0);
+  EXPECT_EQ(counts_after_start.calls_failed, 0);
+
+  IncomingCloseOnServer close;
+  NewBatch(1)
+      .SendStatusFromServer(GRPC_STATUS_OK, "ok", {})
+      .RecvCloseOnServer(close);
+  Expect(1, true);
+  TickThroughCqExpectations();
+  EXPECT_FALSE(close.was_cancelled());
+
+  const channelz::CallCounts counts_after_end = server_node->GetCallCounts();
+  EXPECT_EQ(counts_after_end.calls_started, 1);
+  EXPECT_EQ(counts_after_end.calls_succeeded, 1);
+  EXPECT_EQ(counts_after_end.calls_failed, 0);
+  WaitForAllPendingWork();
+}
+
+// Verifies that ServerCall records calls_failed when the server sends a
+// non-OK status.
+SERVER_CALL_TEST(ChannelzRecordsCallFailedOnErrorStatus) {
+  RefCountedPtr<channelz::ServerNode> server_node =
+      MakeRefCounted<channelz::ServerNode>(0u);
+  SetServerChannelzNode(server_node.get());
+  InitCall(MakeClientInitialMetadata({}));
+
+  IncomingCloseOnServer close;
+  NewBatch(1)
+      .SendStatusFromServer(GRPC_STATUS_UNIMPLEMENTED, "unimplemented", {})
+      .RecvCloseOnServer(close);
+  Expect(1, true);
+  TickThroughCqExpectations();
+  EXPECT_FALSE(close.was_cancelled());
+
+  const channelz::CallCounts counts = server_node->GetCallCounts();
+  EXPECT_EQ(counts.calls_started, 1);
+  EXPECT_EQ(counts.calls_succeeded, 0);
+  EXPECT_EQ(counts.calls_failed, 1);
+  WaitForAllPendingWork();
+}
+
+// Verifies that ServerCall records calls_failed when the call is cancelled,
+// even if the server subsequently attempts to send GRPC_STATUS_OK.
+SERVER_CALL_TEST(ChannelzRecordsCallFailedOnCancel) {
+  RefCountedPtr<channelz::ServerNode> server_node =
+      MakeRefCounted<channelz::ServerNode>(0u);
+  SetServerChannelzNode(server_node.get());
+  grpc_call* const call = InitCall(MakeClientInitialMetadata({}));
+  EXPECT_EQ(grpc_call_cancel(call, nullptr), GRPC_CALL_OK);
+  WaitForAllPendingWork();
+
+  IncomingCloseOnServer close;
+  NewBatch(1).SendStatusFromServer(GRPC_STATUS_OK, "ok", {});
+  NewBatch(2).RecvCloseOnServer(close);
+  Expect(1, false);
+  Expect(2, true);
+  TickThroughCqExpectations();
+  EXPECT_TRUE(close.was_cancelled());
+
+  const channelz::CallCounts counts = server_node->GetCallCounts();
+  EXPECT_EQ(counts.calls_started, 1);
+  EXPECT_EQ(counts.calls_succeeded, 0);
+  EXPECT_EQ(counts.calls_failed, 1);
   WaitForAllPendingWork();
 }
 

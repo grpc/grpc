@@ -38,6 +38,7 @@
 #include <string>
 
 #include "src/core/call/metadata.h"
+#include "src/core/channelz/channelz.h"
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/surface/call.h"
@@ -66,7 +67,8 @@ class ClientCall final
              Timestamp deadline, grpc_compression_options compression_options,
              RefCountedPtr<Arena> arena,
              RefCountedPtr<UnstartedCallDestination> destination,
-             GlobalStatsPluginRegistry::StatsPluginGroup* stats_plugin_group);
+             GlobalStatsPluginRegistry::StatsPluginGroup* stats_plugin_group,
+             channelz::ChannelNode* channelz_channel = nullptr);
 
   void CancelWithError(grpc_error_handle error) override;
   bool is_trailers_only() const override { return is_trailers_only_; }
@@ -159,6 +161,7 @@ class ClientCall final
                         grpc_slice* out_status_details,
                         const char** out_error_string,
                         grpc_metadata_array* out_trailing_metadata);
+  void RecordChannelzCallResult(grpc_status_code status);
 
   // call_state_ is one of:
   // 1. kUnstarted - call has not yet been started
@@ -188,6 +191,7 @@ class ClientCall final
   MessageReceiver message_receiver_;
   grpc_completion_queue* const cq_;
   const RefCountedPtr<UnstartedCallDestination> call_destination_;
+  channelz::ChannelNode* const channelz_channel_;
   const grpc_compression_options compression_options_;
   ServerMetadataHandle received_initial_metadata_;
   ServerMetadataHandle received_trailing_metadata_;
@@ -201,7 +205,8 @@ grpc_call* MakeClientCall(
     bool registered_method, Timestamp deadline,
     grpc_compression_options compression_options, RefCountedPtr<Arena> arena,
     RefCountedPtr<UnstartedCallDestination> destination,
-    GlobalStatsPluginRegistry::StatsPluginGroup* stats_plugin_group);
+    GlobalStatsPluginRegistry::StatsPluginGroup* stats_plugin_group,
+    channelz::ChannelNode* channelz_channel = nullptr);
 
 }  // namespace grpc_core
 
