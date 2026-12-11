@@ -36,3 +36,49 @@ void grpc_transport_move_stats(grpc_transport_stream_stats* from,
   grpc_transport_move_one_way_stats(&from->outgoing, &to->outgoing);
   to->latency = std::exchange(from->latency, gpr_inf_future(GPR_TIMESPAN));
 }
+
+namespace grpc_core {
+
+namespace {
+
+bool HasNonZeroBytes(const grpc_transport_one_way_stats& stats) {
+  return stats.framing_bytes != 0u || stats.data_bytes != 0u ||
+         stats.header_bytes != 0u;
+}
+
+}  // namespace
+
+void SynchronizedCallFinalInfo::AddIncomingBytes(
+    const grpc_transport_one_way_stats& stats) {
+  if (!HasNonZeroBytes(stats)) return;
+  MutexLock lock(mu_);
+  info_.stats.transport_stream_stats.incoming.framing_bytes +=
+      stats.framing_bytes;
+  info_.stats.transport_stream_stats.incoming.data_bytes += stats.data_bytes;
+  info_.stats.transport_stream_stats.incoming.header_bytes +=
+      stats.header_bytes;
+}
+
+void SynchronizedCallFinalInfo::AddOutgoingBytes(
+    const grpc_transport_one_way_stats& stats) {
+  if (!HasNonZeroBytes(stats)) return;
+  MutexLock lock(mu_);
+  info_.stats.transport_stream_stats.outgoing.framing_bytes +=
+      stats.framing_bytes;
+  info_.stats.transport_stream_stats.outgoing.data_bytes += stats.data_bytes;
+  info_.stats.transport_stream_stats.outgoing.header_bytes +=
+      stats.header_bytes;
+}
+
+void SynchronizedCallFinalInfo::SetTransportLatency(
+    const gpr_timespec latency) {
+  MutexLock lock(mu_);
+  info_.stats.transport_stream_stats.latency = latency;
+}
+
+grpc_call_final_info SynchronizedCallFinalInfo::Snapshot() const {
+  MutexLock lock(mu_);
+  return info_;
+}
+
+}  // namespace grpc_core
