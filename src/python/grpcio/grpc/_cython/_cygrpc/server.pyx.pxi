@@ -15,11 +15,21 @@
 
 cdef class RegisteredMethod:
 
-  def __cinit__(self, bytes method, uintptr_t server):
+  def __cinit__(self, bytes method, object server):
+    cdef grpc_server *c_server
+    # The server must be a live Server object: a raw integer is never a
+    # valid server pointer, and passing one straight to
+    # grpc_server_register_method() segfaults inside core. Accept only
+    # the server object and read the pointer back out of it, so hostile
+    # ints cannot reach core (same shape as CallHandle in #44157).
+    if not isinstance(server, Server):
+      raise TypeError("server must be a Server")
+    c_server = (<Server>server).c_server
+    if c_server == NULL:
+      raise ValueError("the server has been destroyed")
     self.method = method
     cpython.Py_INCREF(self.method)
     cdef const char *c_method = <const char *>self.method
-    cdef grpc_server *c_server = <grpc_server *>server
     # TODO(xuanwn): Consider use GRPC_SRM_PAYLOAD_READ_INITIAL_BYTE_BUFFER for unary request
     # as optimization.
     # Note that in stubs method is not bound to any host, thus we set host as NULL.
@@ -150,7 +160,7 @@ cdef class Server:
     if method_bytes in self.registered_methods.keys():
       # Ignore already registered method
       return
-    cdef RegisteredMethod registered_method = RegisteredMethod(method_bytes, <uintptr_t>self.c_server)
+    cdef RegisteredMethod registered_method = RegisteredMethod(method_bytes, self)
     self.registered_methods[method_bytes] = registered_method
 
   def start(self, backup_queue=True):

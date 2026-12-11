@@ -113,6 +113,28 @@ cdef class _AioCall(GrpcCallWrapper):
         cdef gpr_timespec c_deadline = _timespec_from_time(deadline)
         cdef grpc_call_error set_credentials_error
 
+        # Reject a registered-call handle not issued by this channel
+        # before it reaches core: direct _AioCall construction bypasses
+        # the membership check AioChannel.call() got in #44158, and
+        # passing any other truthy int to
+        # grpc_channel_create_registered_call() lets core dereference
+        # an arbitrary pointer as a RegisteredCall* (L928-C10,
+        # SIGSEGV). A falsy handle (None or 0) takes the normal
+        # grpc_channel_create_call() branch and needs no check. The
+        # legitimate handle for a method always comes from this
+        # channel's own _registered_call_handles dict, so membership
+        # there is the exact validity test. (Inlined here rather than
+        # calling _check_registered_call_handle so this fix does not
+        # depend on #44158's helper being merged first.)
+        if registered_call_handle:
+            for call_handle in self._channel._registered_call_handles.values():
+                if registered_call_handle == call_handle.call_handle:
+                    break
+            else:
+                raise ValueError(
+                    'Invalid registered call handle: the handle was not '
+                    'issued by this channel')
+
         if registered_call_handle:
             self.call = grpc_channel_create_registered_call(
                 self._channel.channel,
