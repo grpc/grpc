@@ -47,6 +47,7 @@
 #include "src/core/lib/event_engine/posix_engine/posix_engine_closure.h"
 #include "src/core/lib/event_engine/posix_engine/wakeup_fd_posix.h"
 #include "src/core/lib/event_engine/posix_engine/wakeup_fd_posix_default.h"
+#include "src/core/lib/event_engine/thread_pool/work_stealing_thread_pool.h"
 #include "src/core/util/status_helper.h"
 #include "src/core/util/strerror.h"
 #include "src/core/util/sync.h"
@@ -439,7 +440,16 @@ Poller::WorkResult Epoll1Poller::Work(
     }
   }
   // Run the provided callback.
-  schedule_poll_again();
+  if (pending_events.size() > 1) {
+    // Several events are ready: let another worker poll while this thread
+    // handles them. With a single event this thread polls again itself once
+    // the event is handled, which keeps the connection on a warm thread and
+    // saves a futex round trip per poll.
+    const ScopedLocalQueueWakeup keep_polling;
+    schedule_poll_again();
+  } else {
+    schedule_poll_again();
+  }
   // Process all pending events inline.
   for (auto& it : pending_events) {
     it->ExecutePendingActions();
