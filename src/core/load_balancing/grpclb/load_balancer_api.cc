@@ -167,6 +167,7 @@ bool GrpcLbResponseParse(const grpc_slice& serialized_response,
           reinterpret_cast<const char*>(
               GRPC_SLICE_START_PTR(serialized_response)),
           GRPC_SLICE_LENGTH(serialized_response), arena);
+  if (response == nullptr) return false;
   // Handle serverlist responses.
   if (ParseServerList(*response, &result->serverlist)) {
     result->type = result->SERVERLIST;
