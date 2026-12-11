@@ -308,6 +308,9 @@ LOAD_BALANCED_CALL_DESTINATION_TEST(RecordDelayTest) {
 LOAD_BALANCED_CALL_DESTINATION_TEST(QueuedPickWaitsAcrossNullPicker) {
   // Setup: start a call and let its pick queue once.
   auto call = MakeCall(MakeClientInitialMetadata());
+  std::vector<std::string> annotation_logger;
+  FakeClientCallTracer call_tracer(&annotation_logger);
+  SetClientCallTracer(call.handler.arena(), {&call_tracer});
   SpawnTestSeq(call.initiator, "initiator",
                [this, handler = std::move(call.handler)]() {
                  destination_under_test().StartCall(handler);
@@ -338,6 +341,15 @@ LOAD_BALANCED_CALL_DESTINATION_TEST(QueuedPickWaitsAcrossNullPicker) {
       });
   picker().Set(complete_picker);
   auto handler = TickUntilCallStarted();
+  EXPECT_THAT(
+      annotation_logger,
+      ::testing::ElementsAre(
+          "RecordDelayStart: type=connecting reason=mock queued pick",
+          "RecordDelayReasonChanged: type=connecting reason=client_channel: "
+          "channel entered IDLE; waiting for new picker",
+          "RecordDelayEnd: type=connecting reason=client_channel: channel "
+          "entered IDLE; waiting for new picker",
+          "Delayed LB pick complete."));
   SpawnTestSeq(
       call.initiator, "cancel",
       [call_initiator = call.initiator]() mutable { call_initiator.Cancel(); });

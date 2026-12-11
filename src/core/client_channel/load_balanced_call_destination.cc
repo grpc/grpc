@@ -244,6 +244,13 @@ void LoadBalancedCallDestination::StartCall(
                               << GetContext<Activity>()->DebugTag()
                               << " channel entered IDLE; waiting for a new "
                                  "picker";
+                          auto* tracer = MaybeGetContext<CallAttemptTracer>();
+                          if (tracer != nullptr) {
+                            tracer->RecordDelay(
+                                LoadBalancingPolicy::kDelayTypeConnecting,
+                                "client_channel: channel entered IDLE; waiting "
+                                "for new picker");
+                          }
                           return Continue{};
                         }
                         // Returns 3 possible things:
