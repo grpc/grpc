@@ -459,7 +459,7 @@ static grpc_error_handle init_frame_parser(grpc_chttp2_transport* t,
                 "Too many zero length continuation frames without "
                 "end_headers flag set"),
             grpc_core::StatusIntProperty::kHttp2Error,
-            static_cast<intptr_t>(Http2ErrorCode::kInternalError));
+            static_cast<intptr_t>(Http2ErrorCode::kEnhanceYourCalm));
       }
     }
 
