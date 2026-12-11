@@ -10705,6 +10705,7 @@ grpc_cc_library(
         "event_engine_extensions",
         "event_engine_query_extensions",
         "event_engine_tcp_socket_utils",
+        "grpc_check",
         "grpc_promise_endpoint",
         "latent_see",
         "loop",
@@ -10795,6 +10796,7 @@ grpc_cc_library(
     deps = [
         "chaotic_good_send_rate",
         "chaotic_good_tcp_ztrace_collector",
+        "grpc_check",
         "shared_bit_gen",
     ],
 )
