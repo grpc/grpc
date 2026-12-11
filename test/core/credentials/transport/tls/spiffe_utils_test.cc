@@ -414,6 +414,19 @@ TEST(SpiffeBundle, MultiCertsFails) {
                                  "x5c error:array length must be 1, got 2]"));
 }
 
+TEST(SpiffeBundle, ConcatenatedCertsInOneX5cEntryFails) {
+  // A single x5c entry that holds two concatenated PEM blocks passes the key
+  // loader, because the chain length is only checked while the root stack is
+  // built. The partially built stack must not be freed a second time when the
+  // map is destroyed.
+  auto bundle_map = SpiffeBundleMap::FromFile(
+      "test/core/credentials/transport/tls/test_data/spiffe/test_bundles/"
+      "spiffebundle_concatenated_certs.json");
+  EXPECT_EQ(bundle_map.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(bundle_map.status().message(),
+              ::testing::HasSubstr("Got a malformed root certificate."));
+}
+
 TEST(SpiffeBundle, WrongRootFails) {
   EXPECT_EQ(
       SpiffeBundleMap::FromFile(
