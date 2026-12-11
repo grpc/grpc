@@ -1892,13 +1892,30 @@ def _spawn_delivery(
 
 
 # NOTE(https://github.com/grpc/grpc/issues/3064): We'd rather not poll.
+def _stop_polling(state: _ChannelConnectivityState) -> None:
+    """Mark connectivity polling stopped, mirroring the loop's clean exit.
+
+    Called when the channel is closed while polling so that a later
+    subscribe() can spawn a fresh polling thread.
+    """
+    with state.lock:
+        state.polling = False
+        state.connectivity = None
+
+
 def _poll_connectivity(
     state: _ChannelConnectivityState,
     channel: grpc.Channel,
     initial_try_to_connect: bool,
 ) -> None:
     try_to_connect = initial_try_to_connect
-    connectivity = channel.check_connectivity_state(try_to_connect)
+    try:
+        connectivity = channel.check_connectivity_state(try_to_connect)
+    except ValueError:
+        # The channel is closed; stop polling instead of dying with an
+        # uncaught exception in the polling thread.
+        _stop_polling(state)
+        return
     with state.lock:
         state.connectivity = (
             _common.CYGRPC_CONNECTIVITY_STATE_TO_CHANNEL_CONNECTIVITY[
@@ -1913,9 +1930,15 @@ def _poll_connectivity(
         if callbacks:
             _spawn_delivery(state, callbacks)
     while True:
-        event = channel.watch_connectivity_state(
-            connectivity, time.time() + 0.2
-        )
+        try:
+            event = channel.watch_connectivity_state(
+                connectivity, time.time() + 0.2
+            )
+        except ValueError:
+            # The channel was closed while polling; stop polling instead
+            # of dying with an uncaught exception in the polling thread.
+            _stop_polling(state)
+            break
         cygrpc.block_if_fork_in_progress(state)
         with state.lock:
             if (
@@ -1928,7 +1951,15 @@ def _poll_connectivity(
             try_to_connect = state.try_to_connect
             state.try_to_connect = False
         if event.success or try_to_connect:
-            connectivity = channel.check_connectivity_state(try_to_connect)
+            try:
+                connectivity = channel.check_connectivity_state(
+                    try_to_connect
+                )
+            except ValueError:
+                # The channel was closed while polling; stop polling
+                # instead of dying with an uncaught exception.
+                _stop_polling(state)
+                break
             with state.lock:
                 state.connectivity = (
                     _common.CYGRPC_CONNECTIVITY_STATE_TO_CHANNEL_CONNECTIVITY[
