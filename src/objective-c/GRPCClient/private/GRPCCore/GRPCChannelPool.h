@@ -60,6 +60,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)notifyWrappedCallDealloc:(GRPCWrappedCall *)wrappedCall;
 
 /**
+ * Proactively allocates the underlying channel (if needed) and initiates a connection without
+ * creating a call. Schedules idle teardown after the pool's destroy delay if no calls are active.
+ */
+- (void)preconnect;
+
+/**
  * Force the channel to disconnect immediately. GRPCWrappedCall objects previously created with
  * \a wrappedCallWithPath are failed if not already finished. Subsequent calls to
  * unmanagedCallWithPath: will attempt to reconnect to the remote channel.
@@ -88,6 +94,11 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (nullable GRPCPooledChannel *)channelWithHost:(NSString *)host
                                     callOptions:(GRPCCallOptions *)callOptions;
+
+/**
+ * Proactively initiate a connection for \p host and \p callOptions without starting a call.
+ */
+- (void)preconnectWithHost:(NSString *)host callOptions:(GRPCCallOptions *)callOptions;
 
 /**
  * Disconnect all channels in this pool.

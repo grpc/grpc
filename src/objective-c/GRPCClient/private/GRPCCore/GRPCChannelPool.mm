@@ -17,6 +17,7 @@
  */
 
 #import <Foundation/Foundation.h>
+#include <grpc/grpc.h>
 
 #import "../../internal/GRPCCallOptions+Internal.h"
 #import "GRPCChannel.h"
@@ -132,6 +133,41 @@ static const NSTimeInterval kDefaultChannelDestroyDelay = 30;
   return call;
 }
 
+- (void)scheduleTimedDestroyLocked {
+  NSDate *now = [NSDate date];
+  NSAssert(now != nil, @"Unable to create NSDate object 'now'.");
+  _lastTimedDestroy = now;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)_destroyDelay * NSEC_PER_SEC),
+                 _timerQueue, ^{
+                   @synchronized(self) {
+                     // Check _lastTimedDestroy against now in case more calls are created (and
+                     // maybe destroyed) after this dispatch_async. In that case the current
+                     // dispatch_after block should be discarded; the channel should be
+                     // destroyed in a later dispatch_after block.
+                     if (now != nil && self->_lastTimedDestroy == now) {
+                       self->_wrappedChannel = nil;
+                       self->_lastTimedDestroy = nil;
+                     }
+                   }
+                 });
+}
+
+- (void)preconnect {
+  @synchronized(self) {
+    if (_wrappedChannel == nil) {
+      _wrappedChannel = [[GRPCChannel alloc] initWithChannelConfiguration:_channelConfiguration];
+      if (_wrappedChannel == nil) {
+        NSAssert(_wrappedChannel != nil, @"Unable to get a raw channel for proxy.");
+        return;
+      }
+    }
+    [_wrappedChannel connect];
+    if (_wrappedCalls.allObjects.count == 0) {
+      [self scheduleTimedDestroyLocked];
+    }
+  }
+}
+
 - (void)notifyWrappedCallDealloc:(GRPCWrappedCall *)wrappedCall {
   NSAssert(wrappedCall != nil, @"wrappedCall cannot be empty.");
   if (wrappedCall == nil) {
@@ -144,22 +180,7 @@ static const NSTimeInterval kDefaultChannelDestroyDelay = 30;
     if (_wrappedCalls.allObjects.count == 0) {
       // No more call has reference to this channel. We may start the timer for destroying the
       // channel now.
-      NSDate *now = [NSDate date];
-      NSAssert(now != nil, @"Unable to create NSDate object 'now'.");
-      _lastTimedDestroy = now;
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)_destroyDelay * NSEC_PER_SEC),
-                     _timerQueue, ^{
-                       @synchronized(self) {
-                         // Check _lastTimedDestroy against now in case more calls are created (and
-                         // maybe destroyed) after this dispatch_async. In that case the current
-                         // dispatch_after block should be discarded; the channel should be
-                         // destroyed in a later dispatch_after block.
-                         if (now != nil && self->_lastTimedDestroy == now) {
-                           self->_wrappedChannel = nil;
-                           self->_lastTimedDestroy = nil;
-                         }
-                       }
-                     });
+      [self scheduleTimedDestroyLocked];
     }
   }
 }
@@ -200,6 +221,7 @@ static const NSTimeInterval kDefaultChannelDestroyDelay = 30;
 
 + (instancetype)sharedInstance {
   dispatch_once(&gInitChannelPool, ^{
+    grpc_init();
     gChannelPool = [[GRPCChannelPool alloc] initPrivate];
     NSAssert(gChannelPool != nil, @"Cannot initialize global channel pool.");
   });
@@ -243,6 +265,11 @@ static const NSTimeInterval kDefaultChannelDestroyDelay = 30;
     }
   }
   return pooledChannel;
+}
+
+- (void)preconnectWithHost:(NSString *)host callOptions:(GRPCCallOptions *)callOptions {
+  GRPCPooledChannel *pooledChannel = [self channelWithHost:host callOptions:callOptions];
+  [pooledChannel preconnect];
 }
 
 - (void)disconnectAllChannels {
