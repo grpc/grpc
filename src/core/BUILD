@@ -3645,6 +3645,7 @@ grpc_cc_library(
     hdrs = [
         "util/per_cpu.h",
     ],
+    external_deps = ["absl/numeric:bits"],
     deps = [
         "useful",
         "//:gpr",
