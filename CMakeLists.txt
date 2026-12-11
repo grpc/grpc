@@ -6501,6 +6501,9 @@ target_link_libraries(grpc_authorization_provider
   gpr
   ${_gRPC_ADDRESS_SORTING_LIBRARIES}
 )
+if(_gRPC_PLATFORM_IOS OR _gRPC_PLATFORM_MAC)
+  target_link_libraries(grpc_authorization_provider "-framework CoreFoundation")
+endif()
 
 foreach(_hdr
   include/grpc/byte_buffer.h
