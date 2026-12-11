@@ -17,6 +17,7 @@ import threading
 import time
 import unittest
 
+from grpc import _observability
 from grpc._cython import cygrpc
 
 from tests.unit import resources
@@ -83,6 +84,44 @@ class TypeSmokeTest(unittest.TestCase):
         channel.close(cygrpc.StatusCode.cancelled, "Test method anyway!")
         with self.assertRaisesRegex(ValueError, "Test method anyway!"):
             channel.next_call_event()
+
+    def test_maybe_save_server_trace_context_null_call(self):
+        """maybe_save_server_trace_context() with a NULL call returns cleanly.
+
+        A RequestCallEvent holding an empty Call() (c_call == NULL) used to
+        be passed straight to grpc_call_tracer_get(), which dereferences
+        the NULL call in core (grpc_call_get_arena) and segfaults the
+        process when tracing is enabled. With the NULL check in
+        maybe_save_server_trace_context(), the call returns without
+        saving any trace context. A regression here crashes the test
+        runner rather than failing this test.
+        """
+
+        class StubPlugin(_observability.ObservabilityPlugin):
+            def create_client_call_tracer(self, method, target):
+                return None
+
+            def save_trace_context(self, trace_id, span_id, is_sampled):
+                pass
+
+            def create_server_call_tracer_factory(self, xds=False):
+                return None
+
+            def record_rpc_latency(
+                self, method, target, rpc_latency, status
+            ):
+                pass
+
+        plugin = StubPlugin()
+        plugin.set_tracing(True)
+        _observability.observability_init(plugin)
+        try:
+            event = cygrpc.RequestCallEvent(
+                0, False, None, cygrpc.Call(), cygrpc.CallDetails(), ()
+            )
+            cygrpc.maybe_save_server_trace_context(event)
+        finally:
+            _observability.observability_deinit()
 
     def test_metadata_plugin_call_credentials_up_down(self):
         cygrpc.MetadataPluginCallCredentials(
