@@ -83,7 +83,7 @@ std::unique_ptr<XdsMatcher::Action> ParseAction(
 }
 
 // Parse OnMatch components of the matcher
-XdsMatcher::OnMatch ParseOnMatch(
+std::optional<XdsMatcher::OnMatch> ParseOnMatch(
     const XdsResourceType::DecodeContext& context,
     const xds_type_matcher_v3_Matcher_OnMatch* on_match,
     const XdsMatcherActionRegistry& action_registry,
@@ -91,8 +91,7 @@ XdsMatcher::OnMatch ParseOnMatch(
     ValidationErrors* errors) {
   if (on_match == nullptr) {
     errors->AddError("field not present");
-    return XdsMatcher::OnMatch(std::unique_ptr<XdsMatcher::Action>(nullptr),
-                               false);
+    return std::nullopt;
   }
   // Handle keep_matching.
   bool keep_matching =
@@ -107,6 +106,7 @@ XdsMatcher::OnMatch ParseOnMatch(
       action_proto != nullptr) {
     ValidationErrors::ScopedField field(errors, ".action");
     auto action = ParseAction(context, action_proto, action_registry, errors);
+    if (action == nullptr) return std::nullopt;
     return XdsMatcher::OnMatch(std::move(action), keep_matching);
   } else if (const auto* matcher_proto =
                  xds_type_matcher_v3_Matcher_OnMatch_matcher(on_match);
@@ -115,11 +115,11 @@ XdsMatcher::OnMatch ParseOnMatch(
     auto nested_matcher = ParseXdsMatcherRecursive(
         context, matcher_proto, action_registry, matcher_context,
         allow_keep_matching, depth + 1, errors);
+    if (nested_matcher == nullptr) return std::nullopt;
     return XdsMatcher::OnMatch(std::move(nested_matcher), keep_matching);
   } else {
     errors->AddError("One of action or matcher should be present");
-    return XdsMatcher::OnMatch(std::unique_ptr<XdsMatcher::Action>(nullptr),
-                               false);
+    return std::nullopt;
   }
 }
 
@@ -145,7 +145,9 @@ absl::flat_hash_map<std::string, XdsMatcher::OnMatch> ParseMatchMap(
     auto on_match =
         ParseOnMatch(context, value, action_registry, matcher_context,
                      allow_keep_matching, depth, errors);
-    result.emplace(UpbStringToStdString(upb_key), std::move(on_match));
+    if (on_match.has_value()) {
+      result.emplace(UpbStringToStdString(upb_key), std::move(*on_match));
+    }
   }
   return result;
 }
@@ -285,7 +287,10 @@ std::vector<XdsMatcherList::FieldMatcher> ParseFieldMatcherList(
               field_matchers[i]);
       return ParsePredicate(context, predicate_upb, matcher_context, errors);
     }();
-    field_matcher_list.emplace_back(std::move(predicate), std::move(on_match));
+    if (predicate != nullptr && on_match.has_value()) {
+      field_matcher_list.emplace_back(std::move(predicate),
+                                      std::move(*on_match));
+    }
   }
   return field_matcher_list;
 }
@@ -332,6 +337,7 @@ std::unique_ptr<XdsMatcher> ParseXdsMatcherRecursive(
           context,
           xds_type_matcher_v3_Matcher_MatcherTree_exact_match_map(matcher_tree),
           action_registry, matcher_context, allow_keep_matching, depth, errors);
+      if (input == nullptr) return nullptr;
       return std::make_unique<XdsMatcherExactMap>(
           std::move(input), std::move(map), std::move(on_no_match));
     } else if (xds_type_matcher_v3_Matcher_MatcherTree_has_prefix_match_map(
@@ -342,6 +348,7 @@ std::unique_ptr<XdsMatcher> ParseXdsMatcherRecursive(
           xds_type_matcher_v3_Matcher_MatcherTree_prefix_match_map(
               matcher_tree),
           action_registry, matcher_context, allow_keep_matching, depth, errors);
+      if (input == nullptr) return nullptr;
       return std::make_unique<XdsMatcherPrefixMap>(
           std::move(input), std::move(map), std::move(on_no_match));
     } else {
