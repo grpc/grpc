@@ -52,6 +52,7 @@
 #include "src/core/lib/event_engine/common_closures.h"
 #include "src/core/lib/event_engine/posix_engine/wakeup_fd_posix.h"
 #include "src/core/lib/event_engine/posix_engine/wakeup_fd_posix_default.h"
+#include "src/core/lib/event_engine/thread_pool/work_stealing_thread_pool.h"
 #include "src/core/lib/event_engine/time_util.h"
 #include "src/core/util/status_helper.h"
 #include "src/core/util/strerror.h"
@@ -708,7 +709,10 @@ Poller::WorkResult PollPoller::Work(
     return Poller::WorkResult::kDeadlineExceeded;
   }
   // Run the provided callback synchronously.
-  schedule_poll_again();
+  {
+    const ScopedLocalQueueWakeup keep_polling;
+    schedule_poll_again();
+  }
   // Process all pending events inline.
   for (auto& it : pending_events) {
     it->ExecutePendingActions();

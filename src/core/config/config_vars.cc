@@ -63,6 +63,13 @@ ABSL_FLAG(absl::optional<std::string>, grpc_poll_strategy, {},
           "Declares which polling engines to try when starting gRPC. This is a "
           "comma-separated list of engines, which are tried in priority order "
           "first -> last.");
+ABSL_FLAG(
+    absl::optional<bool>, grpc_event_engine_skip_local_wakeups, {},
+    "EXPERIMENTAL. If true, an EventEngine thread pool worker does not wake "
+    "another worker for closures it adds to its own local queue, which it runs "
+    "itself. This saves a futex wakeup and a thread hop per closure, which "
+    "lowers CPU usage on servers handling mostly unary RPCs. Closures queued "
+    "from outside the pool still wake a worker.");
 ABSL_FLAG(absl::optional<bool>, grpc_abort_on_leaks, {},
           "A debugging aid to cause a call to abort() when gRPC objects are "
           "leaked past grpc_shutdown()");
@@ -126,6 +133,10 @@ ConfigVars::ConfigVars(const Overrides& overrides)
       enable_fork_support_(LoadConfig(
           FLAGS_grpc_enable_fork_support, "GRPC_ENABLE_FORK_SUPPORT",
           overrides.enable_fork_support, GRPC_ENABLE_FORK_SUPPORT_DEFAULT)),
+      event_engine_skip_local_wakeups_(
+          LoadConfig(FLAGS_grpc_event_engine_skip_local_wakeups,
+                     "GRPC_EVENT_ENGINE_SKIP_LOCAL_WAKEUPS",
+                     overrides.event_engine_skip_local_wakeups, false)),
       abort_on_leaks_(LoadConfig(FLAGS_grpc_abort_on_leaks,
                                  "GRPC_ABORT_ON_LEAKS",
                                  overrides.abort_on_leaks, false)),
@@ -185,6 +196,8 @@ std::string ConfigVars::ToString() const {
       absl::CEscape(Verbosity()), "\"",
       ", enable_fork_support: ", EnableForkSupport() ? "true" : "false",
       ", poll_strategy: ", "\"", absl::CEscape(PollStrategy()), "\"",
+      ", event_engine_skip_local_wakeups: ",
+      EventEngineSkipLocalWakeups() ? "true" : "false",
       ", abort_on_leaks: ", AbortOnLeaks() ? "true" : "false",
       ", system_ssl_roots_dir: ", "\"", absl::CEscape(SystemSslRootsDir()),
       "\"", ", default_ssl_roots_file_path: ", "\"",

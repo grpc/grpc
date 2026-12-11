@@ -28,6 +28,7 @@
 #include <optional>
 #include <utility>
 
+#include "src/core/config/config_vars.h"
 #include "src/core/lib/debug/trace.h"
 #include "src/core/lib/event_engine/common_closures.h"
 #include "src/core/lib/event_engine/thread_local.h"
@@ -132,6 +133,10 @@ constexpr grpc_core::Duration kLifeguardMinSleepBetweenChecks{
 // Maximum time the lifeguard thread should sleep between checking for new work.
 constexpr grpc_core::Duration kLifeguardMaxSleepBetweenChecks{
     grpc_core::Duration::Seconds(1)};
+// Maximum lifeguard sleep when local enqueues do not wake workers. It bounds
+// how long closures left in the local queue of a blocked worker wait.
+constexpr grpc_core::Duration kLifeguardMaxSleepWithoutLocalWakeups{
+    grpc_core::Duration::Milliseconds(100)};
 // Minimum time to wait between attempts of creating the lifeguard thread.
 constexpr grpc_core::Duration kLifeguardStartMinSleep{
     grpc_core::Duration::Milliseconds(15)};
@@ -171,9 +176,22 @@ void DumpSignalHandler(int /* sig */) {
   grpc_core::Thread::Kill(gpr_thd_currentid());
 }
 
+thread_local bool g_preserve_local_queue_wakeup = false;
+
 }  // namespace
 
 thread_local WorkQueue* g_local_queue = nullptr;
+
+// -------- ScopedLocalQueueWakeup --------
+
+ScopedLocalQueueWakeup::ScopedLocalQueueWakeup()
+    : previous_(g_preserve_local_queue_wakeup) {
+  g_preserve_local_queue_wakeup = true;
+}
+
+ScopedLocalQueueWakeup::~ScopedLocalQueueWakeup() {
+  g_preserve_local_queue_wakeup = previous_;
+}
 
 // -------- WorkStealingThreadPool --------
 
@@ -222,6 +240,14 @@ EventEngine::Closure* WorkStealingThreadPool::TheftRegistry::StealOne() {
   return nullptr;
 }
 
+bool WorkStealingThreadPool::TheftRegistry::HasWork() {
+  grpc_core::MutexLock lock(mu_);
+  for (auto* queue : queues_) {
+    if (!queue->Empty()) return true;
+  }
+  return false;
+}
+
 #if GRPC_ENABLE_FORK_SUPPORT
 
 void WorkStealingThreadPool::PrepareFork() { pool_->PrepareFork(); }
@@ -234,7 +260,10 @@ void WorkStealingThreadPool::PostFork() { pool_->Postfork(); }
 
 WorkStealingThreadPool::WorkStealingThreadPoolImpl::WorkStealingThreadPoolImpl(
     size_t reserve_threads)
-    : reserve_threads_(reserve_threads), queue_(this) {}
+    : reserve_threads_(reserve_threads),
+      skip_local_wakeups_(
+          grpc_core::ConfigVars::Get().EventEngineSkipLocalWakeups()),
+      queue_(this) {}
 
 void WorkStealingThreadPool::WorkStealingThreadPoolImpl::Start() {
   for (size_t i = 0; i < reserve_threads_; i++) {
@@ -249,10 +278,13 @@ void WorkStealingThreadPool::WorkStealingThreadPoolImpl::Run(
   GRPC_CHECK(!IsQuiesced());
   if (g_local_queue != nullptr && g_local_queue->owner() == this) {
     g_local_queue->Add(closure);
+    // The current worker runs its local queue when this closure returns, so
+    // waking another worker only moves the work and costs a futex round trip.
+    if (skip_local_wakeups_ && !g_preserve_local_queue_wakeup) return;
   } else {
     queue_.Add(closure);
   }
-  // Signal a worker in any case, even if work was added to a local queue. This
+  // By default, signal a worker even if work was added to a local queue. This
   // improves performance on 32-core streaming benchmarks with small payloads.
   work_signal_.Signal();
 }
@@ -380,7 +412,9 @@ WorkStealingThreadPool::WorkStealingThreadPoolImpl::Lifeguard::Lifeguard(
     : pool_(pool),
       backoff_(grpc_core::BackOff::Options()
                    .set_initial_backoff(kLifeguardMinSleepBetweenChecks)
-                   .set_max_backoff(kLifeguardMaxSleepBetweenChecks)
+                   .set_max_backoff(pool->skip_local_wakeups()
+                                        ? kLifeguardMaxSleepWithoutLocalWakeups
+                                        : kLifeguardMaxSleepBetweenChecks)
                    .set_multiplier(1.3)),
       lifeguard_should_shut_down_(std::make_unique<grpc_core::Notification>()),
       lifeguard_is_shut_down_(std::make_unique<grpc_core::Notification>()) {
@@ -471,6 +505,13 @@ bool WorkStealingThreadPool::WorkStealingThreadPoolImpl::Lifeguard::
     if (!pool_->queue_.Empty()) {
       pool_->work_signal()->Signal();
       backoff_.Reset();
+    } else if (pool_->skip_local_wakeups() &&
+               pool_->theft_registry()->HasWork()) {
+      // Local enqueues do not wake workers, so closures queued by a worker
+      // that is now blocked would wait for an idle worker's backoff. Wake one
+      // to steal them. Busy workers usually drain their own queues, so the
+      // backoff is not reset: this costs at most one wakeup per check.
+      pool_->work_signal()->Signal();
     }
     // Idle threads will eventually wake up for an attempt at work stealing.
     return false;
