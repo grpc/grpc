@@ -25,12 +25,14 @@
 #include <grpc/status.h>
 #include <grpc/support/port_platform.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "src/core/call/call_filters.h"
 #include "src/core/call/call_spine.h"
@@ -39,6 +41,7 @@
 #include "src/core/call/metadata_batch.h"
 #include "src/core/channelz/channelz.h"
 #include "src/core/ext/transport/chttp2/transport/frame.h"
+#include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
 #include "src/core/ext/transport/chttp2/transport/read_context.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
@@ -51,8 +54,10 @@
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/lib/transport/transport_framing_endpoint_extension.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/orphanable.h"
+#include "test/core/test_util/mock_endpoint.h"
 #include "test/core/transport/chttp2/http2_common_test_inputs.h"
 #include "test/core/transport/chttp2/http2_frame_test_helper.h"
 #include "test/core/transport/util/transport_test.h"
@@ -1760,6 +1765,191 @@ TEST_F(Http2ClientTransportTest,
           static_cast<uint32_t>(Http2ErrorCode::kEnhanceYourCalm)),
   });
   step3->Wait();
+}
+
+namespace {
+
+class TestFramingEndpointExtension : public TransportFramingEndpointExtension {
+ public:
+  void SetSendFrameCallback(
+      absl::AnyInvocable<void(SliceBuffer)> send_frame_callback) override {
+    send_frame_callback_ = std::move(send_frame_callback);
+  }
+
+  void ReceiveFrame(SliceBuffer payload) override {
+    received_payloads_.push_back(payload.JoinIntoString());
+  }
+
+  absl::AnyInvocable<void(SliceBuffer)> send_frame_callback_;
+  std::vector<std::string> received_payloads_;
+};
+
+class FramingMockEndpoint
+    : public grpc_event_engine::experimental::MockEndpoint {
+ public:
+  FramingMockEndpoint(
+      std::shared_ptr<
+          grpc_event_engine::experimental::BaseMockEndpointController>
+          controller,
+      TransportFramingEndpointExtension* extension)
+      : MockEndpoint(std::move(controller)), extension_(extension) {}
+
+  void* QueryExtension(absl::string_view id) override {
+    if (id == TransportFramingEndpointExtension::EndpointExtensionName()) {
+      return extension_;
+    }
+    return MockEndpoint::QueryExtension(id);
+  }
+
+ private:
+  TransportFramingEndpointExtension* extension_;
+};
+
+}  // namespace
+
+TEST_F(Http2ClientTransportTest, TestHandshakePipelinedInvalidFrame) {
+  // Verifies that when the peer pipelines an invalid frame immediately after
+  // its initial SETTINGS frame (buffered in read_buffer at handshake handoff),
+  // SpawnTransportLoops() executes safely on transport_party_ without racing
+  // with ReadLoop/CloseTransport.
+  ExecCtx ctx;
+  Http2SettingsManager handshake_settings;
+  InitLocalSettings(handshake_settings.mutable_local(), /*is_client=*/true);
+  ASSERT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+  ASSERT_EQ(handshake_settings.ApplyIncomingSettings({}),
+            Http2ErrorCode::kNoError);
+  ChannelArgs channel_args =
+      GetChannelArgs().SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+          handshake_settings, Timestamp::Now()));
+
+  // Release EventSequenceEndpoint's default PromiseEndpoint so its MockEndpoint
+  // does not retain a shared_ptr cycle back to endpoint().
+  endpoint()->promise_endpoint() = PromiseEndpoint();
+  // Pre-buffer an invalid DATA frame on stream 0.
+  SliceBuffer initial_read_buffer;
+  initial_read_buffer.Append(
+      Slice::FromCopiedBuffer("\x00\x00\x00\x00\x00\x00\x00\x00\x00", 9));
+  PromiseEndpoint promise_endpoint(
+      std::make_unique<grpc_event_engine::experimental::MockEndpoint>(
+          endpoint()),
+      std::move(initial_read_buffer));
+  client_transport_ = MakeOrphanable<Http2ClientTransport>(
+      std::move(promise_endpoint), std::move(channel_args), event_engine(),
+      /*on_receive_settings=*/nullptr);
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> step =
+      endpoint()->NewStep();
+  // First write cycle emits the handshake SETTINGS ACK; ReadLoop triggers
+  // immediate GOAWAY(PROTOCOL_ERROR) in the next write cycle.
+  step->ThenExpectWrite({helper_.SerializedSettingsFrameAck()});
+  step->ThenExpectWrite([](SliceBuffer& buf) {
+    ASSERT_GE(buf.Length(), 17u);
+    uint8_t header[9];
+    buf.CopyFirstNBytesIntoBuffer(9, header);
+    Http2FrameHeader hdr = Http2FrameHeader::Parse(header);
+    EXPECT_EQ(hdr.type, 7u);  // GOAWAY
+  });
+  client_transport_->SpawnTransportLoops();
+  step->Wait();
+  client_transport_.reset();
+  event_engine()->TickUntilIdle();
+}
+
+TEST_F(Http2ClientTransportTest, TestHandshakePipelinedSettingsAck) {
+  // Verifies that a peer-pipelined SETTINGS ACK buffered in read_buffer at
+  // handshake handoff is processed cleanly on transport_party_ without racing
+  // with WaitForSettingsTimeout().
+  ExecCtx ctx;
+  Http2SettingsManager handshake_settings;
+  InitLocalSettings(handshake_settings.mutable_local(), /*is_client=*/true);
+  ASSERT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+  ASSERT_EQ(handshake_settings.ApplyIncomingSettings({}),
+            Http2ErrorCode::kNoError);
+  ChannelArgs channel_args =
+      GetChannelArgs()
+          .Set(GRPC_ARG_SETTINGS_TIMEOUT, 100)
+          .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+              handshake_settings, Timestamp::Now() - Duration::Seconds(5)));
+
+  endpoint()->promise_endpoint() = PromiseEndpoint();
+  SliceBuffer initial_read_buffer;
+  EventEngineSlice ack = helper_.SerializedSettingsFrameAck();
+  initial_read_buffer.Append(Slice(ack.TakeCSlice()));
+  PromiseEndpoint promise_endpoint(
+      std::make_unique<grpc_event_engine::experimental::MockEndpoint>(
+          endpoint()),
+      std::move(initial_read_buffer));
+  client_transport_ = MakeOrphanable<Http2ClientTransport>(
+      std::move(promise_endpoint), std::move(channel_args), event_engine(),
+      /*on_receive_settings=*/nullptr);
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> step =
+      endpoint()->NewStep();
+  step->ThenExpectWrite({helper_.SerializedSettingsFrameAck()});
+  client_transport_->SpawnTransportLoops();
+  step->Wait();
+  // Advance past the settings timeout and confirm the connection did not close.
+  event_engine()->TickForDuration(std::chrono::seconds(1));
+  event_engine()->TickUntilIdle();
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> close_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(close_step.get());
+  close_step->Wait();
+  client_transport_.reset();
+  event_engine()->TickUntilIdle();
+}
+
+TEST_F(Http2ClientTransportTest, TestHandshakePipelinedSecurityFramePreserved) {
+  // Verifies that a peer-pipelined SECURITY frame buffered right after the
+  // initial SETTINGS frame is delivered to TransportFramingEndpointExtension
+  // rather than dropped before MultiplexerLoop runs.
+  ExecCtx ctx;
+  Http2SettingsManager handshake_settings;
+  InitLocalSettings(handshake_settings.mutable_local(), /*is_client=*/true);
+  handshake_settings.mutable_local().SetAllowSecurityFrame(true);
+  ASSERT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+  ASSERT_EQ(handshake_settings.ApplyIncomingSettings(
+                {{Http2Settings::kGrpcAllowSecurityFrameWireId, 1}}),
+            Http2ErrorCode::kNoError);
+  ChannelArgs channel_args =
+      GetChannelArgs()
+          .Set(GRPC_ARG_SECURITY_FRAME_ALLOWED, true)
+          .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+              handshake_settings, Timestamp::Now()));
+
+  endpoint()->promise_endpoint() = PromiseEndpoint();
+  TestFramingEndpointExtension framing_ext;
+  SliceBuffer initial_read_buffer;
+  EventEngineSlice sec_frame =
+      helper_.SerializedSecurityFrame("pipelined-client-psp-key");
+  initial_read_buffer.Append(Slice(sec_frame.TakeCSlice()));
+  EventEngineSlice ack = helper_.SerializedSettingsFrameAck();
+  initial_read_buffer.Append(Slice(ack.TakeCSlice()));
+  PromiseEndpoint promise_endpoint(
+      std::make_unique<FramingMockEndpoint>(endpoint(), &framing_ext),
+      std::move(initial_read_buffer));
+  client_transport_ = MakeOrphanable<Http2ClientTransport>(
+      std::move(promise_endpoint), std::move(channel_args), event_engine(),
+      /*on_receive_settings=*/nullptr);
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> step =
+      endpoint()->NewStep();
+  step->ThenExpectWrite({helper_.SerializedSettingsFrameAck()});
+  client_transport_->SpawnTransportLoops();
+  step->Wait();
+  event_engine()->TickUntilIdle();
+
+  EXPECT_NE(framing_ext.send_frame_callback_, nullptr);
+  EXPECT_THAT(framing_ext.received_payloads_,
+              ::testing::ElementsAre("pipelined-client-psp-key"));
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> close_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(close_step.get());
+  close_step->Wait();
+  client_transport_.reset();
+  event_engine()->TickUntilIdle();
 }
 
 // TODO(tjagtap) : [PH2][P4] Write tests similar to

@@ -76,9 +76,12 @@ class ServerConfigSelectorInterceptor final
 
   void InterceptCall(UnstartedCallHandler unstarted_call_handler) override;
 
-  ChannelArgs args_;
-  RefCountedPtr<ServerConfigSelectorProvider> server_config_selector_provider_;
-  std::shared_ptr<Watcher> watcher_;
+  Mutex mu_;
+  ChannelArgs args_ ABSL_GUARDED_BY(mu_);
+  RefCountedPtr<ServerConfigSelectorProvider> server_config_selector_provider_
+      ABSL_GUARDED_BY(mu_);
+  std::shared_ptr<Watcher> watcher_ ABSL_GUARDED_BY(mu_);
+  bool shutdown_ ABSL_GUARDED_BY(mu_) = false;
 
   Observable<absl::StatusOr<RefCountedPtr<ConfigSelectorState>>>
       config_selector_;

@@ -890,14 +890,7 @@ absl::Status Http2ServerTransport::PrepareControlFrames() {
   }
 
   if (apply_settings_result.should_spawn_security_frame_loop) {
-    EventEngine::Endpoint* const endpoint =
-        endpoint_.GetEventEngineEndpoint().get();
-    const SecurityFrameHandler::EndpointExtensionState state =
-        security_frame_handler_->Initialize(endpoint, event_engine_);
-    if (state.is_set) {
-      SpawnInfallibleTransportParty("SecurityFrameLoop",
-                                    UntilTransportClosed(SecurityFrameLoop()));
-    }
+    MaybeInitializeSecurityFrameHandler();
   }
 
   if (!goaway_manager_.IsImmediateGoAway() &&
@@ -2246,10 +2239,9 @@ Http2ServerTransport::Http2ServerTransport(
   const auto* handshake_result =
       channel_args.GetObject<Http2SettingsHandshakeResult>();
   if (handshake_result != nullptr) {
-    settings_->InitFromHandshake(handshake_result->local_settings_sent(),
-                                 handshake_result->peer_initial_settings(),
+    settings_->InitFromHandshake(handshake_result->settings(),
                                  handshake_result->settings_sent_time());
-    flow_control_.FlushedSettings();
+    flow_control_.InitFromHandshake(handshake_result->settings().local());
     EnforceLatestIncomingSettings();
     transport_write_context_.SetFirstWriteCompleted();
   }
@@ -2343,12 +2335,30 @@ void Http2ServerTransport::Orphan() {
   GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::Orphan End";
 }
 
+void Http2ServerTransport::MaybeInitializeSecurityFrameHandler() {
+  EventEngine::Endpoint* const endpoint =
+      endpoint_.GetEventEngineEndpoint().get();
+  const SecurityFrameHandler::EndpointExtensionState state =
+      security_frame_handler_->Initialize(endpoint, event_engine_);
+  if (state.is_set) {
+    SpawnInfallibleTransportParty("SecurityFrameLoop",
+                                  UntilTransportClosed(SecurityFrameLoop()));
+  }
+}
+
 void Http2ServerTransport::SpawnTransportLoops() {
   GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::SpawnTransportLoops Begin";
+  if (shutdown_tracker_.IsPartyShutdownInitiated()) {
+    return;
+  }
   MaybeSpawnKeepaliveLoop();
 
   if (!TriggerWriteCycleOrHandleError()) {
     return;
+  }
+  if (!transport_write_context_.IsFirstWrite() &&
+      settings_->IsSecurityFrameExpected()) {
+    MaybeInitializeSecurityFrameHandler();
   }
   // For Client, write happens before read. So MultiplexerLoop is spawned first.
   // ReadLoop is spawned after the first write.

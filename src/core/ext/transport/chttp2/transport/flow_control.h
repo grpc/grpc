@@ -33,6 +33,7 @@
 #include "src/core/channelz/property_list.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
+#include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/debug/trace.h"
 #include "src/core/lib/resource_quota/memory_quota.h"
 #include "src/core/lib/transport/bdp_estimator.h"
@@ -332,6 +333,18 @@ class TransportFlowControl final {
 
   // Call after you prepare and queue a settings frame to send to the peer.
   void FlushedSettings() { sent_init_window_ = queued_init_window(); }
+
+  // Initializes flow control state when the initial SETTINGS frame was already
+  // configured and sent during the connection handshake.
+  void InitFromHandshake(const Http2Settings& local_settings_sent) {
+    target_initial_window_size_ = local_settings_sent.initial_window_size();
+    sent_init_window_ = target_initial_window_size_;
+    target_frame_size_ = local_settings_sent.max_frame_size();
+    if (local_settings_sent.preferred_receive_crypto_message_size() != 0) {
+      target_preferred_rx_crypto_frame_size_ =
+          local_settings_sent.preferred_receive_crypto_message_size();
+    }
+  }
 
   // Updates the initial window size that we have acknowledged from the peer.
   // This affects stream-level flow control for data received from the peer.
@@ -727,6 +740,12 @@ class StreamFlowControl final {
 
   FlowControlAction UpdateAction(FlowControlAction action);
 };
+
+// Computes initial BDP/memory-pressure-adjusted flow control settings (matching
+// TransportFlowControl::PeriodicUpdate() on a fresh connection) and applies
+// them to `local_settings` before the initial SETTINGS frame is sent.
+void ApplyInitialFlowControlSettings(const ChannelArgs& channel_args,
+                                     Http2Settings& local_settings);
 
 class TestOnlyTransportTargetWindowEstimatesMocker {
  public:
