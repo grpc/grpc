@@ -719,6 +719,17 @@ GRPCAPI bool grpc_tls_certificate_provider_in_memory_set_root_certificate(
  * corresponding credential data is not needed.
  * The ownership of |pem_key_cert_pairs| is transferred.
  *
+ * When multiple pairs are provided for the same subject identity (or on a
+ * client), selection behavior depends on the underlying SSL library:
+ * - When built with BoringSSL (default), credentials are evaluated in the
+ *   configured order and the first credential compatible with both peers'
+ *   signature_algorithms is selected.
+ * - When built with OpenSSL, configuration order is not preserved across
+ *   public-key types; instead, OpenSSL stores one certificate per public-key
+ *   type and selects according to signature_algorithms preference order. Only
+ *   the first configured certificate of each public-key type is used; later
+ *   certificates of the same type are ignored.
+ *
  * Returns true if the identity certificate was successfully updated.
  */
 GRPCAPI bool grpc_tls_certificate_provider_in_memory_set_identity_certificate(
@@ -1303,7 +1314,20 @@ GRPCAPI void grpc_tls_credentials_options_set_exported_keying_material_options(
  * EXPERIMENTAL API - Subject to change
  *
  * Sets the list of signature algorithms that will be negotiated during the TLS
- * handshake, in order of preference. If not set, a default list will be used.
+ * handshake. If not set, a default list will be used.
+ *
+ * Note on multi-certificate selection:
+ * - When built with BoringSSL (default), a peer holding multiple compatible
+ *   identity certificates selects the first mutually-supported certificate in
+ *   its configured credential order, treating the remote peer's
+ *   signature_algorithms list as an unordered allowlist (the local list's
+ *   order only applies when choosing between schemes for the same key type).
+ *   To prevent a BoringSSL peer from selecting an algorithm, omit it from this
+ *   list rather than placing it later in the list.
+ * - When built with OpenSSL, credential configuration order is not preserved
+ *   across public-key types; instead, OpenSSL selects a certificate according
+ * to signature_algorithms preference order (the remote peer's order by
+ * default).
  */
 GRPCAPI void grpc_tls_credentials_options_set_signature_algorithms(
     grpc_tls_credentials_options* options,

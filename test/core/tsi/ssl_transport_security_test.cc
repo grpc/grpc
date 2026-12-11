@@ -69,6 +69,8 @@ constexpr size_t kSslTsiTestBadServerKeyCertPairsNum = 1;
 constexpr size_t kSslTsiTestLeafSignedByIntermediateKeyCertPairsNum = 1;
 constexpr absl::string_view kSslTsiTestCredentialsDir =
     "src/core/tsi/test_creds/";
+constexpr absl::string_view kSslTsiEcdsaTestCredentialsDir =
+    "test/core/tsi/test_creds/ecdsa/";
 constexpr absl::string_view kSslTsiTestWrongSni = "test.google.cn";
 constexpr absl::string_view kSslTsiTestInvalidSni = "1.2.3.4";
 constexpr size_t kTls13FrameOverhead = 22;
@@ -460,10 +462,10 @@ class SslTransportSecurityTest
             std::move(ssl_fixture->client_crl_provider_);
       }
       if (ssl_fixture->force_client_auth_) {
-        client_options.pem_key_cert_pair =
-            key_cert_lib->use_bad_client_cert
-                ? &key_cert_lib->bad_client_pem_key_cert_pair
-                : &key_cert_lib->client_pem_key_cert_pair;
+        client_options.pem_key_cert_pairs =
+            PemKeyCertPairList{key_cert_lib->use_bad_client_cert
+                                   ? key_cert_lib->bad_client_pem_key_cert_pair
+                                   : key_cert_lib->client_pem_key_cert_pair};
       }
       if (alpn_lib->alpn_mode == ALPN_CLIENT_NO_SERVER ||
           alpn_lib->alpn_mode == ALPN_CLIENT_SERVER_OK ||
@@ -1755,6 +1757,102 @@ TEST(SslTransportSecurityTest, TestClientHandshakerFactoryBadParams) {
   tsi_ssl_client_handshaker_factory_unref(client_handshaker_factory);
 }
 
+TEST(SslTransportSecurityTest, TestClientHandshakerFactoryMultipleCerts) {
+  std::string root_cert =
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "ca.pem"));
+  PemKeyCertPair cert_pair_rsa(
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "client.key")),
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "client.pem")));
+  PemKeyCertPair cert_pair_ecdsa(
+      GetFileContents(
+          absl::StrCat(kSslTsiEcdsaTestCredentialsDir, "client_ecdsa.key")),
+      GetFileContents(
+          absl::StrCat(kSslTsiEcdsaTestCredentialsDir, "client_ecdsa.pem")));
+
+  tsi_ssl_client_handshaker_factory* client_handshaker_factory;
+  tsi_ssl_client_handshaker_options options;
+  options.root_cert_info = std::make_shared<tsi::RootCertInfo>(root_cert);
+  options.pem_key_cert_pairs =
+      PemKeyCertPairList{cert_pair_rsa, cert_pair_ecdsa};
+  ASSERT_EQ(tsi_create_ssl_client_handshaker_factory_with_options(
+                &options, &client_handshaker_factory),
+            TSI_OK);
+  EXPECT_NE(client_handshaker_factory, nullptr);
+  tsi_ssl_client_handshaker_factory_unref(client_handshaker_factory);
+}
+
+// OpenSSL can hold only one certificate per public key type. Configuring two
+// certificates with the same key type must still succeed (the later one is
+// ignored on OpenSSL), rather than failing the whole configuration.
+TEST(SslTransportSecurityTest,
+     TestClientHandshakerFactoryMultipleCertsSameKeyType) {
+  std::string root_cert =
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "ca.pem"));
+  PemKeyCertPair cert_pair_0(
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "client.key")),
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "client.pem")));
+  PemKeyCertPair cert_pair_1(
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "server0.key")),
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "server0.pem")));
+
+  tsi_ssl_client_handshaker_factory* client_handshaker_factory;
+  tsi_ssl_client_handshaker_options options;
+  options.root_cert_info = std::make_shared<tsi::RootCertInfo>(root_cert);
+  options.pem_key_cert_pairs = PemKeyCertPairList{cert_pair_0, cert_pair_1};
+  ASSERT_EQ(tsi_create_ssl_client_handshaker_factory_with_options(
+                &options, &client_handshaker_factory),
+            TSI_OK);
+  EXPECT_NE(client_handshaker_factory, nullptr);
+  tsi_ssl_client_handshaker_factory_unref(client_handshaker_factory);
+}
+
+TEST(SslTransportSecurityTest,
+     TestServerHandshakerFactoryMultipleCertsSameSan) {
+  std::string root_cert =
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "ca.pem"));
+  PemKeyCertPair cert_pair_rsa(
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "server1.key")),
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "server1.pem")));
+  PemKeyCertPair cert_pair_ecdsa(
+      GetFileContents(
+          absl::StrCat(kSslTsiEcdsaTestCredentialsDir, "server_ecdsa.key")),
+      GetFileContents(
+          absl::StrCat(kSslTsiEcdsaTestCredentialsDir, "server_ecdsa.pem")));
+
+  tsi_ssl_server_handshaker_factory* server_handshaker_factory = nullptr;
+  tsi_ssl_server_handshaker_options options;
+  options.root_cert_info = std::make_shared<tsi::RootCertInfo>(root_cert);
+  options.key_cert_pairs_or_selector =
+      PemKeyCertPairList{cert_pair_rsa, cert_pair_ecdsa};
+  ASSERT_EQ(tsi_create_ssl_server_handshaker_factory_with_options(
+                &options, &server_handshaker_factory),
+            TSI_OK);
+  EXPECT_NE(server_handshaker_factory, nullptr);
+  tsi_ssl_server_handshaker_factory_unref(server_handshaker_factory);
+}
+
+TEST(SslTransportSecurityTest,
+     TestServerHandshakerFactoryMultipleCertsSameSanSameKeyType) {
+  std::string root_cert =
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "ca.pem"));
+  PemKeyCertPair cert_pair_rsa(
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "server1.key")),
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "server1.pem")));
+
+  // Both pairs share a subject (so they land in the same SSL_CTX) and a key
+  // type. This must not fail on OpenSSL, which keeps only the first one.
+  tsi_ssl_server_handshaker_factory* server_handshaker_factory = nullptr;
+  tsi_ssl_server_handshaker_options options;
+  options.root_cert_info = std::make_shared<tsi::RootCertInfo>(root_cert);
+  options.key_cert_pairs_or_selector =
+      PemKeyCertPairList{cert_pair_rsa, cert_pair_rsa};
+  ASSERT_EQ(tsi_create_ssl_server_handshaker_factory_with_options(
+                &options, &server_handshaker_factory),
+            TSI_OK);
+  EXPECT_NE(server_handshaker_factory, nullptr);
+  tsi_ssl_server_handshaker_factory_unref(server_handshaker_factory);
+}
+
 TEST(SslTransportSecurityTest,
      TestClientHandshakerFactorySkipServerVerificationNoRoots) {
   tsi_ssl_client_handshaker_factory* client_handshaker_factory = nullptr;
@@ -1765,7 +1863,6 @@ TEST(SslTransportSecurityTest,
             TSI_OK);
   tsi_ssl_client_handshaker_factory_unref(client_handshaker_factory);
 }
-
 TEST(SslTransportSecurityTest, DuplicateRootCertificates) {
   std::string root_cert =
       GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "ca.pem"));
