@@ -265,6 +265,7 @@ Pod::Spec.new do |s|
     ss.dependency 'abseil/memory/memory', abseil_version
     ss.dependency 'abseil/meta/type_traits', abseil_version
     ss.dependency 'abseil/numeric/bits', abseil_version
+    ss.dependency 'abseil/numeric/int128', abseil_version
     ss.dependency 'abseil/random/bit_gen_ref', abseil_version
     ss.dependency 'abseil/random/distributions', abseil_version
     ss.dependency 'abseil/random/random', abseil_version
@@ -756,6 +757,7 @@ Pod::Spec.new do |s|
                       'src/core/ext/upb-gen/google/protobuf/duration.upb_minitable.h',
                       'src/core/ext/upb-gen/google/protobuf/empty.upb.h',
                       'src/core/ext/upb-gen/google/protobuf/empty.upb_minitable.h',
+                      'src/core/ext/upb-gen/google/protobuf/json_enumvalue_options.upb.h',
                       'src/core/ext/upb-gen/google/protobuf/struct.upb.h',
                       'src/core/ext/upb-gen/google/protobuf/struct.upb_minitable.h',
                       'src/core/ext/upb-gen/google/protobuf/timestamp.upb.h',
@@ -1635,7 +1637,6 @@ Pod::Spec.new do |s|
                       'third_party/upb/upb/json/encode.h',
                       'third_party/upb/upb/lex/atoi.h',
                       'third_party/upb/upb/lex/round_trip.h',
-                      'third_party/upb/upb/lex/strtod.h',
                       'third_party/upb/upb/lex/unicode.h',
                       'third_party/upb/upb/mem/alloc.h',
                       'third_party/upb/upb/mem/arena.h',
@@ -1658,6 +1659,7 @@ Pod::Spec.new do |s|
                       'third_party/upb/upb/message/map_gencode_util.h',
                       'third_party/upb/upb/message/merge.h',
                       'third_party/upb/upb/message/message.h',
+                      'third_party/upb/upb/message/unknown_fields.h',
                       'third_party/upb/upb/message/value.h',
                       'third_party/upb/upb/mini_descriptor/build_enum.h',
                       'third_party/upb/upb/mini_descriptor/decode.h',
@@ -1717,6 +1719,7 @@ Pod::Spec.new do |s|
                       'third_party/upb/upb/reflection/internal/service_def.h',
                       'third_party/upb/upb/reflection/internal/strdup2.h',
                       'third_party/upb/upb/reflection/internal/upb_edition_defaults.h',
+                      'third_party/upb/upb/reflection/json_enumvalue_options_bootstrap.h',
                       'third_party/upb/upb/reflection/message.h',
                       'third_party/upb/upb/reflection/message.hpp',
                       'third_party/upb/upb/reflection/message_def.h',
@@ -1733,8 +1736,10 @@ Pod::Spec.new do |s|
                       'third_party/upb/upb/wire/decode_fast/select.h',
                       'third_party/upb/upb/wire/encode.h',
                       'third_party/upb/upb/wire/eps_copy_input_stream.h',
+                      'third_party/upb/upb/wire/internal/back_alloc.h',
                       'third_party/upb/upb/wire/internal/constants.h',
                       'third_party/upb/upb/wire/internal/decoder.h',
+                      'third_party/upb/upb/wire/internal/encoder.h',
                       'third_party/upb/upb/wire/internal/eps_copy_input_stream.h',
                       'third_party/upb/upb/wire/internal/reader.h',
                       'third_party/upb/upb/wire/reader.h',
@@ -2229,6 +2234,7 @@ Pod::Spec.new do |s|
                               'src/core/ext/upb-gen/google/protobuf/duration.upb_minitable.h',
                               'src/core/ext/upb-gen/google/protobuf/empty.upb.h',
                               'src/core/ext/upb-gen/google/protobuf/empty.upb_minitable.h',
+                              'src/core/ext/upb-gen/google/protobuf/json_enumvalue_options.upb.h',
                               'src/core/ext/upb-gen/google/protobuf/struct.upb.h',
                               'src/core/ext/upb-gen/google/protobuf/struct.upb_minitable.h',
                               'src/core/ext/upb-gen/google/protobuf/timestamp.upb.h',
@@ -3057,7 +3063,6 @@ Pod::Spec.new do |s|
                               'third_party/upb/upb/json/encode.h',
                               'third_party/upb/upb/lex/atoi.h',
                               'third_party/upb/upb/lex/round_trip.h',
-                              'third_party/upb/upb/lex/strtod.h',
                               'third_party/upb/upb/lex/unicode.h',
                               'third_party/upb/upb/mem/alloc.h',
                               'third_party/upb/upb/mem/arena.h',
@@ -3080,6 +3085,7 @@ Pod::Spec.new do |s|
                               'third_party/upb/upb/message/map_gencode_util.h',
                               'third_party/upb/upb/message/merge.h',
                               'third_party/upb/upb/message/message.h',
+                              'third_party/upb/upb/message/unknown_fields.h',
                               'third_party/upb/upb/message/value.h',
                               'third_party/upb/upb/mini_descriptor/build_enum.h',
                               'third_party/upb/upb/mini_descriptor/decode.h',
@@ -3139,6 +3145,7 @@ Pod::Spec.new do |s|
                               'third_party/upb/upb/reflection/internal/service_def.h',
                               'third_party/upb/upb/reflection/internal/strdup2.h',
                               'third_party/upb/upb/reflection/internal/upb_edition_defaults.h',
+                              'third_party/upb/upb/reflection/json_enumvalue_options_bootstrap.h',
                               'third_party/upb/upb/reflection/message.h',
                               'third_party/upb/upb/reflection/message.hpp',
                               'third_party/upb/upb/reflection/message_def.h',
@@ -3155,8 +3162,10 @@ Pod::Spec.new do |s|
                               'third_party/upb/upb/wire/decode_fast/select.h',
                               'third_party/upb/upb/wire/encode.h',
                               'third_party/upb/upb/wire/eps_copy_input_stream.h',
+                              'third_party/upb/upb/wire/internal/back_alloc.h',
                               'third_party/upb/upb/wire/internal/constants.h',
                               'third_party/upb/upb/wire/internal/decoder.h',
+                              'third_party/upb/upb/wire/internal/encoder.h',
                               'third_party/upb/upb/wire/internal/eps_copy_input_stream.h',
                               'third_party/upb/upb/wire/internal/reader.h',
                               'third_party/upb/upb/wire/reader.h',
