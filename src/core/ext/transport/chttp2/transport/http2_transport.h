@@ -20,8 +20,10 @@
 #define GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_HTTP2_TRANSPORT_H
 
 #include <grpc/event_engine/event_engine.h>
+#include <grpc/support/time.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -42,6 +44,7 @@
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
 #include "src/core/ext/transport/chttp2/transport/http2_transport_stats.h"
 #include "src/core/ext/transport/chttp2/transport/stream.h"
+#include "src/core/ext/transport/chttp2/transport/transport_common.h"
 #include "src/core/ext/transport/chttp2/transport/write_cycle.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/promise/activity.h"
@@ -55,6 +58,7 @@
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/promise/try_seq.h"
 #include "src/core/lib/slice/slice.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/sync.h"
 #include "src/core/util/time.h"
@@ -489,6 +493,22 @@ class TarpitManager {
   // queue to a non-empty queue.
   Waker empty_queue_waker_;
 };
+
+// Records an HttpAnnotation for a sampled RPC with transport and stream
+// flow-control stats, plus optional target_write_size (used for kHeadWritten).
+inline void RecordHttpAnnotation(
+    CallTracer& call_tracer, const HttpAnnotation::Type type,
+    const chttp2::TransportFlowControl& transport_flow_control,
+    const chttp2::StreamFlowControl& stream_flow_control,
+    const std::optional<size_t> target_write_size = std::nullopt) {
+  HttpAnnotation annotation(type, gpr_now(GPR_CLOCK_REALTIME));
+  annotation.Add(transport_flow_control.stats())
+      .Add(stream_flow_control.stats());
+  if (target_write_size.has_value()) {
+    annotation.Add(HttpAnnotation::WriteStats{*target_write_size});
+  }
+  call_tracer.RecordAnnotation(annotation);
+}
 
 }  // namespace http2
 }  // namespace grpc_core
