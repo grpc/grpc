@@ -84,6 +84,54 @@ class TypeSmokeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Test method anyway!"):
             channel.next_call_event()
 
+    def test_call_peer_on_empty_call(self):
+        """Call.peer() on an empty Call raises instead of segfaulting.
+
+        A fresh cygrpc.Call() has c_call == NULL; peer() passed it
+        straight to grpc_call_get_peer(), segfaulting the process
+        (L928-C4, live-verified x2 on the released grpcio 1.86.0
+        wheel, rc=-11). The sibling set_credentials() already guards
+        with is_valid; peer() was the one that did not. A regression
+        here crashes the test runner rather than failing this test.
+        """
+        with self.assertRaisesRegex(
+                ValueError, "invalid call object cannot be used from Python"):
+            cygrpc.Call().peer()
+
+    def test_channel_target_after_close(self):
+        """Channel.target() after close() raises instead of segfaulting.
+
+        close() sets state.c_channel to NULL; target() passed it
+        straight to grpc_channel_get_target(), segfaulting the
+        process (L928-C5, live-verified x2, rc=-11). The sibling
+        accessors (check_connectivity_state, watch_connectivity_state,
+        next_call_event) are all guarded; target() was the one that
+        was not.
+        """
+        channel = cygrpc.Channel(b"[::]:0", None, None)
+        channel.close(cygrpc.StatusCode.cancelled, "Test method anyway!")
+        with self.assertRaisesRegex(
+                ValueError, "cannot get target: the channel is closed"):
+            channel.target()
+
+    def test_server_add_http2_port_after_destroy(self):
+        """Server.add_http2_port() after destroy() raises instead of
+        segfaulting.
+
+        destroy() sets c_server to NULL; add_http2_port() passed it
+        straight to grpc_server_add_http2_port(), segfaulting the
+        process (L928-C7 leg T26, live-verified x2, rc=-11). The
+        siblings register_method() and start() already guard with the
+        same message; add_http2_port() was the one that did not.
+        """
+        server = cygrpc.Server((), False)
+        server.add_http2_port(b"127.0.0.1:0")
+        server.start(backup_queue=True)
+        server.destroy()
+        with self.assertRaisesRegex(
+                ValueError, "the server has been destroyed"):
+            server.add_http2_port(b"[::]:0")
+
     def test_metadata_plugin_call_credentials_up_down(self):
         cygrpc.MetadataPluginCallCredentials(
             _metadata_plugin, b"test plugin name!"
