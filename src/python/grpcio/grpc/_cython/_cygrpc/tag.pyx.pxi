@@ -59,6 +59,20 @@ cdef class _BatchOperationTag:
     cdef Operation operation
     self.c_nops = 0 if self._operations is None else len(self._operations)
     if 0 < self.c_nops:
+      # Reject None items before any operation is dispatched: None
+      # passes the extension-type check that rejects ints (a None
+      # operation is assignable to the typed local below), and
+      # operation.c() then dispatches through the Cython vtable of None
+      # (NULL) and jumps to address 0. Checking up front, before the
+      # malloc and before any .c() call, also means a rejected batch
+      # leaks nothing: no buffer has been allocated and no operation has
+      # been prepared yet. (A sequence whose iterator yields different
+      # items on successive passes could still slip a None past this
+      # check on the second pass; the materialize-once fix for the
+      # len/iter mismatch closes that hole too, by iterating a tuple.)
+      for operation in self._operations:
+        if operation is None:
+          raise TypeError('operations must not contain None')
       self.c_ops = <grpc_op *>gpr_malloc(sizeof(grpc_op) * self.c_nops)
       for index, operation in enumerate(self._operations):
         operation.c()
