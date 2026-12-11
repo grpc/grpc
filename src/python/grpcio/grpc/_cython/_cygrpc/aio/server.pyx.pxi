@@ -119,6 +119,8 @@ cdef class _ServicerContext:
                   object request_deserializer,
                   object response_serializer,
                   object loop):
+        if rpc_state is None:
+            raise ValueError('RPCState may not be None.')
         self._rpc_state = rpc_state
         self._request_deserializer = request_deserializer
         self._response_serializer = response_serializer
@@ -294,6 +296,8 @@ cdef class _SyncServicerContext:
 
     def __cinit__(self,
                   _ServicerContext context):
+        if context is None:
+            raise ValueError('ServicerContext may not be None.')
         self._context = context
         self._callbacks = []
         self._loop = context._loop
