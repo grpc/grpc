@@ -39,11 +39,13 @@
 #include "src/core/lib/promise/inter_activity_pipe.h"
 #include "src/core/lib/promise/latch.h"
 #include "src/core/lib/promise/loop.h"
+#include "src/core/lib/promise/match_promise.h"
 #include "src/core/lib/promise/promise.h"
 #include "src/core/lib/promise/seq.h"
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/promise/try_join.h"
 #include "src/core/lib/promise/try_seq.h"
+#include "src/core/lib/surface/call.h"
 #include "src/core/telemetry/metrics.h"
 #include "src/core/transport/auth_context.h"
 #include "src/core/util/down_cast.h"
@@ -205,7 +207,7 @@ std::string ExtProcFilter::Config::ToString() const {
         StrAppend(result, target.Key());
         is_first = false;
       },
-      [&](const RefCountedPtr<ExtProcChannel>& channel) {
+      [&](const RefCountedPtr<XdsSideChannel>& channel) {
         if (channel != nullptr) {
           StrAppend(result, "ext_proc_channel=");
           StrAppend(result, channel->server().Key());
@@ -302,24 +304,6 @@ bool ExtProcFilter::Config::Equals(const FilterConfig& other) const {
 }
 
 //
-// ExtProcFilter::ExtProcChannel
-//
-
-ExtProcFilter::ExtProcChannel::ExtProcChannel(
-    GrpcXdsServerTarget server,
-    RefCountedPtr<XdsTransportFactory::XdsTransport> transport)
-    : server_(std::move(server)), transport_(std::move(transport)) {
-  GRPC_TRACE_LOG(ext_proc_filter, INFO)
-      << "creating channel " << this << " for server " << server_.server_uri();
-}
-
-ExtProcFilter::ExtProcChannel::~ExtProcChannel() {
-  GRPC_TRACE_LOG(ext_proc_filter, INFO)
-      << "destroying ext_proc channel " << this << " for server "
-      << server_.server_uri();
-}
-
-//
 // ExtProcFilter::ExtProcCall
 //
 
@@ -383,8 +367,7 @@ ExtProcFilter::ExtProcChannel::~ExtProcChannel() {
 class ExtProcFilter::ExtProcCall final : public DualRefCounted<ExtProcCall> {
  public:
   ExtProcCall(RefCountedPtr<ExtProcFilter> ext_proc_filter,
-              RefCountedPtr<XdsTransportFactory::XdsTransport> transport,
-              CallHandler handler);
+              RefCountedPtr<XdsTransport> transport, CallHandler handler);
 
   ~ExtProcCall() override;
 
@@ -484,11 +467,15 @@ class ExtProcFilter::ExtProcCall final : public DualRefCounted<ExtProcCall> {
   // Read-from-sidestream event handlers
   StatusFlag HandleClientInitialMetadataFromSidestream(
       const ExtProcResponse::RequestHeaders& response);
-  StatusFlag HandleClientMessageFromSidestream(
+  // Returns a promise that resolves once any resulting message has been pushed
+  // to the server.
+  auto HandleClientMessageFromSidestream(
       const ExtProcResponse::RequestBody& response);
   StatusFlag HandleServerInitialMetadataFromSidestream(
       const ExtProcResponse::ResponseHeaders& response);
-  StatusFlag HandleServerMessageFromSidestream(
+  // Returns a promise that resolves once any resulting message has been pushed
+  // to the client.
+  auto HandleServerMessageFromSidestream(
       const ExtProcResponse::ResponseBody& response);
   StatusFlag HandleServerTrailingMetadataFromSidestream(
       const ExtProcResponse::ResponseTrailers& response);
@@ -506,7 +493,8 @@ class ExtProcFilter::ExtProcCall final : public DualRefCounted<ExtProcCall> {
   auto SendMessageToSideStream(std::string payload);
 
   // Parses and processes an incoming response message payload from the
-  // side-stream, then sends any resulting drain messages.
+  // side-stream, then waits for any resulting pushes onto the call to complete
+  // and sends any resulting drain messages.
   auto ProcessSideStreamResponse(absl::string_view payload);
 
   // Handles transport status updates/closure on the ext_proc side-stream.
@@ -644,6 +632,15 @@ class ExtProcFilter::ExtProcCall final : public DualRefCounted<ExtProcCall> {
   bool ext_proc_closed_c2s_ = false;
   // Latch signaled when the side-stream is closed or drained.
   Latch<void> side_stream_closed_latch_;
+  // Latch signaled when the child call has been started (i.e., initiator_
+  // has been set). Client messages and half-close wait on this before
+  // being forwarded to initiator_. This matters only when observability
+  // mode is off, the request header mode is SEND, and the request body mode
+  // is NONE: in that case the child call is not started until the ext_proc
+  // server responds to the request headers, but client messages and
+  // half-close can be read from handler_ before then.
+  // Synchronized by the handler_ activity.
+  Latch<void> child_call_started_latch_;
 
   // Send state and waiters for coordinating message sends on the side-stream
   // within the handler_ activity.
@@ -658,16 +655,19 @@ class ExtProcFilter::ExtProcCall final : public DualRefCounted<ExtProcCall> {
 
 ExtProcFilter::ExtProcCall::ExtProcCall(
     RefCountedPtr<ExtProcFilter> ext_proc_filter,
-    RefCountedPtr<XdsTransportFactory::XdsTransport> transport,
-    CallHandler handler)
+    RefCountedPtr<XdsTransport> transport, CallHandler handler)
     : request_event_state_(InitialRequestEventState(*ext_proc_filter->config_)),
       response_event_state_(
           InitialResponseEventState(*ext_proc_filter->config_)),
       handler_(handler),
       ext_proc_filter_(std::move(ext_proc_filter)) {
   const char* method = "/envoy.service.ext_proc.v3.ExternalProcessor/Process";
+  // Pass the data plane RPC's tracing context, so that the ext_proc call is
+  // traced as its child.
   streaming_call_ = MakeRefCounted<XdsStreamingCallPromiseWrapper>(
-      *transport, method, XdsTransportFactory::XdsTransport::CallOptions());
+      *transport, method,
+      XdsTransport::CallOptions().set_parent_census_context(
+          handler_.arena()->GetContext<census_context>()));
 }
 
 std::string ExtProcFilter::ExtProcCall::DebugTag() const {
@@ -794,6 +794,7 @@ void ExtProcFilter::ExtProcCall::StartChildCall(ClientMetadataHandle metadata) {
   initiator_ = ext_proc_filter_->MakeChildCall(std::move(metadata),
                                                handler_.arena()->Ref());
   handler_.AddChildCall(initiator_);
+  child_call_started_latch_.Set();
   SpawnReadFromServerLoop();
 }
 
@@ -830,68 +831,87 @@ ExtProcFilter::ExtProcCall::HandleClientInitialMetadataFromSidestream(
   return Success{};
 }
 
-StatusFlag ExtProcFilter::ExtProcCall::HandleClientMessageFromSidestream(
+auto ExtProcFilter::ExtProcCall::HandleClientMessageFromSidestream(
     const ExtProcResponse::RequestBody& response) {
-  if (response.mutation.drain_complete) {
-    if (request_body_drain_state_ != BodyDrainState::kDrainInFlight) {
+  // Synchronously validate the response and update the call state, extracting
+  // the message to push to the server (if any) and whether to half-close.
+  MessageHandle new_msg;
+  bool finish_sends = false;
+  const StatusFlag status = [&]() -> StatusFlag {
+    if (response.mutation.drain_complete) {
+      if (request_body_drain_state_ != BodyDrainState::kDrainInFlight) {
+        CancelCallWithError(absl::InternalError(
+            "Received unexpected drain_complete from external processor"));
+        return Failure{};
+      }
+      request_body_drain_state_ = BodyDrainState::kDrained;
+      request_body_drain_complete_latch_.Set();
+      request_event_state_ = SideStreamRequestEventState::kExpectNothing;
+      return Success{};
+    }
+    if (request_event_state_ != SideStreamRequestEventState::kExpectBody) {
       CancelCallWithError(absl::InternalError(
-          "Received unexpected drain_complete from external processor"));
+          "Received unexpected request body response from external "
+          "processor"));
       return Failure{};
     }
-    request_body_drain_state_ = BodyDrainState::kDrained;
-    request_body_drain_complete_latch_.Set();
-    request_event_state_ = SideStreamRequestEventState::kExpectNothing;
-    return Success{};
-  }
-  if (request_event_state_ != SideStreamRequestEventState::kExpectBody) {
-    CancelCallWithError(absl::InternalError(
-        "Received unexpected request body response from external processor"));
-    return Failure{};
-  }
-  GRPC_TRACE_LOG(ext_proc_filter, INFO)
-      << DebugTag() << "Parsed request body response, eos: "
-      << response.mutation.end_of_stream << ", eos_without_msg: "
-      << response.mutation.end_of_stream_without_message;
-  // TODO(rishesh): Remove this check when we stop using the
-  // v3-to-v1 adaptor layer.
-  if (outstanding_c2s_messages_ == 0) {
-    CancelCallWithError(absl::InternalError(
-        "Received unexpected request body response from external processor"));
-    return Failure{};
-  }
-  --outstanding_c2s_messages_;
-  // Handle message, if any.
-  if (!response.mutation.end_of_stream ||
-      !response.mutation.end_of_stream_without_message) {
-    auto slice = Slice::FromCopiedString(response.mutation.body);
-    auto new_msg = initiator_.arena()->MakePooled<Message>(
-        SliceBuffer(std::move(slice)), /*flags=*/0);
-    // TODO(rishesh, roth): Spawning this push into the activity means that we
-    // won't have flow control feedback here in a pure v3 stack, so we need to
-    // fix it before we finish the v3 migration.
-    initiator_.SpawnPushMessage(std::move(new_msg));
-  }
-  // Handle EOS.
-  if (response.mutation.end_of_stream) {
-    ext_proc_closed_c2s_ = true;
+    GRPC_TRACE_LOG(ext_proc_filter, INFO)
+        << DebugTag() << "Parsed request body response, eos: "
+        << response.mutation.end_of_stream << ", eos_without_msg: "
+        << response.mutation.end_of_stream_without_message;
     // TODO(rishesh): Remove this check when we stop using the
     // v3-to-v1 adaptor layer.
-    if (outstanding_c2s_messages_ > 0 ||
-        (response.mutation.end_of_stream_without_message &&
-         !c2s_writes_done_)) {
+    if (outstanding_c2s_messages_ == 0) {
       CancelCallWithError(absl::InternalError(
-          "Client tried to send a message but external processor server has "
-          "already force sent half close to the server"));
+          "Received unexpected request body response from external "
+          "processor"));
       return Failure{};
     }
-    request_event_state_ = SideStreamRequestEventState::kExpectNothing;
-    if (c2s_writes_done_) {
-      initiator_.SpawnFinishSends();
-      ext_proc_filter_->RecordClientHalfCloseDuration(
-          (Timestamp::Now() - client_half_close_start_time_).seconds());
+    --outstanding_c2s_messages_;
+    // Handle message, if any.
+    if (!response.mutation.end_of_stream ||
+        !response.mutation.end_of_stream_without_message) {
+      auto slice = Slice::FromCopiedString(response.mutation.body);
+      new_msg = initiator_.arena()->MakePooled<Message>(
+          SliceBuffer(std::move(slice)), /*flags=*/0);
     }
-  }
-  return Success{};
+    // Handle EOS.
+    if (response.mutation.end_of_stream) {
+      ext_proc_closed_c2s_ = true;
+      // TODO(rishesh): Remove this check when we stop using the
+      // v3-to-v1 adaptor layer.
+      if (outstanding_c2s_messages_ > 0 ||
+          (response.mutation.end_of_stream_without_message &&
+           !c2s_writes_done_)) {
+        CancelCallWithError(absl::InternalError(
+            "Client tried to send a message but external processor server "
+            "has already force sent half close to the server"));
+        return Failure{};
+      }
+      request_event_state_ = SideStreamRequestEventState::kExpectNothing;
+      finish_sends = c2s_writes_done_;
+    }
+    return Success{};
+  }();
+  // Push the message to the server, if any, and then half-close if needed.
+  // The half-close is not sent until the push has completed.
+  const bool has_message = status.ok() && new_msg != nullptr;
+  return TrySeq(
+      If(
+          has_message,
+          [this, new_msg = std::move(new_msg)]() mutable {
+            return initiator_.SpawnPushMessageWithWaiting(std::move(new_msg));
+          },
+          Immediate(status)),
+      [self = WeakRef(), finish_sends]() -> StatusFlag {
+        if (finish_sends) {
+          self->initiator_.SpawnFinishSends();
+          self->ext_proc_filter_->RecordClientHalfCloseDuration(
+              (Timestamp::Now() - self->client_half_close_start_time_)
+                  .seconds());
+        }
+        return Success{};
+      });
 }
 
 StatusFlag
@@ -952,55 +972,68 @@ ExtProcFilter::ExtProcCall::HandleServerInitialMetadataFromSidestream(
   return Success{};
 }
 
-StatusFlag ExtProcFilter::ExtProcCall::HandleServerMessageFromSidestream(
+auto ExtProcFilter::ExtProcCall::HandleServerMessageFromSidestream(
     const ExtProcResponse::ResponseBody& response) {
-  if (response.mutation.drain_complete) {
-    if (response_body_drain_state_ != BodyDrainState::kDrainInFlight) {
+  // Synchronously validate the response and update the call state, extracting
+  // the message to push to the client (if any).
+  MessageHandle new_msg;
+  const StatusFlag status = [&]() -> StatusFlag {
+    if (response.mutation.drain_complete) {
+      if (response_body_drain_state_ != BodyDrainState::kDrainInFlight) {
+        CancelCallWithError(absl::InternalError(
+            "Received unexpected drain_complete from external processor"));
+        return Failure{};
+      }
+      response_body_drain_state_ = BodyDrainState::kDrained;
+      response_body_drain_complete_latch_.Set();
+      response_event_state_ =
+          processing_mode().send_response_trailers
+              ? SideStreamResponseEventState::kExpectTrailers
+              : SideStreamResponseEventState::kExpectNothing;
+      return Success{};
+    }
+    if (response_event_state_ !=
+        SideStreamResponseEventState::kExpectBodyOrTrailers) {
       CancelCallWithError(absl::InternalError(
-          "Received unexpected drain_complete from external processor"));
+          "Received unexpected response body response from external "
+          "processor"));
       return Failure{};
     }
-    response_body_drain_state_ = BodyDrainState::kDrained;
-    response_body_drain_complete_latch_.Set();
-    response_event_state_ = processing_mode().send_response_trailers
-                                ? SideStreamResponseEventState::kExpectTrailers
-                                : SideStreamResponseEventState::kExpectNothing;
+    // TODO(rishesh): Remove this check when we stop using the v3-to-v1
+    // bridge. We need this check in the short term because of the
+    // restriction that the ext_proc server cannot change the number of
+    // messages on the stream. However, once that restriction is removed, this
+    // check will no longer be correct: even if the server sends a
+    // trailers-only response, the ext_proc server should still be allowed to
+    // insert its own headers and messages before sending status.
+    if (is_trailers_only_) {
+      CancelCallWithError(absl::InternalError(
+          "Received response body response in a Trailers-Only call"));
+      return Failure{};
+    }
+    if (outstanding_s2c_messages_ == 0) {
+      CancelCallWithError(absl::InternalError(
+          "Received unexpected response body response from external "
+          "processor"));
+      return Failure{};
+    }
+    --outstanding_s2c_messages_;
+    GRPC_TRACE_LOG(ext_proc_filter, INFO)
+        << DebugTag()
+        << "Processing external processor response for server body";
+    auto slice = Slice::FromCopiedString(response.mutation.body);
+    new_msg = handler_.arena()->MakePooled<Message>(
+        SliceBuffer(std::move(slice)), /*flags=*/0);
     return Success{};
-  }
-  if (response_event_state_ !=
-      SideStreamResponseEventState::kExpectBodyOrTrailers) {
-    CancelCallWithError(absl::InternalError(
-        "Received unexpected response body response from external processor"));
-    return Failure{};
-  }
-  // TODO(rishesh): Remove this check when we stop using the v3-to-v1 bridge.
-  // We need this check in the short term because of the restriction that the
-  // ext_proc server cannot change the number of messages on the stream.
-  // However, once that restriction is removed, this check will no longer be
-  // correct: even if the server sends a trailers-only response, the ext_proc
-  // server should still be allowed to insert its own headers and messages
-  // before sending status.
-  if (is_trailers_only_) {
-    CancelCallWithError(absl::InternalError(
-        "Received response body response in a Trailers-Only call"));
-    return Failure{};
-  }
-  if (outstanding_s2c_messages_ == 0) {
-    CancelCallWithError(absl::InternalError(
-        "Received unexpected response body response from external processor"));
-    return Failure{};
-  }
-  --outstanding_s2c_messages_;
-  GRPC_TRACE_LOG(ext_proc_filter, INFO)
-      << DebugTag() << "Processing external processor response for server body";
-  auto slice = Slice::FromCopiedString(response.mutation.body);
-  auto new_msg = handler_.arena()->MakePooled<Message>(
-      SliceBuffer(std::move(slice)), /*flags=*/0);
-  // TODO(rishesh, roth): Spawning this push into the activity means that we
-  // won't have flow control feedback here in a pure v3 stack, so we need to fix
-  // it before we finish the v3 migration.
-  handler_.SpawnPushMessage(std::move(new_msg));
-  return Success{};
+  }();
+  // Push the message to the client, if any.
+  const bool has_message = status.ok() && new_msg != nullptr;
+  return If(
+      has_message,
+      [this, new_msg = std::move(new_msg)]() mutable {
+        return handler_.SpawnPushMessageWithWaiting(std::move(new_msg));
+      },
+      Immediate(status));
 }
 
 StatusFlag
@@ -1066,8 +1099,9 @@ auto ExtProcFilter::ExtProcCall::ProcessSideStreamResponse(
     absl::string_view payload) {
   std::optional<std::string> request_drain;
   std::optional<std::string> response_drain;
-  // Synchronously parse and apply the response, collecting any drain messages
-  // that need to be sent to the side-stream.
+  ExtProcResponse::ResponseValue response_value;
+  // Synchronously parse the response, collecting the response to dispatch and
+  // any drain messages that need to be sent to the side-stream.
   const StatusFlag status = [&]() -> StatusFlag {
     // In observability mode, we only log the message and ignore it.
     // We must continue reading the stream to keep it alive.
@@ -1125,32 +1159,10 @@ auto ExtProcFilter::ExtProcCall::ProcessSideStreamResponse(
       }
       response_drain = std::move(*drain_payload);
     }
-    // Dispatch the parsed response to the appropriate processor based on the
-    // response type.
-    return Match(
-        parsed_response->response,
-        [&](const ExtProcResponse::ImmediateResponse& response) {
-          return HandleImmediateResponseFromSidestream(response);
-        },
-        [&](const ExtProcResponse::RequestHeaders& response) {
-          return HandleClientInitialMetadataFromSidestream(response);
-        },
-        [&](const ExtProcResponse::ResponseHeaders& response) {
-          return HandleServerInitialMetadataFromSidestream(response);
-        },
-        [&](const ExtProcResponse::ResponseTrailers& response) {
-          return HandleServerTrailingMetadataFromSidestream(response);
-        },
-        [&](const ExtProcResponse::RequestBody& response) {
-          return HandleClientMessageFromSidestream(response);
-        },
-        [&](const ExtProcResponse::ResponseBody& response) {
-          return HandleServerMessageFromSidestream(response);
-        },
-        [](std::monostate) { return StatusFlag(Success{}); });
+    response_value = std::move(parsed_response->response);
+    return Success{};
   }();
-  // Send any drain messages to the side-stream. TrySeq stops early if `status`
-  // is a failure, so nothing is sent in that case.
+  // Send any drain messages to the side-stream.
   auto maybe_send = [self = WeakRef()](std::optional<std::string> message) {
     const bool has_message = message.has_value();
     return If(
@@ -1160,8 +1172,42 @@ auto ExtProcFilter::ExtProcCall::ProcessSideStreamResponse(
         },
         []() { return StatusFlag(Success{}); });
   };
-  return TrySeq(Immediate(status), maybe_send(std::move(request_drain)),
-                maybe_send(std::move(response_drain)));
+  // If parsing failed, nothing is dispatched or sent.
+  return If(!status.ok(), Immediate(StatusFlag(Failure{})), [&]() {
+    // Dispatch the parsed response to the appropriate handler based on the
+    // response type. The handler runs synchronously here; the returned
+    // promise resolves once any resulting message has been pushed onto the
+    // call, which provides flow control feedback before we read the next
+    // response from the side-stream.
+    auto handle_response = MatchPromise(
+        std::move(response_value),
+        [this](const ExtProcResponse::ImmediateResponse& response) {
+          return HandleImmediateResponseFromSidestream(response);
+        },
+        [this](const ExtProcResponse::RequestHeaders& response) {
+          return HandleClientInitialMetadataFromSidestream(response);
+        },
+        [this](const ExtProcResponse::ResponseHeaders& response) {
+          return HandleServerInitialMetadataFromSidestream(response);
+        },
+        [this](const ExtProcResponse::ResponseTrailers& response) {
+          return HandleServerTrailingMetadataFromSidestream(response);
+        },
+        [this](const ExtProcResponse::RequestBody& response) {
+          return HandleClientMessageFromSidestream(response);
+        },
+        [this](const ExtProcResponse::ResponseBody& response) {
+          return HandleServerMessageFromSidestream(response);
+        },
+        [](std::monostate) { return StatusFlag(Success{}); });
+    // TryJoin polls the handler's promise first, so if the handler fails,
+    // no drain messages are sent.
+    return Map(
+        TryJoin<ValueOrFailure>(std::move(handle_response),
+                                TrySeq(maybe_send(std::move(request_drain)),
+                                       maybe_send(std::move(response_drain)))),
+        [](auto x) { return x.status(); });
+  });
 }
 
 bool ExtProcFilter::ExtProcCall::HandleSideStreamStatus(absl::Status status) {
@@ -1389,37 +1435,41 @@ auto ExtProcFilter::ExtProcCall::HandleMessageFromClient(
           // (If<bool> invokes its branch factory eagerly on construction).
           [self = WeakRef(), send_to_sidestream, message = std::move(message),
            payload = std::move(payload)]() mutable {
-            return Map(
-                TryJoin<ValueOrFailure>(
-                    // Forward client message to backend if not waiting for
-                    // side-stream or running in observability mode.
-                    If(
-                        !send_to_sidestream ||
-                            self->config().observability_mode,
-                        [self, message = std::move(message)]() mutable {
-                          // TODO(rishesh, roth): Spawning this push into the
-                          // activity means that we won't have flow control
-                          // feedback here in a pure v3 stack, so we need to
-                          // fix it before we finish the v3 migration.
-                          self->initiator_.SpawnPushMessage(std::move(message));
-                          return Immediate(StatusFlag(Success{}));
-                        },
-                        Immediate(StatusFlag(Success{}))),
-                    // Send client message payload to the side-stream.
-                    If(
-                        send_to_sidestream,
-                        [self, payload = std::move(payload)]() mutable {
-                          self->first_body_message_sent_ = true;
-                          if (self->config().observability_mode) {
-                            GRPC_TRACE_LOG(ext_proc_filter, INFO)
-                                << self->DebugTag()
-                                << "Client message observability mode";
-                          }
-                          return self->SendMessageToSideStream(
-                              std::move(*payload));
-                        },
-                        Immediate(StatusFlag(Success{})))),
-                [](auto x) { return x.status(); });
+            return Map(TryJoin<ValueOrFailure>(
+                           // Forward client message to backend if not waiting
+                           // for side-stream or running in observability mode.
+                           // Wait for the child call to be started first, since
+                           // the message may be read before the ext_proc server
+                           // has responded to the request headers.
+                           If(
+                               !send_to_sidestream ||
+                                   self->config().observability_mode,
+                               [self, message = std::move(message)]() mutable {
+                                 return Seq(
+                                     self->child_call_started_latch_.Wait(),
+                                     [self, message = std::move(message)](
+                                         Empty) mutable {
+                                       return self->initiator_
+                                           .SpawnPushMessageWithWaiting(
+                                               std::move(message));
+                                     });
+                               },
+                               Immediate(StatusFlag(Success{}))),
+                           // Send client message payload to the side-stream.
+                           If(
+                               send_to_sidestream,
+                               [self, payload = std::move(payload)]() mutable {
+                                 self->first_body_message_sent_ = true;
+                                 if (self->config().observability_mode) {
+                                   GRPC_TRACE_LOG(ext_proc_filter, INFO)
+                                       << self->DebugTag()
+                                       << "Client message observability mode";
+                                 }
+                                 return self->SendMessageToSideStream(
+                                     std::move(*payload));
+                               },
+                               Immediate(StatusFlag(Success{})))),
+                       [](auto x) { return x.status(); });
           }));
 }
 
@@ -1473,12 +1523,22 @@ auto ExtProcFilter::ExtProcCall::HandleHalfCloseFromClient() {
           // Forward half-close to backend if not waiting for side-stream
           // or running in observability mode. This is a promise factory
           // so that the half-close is not forwarded until the drain wait
-          // above completes.
+          // above completes. Wait for the child call to be started first,
+          // since if the client half-closes without sending any message,
+          // the half-close may be read before the ext_proc server has
+          // responded to the request headers. (Any message forwarded before
+          // the half-close has already waited for the child call.)
           [self = WeakRef(), send_to_sidestream]() {
-            if (!send_to_sidestream || self->config().observability_mode) {
-              self->initiator_.SpawnFinishSends();
-            }
-            return Immediate(StatusFlag(Success{}));
+            return If(
+                !send_to_sidestream || self->config().observability_mode,
+                [self]() {
+                  return Map(self->child_call_started_latch_.Wait(),
+                             [self](Empty) {
+                               self->initiator_.SpawnFinishSends();
+                               return StatusFlag(Success{});
+                             });
+                },
+                Immediate(StatusFlag(Success{})));
           },
           // Send client half-close payload to the side-stream.
           [self = WeakRef(), send_to_sidestream,
@@ -1917,11 +1977,11 @@ ExtProcFilter::ExtProcFilter(const ChannelArgs& args,
             CoreConfiguration::Get().resolver_registry().GetDefaultAuthority(
                 args.GetString(GRPC_ARG_SERVER_URI).value_or("")));
       }()),
+      stats_plugin_group_(
+          args.GetObjectRef<GlobalStatsPluginRegistry::StatsPluginGroup>()),
       telemetry_storage_([&]() -> TelemetryStorage {
-        auto stats_plugin_group =
-            args.GetObjectRef<GlobalStatsPluginRegistry::StatsPluginGroup>();
-        if (stats_plugin_group == nullptr) return std::monostate{};
-        auto scope = stats_plugin_group->GetCollectionScope();
+        if (stats_plugin_group_ == nullptr) return std::monostate{};
+        auto scope = stats_plugin_group_->GetCollectionScope();
         if (scope == nullptr) return std::monostate{};
         if (is_server_) {
           return ServerTelemetryDomain::GetStorage(std::move(scope));
@@ -1949,6 +2009,7 @@ void ExtProcFilter::Orphaned() {
   config_.reset();
   per_channel_evaluate_args_.reset();
   auth_context_.reset();
+  stats_plugin_group_.reset();
   telemetry_storage_ = std::monostate{};
 }
 
@@ -1966,16 +2027,18 @@ void ExtProcFilter::RecordDuration(ClientTelemetryDomain::DoubleHistogramHandle<
                                    double duration_seconds) const {
   Match(
       telemetry_storage_, [](const std::monostate&) {},
-      [duration_seconds,
+      [this, duration_seconds,
        client_metric](const InstrumentStorageRefPtr<ClientTelemetryDomain>& s) {
         if (s != nullptr) {
-          s->Increment(client_metric, duration_seconds);
+          s->Increment(client_metric, duration_seconds,
+                       stats_plugin_group_->GetInstrumentRecorder());
         }
       },
-      [duration_seconds,
+      [this, duration_seconds,
        server_metric](const InstrumentStorageRefPtr<ServerTelemetryDomain>& s) {
         if (s != nullptr) {
-          s->Increment(server_metric, duration_seconds);
+          s->Increment(server_metric, duration_seconds,
+                       stats_plugin_group_->GetInstrumentRecorder());
         }
       });
 }

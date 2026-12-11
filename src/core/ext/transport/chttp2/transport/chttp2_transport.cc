@@ -469,7 +469,7 @@ static void read_channel_args(grpc_chttp2_transport* t,
   t->settings_timeout =
       channel_args.GetDurationFromIntMillis(GRPC_ARG_SETTINGS_TIMEOUT)
           .value_or(std::max(t->keepalive_timeout * 2,
-                             grpc_core::Duration::Minutes(1)));
+                             grpc_core::Duration::Minutes(2)));
 
   // Only send the preferred rx frame size http2 setting if we are instructed
   // to auto size the buffers allocated at tcp level and we also can adjust
@@ -506,44 +506,13 @@ static void read_channel_args(grpc_chttp2_transport* t,
   t->max_header_list_size_soft_limit =
       grpc_core::GetSoftLimitFromChannelArgs(channel_args);
 
-  int value;
-  if (!is_client) {
-    value = channel_args.GetInt(GRPC_ARG_MAX_CONCURRENT_STREAMS).value_or(-1);
-    if (value >= 0) {
-      t->settings.mutable_local().SetMaxConcurrentStreams(value);
-    }
-  } else if (channel_args.Contains(GRPC_ARG_MAX_CONCURRENT_STREAMS)) {
-    VLOG(2) << GRPC_ARG_MAX_CONCURRENT_STREAMS
-            << " is not available on clients";
-  }
-  value =
-      channel_args.GetInt(GRPC_ARG_HTTP2_HPACK_TABLE_SIZE_DECODER).value_or(-1);
-  if (value >= 0) {
-    t->settings.mutable_local().SetHeaderTableSize(value);
-  }
-  t->settings.mutable_local().SetMaxHeaderListSize(
-      grpc_core::GetHardLimitFromChannelArgs(channel_args));
-  value = channel_args.GetInt(GRPC_ARG_HTTP2_MAX_FRAME_SIZE).value_or(-1);
-  if (value >= 0) {
-    t->settings.mutable_local().SetMaxFrameSize(value);
-  }
-  value =
+  grpc_core::ReadSettingsFromChannelArgs(
+      channel_args, t->settings.mutable_local(), is_client);
+  const int lookahead_bytes =
       channel_args.GetInt(GRPC_ARG_HTTP2_STREAM_LOOKAHEAD_BYTES).value_or(-1);
-  if (value >= 0) {
-    t->settings.mutable_local().SetInitialWindowSize(value);
-    t->flow_control.set_target_initial_window_size(value);
+  if (lookahead_bytes >= 0) {
+    t->flow_control.set_target_initial_window_size(lookahead_bytes);
   }
-  value = channel_args.GetInt(GRPC_ARG_HTTP2_ENABLE_TRUE_BINARY).value_or(-1);
-  if (value >= 0) {
-    t->settings.mutable_local().SetAllowTrueBinaryMetadata(value != 0);
-  }
-
-  if (t->enable_preferred_rx_crypto_frame_advertisement) {
-    t->settings.mutable_local().SetPreferredReceiveCryptoMessageSize(INT_MAX);
-  }
-
-  t->settings.mutable_local().SetAllowSecurityFrame(
-      channel_args.GetBool(GRPC_ARG_SECURITY_FRAME_ALLOWED).value_or(false));
   t->max_security_frame_size = static_cast<uint32_t>(grpc_core::Clamp(
       channel_args.GetInt(GRPC_ARG_MAX_SECURITY_FRAME_SIZE)
           .value_or(kMaxSecurityFrameSize),
@@ -731,6 +700,8 @@ grpc_chttp2_transport::grpc_chttp2_transport(
     : ep(std::move(endpoint)),
       peer_string(
           grpc_core::Slice::FromCopiedString(grpc_endpoint_get_peer(ep.get()))),
+      local_address_string(grpc_core::Slice::FromCopiedString(
+          grpc_endpoint_get_local_address(ep.get()))),
       memory_owner(channel_args.GetObject<grpc_core::ResourceQuota>()
                        ->memory_quota()
                        ->CreateMemoryOwner()),
@@ -787,7 +758,9 @@ grpc_chttp2_transport::grpc_chttp2_transport(
              GRPC_CHTTP2_CLIENT_CONNECT_STRLEN);
 
   grpc_slice_buffer_init(&read_buffer);
-  if (is_client) {
+  const auto* handshake_result =
+      channel_args.GetObject<grpc_core::Http2SettingsHandshakeResult>();
+  if (is_client && handshake_result == nullptr) {
     grpc_slice_buffer_add(
         outbuf.c_slice_buffer(),
         grpc_slice_from_copied_string(GRPC_CHTTP2_CLIENT_CONNECT_STRING));
@@ -795,14 +768,22 @@ grpc_chttp2_transport::grpc_chttp2_transport(
   grpc_slice_buffer_init(&qbuf);
 
   // configure http2 the way we like it
-  if (is_client) {
-    settings.mutable_local().SetEnablePush(false);
-    settings.mutable_local().SetMaxConcurrentStreams(0);
-  }
-  settings.mutable_local().SetMaxHeaderListSize(DEFAULT_MAX_HEADER_LIST_SIZE);
-  settings.mutable_local().SetAllowTrueBinaryMetadata(true);
+  grpc_core::InitLocalSettings(settings.mutable_local(), is_client);
 
   read_channel_args(this, channel_args, is_client);
+
+  http2_stats = grpc_core::CreateHttp2StatsCollector(auth_context);
+  hpack_parser.hpack_table()->SetHttp2StatsCollector(http2_stats);
+
+  if (handshake_result != nullptr) {
+    deframe_state = GRPC_DTS_FH_0;
+    is_first_frame = false;
+    settings.InitFromHandshake(handshake_result->local_settings_sent(),
+                               handshake_result->peer_initial_settings());
+    flow_control.FlushedSettings();
+    http2_stats->IncrementHttp2SettingsWrites();
+    grpc_chttp2_apply_peer_settings_from_handshake(this);
+  }
 
   next_adjusted_keepalive_timestamp = grpc_core::Timestamp::InfPast();
 
@@ -829,9 +810,6 @@ grpc_chttp2_transport::grpc_chttp2_transport(
   if (grpc_core::test_only_init_callback != nullptr) {
     grpc_core::test_only_init_callback();
   }
-
-  http2_stats = grpc_core::CreateHttp2StatsCollector(auth_context);
-  hpack_parser.hpack_table()->SetHttp2StatsCollector(http2_stats);
 
 #ifdef GRPC_POSIX_SOCKET_TCP
   closure_barrier_may_cover_write =
@@ -979,10 +957,7 @@ static void close_transport_locked(grpc_chttp2_transport* t,
     t->ep.reset();
   }
   t->MaybeNotifyOnReceiveSettingsLocked(error);
-  if (t->notify_on_close != nullptr) {
-    grpc_core::ExecCtx::Run(DEBUG_LOCATION, t->notify_on_close, error);
-    t->notify_on_close = nullptr;
-  }
+  t->MaybeNotifyOnCloseLocked();
 }
 
 #ifndef NDEBUG
@@ -2096,23 +2071,24 @@ void grpc_chttp2_ping_timeout(
       absl::OkStatus());
 }
 
+static void settings_timeout_locked(grpc_chttp2_transport* t) {
+  GRPC_TRACE_LOG(http, INFO) << t->peer_string.as_string_view()
+                             << ": Settings timeout. Closing transport.";
+  send_goaway(t,
+              grpc_error_set_int(
+                  GRPC_ERROR_CREATE("settings_timeout"),
+                  grpc_core::StatusIntProperty::kHttp2Error,
+                  static_cast<intptr_t>(Http2ErrorCode::kSettingsTimeout)),
+              /*immediate_disconnect_hint=*/true);
+  close_transport_locked(t, absl::UnavailableError("settings timeout"));
+}
+
 void grpc_chttp2_settings_timeout(
     grpc_core::RefCountedPtr<grpc_chttp2_transport> t) {
-  t->combiner->Run(
-      grpc_core::NewClosure([t](grpc_error_handle) {
-        GRPC_TRACE_LOG(http, INFO) << t->peer_string.as_string_view()
-                                   << ": Settings timeout. Closing transport.";
-        send_goaway(
-            t.get(),
-            grpc_error_set_int(
-                GRPC_ERROR_CREATE("settings_timeout"),
-                grpc_core::StatusIntProperty::kHttp2Error,
-                static_cast<intptr_t>(Http2ErrorCode::kSettingsTimeout)),
-            /*immediate_disconnect_hint=*/true);
-        close_transport_locked(t.get(),
-                               absl::UnavailableError("settings timeout"));
-      }),
-      absl::OkStatus());
+  t->combiner->Run(grpc_core::NewClosure([t](grpc_error_handle) {
+                     settings_timeout_locked(t.get());
+                   }),
+                   absl::OkStatus());
 }
 
 namespace {
@@ -2328,6 +2304,12 @@ void grpc_chttp2_maybe_complete_recv_initial_metadata(grpc_chttp2_transport* t,
     *s->recv_initial_metadata = std::move(s->initial_metadata_buffer);
     s->recv_initial_metadata->Set(grpc_core::PeerString(),
                                   t->peer_string.Ref());
+    // The local address is currently only propagated on the server side.
+    // TODO(b/568493863): Propagate the local address on the client side too.
+    if (!t->is_client) {
+      s->recv_initial_metadata->Set(grpc_core::LocalAddressString(),
+                                    t->local_address_string.Ref());
+    }
     // If we didn't receive initial metadata from the wire and instead faked a
     // status (due to stream cancellations for example), let upper layers know
     // that trailing metadata is immediately available.
@@ -2944,7 +2926,8 @@ void grpc_chttp2_act_on_flowctl_action(
   }
 }
 
-static grpc_error_handle try_http_parsing(grpc_chttp2_transport* t) {
+grpc_error_handle grpc_chttp2_try_http1_parsing(
+    const grpc_slice_buffer& read_buffer) {
   grpc_http_parser parser;
   size_t i = 0;
   grpc_error_handle error;
@@ -2953,9 +2936,9 @@ static grpc_error_handle try_http_parsing(grpc_chttp2_transport* t) {
   grpc_http_parser_init(&parser, GRPC_HTTP_RESPONSE, &response);
 
   grpc_error_handle parse_error;
-  for (; i < t->read_buffer.count && parse_error.ok(); i++) {
+  for (; i < read_buffer.count && parse_error.ok(); i++) {
     parse_error =
-        grpc_http_parser_parse(&parser, t->read_buffer.slices[i], nullptr);
+        grpc_http_parser_parse(&parser, read_buffer.slices[i], nullptr);
   }
   if (parse_error.ok() &&
       (parse_error = grpc_http_parser_eof(&parser)) == absl::OkStatus()) {
@@ -3024,7 +3007,7 @@ static void read_action_parse_loop_locked(
       }
     }
     if (errors[1] != absl::OkStatus()) {
-      errors[2] = try_http_parsing(t.get());
+      errors[2] = grpc_chttp2_try_http1_parsing(t->read_buffer);
       error = GRPC_ERROR_CREATE_REFERENCING("Failed parsing HTTP/2", errors,
                                             GPR_ARRAY_SIZE(errors));
     }
@@ -3253,6 +3236,9 @@ static void grpc_chttp2_config_default_keepalive_args_server(
           .value_or(g_default_server_keepalive_permit_without_calls);
 }
 
+// TODO(ritulb) [PH2][P4][CHTTP2] : Once CHTTP2 is deleted, migrate callers to
+// grpc_core::SetHttp2KeepaliveDefaultsFromChannelArgs() and
+// delete this function.
 void grpc_chttp2_config_default_keepalive_args(
     const grpc_core::ChannelArgs& channel_args, const bool is_client) {
   if (is_client) {
@@ -3262,6 +3248,7 @@ void grpc_chttp2_config_default_keepalive_args(
   }
   grpc_core::Chttp2PingAbusePolicy::SetDefaults(channel_args);
   grpc_core::Chttp2PingRatePolicy::SetDefaults(channel_args);
+  grpc_core::SetHttp2KeepaliveDefaultsFromChannelArgs(channel_args, is_client);
 }
 
 static void init_keepalive_ping(
@@ -3593,32 +3580,50 @@ void grpc_chttp2_transport_start_reading(
     absl::AnyInvocable<void(absl::StatusOr<uint32_t>)>
         notify_on_receive_settings,
     grpc_pollset_set* interested_parties_until_recv_settings,
-    grpc_closure* notify_on_close) {
+    absl::AnyInvocable<void()> notify_on_close,
+    std::optional<grpc_core::Timestamp> handshake_settings_sent_time) {
   auto t = reinterpret_cast<grpc_chttp2_transport*>(transport)->Ref();
   if (read_buffer != nullptr) {
     grpc_slice_buffer_move_into(read_buffer, &t->read_buffer);
   }
   auto* tp = t.get();
   tp->combiner->Run(
-      grpc_core::NewClosure([t = std::move(t),
-                             notify_on_receive_settings =
-                                 std::move(notify_on_receive_settings),
-                             interested_parties_until_recv_settings,
-                             notify_on_close](grpc_error_handle) mutable {
-        t->interested_parties_until_recv_settings =
-            interested_parties_until_recv_settings;
-        t->notify_on_receive_settings = std::move(notify_on_receive_settings);
-        if (!t->closed_with_error.ok()) {
-          t->MaybeNotifyOnReceiveSettingsLocked(t->closed_with_error);
-          if (notify_on_close != nullptr) {
-            grpc_core::ExecCtx::Run(DEBUG_LOCATION, notify_on_close,
-                                    t->closed_with_error);
-          }
-          return;
-        }
-        t->notify_on_close = notify_on_close;
-        read_action_locked(std::move(t), absl::OkStatus());
-      }),
+      grpc_core::NewClosure(
+          [t = std::move(t),
+           notify_on_receive_settings = std::move(notify_on_receive_settings),
+           interested_parties_until_recv_settings,
+           notify_on_close = std::move(notify_on_close),
+           handshake_settings_sent_time](grpc_error_handle) mutable {
+            t->interested_parties_until_recv_settings =
+                interested_parties_until_recv_settings;
+            t->notify_on_receive_settings =
+                std::move(notify_on_receive_settings);
+            t->notify_on_close = std::move(notify_on_close);
+            if (!t->closed_with_error.ok()) {
+              t->MaybeNotifyOnReceiveSettingsLocked(t->closed_with_error);
+              t->MaybeNotifyOnCloseLocked();
+              return;
+            }
+            auto* tp = t.get();
+            read_action_locked(t->Ref(), absl::OkStatus());
+            if (handshake_settings_sent_time.has_value() &&
+                tp->keepalive_timeout != grpc_core::Duration::Infinity() &&
+                tp->closed_with_error.ok() && tp->settings.IsAwaitingAck() &&
+                tp->settings_ack_watchdog == TaskHandle::kInvalid) {
+              const grpc_core::Duration remaining =
+                  *handshake_settings_sent_time + tp->settings_timeout -
+                  grpc_core::Timestamp::Now();
+              if (remaining <= grpc_core::Duration::Zero()) {
+                settings_timeout_locked(tp);
+              } else {
+                tp->settings_ack_watchdog = tp->event_engine->RunAfter(
+                    remaining, [t = std::move(t)]() mutable {
+                      grpc_core::ExecCtx exec_ctx;
+                      grpc_chttp2_settings_timeout(std::move(t));
+                    });
+              }
+            }
+          }),
       absl::OkStatus());
 }
 
@@ -3757,4 +3762,16 @@ void grpc_chttp2_transport::MaybeNotifyOnReceiveSettingsLocked(
         // closures on the ExecCtx.
         notify_on_receive_settings = nullptr;
       });
+}
+
+void grpc_chttp2_transport::MaybeNotifyOnCloseLocked() {
+  if (notify_on_close == nullptr) return;
+  event_engine->Run([notify_on_close = std::move(notify_on_close)]() mutable {
+    grpc_core::ExecCtx exec_ctx;
+    notify_on_close();
+    // Ensure the captured callback is destroyed while ExecCtx is still
+    // alive. Its destructor may trigger work that needs to schedule
+    // closures on the ExecCtx.
+    notify_on_close = nullptr;
+  });
 }
