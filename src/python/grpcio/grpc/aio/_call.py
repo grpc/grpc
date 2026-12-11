@@ -435,6 +435,12 @@ class _StreamRequestMixin(Call[RequestType, ResponseType]):
             self._async_request_poller = self._loop.create_task(
                 self._consume_request_iterator(request_iterator)
             )
+            # cancel the consumer when the RPC ends. If left pending, its
+            # coroutine is closed by any thread's garbage collector while the
+            # loop's owning thread may resume it.
+            self._cython_call.add_done_callback(
+                self._async_request_poller.cancel
+            )
             self._request_style = _APIStyle.ASYNC_GENERATOR
         else:
             self._async_request_poller = None
@@ -443,13 +449,6 @@ class _StreamRequestMixin(Call[RequestType, ResponseType]):
     def _raise_for_different_style(self, style: _APIStyle):
         if self._request_style is not style:
             raise cygrpc.UsageError(_API_STYLE_ERROR)
-
-    def cancel(self) -> bool:
-        if super().cancel():
-            if self._async_request_poller is not None:
-                self._async_request_poller.cancel()
-            return True
-        return False
 
     def _metadata_sent_observer(self):
         self._metadata_sent.set()

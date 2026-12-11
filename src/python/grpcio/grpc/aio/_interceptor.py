@@ -624,6 +624,9 @@ class _InterceptedStreamRequestMixin(
     async def _proxy_writes_as_request_iterator(
         self,
     ) -> AsyncIterator[RequestType]:
+        # The inner call cancels this generator's task when its RPC ends.
+        # `asyncio.wait` lets the interceptor task finish normally.
+        await asyncio.wait((self._interceptors_task,))
         await self._interceptors_task
 
         if self._write_to_iterator_queue is None:
