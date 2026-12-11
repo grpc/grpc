@@ -2060,6 +2060,57 @@ TEST_F(OutlierDetectionTest, InvalidValues) {
       << decode_result.resource.status();
 }
 
+TEST_F(OutlierDetectionTest, FailurePercentageThresholdAbove100IsRejected) {
+  // failure_percentage_threshold above 100 is rejected even when
+  // enforcing_failure_percentage is valid.
+  Cluster cluster;
+  cluster.set_name("foo");
+  cluster.set_type(cluster.EDS);
+  cluster.mutable_eds_cluster_config()->mutable_eds_config()->mutable_self();
+  auto* outlier_detection = cluster.mutable_outlier_detection();
+  outlier_detection->mutable_enforcing_failure_percentage()->set_value(100);
+  outlier_detection->mutable_failure_percentage_threshold()->set_value(101);
+  std::string serialized_resource;
+  ASSERT_TRUE(cluster.SerializeToString(&serialized_resource));
+  auto* resource_type = XdsClusterResourceType::Get();
+  auto decode_result =
+      resource_type->Decode(MakeDecodeContext(), serialized_resource);
+  ASSERT_TRUE(decode_result.name.has_value());
+  EXPECT_EQ(*decode_result.name, "foo");
+  EXPECT_EQ(decode_result.resource.status().code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(decode_result.resource.status().message(),
+            "errors validating Cluster resource: ["
+            "field:outlier_detection.failure_percentage_threshold "
+            "error:value must be <= 100]")
+      << decode_result.resource.status();
+}
+
+TEST_F(OutlierDetectionTest, FailurePercentageThresholdAt100IsAccepted) {
+  // Boundary control: threshold=100 with enforcing_failure_percentage=100
+  // is valid and must decode cleanly.
+  Cluster cluster;
+  cluster.set_name("foo");
+  cluster.set_type(cluster.EDS);
+  cluster.mutable_eds_cluster_config()->mutable_eds_config()->mutable_self();
+  auto* outlier_detection = cluster.mutable_outlier_detection();
+  outlier_detection->mutable_enforcing_failure_percentage()->set_value(100);
+  outlier_detection->mutable_failure_percentage_threshold()->set_value(100);
+  std::string serialized_resource;
+  ASSERT_TRUE(cluster.SerializeToString(&serialized_resource));
+  auto* resource_type = XdsClusterResourceType::Get();
+  auto decode_result =
+      resource_type->Decode(MakeDecodeContext(), serialized_resource);
+  ASSERT_TRUE(decode_result.resource.ok()) << decode_result.resource.status();
+  auto& resource =
+      static_cast<const XdsClusterResource&>(**decode_result.resource);
+  ASSERT_TRUE(resource.outlier_detection.has_value());
+  ASSERT_TRUE(
+      resource.outlier_detection->failure_percentage_ejection.has_value());
+  EXPECT_EQ(resource.outlier_detection->failure_percentage_ejection->threshold,
+            100);
+}
+
 //
 // host override status tests
 //
