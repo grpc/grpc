@@ -90,7 +90,7 @@ grpc_call* DirectChannel::CreateCall(
   return MakeClientCall(parent_call, propagation_mask, cq, std::move(path),
                         std::move(authority), false, deadline,
                         compression_options(), std::move(arena), Ref(),
-                        /*stats_plugin_group=*/nullptr);
+                        /*stats_plugin_group=*/nullptr, channelz_node());
 }
 
 }  // namespace grpc_core

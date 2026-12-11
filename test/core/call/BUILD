@@ -47,6 +47,7 @@ grpc_fuzz_test(
     deps = [
         "batch_builder",
         "//:call_tracer",
+        "//:channelz",
         "//:debug_location",
         "//:grpc_base",
         "//:ref_counted_ptr",
@@ -151,8 +152,10 @@ grpc_cc_benchmark(
     srcs = ["bm_client_call.cc"],
     monitoring = HISTORY,
     deps = [
+        "//:channelz",
         "//:grpc",
         "//:grpc_base",
+        "//:ref_counted_ptr",
         "//src/core:all_ok",
         "//src/core:arena",
         "//src/core:call_arena_allocator",
