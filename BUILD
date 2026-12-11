@@ -2542,7 +2542,10 @@ grpc_cc_library(
     hdrs = [
         "include/grpc/support/time.h",
     ],
-    visibility = ["//:__subpackages__"],
+    visibility = [
+        "//:__subpackages__",
+        "//java/com/google/android/projection/core/wired/cpp:__pkg__",
+    ],
     deps = [
         "gpr_platform",
     ],
