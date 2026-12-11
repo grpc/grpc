@@ -13,6 +13,9 @@
     <!-- Root of well known types .proto files -->
     <Assets_ProtoInclude>../../../third_party/protobuf/src/google/protobuf/</Assets_ProtoInclude>
 
+    <!-- Root of C# editions feature .proto files -->
+    <Assets_CSharpProtoInclude>../../../third_party/protobuf/csharp/google/protobuf/</Assets_CSharpProtoInclude>
+
     <!-- Protocol buffers compiler binaries -->
     <Assets_ProtoCompiler>../protoc_plugins/protoc_</Assets_ProtoCompiler>
 
@@ -51,6 +54,9 @@
     <_ProtoAssetName Include="any;api;cpp_features;descriptor;duration;empty;field_mask;
                               source_context;struct;timestamp;type;wrappers" />
     <_Asset PackagePath="build/native/include/google/protobuf/" Include="@(_ProtoAssetName->'$(Assets_ProtoInclude)%(Identity).proto')" />
+
+    <!-- Protobuf assets - C# edition features -->
+    <_Asset PackagePath="build/native/include/google/protobuf/" Include="$(Assets_CSharpProtoInclude)c_sharp_features.proto" />
 
     <!-- protocol buffers compiler -->
     <_Asset PackagePath="tools/windows_x86/" Include="$(Assets_ProtoCompiler)windows_x86/protoc.exe" />
