@@ -10238,6 +10238,9 @@ target_include_directories(call_credentials_test
 target_link_libraries(call_credentials_test
   ${_gRPC_ALLTARGETS_LIBRARIES}
   gtest
+  absl::log_entry
+  absl::log_sink
+  absl::log_sink_registry
   ${_gRPC_PROTOBUF_LIBRARIES}
   grpc_test_util
 )

@@ -5243,6 +5243,7 @@ grpc_cc_library(
     deps = [
         "arena_promise",
         "closure",
+        "env",
         "error",
         "error_utils",
         "grpc_check",

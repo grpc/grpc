@@ -29,7 +29,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <mutex>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "src/core/credentials/call/composite/composite_call_credentials.h"
 #include "src/core/credentials/call/external/aws_external_account_credentials.h"
@@ -77,12 +80,17 @@
 #include "test/core/test_util/test_config.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/base/log_severity.h"
 #include "absl/log/log.h"
+#include "absl/log/log_entry.h"
+#include "absl/log/log_sink.h"
+#include "absl/log/log_sink_registry.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/str_split.h"
+#include "absl/strings/string_view.h"
 
 // TODO(roth): Refactor this so that we can split up the individual call
 // creds tests into their own files.
@@ -334,11 +342,50 @@ grpc_http_response http_response(int status, const char* body) {
 
 // -- Tests. --
 
+class ScopedErrorLogSink final : public absl::LogSink {
+ public:
+  ScopedErrorLogSink() { absl::AddLogSink(this); }
+  ~ScopedErrorLogSink() override { absl::RemoveLogSink(this); }
+
+  void Send(const absl::LogEntry& entry) override {
+    if (entry.log_severity() != absl::LogSeverity::kError) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    messages_.emplace_back(entry.text_message());
+  }
+
+  bool HasMessageContaining(absl::string_view substr) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& message : messages_) {
+      if (absl::StrContains(message, substr)) return true;
+    }
+    return false;
+  }
+
+  void Clear() {
+    std::lock_guard<std::mutex> lock(mu_);
+    messages_.clear();
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::vector<std::string> messages_;
+};
+
 class CredentialsTest : public ::testing::Test {
  protected:
-  void SetUp() override { grpc_init(); }
+  void SetUp() override {
+    saved_universe_domain_ = GetEnv("GOOGLE_CLOUD_UNIVERSE_DOMAIN");
+    UnsetEnv("GOOGLE_CLOUD_UNIVERSE_DOMAIN");
+    grpc_init();
+  }
 
-  void TearDown() override { grpc_shutdown_blocking(); }
+  void TearDown() override {
+    grpc_shutdown_blocking();
+    SetOrUnsetEnv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", saved_universe_domain_);
+  }
+
+ private:
+  std::optional<std::string> saved_universe_domain_;
 };
 
 TEST_F(CredentialsTest, TestOauth2TokenFetcherCredsParsingOk) {
@@ -946,6 +993,237 @@ TEST_F(CredentialsTest, TestRefreshTokenCredsFailure) {
       strcmp(creds->debug_string().c_str(), expected_creds_debug_string), 0);
   creds->Unref();
   HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(CredentialsTest, TestRefreshTokenCredsWithDefaultUniverseDomainSuccess) {
+  ExecCtx exec_ctx;
+  const char refresh_token_str[] =
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"googleapis.com\","
+      "  \"type\": \"authorized_user\"}";
+  std::string emd = "authorization: Bearer ya29.AHES6ZRN3-HlhAPya30GnW_bHSb_";
+  grpc_call_credentials* creds =
+      grpc_google_refresh_token_credentials_create(refresh_token_str, nullptr);
+  ASSERT_NE(creds, nullptr);
+  auto state = RequestMetadataState::NewInstance(absl::OkStatus(), emd);
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           refresh_token_httpcli_post_success,
+                           httpcli_put_should_not_be_called);
+  state->RunRequestMetadataTest(creds, kTestUrlScheme, kTestAuthority,
+                                kTestPath);
+  ExecCtx::Get()->Flush();
+  creds->Unref();
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(CredentialsTest, TestRefreshTokenCredsIgnoresLegacyTokenUri) {
+  ExecCtx exec_ctx;
+  const char refresh_token_str[] =
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"token_uri\": \"https://accounts.google.com/o/oauth2/token\","
+      "  \"type\": \"authorized_user\"}";
+  std::string emd = "authorization: Bearer ya29.AHES6ZRN3-HlhAPya30GnW_bHSb_";
+  grpc_call_credentials* creds =
+      grpc_google_refresh_token_credentials_create(refresh_token_str, nullptr);
+  ASSERT_NE(creds, nullptr);
+  auto state = RequestMetadataState::NewInstance(absl::OkStatus(), emd);
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           refresh_token_httpcli_post_success,
+                           httpcli_put_should_not_be_called);
+  state->RunRequestMetadataTest(creds, kTestUrlScheme, kTestAuthority,
+                                kTestPath);
+  ExecCtx::Get()->Flush();
+  creds->Unref();
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(CredentialsTest,
+       TestRefreshTokenCredsWithNonDefaultUniverseDomainInJsonFails) {
+  ExecCtx exec_ctx;
+  const char refresh_token_str[] =
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"example.com\","
+      "  \"type\": \"authorized_user\"}";
+  constexpr absl::string_view kExpectedError =
+      "Refresh token credentials only support the default universe domain "
+      "(googleapis.com), got \"example.com\" in credential JSON";
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(
+      grpc_google_refresh_token_credentials_create(refresh_token_str, nullptr),
+      nullptr);
+  EXPECT_TRUE(log_sink.HasMessageContaining(kExpectedError));
+
+  log_sink.Clear();
+  {
+    testing::ScopedEnvVar env_var("GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+                                  "googleapis.com");
+    EXPECT_EQ(grpc_google_refresh_token_credentials_create(refresh_token_str,
+                                                           nullptr),
+              nullptr);
+    EXPECT_TRUE(log_sink.HasMessageContaining(kExpectedError));
+  }
+
+  log_sink.Clear();
+  {
+    testing::ScopedEnvVar env_var("GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+                                  "example.com");
+    EXPECT_EQ(grpc_google_refresh_token_credentials_create(refresh_token_str,
+                                                           nullptr),
+              nullptr);
+    EXPECT_TRUE(log_sink.HasMessageContaining(kExpectedError));
+  }
+}
+
+TEST_F(CredentialsTest,
+       TestRefreshTokenCredsWithInvalidUniverseDomainInJsonFails) {
+  ExecCtx exec_ctx;
+  const char* invalid_inputs[] = {
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"\","
+      "  \"type\": \"authorized_user\"}",
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": 123,"
+      "  \"type\": \"authorized_user\"}",
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": null,"
+      "  \"type\": \"authorized_user\"}",
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"googleapis.com\\u0000.example.com\","
+      "  \"type\": \"authorized_user\"}",
+  };
+  ScopedErrorLogSink log_sink;
+  for (const char* refresh_token_str : invalid_inputs) {
+    SCOPED_TRACE(refresh_token_str);
+    log_sink.Clear();
+    EXPECT_EQ(grpc_google_refresh_token_credentials_create(refresh_token_str,
+                                                           nullptr),
+              nullptr);
+    EXPECT_TRUE(log_sink.HasMessageContaining(
+        "Invalid universe_domain property in refresh token JSON."));
+  }
+}
+
+TEST_F(CredentialsTest,
+       TestRefreshTokenCredsWithEnvUniverseDomainDefaultSuccess) {
+  ExecCtx exec_ctx;
+  testing::ScopedEnvVar env_var("GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+                                "googleapis.com");
+  grpc_call_credentials* creds = grpc_google_refresh_token_credentials_create(
+      test_refresh_token_str, nullptr);
+  ASSERT_NE(creds, nullptr);
+  creds->Unref();
+}
+
+TEST_F(CredentialsTest,
+       TestRefreshTokenCredsWithEnvUniverseDomainEmptySuccess) {
+  ExecCtx exec_ctx;
+  testing::ScopedEnvVar env_var("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "");
+  grpc_call_credentials* creds = grpc_google_refresh_token_credentials_create(
+      test_refresh_token_str, nullptr);
+  ASSERT_NE(creds, nullptr);
+  creds->Unref();
+}
+
+TEST_F(CredentialsTest,
+       TestRefreshTokenCredsWithEnvUniverseDomainNonDefaultFails) {
+  ExecCtx exec_ctx;
+  testing::ScopedEnvVar env_var("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "example.com");
+  constexpr absl::string_view kExpectedError =
+      "Refresh token credentials only support the default universe domain "
+      "(googleapis.com), got \"example.com\" from GOOGLE_CLOUD_UNIVERSE_DOMAIN";
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(grpc_google_refresh_token_credentials_create(test_refresh_token_str,
+                                                         nullptr),
+            nullptr);
+  EXPECT_TRUE(log_sink.HasMessageContaining(kExpectedError));
+
+  log_sink.Clear();
+  const char default_domain_refresh_token_str[] =
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"googleapis.com\","
+      "  \"type\": \"authorized_user\"}";
+  EXPECT_EQ(grpc_google_refresh_token_credentials_create(
+                default_domain_refresh_token_str, nullptr),
+            nullptr);
+  EXPECT_TRUE(log_sink.HasMessageContaining(kExpectedError));
+}
+
+TEST_F(CredentialsTest, TestRefreshTokenCredsEscapesUniverseDomainInErrorLogs) {
+  ExecCtx exec_ctx;
+  const char refresh_token_str[] =
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": "
+      "\"example.com\\nforged\\r\\t\\\"quote\\\"\\u0007\","
+      "  \"type\": \"authorized_user\"}";
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(
+      grpc_google_refresh_token_credentials_create(refresh_token_str, nullptr),
+      nullptr);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Refresh token credentials only support the default universe domain "
+      "(googleapis.com), got \"example.com\\nforged\\r\\t\\\"quote\\\"\\007\" "
+      "in credential JSON"));
+  EXPECT_FALSE(log_sink.HasMessageContaining("\n"));
+  EXPECT_FALSE(log_sink.HasMessageContaining("\r"));
+  EXPECT_FALSE(log_sink.HasMessageContaining("\x07"));
+
+  log_sink.Clear();
+  testing::ScopedEnvVar env_var("GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+                                "example.com\nforged\r\t\"quote\"\x07");
+  EXPECT_EQ(grpc_google_refresh_token_credentials_create(test_refresh_token_str,
+                                                         nullptr),
+            nullptr);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Refresh token credentials only support the default universe domain "
+      "(googleapis.com), got \"example.com\\nforged\\r\\t\\\"quote\\\"\\007\" "
+      "from GOOGLE_CLOUD_UNIVERSE_DOMAIN"));
+  EXPECT_FALSE(log_sink.HasMessageContaining("\n"));
+  EXPECT_FALSE(log_sink.HasMessageContaining("\r"));
+  EXPECT_FALSE(log_sink.HasMessageContaining("\x07"));
+}
+
+TEST_F(CredentialsTest, TestRefreshTokenCredsDirectEmptyUniverseDomainFails) {
+  ExecCtx exec_ctx;
+  grpc_auth_refresh_token token =
+      grpc_auth_refresh_token_create_from_string(test_refresh_token_str);
+  ASSERT_TRUE(grpc_auth_refresh_token_is_valid(&token));
+  token.universe_domain = gpr_strdup("");
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(
+      grpc_refresh_token_credentials_create_from_auth_refresh_token(token),
+      nullptr);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Refresh token credentials only support the default universe domain "
+      "(googleapis.com), got \"\" in credential JSON"));
+}
+
+TEST_F(CredentialsTest, TestRefreshTokenCredsZeroInitializedFails) {
+  ExecCtx exec_ctx;
+  grpc_auth_refresh_token token = {};
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(
+      grpc_refresh_token_credentials_create_from_auth_refresh_token(token),
+      nullptr);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Invalid input for refresh token credentials creation"));
 }
 
 TEST_F(CredentialsTest, TestValidStsCredsOptions) {
@@ -1895,6 +2173,91 @@ TEST_F(CredentialsTest, TestNoGoogleDefaultCreds) {
                 nullptr);
   GRPC_CHECK_EQ(g_test_gce_tenancy_checker_called, true);
   // Cleanup.
+  grpc_override_well_known_credentials_path_getter(nullptr);
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsRefreshTokenNonDefaultUniverseDomainFails) {
+  ExecCtx exec_ctx;
+  const char refresh_token_str[] =
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"example.com\","
+      "  \"type\": \"authorized_user\"}";
+  grpc_flush_cached_google_default_credentials();
+  set_google_default_creds_env_var_with_file_contents(
+      "refresh_token_non_default_universe", refresh_token_str);
+  grpc_override_well_known_credentials_path_getter(
+      null_well_known_creds_path_getter);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = false;
+  HttpRequest::SetOverride(
+      default_creds_gce_detection_httpcli_get_failure_override,
+      httpcli_post_should_not_be_called, httpcli_put_should_not_be_called);
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr), nullptr);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Refresh token credentials only support the default universe domain "
+      "(googleapis.com), got \"example.com\" in credential JSON"));
+  SetEnv(GRPC_GOOGLE_CREDENTIALS_ENV_VAR, "");
+  grpc_override_well_known_credentials_path_getter(nullptr);
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsRefreshTokenInvalidUniverseDomainFails) {
+  ExecCtx exec_ctx;
+  const char refresh_token_str[] =
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"\","
+      "  \"type\": \"authorized_user\"}";
+  grpc_flush_cached_google_default_credentials();
+  set_google_default_creds_env_var_with_file_contents(
+      "refresh_token_invalid_universe", refresh_token_str);
+  grpc_override_well_known_credentials_path_getter(
+      null_well_known_creds_path_getter);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = false;
+  HttpRequest::SetOverride(
+      default_creds_gce_detection_httpcli_get_failure_override,
+      httpcli_post_should_not_be_called, httpcli_put_should_not_be_called);
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr), nullptr);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Invalid universe_domain property in refresh token JSON."));
+  SetEnv(GRPC_GOOGLE_CREDENTIALS_ENV_VAR, "");
+  grpc_override_well_known_credentials_path_getter(nullptr);
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsRefreshTokenEnvUniverseDomainNonDefaultFails) {
+  ExecCtx exec_ctx;
+  testing::ScopedEnvVar env_var("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "example.com");
+  grpc_flush_cached_google_default_credentials();
+  set_google_default_creds_env_var_with_file_contents(
+      "refresh_token_env_non_default_universe", test_refresh_token_str);
+  grpc_override_well_known_credentials_path_getter(
+      null_well_known_creds_path_getter);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = false;
+  HttpRequest::SetOverride(
+      default_creds_gce_detection_httpcli_get_failure_override,
+      httpcli_post_should_not_be_called, httpcli_put_should_not_be_called);
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr), nullptr);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Refresh token credentials only support the default universe domain "
+      "(googleapis.com), got \"example.com\" from "
+      "GOOGLE_CLOUD_UNIVERSE_DOMAIN"));
+  SetEnv(GRPC_GOOGLE_CREDENTIALS_ENV_VAR, "");
   grpc_override_well_known_credentials_path_getter(nullptr);
   HttpRequest::SetOverride(nullptr, nullptr, nullptr);
 }
