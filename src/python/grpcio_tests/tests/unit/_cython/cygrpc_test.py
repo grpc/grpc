@@ -65,6 +65,43 @@ class TypeSmokeTest(unittest.TestCase):
         channel = cygrpc.Channel(b"[::]:0", None, None)
         channel.close(cygrpc.StatusCode.cancelled, "Test method anyway!")
 
+    def test_server_bare_new_raises(self):
+        """Bare Server.__new__(Server) raises TypeError instead of crashing.
+
+        Without the __dealloc__ guard, the bare __new__ fails the
+        __cinit__ arity check before the body executes, so grpc_init()
+        never runs for the half-built object — but __dealloc__ still
+        calls grpc_shutdown() on the NULL c_server, and the unbalanced
+        shutdown segfaults the process (SIGSEGV, rip_off 0x8ffcb0,
+        caller +0x51e2bb; lane L983 leg n27, rc=-11 x2). With the guard,
+        the arity TypeError propagates cleanly. A regression here crashes
+        the test runner rather than failing this test.
+
+        Fresh-process caveat: the crash only happens when no prior
+        grpc_init() has run in the process (after any prior init the
+        same bare __new__ already raised TypeError cleanly). Inside the
+        full suite an earlier test may already have initialized gRPC, so
+        this test can pass vacuously there pre-fix; run it standalone
+        to reproduce the crash on unfixed code.
+        """
+        with self.assertRaises(TypeError):
+            cygrpc.Server.__new__(cygrpc.Server)
+
+    def test_ssl_session_cache_lru_bare_new_raises(self):
+        """Bare SSLSessionCacheLRU.__new__(...) raises instead of crashing.
+
+        Same root as test_server_bare_new_raises, different class: the
+        bare __new__ fails the __cinit__ arity check before the body
+        executes, so grpc_init() never runs — but __dealloc__ calls
+        grpc_shutdown() unconditionally, and the unbalanced shutdown
+        segfaults (SIGSEGV, rip_off 0x8ffcb0, caller +0x51e2bb; lane
+        L987 leg b13, rc=-11 x2). A fix in Server.__dealloc__ alone does
+        NOT fix this class. Same fresh-process caveat as the Server
+        test: run standalone to reproduce the crash on unfixed code.
+        """
+        with self.assertRaises(TypeError):
+            cygrpc.SSLSessionCacheLRU.__new__(cygrpc.SSLSessionCacheLRU)
+
     def test_next_call_event_after_close(self):
         """next_call_event() on a closed channel raises instead of crashing.
 
