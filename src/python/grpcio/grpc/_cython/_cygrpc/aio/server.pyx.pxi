@@ -237,6 +237,15 @@ cdef class _ServicerContext:
 
     def peer(self):
         cdef char *c_peer = NULL
+        if self._rpc_state.call == NULL:
+            # A fresh RPCState has a NULL call until the RPC is
+            # actually started. Passing NULL to grpc_call_get_peer
+            # dereferences it in core and crashes the process
+            # (SIGSEGV). Refuse instead, mirroring the is_valid guard
+            # the sync Call.cancel() and Call._start_batch() use for
+            # an invalid call (sync Call.peer() itself has no guard).
+            raise ValueError(
+                "peer() called on a ServicerContext with no active RPC")
         c_peer = grpc_call_get_peer(self._rpc_state.call)
         peer = (<bytes>c_peer).decode('utf8')
         gpr_free(c_peer)
