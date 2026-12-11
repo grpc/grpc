@@ -6064,6 +6064,55 @@ TEST_F(XdsClientTest, AdsReadWaitsForHandleRelease) {
   EXPECT_TRUE(stream->IsOrphaned());
 }
 
+TEST_F(XdsClientTest, UnparsableAdsResponseDoesNotWedgeStream) {
+  InitXdsClient();
+  // Start a watch for "foo1".
+  auto watcher1 = StartFooWatch("foo1");
+  // XdsClient should have created an ADS stream.
+  auto stream = WaitForAdsStream();
+  ASSERT_TRUE(stream != nullptr);
+  // XdsClient should have sent a subscription request on the ADS stream.
+  auto request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"", /*response_nonce=*/"",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1"});
+  // Send an unparsable response: invalid UTF-8 in the version_info string
+  // field (field 1, length-delimited, one byte 0xFF), so
+  // DiscoveryResponse_parse() fails and the response is dropped.
+  // The ADS read must still be re-armed, so that a subsequent valid
+  // response is delivered. Without the fix, the stream wedges here: the
+  // read-delay handle is never created for the dropped response, no
+  // further read is ever issued, and the valid response below is never
+  // delivered.
+  stream->SendMessageToClient("\x0a\x01\xff");
+  EXPECT_TRUE(stream->WaitForReadsStarted(2));
+  // Send a valid response.
+  stream->SendMessageToClient(
+      ResponseBuilder(XdsFooResourceType::Get()->type_url())
+          .set_version_info("1")
+          .set_nonce("A")
+          .AddFooResource(XdsFooResource("foo1", 6))
+          .Serialize());
+  // XdsClient should have delivered the response to the watcher.
+  auto resource1 = watcher1->WaitForNextResourceAndHandle();
+  ASSERT_NE(resource1, std::nullopt);
+  EXPECT_EQ(resource1->resource->name, "foo1");
+  EXPECT_EQ(resource1->resource->value, 6);
+  // XdsClient should have sent an ACK message to the xDS server.
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"1", /*response_nonce=*/"A",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1"});
+  resource1->read_delay_handle.reset();
+  // Cancel watch.
+  CancelFooWatch(watcher1.get(), "foo1");
+  EXPECT_TRUE(stream->IsOrphaned());
+}
+
 TEST_F(XdsClientTest, FallbackAndRecover) {
   FakeXdsBootstrap::FakeXdsServer primary_server(kDefaultXdsServerUrl);
   FakeXdsBootstrap::FakeXdsServer fallback_server("fallback_xds_server");
