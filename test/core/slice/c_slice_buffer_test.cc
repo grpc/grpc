@@ -20,6 +20,9 @@
 #include <grpc/slice_buffer.h>
 #include <grpc/support/alloc.h>
 #include <stddef.h>
+#include <string.h>
+
+#include <string>
 
 #include "src/core/lib/slice/slice_internal.h"
 #include "test/core/test_util/test_config.h"
@@ -311,6 +314,79 @@ TEST(SliceBufferTest, TinyAddEmbiggen) {
 
   grpc_slice_buffer_destroy(&buf);
 }
+
+TEST(SliceBufferTest, SwapAllCombinations) {
+  auto make_payload = [](char tag, size_t idx) {
+    return std::string("buf_") + tag + "_idx_" + std::to_string(idx) +
+           "_refcounted_payload_0123456789";
+  };
+  auto init_buf = [&](grpc_slice_buffer* sb, char tag, size_t n,
+                      size_t take_count) {
+    grpc_slice_buffer_init(sb);
+    for (size_t i = 0; i < n; ++i) {
+      std::string payload = make_payload(tag, i);
+      grpc_slice_buffer_add_indexed(
+          sb, grpc_slice_from_copied_buffer(payload.data(), payload.size()));
+    }
+    for (size_t i = 0; i < take_count; ++i) {
+      grpc_slice_unref(grpc_slice_buffer_take_first(sb));
+    }
+  };
+  auto check_contents = [&](const grpc_slice_buffer& sb, char tag,
+                            size_t start_idx, size_t expected_count) {
+    ASSERT_EQ(sb.count, expected_count);
+    for (size_t i = 0; i < expected_count; ++i) {
+      std::string expected = make_payload(tag, start_idx + i);
+      ASSERT_EQ(GRPC_SLICE_LENGTH(sb.slices[i]), expected.size());
+      ASSERT_EQ(memcmp(GRPC_SLICE_START_PTR(sb.slices[i]), expected.data(),
+                       expected.size()),
+                0);
+    }
+  };
+  const size_t counts[] = {0, 1, 2, GRPC_SLICE_BUFFER_INLINE_ELEMENTS,
+                           GRPC_SLICE_BUFFER_INLINE_ELEMENTS + 2};
+  for (size_t na : counts) {
+    for (size_t nb : counts) {
+      for (size_t take_a : {size_t{0}, na > 0 ? size_t{1} : size_t{0}}) {
+        for (size_t take_b : {size_t{0}, nb > 0 ? size_t{1} : size_t{0}}) {
+          grpc_slice_buffer a;
+          grpc_slice_buffer b;
+          init_buf(&a, 'A', na, take_a);
+          init_buf(&b, 'B', nb, take_b);
+          const size_t a_cnt = a.count, a_len = a.length;
+          const size_t b_cnt = b.count, b_len = b.length;
+          grpc_slice_buffer_swap(&a, &b);
+          ASSERT_EQ(a.count, b_cnt);
+          ASSERT_EQ(a.length, b_len);
+          ASSERT_EQ(b.count, a_cnt);
+          ASSERT_EQ(b.length, a_len);
+          check_contents(a, 'B', take_b, b_cnt);
+          check_contents(b, 'A', take_a, a_cnt);
+          // Self-swap safety and payload preservation.
+          grpc_slice_buffer_swap(&a, &a);
+          ASSERT_EQ(a.count, b_cnt);
+          ASSERT_EQ(a.length, b_len);
+          check_contents(a, 'B', take_b, b_cnt);
+          if (take_b > 0) {
+            std::string pre_b = make_payload('B', 0);
+            grpc_slice_buffer_undo_take_first(
+                &a, grpc_slice_from_copied_buffer(pre_b.data(), pre_b.size()));
+            check_contents(a, 'B', 0, nb);
+          }
+          if (take_a > 0) {
+            std::string pre_a = make_payload('A', 0);
+            grpc_slice_buffer_undo_take_first(
+                &b, grpc_slice_from_copied_buffer(pre_a.data(), pre_a.size()));
+            check_contents(b, 'A', 0, na);
+          }
+          grpc_slice_buffer_destroy(&a);
+          grpc_slice_buffer_destroy(&b);
+        }
+      }
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   grpc::testing::TestEnvironment env(&argc, argv);
   ::testing::InitGoogleTest(&argc, argv);
