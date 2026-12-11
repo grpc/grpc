@@ -433,16 +433,19 @@ TEST(GrpcMessageDisassemblerTest, OneMessageToOneFrame) {
   EXPECT_EQ(disassembler.GetBufferedLength(), expected_size);
 
   const uint32_t max_length = 1024 * 2;
-  Http2DataFrame frame1 =
+  GrpcMessageDisassembler::FrameResult result1 =
       disassembler.GenerateNextFrame(stream_id, max_length, kNotEndStream);
-  EXPECT_EQ(frame1.stream_id, stream_id);
-  EXPECT_EQ(frame1.end_stream, kNotEndStream);
-  EXPECT_EQ(frame1.payload.Length(), expected_size);
+  EXPECT_EQ(result1.frame.stream_id, stream_id);
+  EXPECT_EQ(result1.frame.end_stream, kNotEndStream);
+  EXPECT_EQ(result1.frame.payload.Length(), expected_size);
+  EXPECT_EQ(result1.message_payload_bytes, kStr1024.size());
   EXPECT_EQ(disassembler.GetBufferedLength(), 0);
 
   GrpcMessageAssembler assembler;
   EXPECT_TRUE(
-      assembler.AppendNewDataFrame(frame1.payload, frame1.end_stream).IsOk());
+      assembler
+          .AppendNewDataFrame(result1.frame.payload, result1.frame.end_stream)
+          .IsOk());
   ExpectMessagePayload(assembler.ExtractMessage(), kStr1024.size(), kFlags0,
                        kStr1024);
   ExpectMessageNull(assembler.ExtractMessage());
@@ -462,16 +465,19 @@ TEST(GrpcMessageDisassemblerTest, TwoMessageOneFrame) {
   EXPECT_EQ(disassembler.GetBufferedLength(), expected_size * 2);
 
   const uint32_t max_length = expected_size * 3;
-  Http2DataFrame frame1 =
+  GrpcMessageDisassembler::FrameResult result1 =
       disassembler.GenerateNextFrame(stream_id, max_length, kNotEndStream);
-  EXPECT_EQ(frame1.stream_id, stream_id);
-  EXPECT_EQ(frame1.end_stream, kNotEndStream);
-  EXPECT_EQ(frame1.payload.Length(), expected_size * 2);
+  EXPECT_EQ(result1.frame.stream_id, stream_id);
+  EXPECT_EQ(result1.frame.end_stream, kNotEndStream);
+  EXPECT_EQ(result1.frame.payload.Length(), expected_size * 2);
+  EXPECT_EQ(result1.message_payload_bytes, kStr1024.size() * 2u);
   EXPECT_EQ(disassembler.GetBufferedLength(), 0);
 
   GrpcMessageAssembler assembler;
   EXPECT_TRUE(
-      assembler.AppendNewDataFrame(frame1.payload, frame1.end_stream).IsOk());
+      assembler
+          .AppendNewDataFrame(result1.frame.payload, result1.frame.end_stream)
+          .IsOk());
   ExpectMessagePayload(assembler.ExtractMessage(), kStr1024.size(), kFlags0,
                        kStr1024);
   ExpectMessagePayload(assembler.ExtractMessage(), kStr1024.size(),
@@ -497,19 +503,24 @@ TEST(GrpcMessageDisassemblerTest, TwoMessageThreeFrames) {
   uint32_t counter = 0;
   size_t total_bytes_counter = 0;
   GrpcMessageAssembler assembler;
+  size_t total_payload_bytes_counter = 0u;
   while (disassembler.GetBufferedLength() > 0) {
     ++counter;
-    Http2DataFrame frame1 =
+    GrpcMessageDisassembler::FrameResult result1 =
         disassembler.GenerateNextFrame(stream_id, max_length, kNotEndStream);
-    EXPECT_EQ(frame1.stream_id, stream_id);
-    EXPECT_EQ(frame1.end_stream, kNotEndStream);
-    EXPECT_LE(frame1.payload.Length(), max_length);
-    total_bytes_counter += frame1.payload.Length();
+    EXPECT_EQ(result1.frame.stream_id, stream_id);
+    EXPECT_EQ(result1.frame.end_stream, kNotEndStream);
+    EXPECT_LE(result1.frame.payload.Length(), max_length);
+    total_bytes_counter += result1.frame.payload.Length();
+    total_payload_bytes_counter += result1.message_payload_bytes;
     EXPECT_TRUE(
-        assembler.AppendNewDataFrame(frame1.payload, frame1.end_stream).IsOk());
+        assembler
+            .AppendNewDataFrame(result1.frame.payload, result1.frame.end_stream)
+            .IsOk());
   }
   EXPECT_EQ(counter, num_iterations);
   EXPECT_EQ(total_bytes_counter, expected_size * 2);
+  EXPECT_EQ(total_payload_bytes_counter, kStr1024.size() * 2u);
   ExpectMessagePayload(assembler.ExtractMessage(), kStr1024.size(), kFlags0,
                        kStr1024);
   ExpectMessagePayload(assembler.ExtractMessage(), kStr1024.size(), kFlags0,

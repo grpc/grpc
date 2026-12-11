@@ -81,6 +81,7 @@
 #include "src/core/lib/resource_quota/telemetry.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/promise_endpoint.h"
 #include "src/core/lib/transport/transport.h"
@@ -347,6 +348,10 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
            "AppendNewDataFrame Failed";
     return status;
   }
+  // Account for the 9-byte DATA frame header.
+  stream->AddIncomingBytes({/*framing_bytes=*/kFrameHeaderSize,
+                            /*data_bytes=*/0u,
+                            /*header_bytes=*/0u});
 
   // Pass the messages up the stack if it is ready.
   while (true) {
@@ -362,6 +367,10 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
     }
     MessageHandle message = TakeValue(std::move(result));
     if (message != nullptr) {
+      // Account for the 5-byte gRPC message header and message payload bytes.
+      stream->AddIncomingBytes({/*framing_bytes=*/kGrpcHeaderSizeInBytes,
+                                /*data_bytes=*/message->payload()->Length(),
+                                /*header_bytes=*/0u});
       GRPC_HTTP2_SERVER_DLOG
           << "Http2ServerTransport::ProcessIncomingFrame(DataFrame) "
              "SpawnPushMessage ";
@@ -535,6 +544,9 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(
         << "Http2ServerTransport::ProcessIncomingFrame(ResetStreamFrame) "
            "closing stream_id="
         << frame.stream_id << " is_tarpitted=" << stream->IsTarpitted();
+    stream->AddIncomingBytes({/*framing_bytes=*/kRstStreamFrameSize,
+                              /*data_bytes=*/0u,
+                              /*header_bytes=*/0u});
     HandleStreamStateChange(*stream,
                             stream->OnResetReceived(std::move(status)));
   }
@@ -655,8 +667,14 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(
       << frame.stream_id << ", increment=" << frame.increment << "}";
 
   RefCountedPtr<Stream> stream = nullptr;
-  if (frame.stream_id != 0) {
+  if (frame.stream_id != 0u) {
     stream = LookupStream(frame.stream_id);
+    if (stream != nullptr) {
+      // Account for the 9-byte frame header and 4-byte window increment payload
+      stream->AddIncomingBytes({/*framing_bytes=*/kWindowUpdateFrameSize,
+                                /*data_bytes=*/0u,
+                                /*header_bytes=*/0u});
+    }
   }
 
   const bool should_trigger_write = ProcessIncomingWindowUpdateFrameFlowControl(
@@ -747,6 +765,7 @@ Http2Status Http2ServerTransport::ProcessMetadata() {
         // TODO(akshitpatel) : [PH2][P0] : Verify this.
         RefCountedPtr<Stream> stream =
             LookupStream(read_context_.GetStreamId());
+        stream->AddIncomingBytes(read_context_.GetIncomingMetadataStats());
         HandleStreamStateChange(
             *stream, stream->OnTrailingMetadataReceived(std::move(metadata)));
       } else {
@@ -1543,6 +1562,11 @@ RefCountedPtr<Arena> Http2ServerTransport::MakeStreamArena() {
     stats_plugin_group_->AddServerCallTracers(arena.get(),
                                               /*additional_tracers=*/{});
   }
+  // TODO(akshitpatel): [PH2][P1] : Remove this once OnFinalize is removed.
+  if (IsPh2ServerEnabled() || IsPh2ClientServerEnabled()) {
+    arena->SetContext<SynchronizedCallFinalInfo>(
+        arena->New<SynchronizedCallFinalInfo>());
+  }
   return arena;
 }
 
@@ -1563,6 +1587,7 @@ Http2Status Http2ServerTransport::IncomingStream(
         std::string(GrpcErrors::kStreamCreationFailed));
   }
   RefCountedPtr<Stream> stream = std::move(result.value());
+  stream->AddIncomingBytes(read_context_.GetIncomingMetadataStats());
   AddToStreamList(stream);
   UpdateMaxConcurrentStreamsFromStreamQuota();
   stream->SetInitialMetadataReceived();
