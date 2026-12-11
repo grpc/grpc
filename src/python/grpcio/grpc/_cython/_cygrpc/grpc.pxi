@@ -516,6 +516,7 @@ cdef extern from "grpc/grpc.h":
   grpc_slice grpc_dump_xds_configs() nogil
 
   const char *GRPC_ARG_SERVER_CONFIG_FETCHER
+  const char *GRPC_ARG_EVENT_ENGINE
   const grpc_arg_pointer_vtable *grpc_server_config_fetcher_arg_vtable() nogil
 
   ctypedef struct grpc_server_credentials:
