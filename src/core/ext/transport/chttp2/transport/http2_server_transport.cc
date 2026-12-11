@@ -2370,27 +2370,38 @@ void Http2ServerTransport::SpawnTransportLoops() {
 }
 
 void Http2ServerTransport::InitializeAndSpawnTransportLoops() {
-  if (!transport_write_context_.IsFirstWrite()) {
-    SpawnGuardedTransportParty("SpawnTransportLoops",
-                               [self = RefAsSubclass<Http2ServerTransport>()] {
-                                 self->SpawnTransportLoops();
-                                 return absl::OkStatus();
-                               });
+  RefCountedPtr<Party> party = GetTransportPartyIfNotShutdown();
+  if (GPR_UNLIKELY(party == nullptr)) {
+    GRPC_HTTP2_SERVER_DLOG
+        << "Http2ServerTransport::InitializeAndSpawnTransportLoops: Transport "
+           "is closed.";
     return;
   }
-  SpawnGuardedTransportParty(
-      "SpawnTransportLoops", [self = RefAsSubclass<Http2ServerTransport>()] {
-        return Map(self->EndpointReadSlice(GRPC_CHTTP2_CLIENT_CONNECT_STRLEN),
-                   [self](absl::StatusOr<Slice> status) -> absl::Status {
-                     Http2Status result =
-                         ValidateIncomingConnectionPreface(status);
-                     if (!result.IsOk()) {
-                       return self->HandleError(nullptr, std::move(result));
-                     }
-                     self->SpawnTransportLoops();
-                     return absl::OkStatus();
-                   });
-      });
+  if (!transport_write_context_.IsFirstWrite()) {
+    SpawnGuarded(
+        party, "SpawnTransportLoops",
+        [self = RefAsSubclass<Http2ServerTransport>()] {
+          return self->UntilTransportClosed([self]() -> Poll<absl::Status> {
+            self->SpawnTransportLoops();
+            return absl::OkStatus();
+          });
+        });
+    return;
+  }
+  SpawnGuarded(party, "SpawnTransportLoops",
+               [self = RefAsSubclass<Http2ServerTransport>()] {
+                 return self->UntilTransportClosed(Map(
+                     self->EndpointReadSlice(GRPC_CHTTP2_CLIENT_CONNECT_STRLEN),
+                     [self](absl::StatusOr<Slice> status) -> absl::Status {
+                       Http2Status result =
+                           ValidateIncomingConnectionPreface(status);
+                       if (!result.IsOk()) {
+                         return self->HandleError(nullptr, std::move(result));
+                       }
+                       self->SpawnTransportLoops();
+                       return absl::OkStatus();
+                     }));
+               });
 }
 
 }  // namespace http2

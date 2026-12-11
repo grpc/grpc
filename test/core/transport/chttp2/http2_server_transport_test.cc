@@ -56,6 +56,8 @@
 #include "src/core/lib/resource_quota/resource_quota.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/lib/transport/connectivity_state.h"
+#include "src/core/lib/transport/transport.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted.h"
@@ -162,6 +164,8 @@ class Http2ServerTransportTest : public Http2TransportTest {
   Http2ServerTransport* server_transport() const {
     return server_transport_.get();
   }
+
+  void ResetServerTransport() { server_transport_.reset(); }
 
   class TestCallDestination : public UnstartedCallDestination {
    public:
@@ -3298,6 +3302,90 @@ TEST_F(Http2ServerTransportTest,
           static_cast<uint32_t>(Http2ErrorCode::kEnhanceYourCalm)),
   });
   step3->Wait();
+}
+
+class RecordingConnectivityWatcher final
+    : public ConnectivityStateWatcherInterface {
+ public:
+  explicit RecordingConnectivityWatcher(
+      std::vector<std::pair<grpc_connectivity_state, absl::Status>>* states)
+      : states_(states) {}
+
+  void Notify(grpc_connectivity_state new_state,
+              const absl::Status& status) override {
+    states_->emplace_back(new_state, status);
+  }
+
+ private:
+  std::vector<std::pair<grpc_connectivity_state, absl::Status>>* states_;
+};
+
+TEST_F(Http2ServerTransportTest, PerformOpDisconnectBeforeSetCallDestination) {
+  ExecCtx ctx;
+  InitTransport(GetChannelArgs());
+
+  grpc_transport_op* disconnect_op = grpc_make_transport_op(nullptr);
+  disconnect_op->disconnect_with_error =
+      absl::UnavailableError("disconnect before SetCallDestination");
+  server_transport()->PerformOp(disconnect_op);
+  event_engine()->TickUntilIdle();
+
+  // SetCallDestination() after CloseTransport() has cleared transport_party_
+  // must be a safe no-op.
+  server_transport()->SetCallDestination(
+      MakeRefCounted<TestCallDestination>(this));
+  event_engine()->TickUntilIdle();
+
+  std::vector<std::pair<grpc_connectivity_state, absl::Status>> states;
+  grpc_transport_op* watch_op = grpc_make_transport_op(nullptr);
+  watch_op->start_connectivity_watch_state = GRPC_CHANNEL_READY;
+  watch_op->start_connectivity_watch =
+      MakeOrphanable<RecordingConnectivityWatcher>(&states);
+  server_transport()->PerformOp(watch_op);
+  ASSERT_EQ(states.size(), 1);
+  EXPECT_EQ(states[0].first, GRPC_CHANNEL_SHUTDOWN);
+}
+
+TEST_F(Http2ServerTransportTest, OrphanBeforeSetCallDestination) {
+  ExecCtx ctx;
+  InitTransport(GetChannelArgs());
+  auto transport_ref =
+      server_transport()->RefAsSubclass<Http2ServerTransport>();
+  ResetServerTransport();  // Calls Orphan().
+  event_engine()->TickUntilIdle();
+
+  transport_ref->SetCallDestination(MakeRefCounted<TestCallDestination>(this));
+  event_engine()->TickUntilIdle();
+
+  std::vector<std::pair<grpc_connectivity_state, absl::Status>> states;
+  grpc_transport_op* watch_op = grpc_make_transport_op(nullptr);
+  watch_op->start_connectivity_watch_state = GRPC_CHANNEL_READY;
+  watch_op->start_connectivity_watch =
+      MakeOrphanable<RecordingConnectivityWatcher>(&states);
+  transport_ref->PerformOp(watch_op);
+  ASSERT_EQ(states.size(), 1);
+  EXPECT_EQ(states[0].first, GRPC_CHANNEL_SHUTDOWN);
+}
+
+TEST_F(Http2ServerTransportTest, PerformOpGoawayBeforeSetCallDestination) {
+  ExecCtx ctx;
+  InitTransport(GetChannelArgs());
+
+  grpc_transport_op* goaway_op = grpc_make_transport_op(nullptr);
+  goaway_op->goaway_error = absl::UnavailableError("early goaway");
+  server_transport()->PerformOp(goaway_op);
+  event_engine()->TickUntilIdle();
+
+  // Start the transport after graceful GOAWAY was already requested.
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+  server_transport()->SetCallDestination(
+      MakeRefCounted<TestCallDestination>(this));
+  event_engine()->TickUntilIdle();
+
+  grpc_transport_op* disconnect_op = grpc_make_transport_op(nullptr);
+  disconnect_op->disconnect_with_error = absl::UnavailableError("done");
+  server_transport()->PerformOp(disconnect_op);
+  event_engine()->TickUntilIdle();
 }
 
 }  // namespace testing
