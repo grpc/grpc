@@ -66,7 +66,7 @@ func main() {
 	var err error
 	workingDir, err = filepath.Abs(filepath.Clean(*workingDirArg))
 	if err != nil {
-		panic(fmt.Sprintf("ERROR: unable to set workingDir from optional CLI argument %s", *workingDirArg))
+		panic(fmt.Errorf("ERROR: unable to set workingDir from optional CLI argument %s with error %w", *workingDirArg, err))
 	}
 	workingDirInfo, err := os.Stat(workingDir)
 	if err != nil {
@@ -510,10 +510,10 @@ func addBazelGraph(depMap map[string]sbomDep, command commandRunner) sbomDep {
 		args = append(args, "--ignore_dev_dependency")
 	}
 	stdoutBytes, stderrBytes, err := command(workingDir, "bazel", args...)
-	if errMsg, ok := validateBazelErrors(stderrBytes); !ok {
-		panic("ERROR: encountered fatal error running `bazel mod graph --output json`:\n" + errMsg)
-	}
 	commandString := "bazel " + strings.Join(args, " ")
+	if errMsg, ok := validateBazelErrors(stderrBytes); !ok {
+		panic(fmt.Errorf("ERROR: encountered fatal error running `%s`:\n%s", commandString, errMsg))
+	}
 	if err := validateExitError(err, stdoutBytes, stderrBytes, commandString); err != nil {
 		panic(err)
 	}
@@ -549,7 +549,7 @@ func addRootHttpArchive(root bazelDep, depMap map[string]sbomDep) {
 func getNamePlusVersion(link string) (name, version string, err error) {
 	parse, err := url.Parse(link)
 	if err != nil {
-		return "", "", fmt.Errorf("unable to extract nam,e and version from URL")
+		return "", "", fmt.Errorf("ERROR: unable to extract name and version from URL")
 	}
 	base := path.Base(parse.Path)
 	if base == "download" { // SourceForge: .../libpfm-4.11.0.tar.gz/download
@@ -557,7 +557,7 @@ func getNamePlusVersion(link string) (name, version string, err error) {
 	}
 	match := nameVersion.FindStringSubmatch(archiveExt.ReplaceAllString(base, ""))
 	if match == nil {
-		return "", "", fmt.Errorf("unable to extract nam,e and version from URL")
+		return "", "", fmt.Errorf("ERROR: unable to extract name and version from URL")
 	}
 	return match[1], match[2], nil
 }
@@ -582,27 +582,27 @@ func hashToVersion(sha string, repoUrl string, command commandRunner, modKey str
 	_, stderrBytes, err := command(workingDir, "git", args...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "WARNING: unable to clone git repo for %s with error: %s\n", modKey, string(stderrBytes))
-		return "", fmt.Errorf("unable to clone repo at %s for dep %s with error: %s", repoUrl, modKey, string(stderrBytes))
+		return "", fmt.Errorf("ERROR: unable to clone repo at %s for dep %s with error: %s", repoUrl, modKey, string(stderrBytes))
 	}
 	// check that the commit hash can actually be found
 	args = []string{"cat-file", "-e", sha + "^{commit}"}
 	_, stderrBytes, err = command(tmpDirPath, "git", args...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "WARNING: unable to find commit from hash for %s with error: %s\n", modKey, string(stderrBytes))
-		return "", fmt.Errorf("unable to find commit for hash %s for dep %s at url %s with error: %s", sha, modKey, repoUrl, string(stderrBytes))
+		return "", fmt.Errorf("ERROR: unable to find commit for hash %s for dep %s at url %s with error: %s", sha, modKey, repoUrl, string(stderrBytes))
 	}
 
 	args = []string{"describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", "--match", "[0-9]*", sha}
 	stdoutBytes, stderrBytes, err := command(tmpDirPath, "git", args...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "WARNING: unable to find version from commit hash for %s with error: %s\n", modKey, string(stderrBytes))
-		err = fmt.Errorf("unable to run git describe for hash %s for dep %s at url %s with error: %s", sha, modKey, repoUrl, string(stderrBytes))
+		err = fmt.Errorf("ERROR: unable to run git describe for hash %s for dep %s at url %s with error: %s", sha, modKey, repoUrl, string(stderrBytes))
 		return "", err
 	}
 	inferredVersion = strings.TrimSpace(string(stdoutBytes))
 	if !cpeVersionPattern.MatchString(inferredVersion) {
 		fmt.Fprintf(os.Stderr, "WARNING: output tag %s doesn't seem to be a version for dep %s\n", inferredVersion, modKey)
-		err = fmt.Errorf("output tag %s doesn't seem to be a version for dep %s", inferredVersion, modKey)
+		err = fmt.Errorf("ERROR: output tag %s doesn't seem to be a version for dep %s", inferredVersion, modKey)
 		return "", err
 	}
 
@@ -617,7 +617,7 @@ func hashToVersion(sha string, repoUrl string, command commandRunner, modKey str
 func handlePypiDep(dep *sbomDep) error {
 	name, version, found := strings.Cut(strings.TrimPrefix(dep.Key, "pypi:"), "@")
 	if !found {
-		return errors.New("ERROR: invalid string passed to pypiGetPurl")
+		return errors.New("ERROR: invalid string passed to handlePypiDep")
 	}
 	urlObject := packageurl.NewPackageURL(packageurl.TypePyPi, "", name, version, nil, "")
 	dep.Purl = urlObject.ToString()
@@ -627,7 +627,6 @@ func handlePypiDep(dep *sbomDep) error {
 
 func findPyReqFile(dir string) (string, error) {
 	workspace := findWorkspace(dir)
-	var pyReqFile string
 	lockFileName := "requirements.bazel.lock"
 	files, err := os.ReadDir(workspace)
 	if err != nil {
@@ -638,7 +637,7 @@ func findPyReqFile(dir string) (string, error) {
 			return filepath.Join(workspace, lockFileName), nil
 		}
 	}
-	return "", fmt.Errorf("%s not found in %s", pyReqFile, workspace)
+	return "", fmt.Errorf("ERROR: %s not found in %s", lockFileName, workspace)
 }
 
 // NOTE: for now, ignore hashes from lock file
@@ -747,7 +746,7 @@ func processGithubUrl(parse *url.URL) (purl string, err error) {
 			return p.String(), nil
 		}
 	}
-	return "", errors.New("unable to process Githun URL")
+	return "", errors.New("unable to process Github URL")
 }
 
 // PURL format: scheme:type/namespace/name@version?qualifiers#subpath
@@ -780,7 +779,7 @@ func processUrls(urls []string) (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("unable to resolve PURL from %v", urls)
+	return "", fmt.Errorf("ERROR: unable to resolve PURL from %v", urls)
 }
 
 func getPurl(rule repoRule) (purl string, urls []string, hash []string, props []sbomProperty) {
@@ -793,7 +792,7 @@ func getPurl(rule repoRule) (purl string, urls []string, hash []string, props []
 			if len(attrib.StringValue) > 0 {
 				algorithm, hashVal, found := strings.Cut(attrib.StringValue, "-")
 				if !found {
-					panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s hash no algorithm specification for hash value %s", rule.CanonicalName, rule.ModuleKey, attrib.StringValue))
+					panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s has no algorithm specification for hash value %s", rule.CanonicalName, rule.ModuleKey, attrib.StringValue))
 				}
 				byteHash, err := base64.StdEncoding.DecodeString(hashVal)
 				if err != nil {
@@ -808,7 +807,7 @@ func getPurl(rule repoRule) (purl string, urls []string, hash []string, props []
 					}
 					algorithm, hashVal, found := strings.Cut(hashVal, "-")
 					if !found {
-						panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s hash no algorithm specification for hash value %s", rule.CanonicalName, rule.ModuleKey, attrib.StringValue))
+						panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s has no algorithm specification for hash value %s", rule.CanonicalName, rule.ModuleKey, attrib.StringValue))
 					}
 					byteHash, err := base64.StdEncoding.DecodeString(hashVal)
 					if err != nil {
@@ -850,7 +849,7 @@ func getPurl(rule repoRule) (purl string, urls []string, hash []string, props []
 	}
 
 	if len(hash) == 0 {
-		panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s hash no hash value", rule.CanonicalName, rule.ModuleKey))
+		panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s has no hash value", rule.CanonicalName, rule.ModuleKey))
 	}
 
 	// dedupe hashes
@@ -933,7 +932,7 @@ func lookupCpe(cpeKey string) (cpe cpeProduct, acceptable bool, err error) {
 	if cpeValue, ok := cpeOmitted[cpeKey]; ok {
 		return cpeValue, false, nil
 	} else {
-		return cpeProduct{}, false, fmt.Errorf("%s not found in CPE tables", cpeKey)
+		return cpeProduct{}, false, fmt.Errorf("ERROR: %s not found in CPE tables", cpeKey)
 	}
 
 }
@@ -1001,10 +1000,10 @@ func completeDepMetadata(dep *sbomDep, command commandRunner) {
 		args = append(args, dep.Key)
 
 		stdoutBytes, stderrBytes, err := command(workingDir, "bazel", args...)
-		if errMsg, ok := validateBazelErrors(stderrBytes); !ok {
-			panic(fmt.Sprintf("ERROR: encountered fatal error running `bazel mod show_repo %s:\n%s`", dep.Key, errMsg))
-		}
 		commandString := "bazel " + strings.Join(args, " ")
+		if errMsg, ok := validateBazelErrors(stderrBytes); !ok {
+			panic(fmt.Sprintf("ERROR: encountered fatal error running `%s`:\n%s", commandString, errMsg))
+		}
 		if err := validateExitError(err, stdoutBytes, stderrBytes, commandString); err != nil {
 			panic(err)
 		}
