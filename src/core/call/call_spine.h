@@ -127,11 +127,13 @@ class CallSpine final : public Party, public channelz::DataSource {
     return call_filters().PullServerToClientMessage();
   }
 
-  void PushServerTrailingMetadata(ServerMetadataHandle md) {
+  // Returns Failure if server trailing metadata had already been pushed (e.g.
+  // the call was already cancelled), in which case `md` is dropped.
+  StatusFlag PushServerTrailingMetadata(ServerMetadataHandle md) {
     GRPC_TRACE_LOG(call_state, INFO)
         << "[CallSpine " << this
         << "]: PushServerTrailingMetadata(): " << md->DebugString();
-    call_filters().PushServerTrailingMetadata(std::move(md));
+    return call_filters().PushServerTrailingMetadata(std::move(md));
   }
 
   void FinishSends() {
@@ -273,6 +275,37 @@ class CallSpine final : public Party, public channelz::DataSource {
         });
   }
 
+  // As SpawnPushServerToClientMessage, but returns a promise that resolves to a
+  // StatusFlag once the push has completed on this call's party, providing
+  // flow control feedback to the caller. If the push fails, the call is
+  // cancelled.
+  // Must be called from within an activity, and the returned promise must be
+  // polled by that same activity.
+  GRPC_MUST_USE_RESULT auto SpawnPushServerToClientMessageWithWaiting(
+      MessageHandle msg) {
+    return server_to_client_serializer()->SpawnWaitable(
+        [msg = std::move(msg), self = RefAsSubclass<CallSpine>()]() mutable {
+          return Map(self->PushServerToClientMessage(std::move(msg)),
+                     [self](StatusFlag r) {
+                       self->CancelIfFailed(r);
+                       return r;
+                     });
+        });
+  }
+
+  // As above, but for the client->server direction.
+  GRPC_MUST_USE_RESULT auto SpawnPushClientToServerMessageWithWaiting(
+      MessageHandle msg) {
+    return client_to_server_serializer()->SpawnWaitable(
+        [msg = std::move(msg), self = RefAsSubclass<CallSpine>()]() mutable {
+          return Map(self->PushClientToServerMessage(std::move(msg)),
+                     [self](StatusFlag r) {
+                       self->CancelIfFailed(r);
+                       return r;
+                     });
+        });
+  }
+
   void SpawnFinishSends() {
     client_to_server_serializer()->Spawn([self = RefAsSubclass<CallSpine>()]() {
       self->FinishSends();
@@ -406,6 +439,16 @@ class CallInitiator {
     spine_->SpawnPushClientToServerMessage(std::move(message));
   }
 
+  // As SpawnPushMessage, but returns a promise that resolves to a StatusFlag
+  // once the push completes, providing flow control feedback to the caller.
+  // Must be called from within an activity, and the returned promise must be
+  // polled by that same activity.
+  GRPC_MUST_USE_RESULT auto SpawnPushMessageWithWaiting(MessageHandle message) {
+    GRPC_DCHECK_NE(spine_.get(), nullptr);
+    return spine_->SpawnPushClientToServerMessageWithWaiting(
+        std::move(message));
+  }
+
   void FinishSends() {
     GRPC_DCHECK_NE(spine_.get(), nullptr);
     spine_->FinishSends();
@@ -530,8 +573,10 @@ class CallHandler {
     return spine_->SpawnPushServerInitialMetadata(std::move(md));
   }
 
-  void PushServerTrailingMetadata(ServerMetadataHandle status) {
-    spine_->PushServerTrailingMetadata(std::move(status));
+  // Returns Failure if server trailing metadata had already been pushed (e.g.
+  // the call was already cancelled), in which case `status` is dropped.
+  StatusFlag PushServerTrailingMetadata(ServerMetadataHandle status) {
+    return spine_->PushServerTrailingMetadata(std::move(status));
   }
 
   void SpawnPushServerTrailingMetadata(ServerMetadataHandle status) {
@@ -556,6 +601,15 @@ class CallHandler {
 
   void SpawnPushMessage(MessageHandle message) {
     spine_->SpawnPushServerToClientMessage(std::move(message));
+  }
+
+  // As SpawnPushMessage, but returns a promise that resolves to a StatusFlag
+  // once the push completes, providing flow control feedback to the caller.
+  // Must be called from within an activity, and the returned promise must be
+  // polled by that same activity.
+  GRPC_MUST_USE_RESULT auto SpawnPushMessageWithWaiting(MessageHandle message) {
+    return spine_->SpawnPushServerToClientMessageWithWaiting(
+        std::move(message));
   }
 
   auto PullMessage() { return spine_->PullClientToServerMessage(); }
@@ -615,8 +669,10 @@ class UnstartedCallHandler {
   explicit UnstartedCallHandler(RefCountedPtr<CallSpine> spine)
       : spine_(std::move(spine)) {}
 
-  void PushServerTrailingMetadata(ServerMetadataHandle status) {
-    spine_->PushServerTrailingMetadata(std::move(status));
+  // Returns Failure if server trailing metadata had already been pushed (e.g.
+  // the call was already cancelled), in which case `status` is dropped.
+  StatusFlag PushServerTrailingMetadata(ServerMetadataHandle status) {
+    return spine_->PushServerTrailingMetadata(std::move(status));
   }
 
   GRPC_MUST_USE_RESULT bool OnDone(absl::AnyInvocable<void(bool)>&& fn) {

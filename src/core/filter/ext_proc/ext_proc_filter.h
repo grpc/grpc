@@ -35,35 +35,15 @@
 #include "src/core/util/matchers.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/unique_type_name.h"
-#include "src/core/xds/grpc/blackboard.h"
 #include "src/core/xds/grpc/xds_common_types.h"
 #include "src/core/xds/grpc/xds_server_grpc.h"
-#include "src/core/xds/xds_client/xds_transport.h"
+#include "src/core/xds/grpc/xds_side_channel.h"
 #include "absl/strings/string_view.h"
 
 namespace grpc_core {
 
 class ExtProcFilter final : public V3InterceptorToV2Bridge<ExtProcFilter> {
  public:
-  class ExtProcChannel final : public Blackboard::Entry {
-   public:
-    static UniqueTypeName Type() {
-      return GRPC_UNIQUE_TYPE_NAME_HERE("ext_proc_channel");
-    }
-    ExtProcChannel(GrpcXdsServerTarget server,
-                   RefCountedPtr<XdsTransportFactory::XdsTransport> transport);
-    ~ExtProcChannel() override;
-    const GrpcXdsServerTarget& server() const { return server_; }
-
-    RefCountedPtr<XdsTransportFactory::XdsTransport> transport() const {
-      return transport_;
-    }
-
-   private:
-    GrpcXdsServerTarget server_;
-    RefCountedPtr<XdsTransportFactory::XdsTransport> transport_;
-  };
-
   using ProcessingMode = ExtProcProcessingMode;
 
   struct Config final : public FilterConfig {
@@ -80,11 +60,11 @@ class ExtProcFilter final : public V3InterceptorToV2Bridge<ExtProcFilter> {
     // used to establish the side-channel connection to the external processor
     // server as described in gRFC A102.
     // Or, a ref-counted handle to the persistent gRPC side-channel
-    // (ExtProcChannel) used to communicate with the external processing server
+    // (XdsSideChannel) used to communicate with the external processing server
     // across multiple data plane RPCs.
     // Holds a null RefCountedPtr when neither is set (e.g. in an empty
     // override config).
-    std::variant<RefCountedPtr<ExtProcChannel>, GrpcXdsServerTarget>
+    std::variant<RefCountedPtr<XdsSideChannel>, GrpcXdsServerTarget>
         channel_info;
     // If true, when an ext_proc stream fails or terminates with a non-OK
     // status, the data plane RPC is allowed to continue without error if the
@@ -125,8 +105,8 @@ class ExtProcFilter final : public V3InterceptorToV2Bridge<ExtProcFilter> {
     // its stream before forcibly closing the side-channel stream.
     Duration deferred_close_timeout;
 
-    RefCountedPtr<ExtProcChannel> channel() const {
-      auto* channel = std::get_if<RefCountedPtr<ExtProcChannel>>(&channel_info);
+    RefCountedPtr<XdsSideChannel> channel() const {
+      auto* channel = std::get_if<RefCountedPtr<XdsSideChannel>>(&channel_info);
       if (channel == nullptr) return nullptr;
       return *channel;
     }
@@ -184,7 +164,7 @@ class ExtProcFilter final : public V3InterceptorToV2Bridge<ExtProcFilter> {
                    InstrumentStorageRefPtr<ClientTelemetryDomain>,
                    InstrumentStorageRefPtr<ServerTelemetryDomain>>;
 
-  RefCountedPtr<ExtProcChannel> channel() const { return config_->channel(); }
+  RefCountedPtr<XdsSideChannel> channel() const { return config_->channel(); }
 
   const EvaluateArgs::PerChannelArgs* per_channel_evaluate_args() const {
     return per_channel_evaluate_args_.has_value() ? &*per_channel_evaluate_args_
@@ -215,6 +195,8 @@ class ExtProcFilter final : public V3InterceptorToV2Bridge<ExtProcFilter> {
   RefCountedPtr<grpc_auth_context> auth_context_;
   std::optional<EvaluateArgs::PerChannelArgs> per_channel_evaluate_args_;
   std::string sha256_peer_certificate_digest_;
+  std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
+      stats_plugin_group_;
   TelemetryStorage telemetry_storage_;
 };
 

@@ -279,7 +279,7 @@ class XdsClient::XdsChannel::AdsCall final
   };
 
   class StreamEventHandler final
-      : public XdsTransportFactory::XdsTransport::StreamingCall::EventHandler {
+      : public XdsTransport::StreamingCall::EventHandler {
    public:
     explicit StreamEventHandler(RefCountedPtr<AdsCall> ads_call)
         : ads_call_(std::move(ads_call)) {}
@@ -359,8 +359,7 @@ class XdsClient::XdsChannel::AdsCall final
   // The owning RetryableCall<>.
   RefCountedPtr<RetryableCall<AdsCall>> retryable_call_;
 
-  OrphanablePtr<XdsTransportFactory::XdsTransport::StreamingCall>
-      streaming_call_;
+  OrphanablePtr<XdsTransport::StreamingCall> streaming_call_;
 
   bool sent_initial_message_ = false;
   bool seen_response_ = false;
@@ -380,7 +379,7 @@ class XdsClient::XdsChannel::AdsCall final
 //
 
 class XdsClient::XdsChannel::ConnectivityFailureWatcher
-    : public XdsTransportFactory::XdsTransport::ConnectivityFailureWatcher {
+    : public XdsTransport::ConnectivityFailureWatcher {
  public:
   explicit ConnectivityFailureWatcher(WeakRefCountedPtr<XdsChannel> xds_channel)
       : xds_channel_(std::move(xds_channel)) {}
@@ -552,7 +551,7 @@ void XdsClient::XdsChannel::SetHealthyLocked() {
       // before we unref them, or else
       // MaybeRemoveUnsubscribedCacheEntriesForTypeLocked() will try to
       // access the vector while we are modifying it.
-      std::vector<RefCountedPtr<XdsChannel>> channels_to_unref(
+      [[maybe_unused]] std::vector<RefCountedPtr<XdsChannel>> channels_to_unref(
           std::make_move_iterator(channel_it + 1),
           std::make_move_iterator(channels.end()));
       channels.erase(channel_it + 1, channels.end());
@@ -730,8 +729,7 @@ XdsClient::XdsChannel::AdsCall::AdsCall(
           // Passing the initial ref here.  This ref will go away when
           // the StreamEventHandler is destroyed.
           RefCountedPtr<AdsCall>(this)),
-      XdsTransportFactory::XdsTransport::CallOptions().set_wait_for_ready(
-          true));
+      XdsTransport::CallOptions().set_wait_for_ready(true));
   GRPC_CHECK(streaming_call_ != nullptr);
   // Start the call.
   GRPC_TRACE_LOG(xds_client, INFO)
@@ -1144,6 +1142,9 @@ void XdsClient::XdsChannel::AdsCall::HandleServerReportedResourceError(
     return;  // Skip resource -- we don't have a subscription for it.
   }
   AuthorityState& authority_state = authority_it->second;
+  // Make sure we're receiving the resource error from a server that is
+  // configured for this authority.
+  if (!authority_state.ContainsChannel(xds_channel())) return;
   // Found authority, so look up type.
   auto type_it = authority_state.type_map.find(context->type);
   if (type_it == authority_state.type_map.end()) {
@@ -1624,7 +1625,7 @@ XdsClient::XdsClient(
     std::unique_ptr<XdsMetricsReporter> metrics_reporter,
     std::string user_agent_name, std::string user_agent_version,
     Duration resource_request_timeout)
-    : DualRefCounted<XdsClient>(
+    : XdsClientInterface(
           GRPC_TRACE_FLAG_ENABLED(xds_client_refcount) ? "XdsClient" : nullptr),
       bootstrap_(std::move(bootstrap)),
       user_agent_name_(std::move(user_agent_name)),
@@ -1673,8 +1674,8 @@ RefCountedPtr<XdsClient::XdsChannel> XdsClient::GetOrCreateXdsChannelLocked(
     return it->second->Ref(DEBUG_LOCATION, reason);
   }
   // Channel not found, so create a new one.
-  auto xds_channel =
-      MakeRefCounted<XdsChannel>(WeakRef(DEBUG_LOCATION, "XdsChannel"), server);
+  auto xds_channel = MakeRefCounted<XdsChannel>(
+      WeakRefAsSubclass<XdsClient>(DEBUG_LOCATION, "XdsChannel"), server);
   xds_channel_map_[std::move(key)] = xds_channel.get();
   return xds_channel;
 }
@@ -1934,12 +1935,11 @@ void XdsClient::NotifyWatchersOnResourceChanged(
   if (!resource.ok()) resource = AppendNodeToStatus(resource.status());
   work_serializer_.Run(
       [watchers = std::move(watchers), resource = std::move(resource),
-       read_delay_handle = std::move(read_delay_handle)]()
-          ABSL_EXCLUSIVE_LOCKS_REQUIRED(&work_serializer_) {
-            for (const auto& watcher : watchers) {
-              watcher->OnGenericResourceChanged(resource, read_delay_handle);
-            }
-          },
+       read_delay_handle = std::move(read_delay_handle)]() {
+        for (const auto& watcher : watchers) {
+          watcher->OnGenericResourceChanged(resource, read_delay_handle);
+        }
+      },
       DEBUG_LOCATION);
 }
 
@@ -1949,12 +1949,11 @@ void XdsClient::NotifyWatchersOnAmbientError(
   if (!status.ok()) status = AppendNodeToStatus(status);
   work_serializer_.Run(
       [watchers = std::move(watchers), status = std::move(status),
-       read_delay_handle = std::move(read_delay_handle)]()
-          ABSL_EXCLUSIVE_LOCKS_REQUIRED(&work_serializer_) {
-            for (const auto& watcher : watchers) {
-              watcher->OnAmbientError(status, read_delay_handle);
-            }
-          },
+       read_delay_handle = std::move(read_delay_handle)]() {
+        for (const auto& watcher : watchers) {
+          watcher->OnAmbientError(status, read_delay_handle);
+        }
+      },
       DEBUG_LOCATION);
 }
 
