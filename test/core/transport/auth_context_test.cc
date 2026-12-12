@@ -20,6 +20,10 @@
 
 #include <string.h>
 
+#include <atomic>
+#include <thread>
+#include <vector>
+
 #include "src/core/config/core_configuration.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/ref_counted_ptr.h"
@@ -30,6 +34,14 @@
 #include "absl/log/log.h"
 
 constexpr absl::string_view kProtocol = "baz";
+
+void AdvanceAndAssertProperty(grpc_auth_property_iterator* it, const char* name,
+                              const char* value) {
+  const grpc_auth_property* property = grpc_auth_property_iterator_next(it);
+  ASSERT_NE(property, nullptr);
+  ASSERT_STREQ(property->name, name);
+  ASSERT_STREQ(property->value, value);
+}
 
 TEST(AuthContextTest, EmptyContext) {
   grpc_core::RefCountedPtr<grpc_auth_context> ctx =
@@ -55,33 +67,30 @@ TEST(AuthContextTest, SimpleContext) {
   grpc_core::RefCountedPtr<grpc_auth_context> ctx =
       grpc_core::MakeRefCounted<grpc_auth_context>(nullptr);
   grpc_auth_property_iterator it;
-  size_t i;
 
   LOG(INFO) << "test_simple_context";
   ASSERT_NE(ctx, nullptr);
   grpc_auth_context_add_cstring_property(ctx.get(), "name", "chapi");
   grpc_auth_context_add_cstring_property(ctx.get(), "name", "chapo");
   grpc_auth_context_add_cstring_property(ctx.get(), "foo", "bar");
-  ASSERT_EQ(ctx->properties().count, 3);
   ASSERT_EQ(
       grpc_auth_context_set_peer_identity_property_name(ctx.get(), "name"), 1);
 
   ASSERT_STREQ(grpc_auth_context_peer_identity_property_name(ctx.get()),
                "name");
   it = grpc_auth_context_property_iterator(ctx.get());
-  for (i = 0; i < ctx->properties().count; i++) {
-    const grpc_auth_property* p = grpc_auth_property_iterator_next(&it);
-    ASSERT_EQ(p, &ctx->properties().array[i]);
-  }
+  AdvanceAndAssertProperty(&it, "name", "chapi");
+  AdvanceAndAssertProperty(&it, "name", "chapo");
+  AdvanceAndAssertProperty(&it, "foo", "bar");
   ASSERT_EQ(grpc_auth_property_iterator_next(&it), nullptr);
 
   it = grpc_auth_context_find_properties_by_name(ctx.get(), "foo");
-  ASSERT_EQ(grpc_auth_property_iterator_next(&it), &ctx->properties().array[2]);
+  AdvanceAndAssertProperty(&it, "foo", "bar");
   ASSERT_EQ(grpc_auth_property_iterator_next(&it), nullptr);
 
   it = grpc_auth_context_peer_identity(ctx.get());
-  ASSERT_EQ(grpc_auth_property_iterator_next(&it), &ctx->properties().array[0]);
-  ASSERT_EQ(grpc_auth_property_iterator_next(&it), &ctx->properties().array[1]);
+  AdvanceAndAssertProperty(&it, "name", "chapi");
+  AdvanceAndAssertProperty(&it, "name", "chapo");
   ASSERT_EQ(grpc_auth_property_iterator_next(&it), nullptr);
 
   ctx.reset(DEBUG_LOCATION, "test");
@@ -95,7 +104,6 @@ TEST(AuthContextTest, ChainedContext) {
       grpc_core::MakeRefCounted<grpc_auth_context>(std::move(chained));
 
   grpc_auth_property_iterator it;
-  size_t i;
 
   LOG(INFO) << "test_chained_context";
   grpc_auth_context_add_cstring_property(chained_ptr, "name", "padapo");
@@ -109,30 +117,102 @@ TEST(AuthContextTest, ChainedContext) {
   ASSERT_STREQ(grpc_auth_context_peer_identity_property_name(ctx.get()),
                "name");
   it = grpc_auth_context_property_iterator(ctx.get());
-  for (i = 0; i < ctx->properties().count; i++) {
-    const grpc_auth_property* p = grpc_auth_property_iterator_next(&it);
-    ASSERT_EQ(p, &ctx->properties().array[i]);
-  }
-  for (i = 0; i < chained_ptr->properties().count; i++) {
-    const grpc_auth_property* p = grpc_auth_property_iterator_next(&it);
-    ASSERT_EQ(p, &chained_ptr->properties().array[i]);
-  }
+  AdvanceAndAssertProperty(&it, "name", "chapi");
+  AdvanceAndAssertProperty(&it, "name", "chap0");
+  AdvanceAndAssertProperty(&it, "foo", "bar");
+  AdvanceAndAssertProperty(&it, "name", "padapo");
+  AdvanceAndAssertProperty(&it, "foo", "baz");
   ASSERT_EQ(grpc_auth_property_iterator_next(&it), nullptr);
 
   it = grpc_auth_context_find_properties_by_name(ctx.get(), "foo");
-  ASSERT_EQ(grpc_auth_property_iterator_next(&it), &ctx->properties().array[2]);
-  ASSERT_EQ(grpc_auth_property_iterator_next(&it),
-            &chained_ptr->properties().array[1]);
+  AdvanceAndAssertProperty(&it, "foo", "bar");
+  AdvanceAndAssertProperty(&it, "foo", "baz");
   ASSERT_EQ(grpc_auth_property_iterator_next(&it), nullptr);
 
   it = grpc_auth_context_peer_identity(ctx.get());
-  ASSERT_EQ(grpc_auth_property_iterator_next(&it), &ctx->properties().array[0]);
-  ASSERT_EQ(grpc_auth_property_iterator_next(&it), &ctx->properties().array[1]);
-  ASSERT_EQ(grpc_auth_property_iterator_next(&it),
-            &chained_ptr->properties().array[0]);
+  AdvanceAndAssertProperty(&it, "name", "chapi");
+  AdvanceAndAssertProperty(&it, "name", "chap0");
+  AdvanceAndAssertProperty(&it, "name", "padapo");
   ASSERT_EQ(grpc_auth_property_iterator_next(&it), nullptr);
 
   ctx.reset(DEBUG_LOCATION, "test");
+}
+
+TEST(AuthContextTest, ConcurrentMutationAndIteration) {
+  grpc_core::RefCountedPtr<grpc_auth_context> ctx =
+      grpc_core::MakeRefCounted<grpc_auth_context>(nullptr);
+  grpc_auth_context_add_cstring_property(ctx.get(), "name", "seed");
+  ASSERT_EQ(
+      grpc_auth_context_set_peer_identity_property_name(ctx.get(), "name"), 1);
+  grpc_auth_property_iterator first_it =
+      grpc_auth_context_property_iterator(ctx.get());
+  const grpc_auth_property* first = grpc_auth_property_iterator_next(&first_it);
+  ASSERT_NE(first, nullptr);
+
+  constexpr int kWriterCount = 8;
+  constexpr int kReaderCount = 4;
+  constexpr int kPropertiesPerWriter = 1000;
+  constexpr int kReaderPasses = 100;
+  std::atomic<bool> start{false};
+  std::atomic<bool> valid{true};
+  std::vector<std::thread> threads;
+  for (int i = 0; i < kWriterCount; ++i) {
+    threads.emplace_back([&] {
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (int j = 0; j < kPropertiesPerWriter; ++j) {
+        grpc_auth_context_add_cstring_property(ctx.get(), "name", "value");
+        if (j % 100 == 0) {
+          grpc_auth_context_set_peer_identity_property_name(ctx.get(), "name");
+        }
+      }
+    });
+  }
+  for (int i = 0; i < kReaderCount; ++i) {
+    threads.emplace_back([&] {
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (int pass = 0; pass < kReaderPasses; ++pass) {
+        if (strcmp(first->name, "name") != 0 ||
+            strcmp(first->value, "seed") != 0) {
+          valid.store(false, std::memory_order_relaxed);
+        }
+        const char* peer_id_name =
+            grpc_auth_context_peer_identity_property_name(ctx.get());
+        if (peer_id_name == nullptr || strcmp(peer_id_name, "name") != 0 ||
+            !grpc_auth_context_peer_is_authenticated(ctx.get())) {
+          valid.store(false, std::memory_order_relaxed);
+        }
+        grpc_auth_property_iterator it =
+            grpc_auth_context_property_iterator(ctx.get());
+        const grpc_auth_property* property;
+        while ((property = grpc_auth_property_iterator_next(&it)) != nullptr) {
+          if (strcmp(property->name, "name") != 0 ||
+              (strcmp(property->value, "seed") != 0 &&
+               strcmp(property->value, "value") != 0)) {
+            valid.store(false, std::memory_order_relaxed);
+          }
+        }
+      }
+    });
+  }
+  start.store(true, std::memory_order_release);
+  for (auto& thread : threads) {
+    thread.join();
+  }
+
+  EXPECT_TRUE(valid.load(std::memory_order_relaxed));
+  EXPECT_STREQ(first->name, "name");
+  EXPECT_STREQ(first->value, "seed");
+  size_t property_count = 0;
+  grpc_auth_property_iterator it =
+      grpc_auth_context_property_iterator(ctx.get());
+  while (grpc_auth_property_iterator_next(&it) != nullptr) {
+    ++property_count;
+  }
+  EXPECT_EQ(property_count, 1 + kWriterCount * kPropertiesPerWriter);
 }
 
 TEST(AuthContextTest, ContextWithExtension) {

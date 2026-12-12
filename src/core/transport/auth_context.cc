@@ -24,8 +24,6 @@
 #include <grpc/support/string_util.h>
 #include <string.h>
 
-#include <algorithm>
-
 #include "src/core/config/core_configuration.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/debug/trace.h"
@@ -89,25 +87,14 @@ const grpc_auth_property* grpc_auth_property_iterator_next(
   GRPC_TRACE_LOG(api, INFO)
       << "grpc_auth_property_iterator_next(it=" << it << ")";
   if (it == nullptr || it->ctx == nullptr) return nullptr;
-  while (it->index == it->ctx->properties().count) {
-    if (it->ctx->chained() == nullptr) return nullptr;
+  while (it->ctx != nullptr) {
+    const grpc_auth_property* prop =
+        it->ctx->next_property(&it->index, it->name);
+    if (prop != nullptr) return prop;
     it->ctx = it->ctx->chained();
     it->index = 0;
   }
-  if (it->name == nullptr) {
-    return &it->ctx->properties().array[it->index++];
-  } else {
-    while (it->index < it->ctx->properties().count) {
-      const grpc_auth_property* prop =
-          &it->ctx->properties().array[it->index++];
-      GRPC_CHECK_NE(prop->name, nullptr);
-      if (strcmp(it->name, prop->name) == 0) {
-        return prop;
-      }
-    }
-    // We could not find the name, try another round.
-    return grpc_auth_property_iterator_next(it);
-  }
+  return nullptr;
 }
 
 grpc_auth_property_iterator grpc_auth_context_find_properties_by_name(
@@ -131,26 +118,31 @@ grpc_auth_property_iterator grpc_auth_context_peer_identity(
       ctx, ctx->peer_identity_property_name());
 }
 
-void grpc_auth_context::ensure_capacity() {
-  if (properties_.count == properties_.capacity) {
-    properties_.capacity =
-        std::max(properties_.capacity + 8, properties_.capacity * 2);
-    properties_.array = static_cast<grpc_auth_property*>(gpr_realloc(
-        properties_.array, properties_.capacity * sizeof(grpc_auth_property)));
+const grpc_auth_property* grpc_auth_context::next_property(
+    size_t* index, const char* name) const {
+  grpc_core::MutexLock lock(mu_);
+  while (*index < properties_.size()) {
+    const grpc_auth_property* prop = &properties_[(*index)++];
+    GRPC_CHECK_NE(prop->name, nullptr);
+    if (name == nullptr || strcmp(name, prop->name) == 0) {
+      return prop;
+    }
   }
+  return nullptr;
 }
 
 void grpc_auth_context::add_property(const char* name, const char* value,
                                      size_t value_length) {
-  ensure_capacity();
-  grpc_auth_property* prop = &properties_.array[properties_.count++];
-  prop->name = gpr_strdup(name);
-  prop->value = static_cast<char*>(gpr_malloc(value_length + 1));
+  grpc_auth_property property;
+  property.name = gpr_strdup(name);
+  property.value = static_cast<char*>(gpr_malloc(value_length + 1));
   if (value != nullptr) {
-    memcpy(prop->value, value, value_length);
+    memcpy(property.value, value, value_length);
   }
-  prop->value[value_length] = '\0';
-  prop->value_length = value_length;
+  property.value[value_length] = '\0';
+  property.value_length = value_length;
+  grpc_core::MutexLock lock(mu_);
+  properties_.push_back(property);
 }
 
 void grpc_auth_context::set_protocol(absl::string_view protocol) {
@@ -178,11 +170,7 @@ void grpc_auth_context_add_property(grpc_auth_context* ctx, const char* name,
 
 void grpc_auth_context::add_cstring_property(const char* name,
                                              const char* value) {
-  ensure_capacity();
-  grpc_auth_property* prop = &properties_.array[properties_.count++];
-  prop->name = gpr_strdup(name);
-  prop->value = gpr_strdup(value);
-  prop->value_length = strlen(value);
+  add_property(name, value, strlen(value));
 }
 
 void grpc_auth_context_add_cstring_property(grpc_auth_context* ctx,
