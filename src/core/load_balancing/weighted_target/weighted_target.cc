@@ -83,7 +83,7 @@ constexpr Duration kChildRetentionInterval = Duration::Minutes(15);
 class WeightedTargetLbConfig final : public LoadBalancingPolicy::Config {
  public:
   struct ChildConfig {
-    uint32_t weight;
+    uint32_t weight = 0;
     RefCountedPtr<LoadBalancingPolicy::Config> config;
 
     static const JsonLoaderInterface* JsonLoader(const JsonArgs&);
@@ -658,6 +658,12 @@ const JsonLoaderInterface* WeightedTargetLbConfig::ChildConfig::JsonLoader(
 
 void WeightedTargetLbConfig::ChildConfig::JsonPostLoad(
     const Json& json, const JsonArgs&, ValidationErrors* errors) {
+  {
+    ValidationErrors::ScopedField field(errors, ".weight");
+    if (!errors->FieldHasErrors() && weight == 0) {
+      errors->AddError("must be greater than 0");
+    }
+  }
   ValidationErrors::ScopedField field(errors, ".childPolicy");
   auto it = json.object().find("childPolicy");
   if (it == json.object().end()) {

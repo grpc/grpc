@@ -350,6 +350,201 @@ TEST_F(ClientChannelParserTest, ConnectionScalingFieldHasWrongType) {
       << service_config.status();
 }
 
+TEST_F(ClientChannelParserTest, ValidLoadBalancingConfigWeightedTarget) {
+  const char* test_json =
+      "{\n"
+      "  \"loadBalancingConfig\": [{\n"
+      "    \"weighted_target_experimental\": {\n"
+      "      \"targets\": {\n"
+      "        \"min_weight\": {\n"
+      "          \"weight\": 1,\n"
+      "          \"childPolicy\": [{\"round_robin\": {}}]\n"
+      "        },\n"
+      "        \"max_weight\": {\n"
+      "          \"weight\": 4294967295,\n"
+      "          \"childPolicy\": [{\"pick_first\": {}}]\n"
+      "        },\n"
+      "        \"string_weight\": {\n"
+      "          \"weight\": \"1\",\n"
+      "          \"childPolicy\": [{\"pick_first\": {}}]\n"
+      "        }\n"
+      "      }\n"
+      "    }\n"
+      "  }]\n"
+      "}";
+  auto service_config = ServiceConfigImpl::Create(ChannelArgs(), test_json);
+  ASSERT_TRUE(service_config.ok()) << service_config.status();
+  const auto* parsed_config =
+      static_cast<internal::ClientChannelGlobalParsedConfig*>(
+          (*service_config)->GetGlobalParsedConfig(parser_index_));
+  ASSERT_NE(parsed_config, nullptr);
+  auto lb_config = parsed_config->parsed_lb_config();
+  ASSERT_NE(lb_config, nullptr);
+  EXPECT_EQ(lb_config->name(), "weighted_target_experimental");
+}
+
+TEST_F(ClientChannelParserTest,
+       ValidLoadBalancingConfigWeightedTargetEmptyTargets) {
+  const char* test_json =
+      "{\n"
+      "  \"loadBalancingConfig\": [{\n"
+      "    \"weighted_target_experimental\": {\n"
+      "      \"targets\": {}\n"
+      "    }\n"
+      "  }]\n"
+      "}";
+  auto service_config = ServiceConfigImpl::Create(ChannelArgs(), test_json);
+  ASSERT_TRUE(service_config.ok()) << service_config.status();
+  const auto* parsed_config =
+      static_cast<internal::ClientChannelGlobalParsedConfig*>(
+          (*service_config)->GetGlobalParsedConfig(parser_index_));
+  ASSERT_NE(parsed_config, nullptr);
+  auto lb_config = parsed_config->parsed_lb_config();
+  ASSERT_NE(lb_config, nullptr);
+  EXPECT_EQ(lb_config->name(), "weighted_target_experimental");
+}
+
+TEST_F(ClientChannelParserTest, InvalidWeightedTargetZeroWeight) {
+  const char* test_json =
+      "{\n"
+      "  \"loadBalancingConfig\": [{\n"
+      "    \"weighted_target_experimental\": {\n"
+      "      \"targets\": {\n"
+      "        \"a\": {\n"
+      "          \"weight\": 0,\n"
+      "          \"childPolicy\": [{\"round_robin\": {}}]\n"
+      "        },\n"
+      "        \"b\": {\n"
+      "          \"weight\": 1,\n"
+      "          \"childPolicy\": [{\"pick_first\": {}}]\n"
+      "        }\n"
+      "      }\n"
+      "    }\n"
+      "  }]\n"
+      "}";
+  auto service_config = ServiceConfigImpl::Create(ChannelArgs(), test_json);
+  EXPECT_EQ(service_config.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(service_config.status().message(),
+            "errors validating service config: ["
+            "field:loadBalancingConfig error:"
+            "errors validating weighted_target LB policy config: ["
+            "field:targets[\"a\"].weight error:must be greater than 0]]")
+      << service_config.status();
+}
+
+TEST_F(ClientChannelParserTest,
+       InvalidWeightedTargetZeroWeightStringAndMultipleTargets) {
+  const char* test_json =
+      "{\n"
+      "  \"loadBalancingConfig\": [{\n"
+      "    \"weighted_target_experimental\": {\n"
+      "      \"targets\": {\n"
+      "        \"a\": {\n"
+      "          \"weight\": \"0\"\n"
+      "        },\n"
+      "        \"b\": {\n"
+      "          \"weight\": 0,\n"
+      "          \"childPolicy\": [{\"pick_first\": {}}]\n"
+      "        }\n"
+      "      }\n"
+      "    }\n"
+      "  }]\n"
+      "}";
+  auto service_config = ServiceConfigImpl::Create(ChannelArgs(), test_json);
+  EXPECT_EQ(service_config.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(service_config.status().message(),
+            "errors validating service config: ["
+            "field:loadBalancingConfig error:"
+            "errors validating weighted_target LB policy config: ["
+            "field:targets[\"a\"].childPolicy error:field not present; "
+            "field:targets[\"a\"].weight error:must be greater than 0; "
+            "field:targets[\"b\"].weight error:must be greater than 0]]")
+      << service_config.status();
+}
+
+TEST_F(ClientChannelParserTest,
+       InvalidWeightedTargetMalformedWeightNoDuplicateError) {
+  const char* test_json =
+      "{\n"
+      "  \"loadBalancingConfig\": [{\n"
+      "    \"weighted_target_experimental\": {\n"
+      "      \"targets\": {\n"
+      "        \"missing\": {\n"
+      "          \"childPolicy\": [{\"pick_first\": {}}]\n"
+      "        },\n"
+      "        \"negative\": {\n"
+      "          \"weight\": -1,\n"
+      "          \"childPolicy\": [{\"pick_first\": {}}]\n"
+      "        },\n"
+      "        \"null_weight\": {\n"
+      "          \"weight\": null,\n"
+      "          \"childPolicy\": [{\"pick_first\": {}}]\n"
+      "        },\n"
+      "        \"overflow\": {\n"
+      "          \"weight\": 4294967296,\n"
+      "          \"childPolicy\": [{\"pick_first\": {}}]\n"
+      "        },\n"
+      "        \"wrong_type\": {\n"
+      "          \"weight\": true,\n"
+      "          \"childPolicy\": [{\"pick_first\": {}}]\n"
+      "        }\n"
+      "      }\n"
+      "    }\n"
+      "  }]\n"
+      "}";
+  auto service_config = ServiceConfigImpl::Create(ChannelArgs(), test_json);
+  EXPECT_EQ(service_config.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      service_config.status().message(),
+      "errors validating service config: ["
+      "field:loadBalancingConfig error:"
+      "errors validating weighted_target LB policy config: ["
+      "field:targets[\"missing\"].weight error:field not present; "
+      "field:targets[\"negative\"].weight "
+      "error:failed to parse non-negative number; "
+      "field:targets[\"null_weight\"].weight error:field not present; "
+      "field:targets[\"overflow\"].weight "
+      "error:failed to parse non-negative number; "
+      "field:targets[\"wrong_type\"].weight error:is not a number]]")
+      << service_config.status();
+}
+
+TEST_F(ClientChannelParserTest, InvalidWeightedTargetNestedZeroWeight) {
+  const char* test_json =
+      "{\n"
+      "  \"loadBalancingConfig\": [{\n"
+      "    \"weighted_target_experimental\": {\n"
+      "      \"targets\": {\n"
+      "        \"outer\": {\n"
+      "          \"weight\": 1,\n"
+      "          \"childPolicy\": [{\n"
+      "            \"weighted_target_experimental\": {\n"
+      "              \"targets\": {\n"
+      "                \"inner\": {\n"
+      "                  \"weight\": 0,\n"
+      "                  \"childPolicy\": [{\"pick_first\": {}}]\n"
+      "                }\n"
+      "              }\n"
+      "            }\n"
+      "          }]\n"
+      "        }\n"
+      "      }\n"
+      "    }\n"
+      "  }]\n"
+      "}";
+  auto service_config = ServiceConfigImpl::Create(ChannelArgs(), test_json);
+  EXPECT_EQ(service_config.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      service_config.status().message(),
+      "errors validating service config: ["
+      "field:loadBalancingConfig error:"
+      "errors validating weighted_target LB policy config: ["
+      "field:targets[\"outer\"].childPolicy error:"
+      "errors validating weighted_target LB policy config: ["
+      "field:targets[\"inner\"].weight error:must be greater than 0]]]")
+      << service_config.status();
+}
+
 }  // namespace testing
 }  // namespace grpc_core
 
