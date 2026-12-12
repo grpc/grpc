@@ -57,18 +57,30 @@ if(gRPC_SSL_PROVIDER STREQUAL "module")
     message(WARNING "gRPC_SSL_PROVIDER is \"module\" but BORINGSSL_ROOT_DIR is wrong")
   endif()
 elseif(gRPC_SSL_PROVIDER STREQUAL "package")
-  # OpenSSL installation directory can be configured by setting OPENSSL_ROOT_DIR
-  # We expect to locate OpenSSL using the built-in cmake module as the openssl
-  # project itself does not provide installation support in its CMakeLists.txt
-  # See https://cmake.org/cmake/help/v3.6/module/FindOpenSSL.html
-  find_package(OpenSSL REQUIRED)
-  
-  if(TARGET OpenSSL::SSL)
-    set(_gRPC_SSL_LIBRARIES OpenSSL::SSL OpenSSL::Crypto)
+  set(gRPC_SSL_PACKAGE "OpenSSL" CACHE STRING "External SSL package to use")
+  set_property(CACHE gRPC_SSL_PACKAGE PROPERTY STRINGS "OpenSSL" "LibreSSL")
+
+  if(gRPC_SSL_PACKAGE STREQUAL "LibreSSL")
+    find_package(LibreSSL CONFIG REQUIRED COMPONENTS SSL Crypto)
+    set(_gRPC_SSL_LIBRARIES LibreSSL::SSL LibreSSL::Crypto)
+    set(_gRPC_SSL_INCLUDE_DIR ${LIBRESSL_INCLUDE_DIR})
+    set(_gRPC_FIND_SSL "include(CMakeFindDependencyMacro)\nfind_dependency(LibreSSL CONFIG COMPONENTS SSL Crypto)")
+  elseif(gRPC_SSL_PACKAGE STREQUAL "OpenSSL")
+    # OpenSSL installation directory can be configured by setting OPENSSL_ROOT_DIR
+    # We expect to locate OpenSSL using the built-in cmake module as the openssl
+    # project itself does not provide installation support in its CMakeLists.txt
+    # See https://cmake.org/cmake/help/v3.6/module/FindOpenSSL.html
+    find_package(OpenSSL REQUIRED)
+
+    if(TARGET OpenSSL::SSL)
+      set(_gRPC_SSL_LIBRARIES OpenSSL::SSL OpenSSL::Crypto)
+    else()
+      set(_gRPC_SSL_LIBRARIES ${OPENSSL_LIBRARIES})
+    endif()
+    set(_gRPC_SSL_INCLUDE_DIR ${OPENSSL_INCLUDE_DIR})
+
+    set(_gRPC_FIND_SSL "if(NOT OPENSSL_FOUND)\n  find_package(OpenSSL)\nendif()")
   else()
-    set(_gRPC_SSL_LIBRARIES ${OPENSSL_LIBRARIES})
+    message(FATAL_ERROR "gRPC_SSL_PACKAGE must be OpenSSL or LibreSSL")
   endif()
-  set(_gRPC_SSL_INCLUDE_DIR ${OPENSSL_INCLUDE_DIR})
-  
-  set(_gRPC_FIND_SSL "if(NOT OPENSSL_FOUND)\n  find_package(OpenSSL)\nendif()")
 endif()
