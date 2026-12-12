@@ -79,6 +79,8 @@ namespace grpc_core {
 namespace {
 
 constexpr absl::string_view kAutoSharding = "autosharding_experimental";
+constexpr char kDelayTypeAutoshardingAssignmentPending[] =
+    "autosharding_assignment_pending";
 
 // How long the policy waits, after the first usable result from the
 // AutoshardingClient, for a pick to trigger a connection attempt.
@@ -474,7 +476,8 @@ AutoshardingLbPolicy::Picker::PickFromEndpointIndices(
     }
   }
   if (requested_connection || found_connecting) {
-    return PickResult::Queue();
+    return PickResult::Queue(kDelayTypeConnecting,
+                             "autosharding: connecting to endpoint");
   }
   // All endpoints in TRANSIENT_FAILURE.  Delegate to the first endpoint's
   // picker to yield a detailed error message.  An endpoint reports
@@ -976,11 +979,12 @@ void AutoshardingLbPolicy::UpdateAggregatedConnectivityStateLocked() {
   // Until the client reports its first result, report CONNECTING and queue
   // all picks.  CONNECTING, unlike IDLE, lets a priority policy above this
   // one fail over if the result does not arrive in time (gRFC A119).
-  // TODO(bpawan): Set delay_type to "autosharding_assignment_pending" per
-  // gRFC A121 once it is supported in C++.
   if (assignment_.ok() && *assignment_ == nullptr) {
-    UpdateStateLocked(GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
-                      MakeRefCounted<QueuePicker>(nullptr));
+    UpdateStateLocked(
+        GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
+        MakeRefCounted<QueuePicker>(
+            nullptr, kDelayTypeAutoshardingAssignmentPending,
+            "autosharding: waiting for initial sharding assignment"));
     return;
   }
   // If there is no assignment and fallback is disabled, we cannot route any

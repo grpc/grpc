@@ -28,6 +28,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "src/core/config/core_configuration.h"
@@ -267,7 +268,13 @@ WeightedTargetLb::PickResult WeightedTargetLb::WeightedPicker::Pick(
   if (index == 0) index = start_index;
   GRPC_CHECK(pickers_[index].first > key);
   // Delegate to the child picker.
-  return pickers_[index].second->Pick(args);
+  PickResult result = pickers_[index].second->Pick(args);
+  auto* queue = std::get_if<PickResult::Queue>(&result.result);
+  if (queue != nullptr) {
+    queue->delay_reason =
+        absl::StrCat("weighted_target: ", queue->delay_reason);
+  }
+  return result;
 }
 
 //
@@ -439,7 +446,12 @@ void WeightedTargetLb::UpdateStateLocked() {
       break;
     case GRPC_CHANNEL_CONNECTING:
     case GRPC_CHANNEL_IDLE:
-      picker = MakeRefCounted<QueuePicker>(Ref(DEBUG_LOCATION, "QueuePicker"));
+      picker = MakeRefCounted<QueuePicker>(
+          Ref(DEBUG_LOCATION, "QueuePicker"), kDelayTypeConnecting,
+          absl::StrCat("weighted_target: connecting to targets (num_targets=",
+                       config_->target_map().size(), " num_connecting=",
+                       num_connecting, " num_idle=", num_idle,
+                       " num_transient_failure=", tf_picker_list.size(), ")"));
       break;
     default:
       picker = MakeRefCounted<WeightedPicker>(std::move(tf_picker_list));
@@ -497,7 +509,9 @@ WeightedTargetLb::WeightedChild::WeightedChild(
     const std::string& name)
     : weighted_target_policy_(std::move(weighted_target_policy)),
       name_(name),
-      picker_(MakeRefCounted<QueuePicker>(nullptr)) {
+      picker_(MakeRefCounted<QueuePicker>(
+          nullptr, kDelayTypeConnecting,
+          "child policy has not yet returned a picker")) {
   GRPC_TRACE_LOG(weighted_target_lb, INFO)
       << "[weighted_target_lb " << weighted_target_policy_.get()
       << "] created WeightedChild " << this << " for " << name_;

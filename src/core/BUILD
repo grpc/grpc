@@ -3871,6 +3871,7 @@ grpc_cc_library(
     ],
     external_deps = [
         "absl/functional:any_invocable",
+        "absl/strings",
     ],
     visibility = ["//bazel:client_channel_internal_header"],
     deps = [
@@ -4260,6 +4261,7 @@ grpc_cc_library(
         "dual_ref_counted",
         "error",
         "grpc_backend_metric_data",
+        "grpc_check",
         "iomgr_fwd",
         "metrics",
         "pollset_set",
