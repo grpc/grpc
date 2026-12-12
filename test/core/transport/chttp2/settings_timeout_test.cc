@@ -32,11 +32,17 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "src/core/config/core_configuration.h"
+#include "src/core/ext/transport/chttp2/transport/chttp2_transport.h"
+#include "src/core/ext/transport/chttp2/transport/http2_settings.h"
+#include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
+#include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/channel/channel_args_preconditioning.h"
 #include "src/core/lib/event_engine/channel_args_endpoint_config.h"
+#include "src/core/lib/event_engine/default_event_engine.h"
 #include "src/core/lib/event_engine/resolved_address_internal.h"
 #include "src/core/lib/event_engine/shim.h"
 #include "src/core/lib/event_engine/utils.h"
@@ -49,16 +55,25 @@
 #include "src/core/lib/iomgr/pollset_set.h"
 #include "src/core/lib/iomgr/tcp_client.h"
 #include "src/core/lib/resource_quota/api.h"
+#include "src/core/lib/resource_quota/resource_quota.h"
+#include "src/core/lib/transport/transport.h"
+#include "src/core/util/debug_location.h"
 #include "src/core/util/grpc_check.h"
+#include "src/core/util/notification.h"
+#include "src/core/util/orphanable.h"
+#include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/status_helper.h"
+#include "src/core/util/sync.h"
 #include "src/core/util/time.h"
 #include "test/core/test_util/port.h"
 #include "test/core/test_util/test_config.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 
 namespace grpc_core {
 namespace test {
@@ -282,6 +297,314 @@ TEST(SettingsTimeout, Basic) {
   LOG(INFO) << "shutting down server";
   server_thread.Shutdown();
   // Clean up.
+}
+
+struct FakeEndpointState {
+  Mutex mu;
+  bool hold_first_write = false;
+  bool write_held = false;
+  bool read_notified = false;
+  bool destroyed = false;
+  grpc_closure* held_write_cb = nullptr;
+  grpc_closure* pending_read_cb = nullptr;
+  std::string written_bytes;
+  Notification read_started;
+  Notification write_started;
+
+  void ReleaseHeldWrite() {
+    grpc_closure* cb = nullptr;
+    {
+      MutexLock lock(mu);
+      cb = std::exchange(held_write_cb, nullptr);
+    }
+    if (cb != nullptr) {
+      ExecCtx exec_ctx;
+      ExecCtx::Run(DEBUG_LOCATION, cb, absl::OkStatus());
+    }
+  }
+
+  std::string GetWrittenBytes() {
+    MutexLock lock(mu);
+    return written_bytes;
+  }
+};
+
+struct FakeEndpoint {
+  grpc_endpoint base;
+  std::shared_ptr<FakeEndpointState> state;
+
+  static void Read(grpc_endpoint* ep, grpc_slice_buffer* /*slices*/,
+                   grpc_closure* cb, bool /*urgent*/,
+                   int /*min_progress_size*/) {
+    auto* self = reinterpret_cast<FakeEndpoint*>(ep);
+    bool destroyed = false;
+    {
+      MutexLock lock(self->state->mu);
+      destroyed = self->state->destroyed;
+      if (!destroyed) {
+        self->state->pending_read_cb = cb;
+        if (!self->state->read_notified) {
+          self->state->read_notified = true;
+          self->state->read_started.Notify();
+        }
+      }
+    }
+    if (destroyed) {
+      ExecCtx::Run(DEBUG_LOCATION, cb, absl::UnavailableError("destroyed"));
+    }
+  }
+
+  static void Write(
+      grpc_endpoint* ep, grpc_slice_buffer* slices, grpc_closure* cb,
+      grpc_event_engine::experimental::EventEngine::Endpoint::WriteArgs) {
+    auto* self = reinterpret_cast<FakeEndpoint*>(ep);
+    bool hold = false;
+    bool destroyed = false;
+    {
+      MutexLock lock(self->state->mu);
+      for (size_t i = 0; i < slices->count; ++i) {
+        self->state->written_bytes.append(
+            reinterpret_cast<const char*>(
+                GRPC_SLICE_START_PTR(slices->slices[i])),
+            GRPC_SLICE_LENGTH(slices->slices[i]));
+      }
+      destroyed = self->state->destroyed;
+      if (!destroyed && self->state->hold_first_write &&
+          !self->state->write_held) {
+        self->state->write_held = true;
+        self->state->held_write_cb = cb;
+        hold = true;
+        self->state->write_started.Notify();
+      }
+    }
+    if (!hold) {
+      ExecCtx::Run(
+          DEBUG_LOCATION, cb,
+          destroyed ? absl::UnavailableError("destroyed") : absl::OkStatus());
+    }
+  }
+
+  static void AddToPollset(grpc_endpoint*, grpc_pollset*) {}
+  static void AddToPollsetSet(grpc_endpoint*, grpc_pollset_set*) {}
+  static void DeleteFromPollsetSet(grpc_endpoint*, grpc_pollset_set*) {}
+
+  static void Destroy(grpc_endpoint* ep) {
+    auto* self = reinterpret_cast<FakeEndpoint*>(ep);
+    grpc_closure* read_cb = nullptr;
+    grpc_closure* write_cb = nullptr;
+    {
+      MutexLock lock(self->state->mu);
+      self->state->destroyed = true;
+      read_cb = std::exchange(self->state->pending_read_cb, nullptr);
+      write_cb = std::exchange(self->state->held_write_cb, nullptr);
+    }
+    if (read_cb != nullptr) {
+      ExecCtx::Run(DEBUG_LOCATION, read_cb,
+                   absl::UnavailableError("destroyed"));
+    }
+    if (write_cb != nullptr) {
+      ExecCtx::Run(DEBUG_LOCATION, write_cb,
+                   absl::UnavailableError("destroyed"));
+    }
+    delete self;
+  }
+
+  static absl::string_view GetPeer(grpc_endpoint*) { return "fake:peer"; }
+  static absl::string_view GetLocalAddress(grpc_endpoint*) {
+    return "fake:local";
+  }
+  static int GetFd(grpc_endpoint*) { return -1; }
+  static bool CanTrackErr(grpc_endpoint*) { return false; }
+
+  static OrphanablePtr<grpc_endpoint> Create(
+      std::shared_ptr<FakeEndpointState> state) {
+    static const grpc_endpoint_vtable kVtable = {Read,
+                                                 Write,
+                                                 AddToPollset,
+                                                 AddToPollsetSet,
+                                                 DeleteFromPollsetSet,
+                                                 Destroy,
+                                                 GetPeer,
+                                                 GetLocalAddress,
+                                                 GetFd,
+                                                 CanTrackErr};
+    auto* ep = new FakeEndpoint();
+    ep->base.vtable = &kVtable;
+    ep->state = std::move(state);
+    return OrphanablePtr<grpc_endpoint>(&ep->base);
+  }
+};
+
+class DisconnectWatcher : public Transport::StateWatcher {
+ public:
+  void OnDisconnect(absl::Status status, DisconnectInfo) override {
+    {
+      MutexLock lock(mu_);
+      disconnect_status_ = std::move(status);
+    }
+    disconnected_.Notify();
+  }
+  void OnPeerMaxConcurrentStreamsUpdate(
+      uint32_t,
+      std::unique_ptr<MaxConcurrentStreamsUpdateDoneHandle>) override {}
+  grpc_pollset_set* interested_parties() const override { return nullptr; }
+
+  absl::Status WaitForDisconnect() {
+    disconnected_.WaitForNotification();
+    MutexLock lock(mu_);
+    return disconnect_status_;
+  }
+
+ private:
+  Mutex mu_;
+  absl::Status disconnect_status_;
+  Notification disconnected_;
+};
+
+ChannelArgs MakeHandshakeTransportArgs(Timestamp sent_time) {
+  Http2SettingsManager handshake_settings;
+  GRPC_CHECK(handshake_settings.MaybeSendUpdate().has_value());
+  return ChannelArgs()
+      .SetObject(ResourceQuota::Default())
+      .SetObject(grpc_event_engine::experimental::GetDefaultEventEngine())
+      .Set(GRPC_ARG_HTTP2_BDP_PROBE, false)
+      .Set(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 1000)
+      .Set("grpc.http2.settings_timeout", 100)
+      .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+          handshake_settings, sent_time));
+}
+
+TEST(SettingsTimeout, HandshakeBufferedSettingsAckAfterForceOffload) {
+  // Verifies that when read_action_parse_loop_locked returns early via
+  // ForceOffload (e.g., RST_STREAM followed by SETTINGS ACK in read_buffer)
+  // and remaining <= 0 at start_reading, settings_timeout_locked does not fire
+  // before the buffered SETTINGS ACK is parsed.
+  auto ep_state = std::make_shared<FakeEndpointState>();
+  const Timestamp expired_sent_time = Timestamp::Now() - Duration::Seconds(5);
+  OrphanablePtr<Transport> transport;
+  Notification closed;
+  {
+    ExecCtx exec_ctx;
+    transport = OrphanablePtr<Transport>(grpc_create_chttp2_transport(
+        MakeHandshakeTransportArgs(expired_sent_time),
+        FakeEndpoint::Create(ep_state), /*is_client=*/false));
+    grpc_slice_buffer read_buf;
+    grpc_slice_buffer_init(&read_buf);
+    // RST_STREAM on stream 1 triggers ForceOffload before the next frame,
+    // followed immediately by SETTINGS ACK in the same read_buffer slice.
+    constexpr char kRstThenSettingsAck[] =
+        "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x00"
+        "\x00\x00\x00\x04\x01\x00\x00\x00\x00";
+    grpc_slice_buffer_add(
+        &read_buf, grpc_slice_from_copied_buffer(
+                       kRstThenSettingsAck, sizeof(kRstThenSettingsAck) - 1));
+    grpc_chttp2_transport_start_reading(
+        transport.get(), &read_buf,
+        /*notify_on_receive_settings=*/nullptr,
+        /*interested_parties_until_recv_settings=*/nullptr,
+        /*notify_on_close=*/[&closed]() { closed.Notify(); },
+        expired_sent_time);
+    grpc_slice_buffer_destroy(&read_buf);
+  }
+  // Endpoint::Read is only called after all buffered slices (including the
+  // SETTINGS ACK after ForceOffload) have been parsed without timing out.
+  ep_state->read_started.WaitForNotification();
+  EXPECT_FALSE(closed.HasBeenNotified());
+  EXPECT_THAT(ep_state->GetWrittenBytes(),
+              ::testing::Not(::testing::HasSubstr("settings_timeout")));
+
+  // Clean up by orphaning the transport.
+  {
+    ExecCtx exec_ctx;
+    transport.reset();
+  }
+  closed.WaitForNotification();
+}
+
+TEST(SettingsTimeout, HandshakeBufferedInvalidFrameDuringDelayedClose) {
+  // Verifies that when a buffered invalid frame triggers delayed close while
+  // write_state != IDLE (leaving closed_with_error OK until writes finish) and
+  // remaining <= 0, start_reading does not fire a spurious settings timeout or
+  // send a second GOAWAY(SETTINGS_TIMEOUT).
+  auto ep_state = std::make_shared<FakeEndpointState>();
+  ep_state->hold_first_write = true;
+  const Timestamp expired_sent_time = Timestamp::Now() - Duration::Seconds(5);
+  auto watcher = MakeRefCounted<DisconnectWatcher>();
+  OrphanablePtr<Transport> transport;
+  Notification closed;
+  {
+    ExecCtx exec_ctx;
+    transport = OrphanablePtr<Transport>(grpc_create_chttp2_transport(
+        MakeHandshakeTransportArgs(expired_sent_time),
+        FakeEndpoint::Create(ep_state), /*is_client=*/false));
+    transport->StartWatch(watcher);
+  }
+  // Wait for constructor INITIAL_WRITE to be in flight so write_state != IDLE.
+  ep_state->write_started.WaitForNotification();
+  {
+    ExecCtx exec_ctx;
+    grpc_slice_buffer read_buf;
+    grpc_slice_buffer_init(&read_buf);
+    // Invalid SETTINGS frame (MAX_FRAME_SIZE = 0 -> PROTOCOL_ERROR) triggers
+    // delayed close while the initial write is in flight.
+    constexpr char kInvalidSettings[] =
+        "\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00";
+    grpc_slice_buffer_add(
+        &read_buf, grpc_slice_from_copied_buffer(kInvalidSettings,
+                                                 sizeof(kInvalidSettings) - 1));
+    grpc_chttp2_transport_start_reading(
+        transport.get(), &read_buf,
+        /*notify_on_receive_settings=*/nullptr,
+        /*interested_parties_until_recv_settings=*/nullptr,
+        /*notify_on_close=*/[&closed]() { closed.Notify(); },
+        expired_sent_time);
+    grpc_slice_buffer_destroy(&read_buf);
+  }
+  // Release the held write so delayed close completes.
+  ep_state->ReleaseHeldWrite();
+  absl::Status disconnect_status = watcher->WaitForDisconnect();
+  closed.WaitForNotification();
+  EXPECT_THAT(disconnect_status.ToString(),
+              ::testing::Not(::testing::HasSubstr("settings timeout")));
+  EXPECT_THAT(ep_state->GetWrittenBytes(),
+              ::testing::Not(::testing::HasSubstr("settings_timeout")));
+  {
+    ExecCtx exec_ctx;
+    transport.reset();
+  }
+}
+
+TEST(SettingsTimeout, HandshakeExpiredTimeoutWithoutBufferedAck) {
+  // Verifies that when remaining <= 0 and no SETTINGS ACK was buffered, the
+  // transport still closes with settings_timeout after parsing completes.
+  auto ep_state = std::make_shared<FakeEndpointState>();
+  const Timestamp expired_sent_time = Timestamp::Now() - Duration::Seconds(5);
+  auto watcher = MakeRefCounted<DisconnectWatcher>();
+  OrphanablePtr<Transport> transport;
+  Notification closed;
+  {
+    ExecCtx exec_ctx;
+    transport = OrphanablePtr<Transport>(grpc_create_chttp2_transport(
+        MakeHandshakeTransportArgs(expired_sent_time),
+        FakeEndpoint::Create(ep_state), /*is_client=*/false));
+    transport->StartWatch(watcher);
+    grpc_chttp2_transport_start_reading(
+        transport.get(), nullptr,
+        /*notify_on_receive_settings=*/nullptr,
+        /*interested_parties_until_recv_settings=*/nullptr,
+        /*notify_on_close=*/[&closed]() { closed.Notify(); },
+        expired_sent_time);
+  }
+  absl::Status disconnect_status = watcher->WaitForDisconnect();
+  closed.WaitForNotification();
+  EXPECT_THAT(disconnect_status.ToString(),
+              ::testing::HasSubstr("settings timeout"));
+  EXPECT_THAT(ep_state->GetWrittenBytes(),
+              ::testing::HasSubstr("settings_timeout"));
+  {
+    ExecCtx exec_ctx;
+    transport.reset();
+  }
 }
 
 }  // namespace
