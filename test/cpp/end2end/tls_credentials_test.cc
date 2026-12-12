@@ -26,14 +26,17 @@
 #include <grpcpp/security/tls_credentials_options.h>
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
+#include <grpcpp/support/channel_arguments.h>
 
 #include <memory>
 #include <mutex>
+#include <string>
 #include <utility>
 
 #include "test/core/test_util/port.h"
 #include "test/core/test_util/test_config.h"
 #include "test/core/test_util/tls_utils.h"
+#include "test/core/tsi/transport_security_test_lib.h"
 #include "test/cpp/end2end/test_service_impl.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -130,29 +133,19 @@ class EkmCapturingService : public TestServiceImpl {
 
 class TlsCredentialsTest : public ::testing::Test {
  protected:
-  void RunServer(
+  void RunServerWithKeyCertPair(
       absl::Notification* notification,
+      const grpc::experimental::IdentityKeyCertPair& key_cert_pair,
+      const std::string& root_cert,
       const std::vector<grpc_tls_key_exchange_group>* key_exchange_groups =
           nullptr,
       const std::string* ekm_label = nullptr, size_t ekm_length = 0,
-      absl::string_view ca_cert_path = kCaCertPath,
-      absl::string_view server_cert_path = kServerCertPath,
-      absl::string_view server_key_path = kServerKeyPath,
       grpc_ssl_client_certificate_request_type cert_request_type =
           GRPC_SSL_DONT_REQUEST_CLIENT_CERTIFICATE,
       const std::vector<grpc_tls_signature_algorithm>* signature_algorithms =
           nullptr) {
-    std::string root_cert =
-        grpc_core::testing::GetFileContents(std::string(ca_cert_path));
-    std::string server_key =
-        grpc_core::testing::GetFileContents(std::string(server_key_path));
-    std::string server_cert =
-        grpc_core::testing::GetFileContents(std::string(server_cert_path));
-    grpc::experimental::IdentityKeyCertPair key_cert_pair = {server_key,
-                                                             server_cert};
     std::vector<grpc::experimental::IdentityKeyCertPair>
-        identity_key_cert_pairs;
-    identity_key_cert_pairs.push_back(key_cert_pair);
+        identity_key_cert_pairs = {key_cert_pair};
     auto certificate_provider =
         std::make_shared<grpc::experimental::StaticDataCertificateProvider>(
             root_cert, identity_key_cert_pairs);
@@ -183,6 +176,36 @@ class TlsCredentialsTest : public ::testing::Test {
     server_->Wait();
   }
 
+  void RunServer(
+      absl::Notification* notification,
+      const std::vector<grpc_tls_key_exchange_group>* key_exchange_groups =
+          nullptr,
+      const std::string* ekm_label = nullptr, size_t ekm_length = 0,
+      absl::string_view ca_cert_path = kCaCertPath,
+      absl::string_view server_cert_path = kServerCertPath,
+      absl::string_view server_key_path = kServerKeyPath,
+      grpc_ssl_client_certificate_request_type cert_request_type =
+          GRPC_SSL_DONT_REQUEST_CLIENT_CERTIFICATE,
+      const std::vector<grpc_tls_signature_algorithm>* signature_algorithms =
+          nullptr) {
+    std::string root_cert =
+        grpc_core::testing::GetFileContents(std::string(ca_cert_path));
+    std::string server_key =
+        grpc_core::testing::GetFileContents(std::string(server_key_path));
+    std::string server_cert =
+        grpc_core::testing::GetFileContents(std::string(server_cert_path));
+    grpc::experimental::IdentityKeyCertPair key_cert_pair = {server_key,
+                                                             server_cert};
+    RunServerWithKeyCertPair(notification, key_cert_pair, root_cert,
+                             key_exchange_groups, ekm_label, ekm_length,
+                             cert_request_type, signature_algorithms);
+  }
+
+  void VerifySelfSignedCertRpcFails(
+      const SelfSignedCertificateOptions& cert_options,
+      absl::string_view target_name_override,
+      const std::string& expected_error_substr);
+
   void TearDown() override {
     if (server_ != nullptr) {
       server_->Shutdown();
@@ -201,9 +224,10 @@ class TlsCredentialsTest : public ::testing::Test {
 // NOLINTNEXTLINE(clang-diagnostic-unused-function)
 void DoRpc(const std::string& server_addr,
            const TlsChannelCredentialsOptions& tls_options,
-           absl::string_view expected_key_exchange_group = "") {
-  std::shared_ptr<Channel> channel =
-      grpc::CreateChannel(server_addr, TlsCredentials(tls_options));
+           absl::string_view expected_key_exchange_group = "",
+           const ChannelArguments& channel_args = ChannelArguments()) {
+  std::shared_ptr<Channel> channel = grpc::CreateCustomChannel(
+      server_addr, TlsCredentials(tls_options), channel_args);
 
   auto stub = grpc::testing::EchoTestService::NewStub(channel);
   grpc::testing::EchoRequest request;
@@ -228,12 +252,14 @@ void DoRpc(const std::string& server_addr,
 }
 
 // NOLINTNEXTLINE(clang-diagnostic-unused-function)
-void DoRpcAndExpectFailure(const std::string& server_addr,
-                           const TlsChannelCredentialsOptions& tls_options,
-                           grpc::StatusCode expected_code,
-                           const std::string& expected_message_substr = "") {
-  std::shared_ptr<Channel> channel =
-      grpc::CreateChannel(server_addr, TlsCredentials(tls_options));
+void DoRpcAndExpectFailure(
+    const std::string& server_addr,
+    const TlsChannelCredentialsOptions& tls_options,
+    grpc::StatusCode expected_code,
+    const std::string& expected_message_substr = "",
+    const ChannelArguments& channel_args = ChannelArguments()) {
+  std::shared_ptr<Channel> channel = grpc::CreateCustomChannel(
+      server_addr, TlsCredentials(tls_options), channel_args);
 
   auto stub = grpc::testing::EchoTestService::NewStub(channel);
   grpc::testing::EchoRequest request;
@@ -863,6 +889,56 @@ TEST_F(TlsCredentialsTest, KeyExchangeGroupMismatchFailsWithTestVerifier) {
 }
 #endif  // defined(OPENSSL_IS_BORINGSSL) || OPENSSL_VERSION_NUMBER >=
         // 0x30000000L
+
+void TlsCredentialsTest::VerifySelfSignedCertRpcFails(
+    const SelfSignedCertificateOptions& cert_options,
+    absl::string_view target_name_override,
+    const std::string& expected_error_substr) {
+  std::string server_key;
+  std::string server_cert =
+      GenerateSelfSignedCertificate(cert_options, &server_key);
+  grpc::experimental::IdentityKeyCertPair key_cert_pair = {server_key,
+                                                           server_cert};
+  server_addr_ = absl::StrCat("localhost:",
+                              std::to_string(grpc_pick_unused_port_or_die()));
+  absl::Notification notification;
+  server_thread_ = new std::thread([&]() {
+    RunServerWithKeyCertPair(&notification, key_cert_pair,
+                             key_cert_pair.certificate_chain);
+  });
+  notification.WaitForNotification();
+
+  TlsChannelCredentialsOptions tls_options;
+  auto client_certificate_provider =
+      std::make_shared<grpc::experimental::StaticDataCertificateProvider>(
+          key_cert_pair.certificate_chain);
+  tls_options.set_root_certificate_provider(client_certificate_provider);
+  ChannelArguments channel_args;
+  channel_args.SetSslTargetNameOverride(std::string(target_name_override));
+  DoRpcAndExpectFailure(server_addr_, tls_options,
+                        grpc::StatusCode::UNAVAILABLE, expected_error_substr,
+                        channel_args);
+}
+
+TEST_F(TlsCredentialsTest, DefaultVerifierRejectsEmbeddedNullInDnsSan) {
+  constexpr char kDnsSanWithNull[] = "expected.host\0.example.test";
+  SelfSignedCertificateOptions options;
+  options.common_name = "unused.example.com";
+  options.dns_sans = {
+      std::string(kDnsSanWithNull, sizeof(kDnsSanWithNull) - 1)};
+  VerifySelfSignedCertRpcFails(
+      options, "expected.host",
+      "Peer property x509_dns contains an embedded null byte.");
+}
+
+TEST_F(TlsCredentialsTest, DefaultVerifierRejectsEmbeddedNullInCommonName) {
+  constexpr char kCnWithNull[] = "expected.host\0.example.test";
+  SelfSignedCertificateOptions options;
+  options.common_name = std::string(kCnWithNull, sizeof(kCnWithNull) - 1);
+  VerifySelfSignedCertRpcFails(
+      options, "expected.host",
+      "Peer property x509_subject_common_name contains an embedded null byte.");
+}
 
 }  // namespace
 }  // namespace testing

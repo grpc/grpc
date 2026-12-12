@@ -24,6 +24,7 @@
 #include <openssl/bio.h>
 #include <openssl/bn.h>
 #include <openssl/evp.h>
+#include <openssl/obj_mac.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
@@ -694,27 +695,43 @@ void tsi_test_frame_protector_fixture_destroy(
   gpr_free(fixture);
 }
 
+// Extracts PEM contents from a memory BIO across BoringSSL and OpenSSL.
+static std::string ReadBioToString(BIO* bio) {
+#ifdef OPENSSL_IS_BORINGSSL
+  const uint8_t* data = nullptr;
+  size_t len = 0;
+  GRPC_CHECK(BIO_mem_contents(bio, &data, &len));
+  return std::string(reinterpret_cast<const char*>(data), len);
+#else
+  char* data = nullptr;
+  const auto len = BIO_get_mem_data(bio, &data);
+  GRPC_CHECK_GT(len, 0);
+  return std::string(data, static_cast<size_t>(len));
+#endif
+}
+
 std::string GenerateSelfSignedCertificate(
-    const SelfSignedCertificateOptions& options) {
-  // Generate an RSA keypair.
+    const SelfSignedCertificateOptions& options, std::string* private_key_pem) {
+  // Generate an RSA keypair and create the X509 object.
+  X509* x509 = X509_new();
+  GRPC_CHECK_NE(x509, nullptr);
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
   BIGNUM* bignum = BN_new();
   GRPC_CHECK(BN_set_word(bignum, RSA_F4));
-  BIGNUM* n = BN_new();
-  GRPC_CHECK(BN_set_word(n, 2048));
   EVP_PKEY* key = EVP_PKEY_new();
-  // Create the X509 object.
-  X509* x509 = X509_new();
-
-#if OPENSSL_VERSION_NUMBER < 0x30000000L
+  GRPC_CHECK_NE(key, nullptr);
   RSA* rsa = RSA_new();
   GRPC_CHECK(
       RSA_generate_key_ex(rsa, /*key_size=*/2048, bignum, /*cb=*/nullptr));
   GRPC_CHECK(EVP_PKEY_assign_RSA(key, rsa));
+  BN_free(bignum);
   GRPC_CHECK(X509_set_version(x509, 2));  // TODO(gtcooke94) make a const
 #else
-  key = EVP_RSA_gen(2048);
+  EVP_PKEY* key = EVP_RSA_gen(2048);
+  GRPC_CHECK_NE(key, nullptr);
   GRPC_CHECK(X509_set_version(x509, X509_VERSION_3));
 #endif
+  GRPC_CHECK(ASN1_INTEGER_set(X509_get_serialNumber(x509), 1));
   // Set the not_before/after fields to infinite past/future. The value for
   // infinite future is from RFC 5280 Section 4.1.2.5.1.
   ASN1_UTCTIME* infinite_past = ASN1_UTCTIME_new();
@@ -734,48 +751,73 @@ std::string GenerateSelfSignedCertificate(
   GRPC_CHECK(X509_set1_notAfter(x509, infinite_future));
 #endif
   ASN1_GENERALIZEDTIME_free(infinite_future);
-  // Set the subject DN.
+  // Set the subject and issuer DN. Skip empty fields because
+  // X509_NAME_add_entry_by_txt rejects zero-length CN/O/OU values.
   X509_NAME* subject_name = X509_NAME_new();
-  GRPC_CHECK(X509_NAME_add_entry_by_txt(
-      subject_name, /*field=*/"CN", MBSTRING_ASC,
-      reinterpret_cast<const unsigned char*>(options.common_name.c_str()),
-      /*len=*/-1, /*loc=*/-1,
-      /*set=*/0));
-  GRPC_CHECK(X509_NAME_add_entry_by_txt(
-      subject_name, /*field=*/"O", MBSTRING_ASC,
-      reinterpret_cast<const unsigned char*>(options.organization.c_str()),
-      /*len=*/-1, /*loc=*/-1,
-      /*set=*/0));
-  GRPC_CHECK(
-      X509_NAME_add_entry_by_txt(subject_name, /*field=*/"OU", MBSTRING_ASC,
-                                 reinterpret_cast<const unsigned char*>(
-                                     options.organizational_unit.c_str()),
-                                 /*len=*/-1, /*loc=*/-1,
-                                 /*set=*/0));
+  GRPC_CHECK_NE(subject_name, nullptr);
+  if (!options.common_name.empty()) {
+    GRPC_CHECK(X509_NAME_add_entry_by_txt(
+        subject_name, /*field=*/"CN", MBSTRING_ASC,
+        reinterpret_cast<const unsigned char*>(options.common_name.data()),
+        static_cast<int>(options.common_name.size()), /*loc=*/-1,
+        /*set=*/0));
+  }
+  if (!options.organization.empty()) {
+    GRPC_CHECK(X509_NAME_add_entry_by_txt(
+        subject_name, /*field=*/"O", MBSTRING_ASC,
+        reinterpret_cast<const unsigned char*>(options.organization.data()),
+        static_cast<int>(options.organization.size()), /*loc=*/-1,
+        /*set=*/0));
+  }
+  if (!options.organizational_unit.empty()) {
+    GRPC_CHECK(X509_NAME_add_entry_by_txt(
+        subject_name, /*field=*/"OU", MBSTRING_ASC,
+        reinterpret_cast<const unsigned char*>(
+            options.organizational_unit.data()),
+        static_cast<int>(options.organizational_unit.size()), /*loc=*/-1,
+        /*set=*/0));
+  }
   GRPC_CHECK(X509_set_subject_name(x509, subject_name));
+  GRPC_CHECK(X509_set_issuer_name(x509, subject_name));
   X509_NAME_free(subject_name);
+  if (!options.dns_sans.empty()) {
+    GENERAL_NAMES* gens = sk_GENERAL_NAME_new_null();
+    GRPC_CHECK_NE(gens, nullptr);
+    for (const std::string& dns_san : options.dns_sans) {
+      GENERAL_NAME* gen = GENERAL_NAME_new();
+      GRPC_CHECK_NE(gen, nullptr);
+      gen->type = GEN_DNS;
+      gen->d.dNSName = ASN1_IA5STRING_new();
+      GRPC_CHECK_NE(gen->d.dNSName, nullptr);
+      GRPC_CHECK(ASN1_STRING_set(gen->d.dNSName, dns_san.data(),
+                                 static_cast<int>(dns_san.size())));
+      GRPC_CHECK(sk_GENERAL_NAME_push(gens, gen));
+    }
+    GRPC_CHECK(X509_add1_ext_i2d(x509, NID_subject_alt_name, gens, /*crit=*/0,
+                                 X509V3_ADD_DEFAULT));
+    sk_GENERAL_NAME_pop_free(gens, GENERAL_NAME_free);
+  }
   // Set the public key and sign the certificate.
   GRPC_CHECK(X509_set_pubkey(x509, key));
   GRPC_CHECK(X509_sign(x509, key, EVP_sha256()));
-  // Convert to PEM.
-  BIO* bio = BIO_new(BIO_s_mem());
-  GRPC_CHECK(PEM_write_bio_X509(bio, x509));
-  const uint8_t* data = nullptr;
-  size_t len = 0;
-
-#ifdef OPENSSL_IS_BORINGSSL
-  GRPC_CHECK(BIO_mem_contents(bio, &data, &len));
-#else
-  len = BIO_get_mem_data(bio, &data);
-#endif
-  std::string pem = std::string(reinterpret_cast<const char*>(data), len);
+  // Convert the certificate (and optionally private key) to PEM.
+  BIO* cert_bio = BIO_new(BIO_s_mem());
+  GRPC_CHECK_NE(cert_bio, nullptr);
+  GRPC_CHECK(PEM_write_bio_X509(cert_bio, x509));
+  std::string cert_pem = ReadBioToString(cert_bio);
+  if (private_key_pem != nullptr) {
+    BIO* key_bio = BIO_new(BIO_s_mem());
+    GRPC_CHECK_NE(key_bio, nullptr);
+    GRPC_CHECK(PEM_write_bio_PrivateKey(key_bio, key, nullptr, nullptr, 0,
+                                        nullptr, nullptr));
+    *private_key_pem = ReadBioToString(key_bio);
+    BIO_free(key_bio);
+  }
   // Cleanup all of the OpenSSL objects and return the PEM-encoded cert.
   EVP_PKEY_free(key);
   X509_free(x509);
-  BIO_free(bio);
-  BN_free(bignum);
-  BN_free(n);
-  return pem;
+  BIO_free(cert_bio);
+  return cert_pem;
 }
 
 X509* ReadPemCert(absl::string_view pem_cert) {
