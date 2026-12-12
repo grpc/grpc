@@ -1266,8 +1266,8 @@ cdef class AioServer:
         # There is a potential memory leak of created Core server.
         if self._status != AIO_SERVER_STATUS_STOPPED:
             _LOGGER.debug(
-                '__dealloc__ called on running server %s with status %d',
-                self,
+                '__dealloc__ called on running server 0x%x with status %d',
+                id(self),
                 self._status
             )
         shutdown_grpc_aio()

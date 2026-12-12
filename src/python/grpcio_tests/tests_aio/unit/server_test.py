@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import gc
 import logging
 import time
 import unittest
@@ -757,6 +758,57 @@ class TestServer(AioTestBase):
             "Method not found",
             str(exception_ctx.exception.details()),
         )
+
+    async def test_dealloc_log_record_does_not_reference_server(self):
+        # Regression test for https://github.com/grpc/grpc/issues/44211:
+        # AioServer.__dealloc__ used to pass the server itself as an
+        # argument to _LOGGER.debug. The logging module stores the
+        # argument in LogRecord.args, which keeps a reference to an
+        # object that Cython has already freed; a handler that keeps the
+        # record (pytest's caplog handler, MemoryHandler, ...) then holds
+        # a dangling pointer, and dropping the record later runs
+        # tp_dealloc a second time on the freed memory.
+        from grpc._cython.cygrpc import AioServer
+
+        class _KeepRecords(logging.Handler):
+            """Keeps every record, noting any that carry an AioServer."""
+
+            def __init__(self):
+                super().__init__(level=logging.DEBUG)
+                self.records = []
+                self.record_args_carry_server = []
+
+            def emit(self, record):
+                self.records.append(record)
+                # Checked here, while __dealloc__ is still running and
+                # the server is still a valid object.
+                args = record.args if isinstance(record.args, tuple) else ()
+                self.record_args_carry_server.append(
+                    any(isinstance(arg, AioServer) for arg in args)
+                )
+
+        cygrpc_logger = logging.getLogger("grpc._cython.cygrpc")
+        handler = _KeepRecords()
+        old_level = cygrpc_logger.level
+        cygrpc_logger.setLevel(logging.DEBUG)
+        cygrpc_logger.addHandler(handler)
+        try:
+            server = aio.server()  # Never started, never stopped.
+            del server
+            gc.collect()
+        finally:
+            cygrpc_logger.removeHandler(handler)
+            cygrpc_logger.setLevel(old_level)
+
+        self.assertTrue(handler.records)
+        self.assertFalse(
+            any(handler.record_args_carry_server),
+            "a log record emitted while an AioServer is deallocated "
+            "must not reference the server being deallocated",
+        )
+        # Dropping the kept records must not touch the freed server.
+        handler.records.clear()
+        gc.collect()
 
 
 if __name__ == "__main__":
