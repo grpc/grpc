@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "src/core/call/client_call.h"
+#include "src/core/client_channel/client_channel_utils.h"
 #include "src/core/lib/event_engine/event_engine_context.h"
 #include "src/core/lib/surface/lame_client.h"
 
@@ -35,6 +36,17 @@ RefCountedPtr<LameChannel> LameChannel::Create(std::string target,
       std::move(target), args, std::move(event_engine), std::move(*status));
 }
 
+LameChannel::LameChannel(
+    std::string target, const ChannelArgs& args,
+    std::shared_ptr<grpc_event_engine::experimental::EventEngine> event_engine,
+    absl::Status status)
+    : Channel(std::move(target), args),
+      stats_plugin_group_(GetStatsPluginGroupFromChannelArgs(
+          args, this->target(),
+          GetDefaultAuthorityFromChannelArgs(args, this->target()))),
+      event_engine_(std::move(event_engine)),
+      status_(std::move(status)) {}
+
 void LameChannel::StartCall(UnstartedCallHandler unstarted_handler) {
   auto handler = unstarted_handler.StartCall();
   handler.SpawnPushServerTrailingMetadata(
@@ -45,7 +57,7 @@ grpc_call* LameChannel::CreateCall(
     grpc_call* parent_call, uint32_t propagation_mask,
     grpc_completion_queue* cq, grpc_pollset_set* /*pollset_set_alternative*/,
     Slice path, std::optional<Slice> authority, Timestamp deadline,
-    bool /*registered_method*/,
+    bool registered_method,
     std::optional<absl::FunctionRef<void(Arena*)>> arena_init_function) {
   auto arena = call_arena_allocator()->MakeArena();
   arena->SetContext<grpc_event_engine::experimental::EventEngine>(
@@ -54,9 +66,9 @@ grpc_call* LameChannel::CreateCall(
     (*arena_init_function)(arena.get());
   }
   return MakeClientCall(parent_call, propagation_mask, cq, std::move(path),
-                        std::move(authority), false, deadline,
+                        std::move(authority), registered_method, deadline,
                         compression_options(), std::move(arena), Ref(),
-                        /*stats_plugin_group=*/nullptr);
+                        stats_plugin_group_.get());
 }
 
 namespace {
