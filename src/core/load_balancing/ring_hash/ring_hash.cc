@@ -367,7 +367,10 @@ RingHash::PickResult RingHash::Picker::Pick(PickArgs args) {
           RequestConnectionForEndpoint(endpoint_info.endpoint);
           [[fallthrough]];
         case GRPC_CHANNEL_CONNECTING:
-          return PickResult::Queue();
+          return PickResult::Queue(
+              kDelayTypeConnecting,
+              i == 0 ? "ring_hash: primary endpoint connecting"
+                     : "ring_hash: fallback endpoint connecting");
         default:
           break;
       }
@@ -387,7 +390,10 @@ RingHash::PickResult RingHash::Picker::Pick(PickArgs args) {
         requested_connection = true;
       }
     }
-    if (requested_connection) return PickResult::Queue();
+    if (requested_connection) {
+      return PickResult::Queue(kDelayTypeConnecting,
+                               "ring_hash: random endpoint connecting");
+    }
   }
   std::string message = absl::StrCat(
       "ring hash cannot find a connected endpoint; first failure: ",

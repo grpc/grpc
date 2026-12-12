@@ -48,6 +48,7 @@
 #include "gtest/gtest.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
@@ -155,7 +156,14 @@ class WeightedRoundRobinTest : public LoadBalancingPolicyTest {
       // The subchannel will connect successfully.
       subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
       // Expect the initial CONNECTNG update with a picker that queues.
-      if (i == 0) ExpectConnectingUpdate(location);
+      if (i == 0) {
+        ExpectConnectingUpdate(
+            absl::StrCat(
+                "weighted_round_robin: connecting to endpoints (num_children=",
+                addresses.size(),
+                " num_ready=0 num_connecting=1 num_transient_failure=0)"),
+            LoadBalancingPolicy::kDelayTypeConnecting, location);
+      }
       subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
     }
     return WaitForConnected(location);
@@ -1095,17 +1103,28 @@ TEST_F(WeightedRoundRobinTest, MultipleAddressesPerEndpoint) {
   // In the first endpoint, the first subchannel reports CONNECTING.
   // This causes WRR to report CONNECTING.
   subchannel1_0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(
+      "weighted_round_robin: connecting to endpoints (num_children=3 "
+      "num_ready=0 num_connecting=1 num_transient_failure=0)");
   // In the second endpoint, the first subchannel reports CONNECTING.
   subchannel2_0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(
+      "weighted_round_robin: connecting to endpoints (num_children=3 "
+      "num_ready=0 num_connecting=2 num_transient_failure=0)");
   // In the third endpoint, the first subchannel reports CONNECTING.
   subchannel3_0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(
+      "weighted_round_robin: connecting to endpoints (num_children=3 "
+      "num_ready=0 num_connecting=3 num_transient_failure=0)");
   // In the first endpoint, the first subchannel fails to connect.
   // This causes PF to start a connection attempt on the second subchannel.
   subchannel1_0->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
                                       absl::UnavailableError("ugh"));
   EXPECT_TRUE(subchannel1_1->ConnectionRequested());
   subchannel1_1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(
+      "weighted_round_robin: connecting to endpoints (num_children=3 "
+      "num_ready=0 num_connecting=3 num_transient_failure=0)");
   // In the second endpoint, the first subchannel becomes connected.
   // This causes WRR to report READY with all RPCs going to a single address.
   subchannel2_0->SetConnectivityState(GRPC_CHANNEL_READY);
@@ -1359,6 +1378,49 @@ TEST_F(WeightedRoundRobinTest, MetricValues) {
   EXPECT_THAT(stats_plugin->GetUInt64CounterValue(
                   kEndpointWeightStale, kLabelValues, kOptionalLabelValues),
               ::testing::Optional(3));
+}
+
+TEST_F(WeightedRoundRobinTest, ConnectingDelayReason) {
+  const std::array<absl::string_view, 2> kAddresses = {"ipv4:127.0.0.1:441",
+                                                       "ipv4:127.0.0.1:442"};
+  EXPECT_EQ(ApplyUpdate(BuildUpdate(kAddresses, ConfigBuilder().Build()),
+                        lb_policy()),
+            absl::OkStatus());
+  auto* subchannel0 = FindSubchannel(kAddresses[0]);
+  ASSERT_NE(subchannel0, nullptr);
+  auto* subchannel1 = FindSubchannel(kAddresses[1]);
+  ASSERT_NE(subchannel1, nullptr);
+  EXPECT_TRUE(subchannel0->ConnectionRequested());
+  EXPECT_TRUE(subchannel1->ConnectionRequested());
+  // 1. Both connecting.
+  subchannel0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(
+      "weighted_round_robin: connecting to endpoints (num_children=2 "
+      "num_ready=0 num_connecting=1 num_transient_failure=0)");
+  subchannel1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(
+      "weighted_round_robin: connecting to endpoints (num_children=2 "
+      "num_ready=0 num_connecting=2 num_transient_failure=0)");
+  // 2. First is IDLE, second is CONNECTING.
+  subchannel0->SetConnectivityState(GRPC_CHANNEL_READY);
+  WaitForConnected();
+  subchannel0->SetConnectivityState(GRPC_CHANNEL_IDLE);
+  ExpectReresolutionRequest();
+  EXPECT_TRUE(subchannel0->ConnectionRequested());
+  ExpectConnectingUpdate(
+      "weighted_round_robin: connecting to endpoints (num_children=2 "
+      "num_ready=0 num_connecting=2 num_transient_failure=0)");
+  // 3. Second fails while first is IDLE, then first reconnects.
+  subchannel1->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                                    absl::UnavailableError("sc1 failed"));
+  ExpectReresolutionRequest();
+  ExpectConnectingUpdate(
+      "weighted_round_robin: connecting to endpoints (num_children=2 "
+      "num_ready=0 num_connecting=1 num_transient_failure=1)");
+  subchannel0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(
+      "weighted_round_robin: connecting to endpoints (num_children=2 "
+      "num_ready=0 num_connecting=1 num_transient_failure=1)");
 }
 
 }  // namespace
