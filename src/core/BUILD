@@ -3715,6 +3715,7 @@ grpc_cc_library(
         "lib/surface/channel_init.h",
     ],
     external_deps = [
+        "absl/container:flat_hash_map",
         "absl/functional:any_invocable",
         "absl/log",
         "absl/strings",

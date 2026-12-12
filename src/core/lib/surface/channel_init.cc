@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <queue>
 #include <set>
@@ -39,6 +40,7 @@
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/sync.h"
 #include "src/core/util/unique_type_name.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
@@ -256,6 +258,7 @@ class ChannelInit::DependencyTracker {
         } else {
           return a.node->ordering() < b.node->ordering() ||
                  (a.node->ordering() == b.node->ordering() &&
+                  // Still uses GT here to preserve lexicographical order.
                   a.node->name() > b.node->name());
         }
       };
@@ -297,14 +300,19 @@ class ChannelInit::DependencyTracker {
 
 template <bool is_terminal>
 std::vector<ChannelInit::FilterNode> ChannelInit::SelectFiltersByPredicate(
-    const std::vector<Filter>& filters, ChannelStackBuilder* builder) {
+    const std::vector<Filter>& filters,
+    const std::vector<size_t>& filter_indices, ChannelStackBuilder* builder) {
   std::vector<FilterNode> filter_list;
-  int i = 0;
+  GRPC_CHECK(filter_indices.empty() || filter_indices.size() == filters.size());
+
   // Create an in-place linked list of individual filters
-  for (const auto& filter : filters) {
+  int node_idx = 0;
+  for (size_t i = 0; i < filters.size(); ++i) {
+    const Filter& filter =
+        filter_indices.empty() ? filters[i] : filters[filter_indices[i]];
     if (!is_terminal && SkipV2(filter.version)) continue;
     if (!filter.CheckPredicates(builder->channel_args())) continue;
-    filter_list.push_back(FilterNode{&filter, ++i});
+    filter_list.push_back(FilterNode{&filter, ++node_idx});
   }
   if (!filter_list.empty()) {
     filter_list.back().next = -1;
@@ -360,33 +368,12 @@ void ChannelInit::AppendFiltersToBuilder(
   };
 }
 
-std::tuple<std::vector<ChannelInit::Filter>, std::vector<ChannelInit::Filter>>
-ChannelInit::SortFilterRegistrationsByDependencies(
+void ChannelInit::BuildDependencyTracker(
     const std::vector<std::unique_ptr<ChannelInit::FilterRegistration>>&
         filter_registrations,
-    grpc_channel_stack_type type, channelz::PropertyTable& filter_ordering,
-    bool fix_v3_filter_stack_server_side_ordering) {
-  // Phase 1: Build a map from filter to the set of filters that must be
-  // initialized before it.
-  // We order this map (and the set of dependent filters) by filter name to
-  // ensure algorithm ordering stability is deterministic for a given build.
-  // We should not require this, but at the time of writing it's expected that
-  // this will help overall stability.
-  const bool reverse_ordering = !grpc_channel_stack_type_is_client(type) &&
-                                fix_v3_filter_stack_server_side_ordering;
-  DependencyTracker dependencies{reverse_ordering};
-  std::vector<Filter> terminal_filters;
+    DependencyTracker& dependencies) {
   for (const auto& registration : filter_registrations) {
-    if (registration->terminal_) {
-      GRPC_CHECK(registration->after_.empty());
-      GRPC_CHECK(registration->before_.empty());
-      GRPC_CHECK(!registration->before_all_);
-      GRPC_CHECK_EQ(registration->ordering_, Ordering::kDefault);
-      terminal_filters.emplace_back(
-          registration->name_, registration->filter_, nullptr,
-          std::move(registration->predicates_), registration->version_,
-          registration->ordering_, registration->registration_source_);
-    } else {
+    if (!registration->terminal_) {
       dependencies.Declare(registration.get());
     }
   }
@@ -406,17 +393,64 @@ ChannelInit::SortFilterRegistrationsByDependencies(
       }
     }
   }
-  // Phase 2: Build a list of filters in dependency order.
-  // We can simply iterate through and add anything with no dependency.
-  // We then remove that filter from the dependency list of all other filters.
-  // We repeat until we have no more filters to add.
   dependencies.FinishDependencyMap();
+}
+
+void ChannelInit::SortFilterRegistrationsByDependencies(
+    StackConfig& stack_config,
+    const std::vector<std::unique_ptr<ChannelInit::FilterRegistration>>&
+        filter_registrations,
+    grpc_channel_stack_type type, channelz::PropertyTable& filter_ordering,
+    bool fix_v3_filter_stack_server_side_ordering) {
+  // Phase 1: Build a map from filter to the set of filters that must be
+  // initialized before it.
+  // We order this map (and the set of dependent filters) by filter name to
+  // ensure algorithm ordering stability is deterministic for a given build.
+  // We should not require this, but at the time of writing it's expected that
+  // this will help overall stability.
+  std::vector<Filter> terminal_filters;
+  for (const auto& registration : filter_registrations) {
+    if (registration->terminal_) {
+      GRPC_CHECK(registration->after_.empty());
+      GRPC_CHECK(registration->before_.empty());
+      GRPC_CHECK(!registration->before_all_);
+      GRPC_CHECK_EQ(registration->ordering_, Ordering::kDefault);
+      terminal_filters.emplace_back(
+          registration->name_, registration->filter_, nullptr,
+          std::move(registration->predicates_), registration->version_,
+          registration->ordering_, registration->registration_source_);
+    }
+  }
+
+  DependencyTracker dependencies{/*reverse_ordering=*/false};
+  BuildDependencyTracker(filter_registrations, dependencies);
+
   std::vector<Filter> filters;
-  while (auto registration = dependencies.Next()) {
+  absl::flat_hash_map<const FilterRegistration*, size_t> idx_map;
+  while (auto* registration = dependencies.Next()) {
+    idx_map[registration] = filters.size();
     filters.emplace_back(
         registration->name_, registration->filter_, registration->filter_adder_,
         std::move(registration->predicates_), registration->version_,
         registration->ordering_, registration->registration_source_);
+  }
+
+  std::vector<size_t> v1_filter_indices;
+  const bool need_v1_compat_order = !grpc_channel_stack_type_is_client(type) &&
+                                    fix_v3_filter_stack_server_side_ordering;
+  if (need_v1_compat_order) {
+    // Rerun the same topological sort algorithm but invert the ordering.
+    // Adds an override "v1_filter_indices" on top for backward compatibility.
+    DependencyTracker v1_dependencies{/*reverse_ordering=*/true};
+    BuildDependencyTracker(filter_registrations, v1_dependencies);
+    while (auto* registration = v1_dependencies.Next()) {
+      v1_filter_indices.push_back(idx_map.at(registration));
+    }
+    if (GRPC_TRACE_FLAG_ENABLED(channel_stack)) {
+      PrintChannelStackTrace("V1 COMPAT ", type, filter_registrations,
+                             v1_dependencies, filters, v1_filter_indices,
+                             terminal_filters);
+    }
   }
 
   for (const auto& filter : filters) {
@@ -433,10 +467,14 @@ ChannelInit::SortFilterRegistrationsByDependencies(
   }
   // Log out the graph we built if that's been requested.
   if (GRPC_TRACE_FLAG_ENABLED(channel_stack)) {
-    PrintChannelStackTrace(type, filter_registrations, dependencies, filters,
-                           terminal_filters);
+    std::vector<size_t> default_indices(filters.size());
+    std::iota(default_indices.begin(), default_indices.end(), 0);
+    PrintChannelStackTrace("", type, filter_registrations, dependencies,
+                           filters, default_indices, terminal_filters);
   }
-  return std::tuple(std::move(filters), std::move(terminal_filters));
+  stack_config.filters = std::move(filters);
+  stack_config.terminators = std::move(terminal_filters);
+  stack_config.v1_filter_indices = std::move(v1_filter_indices);
 }
 
 std::vector<ChannelInit::Filter> ChannelInit::SortFusedFilterRegistrations(
@@ -478,11 +516,10 @@ ChannelInit::StackConfig ChannelInit::BuildStackConfig(
   }
   channelz::PropertyTable filter_ordering;
 
-  auto sorted_filters = SortFilterRegistrationsByDependencies(
-      filter_registrations, type, filter_ordering,
+  StackConfig stack_config;
+  SortFilterRegistrationsByDependencies(
+      stack_config, filter_registrations, type, filter_ordering,
       fix_v3_filter_stack_server_side_ordering);
-  std::vector<Filter> filters = std::move(std::get<0>(sorted_filters));
-  std::vector<Filter> terminal_filters = std::move(std::get<1>(sorted_filters));
 
   std::vector<Filter> fused_filters =
       SortFusedFilterRegistrations(fused_filter_registrations);
@@ -495,23 +532,26 @@ ChannelInit::StackConfig ChannelInit::BuildStackConfig(
   // Right now it forces too many tests to know about channel
   // initialization, either by supplying a valid configuration or by
   // including an opt-out flag.
-  if (terminal_filters.empty() && type != GRPC_CLIENT_DYNAMIC) {
+  if (stack_config.terminators.empty() && type != GRPC_CLIENT_DYNAMIC) {
     VLOG(2) << "No terminal filters registered for channel stack type "
             << grpc_channel_stack_type_string(type)
             << "; this is common for unit tests messing with "
                "CoreConfiguration, but will result in a "
                "ChannelInit::CreateStack that never completes successfully.";
   }
-  return StackConfig{std::move(filters), std::move(fused_filters),
-                     std::move(terminal_filters),
-                     std::move(post_processor_functions), filter_ordering};
+  stack_config.fused_filters = std::move(fused_filters);
+  stack_config.post_processors = std::move(post_processor_functions);
+  stack_config.filter_ordering = std::move(filter_ordering);
+
+  return stack_config;
 };
 
 void ChannelInit::PrintChannelStackTrace(
-    grpc_channel_stack_type type,
+    absl::string_view label, grpc_channel_stack_type type,
     const std::vector<std::unique_ptr<ChannelInit::FilterRegistration>>&
         registrations,
     const DependencyTracker& dependencies, const std::vector<Filter>& filters,
+    const std::vector<size_t>& filter_indices,
     const std::vector<Filter>& terminal_filters) {
   // It can happen that multiple threads attempt to construct a core config at
   // once.
@@ -523,8 +563,8 @@ void ChannelInit::PrintChannelStackTrace(
   // List the channel stack type (since we'll be repeatedly printing graphs in
   // this loop).
 
-  LOG(INFO) << "ORDERED CHANNEL STACK " << grpc_channel_stack_type_string(type)
-            << ":";
+  LOG(INFO) << "ORDERED " << label << "CHANNEL STACK "
+            << grpc_channel_stack_type_string(type) << ":";
   // First build up a map of filter -> file:line: strings, because it helps
   // the readability of this log to get later fields aligned vertically.
   absl::flat_hash_map<UniqueTypeName, std::string> loc_strs;
@@ -570,7 +610,8 @@ void ChannelInit::PrintChannelStackTrace(
   //  - If A is registered with .After({B}), then A will be 'after' B here.
   //  - If B is registered with .Before({A}), then A will be 'after' B here.
   //  - If B is registered as BeforeAll, then A will be 'after' B here.
-  for (const auto& filter : filters) {
+  for (size_t idx : filter_indices) {
+    const auto& filter = filters[idx];
     auto after = dependencies.DependenciesFor(filter.name);
     std::string after_str;
     if (!after.empty()) {
@@ -619,10 +660,10 @@ bool ChannelInit::Filter::CheckPredicates(const ChannelArgs& args) const {
 
 bool ChannelInit::CreateStack(ChannelStackBuilder* builder) const {
   const auto& stack_config = stack_configs_[builder->channel_stack_type()];
-  auto filter_list =
-      SelectFiltersByPredicate<false>(stack_config.filters, builder);
+  auto filter_list = SelectFiltersByPredicate<false>(
+      stack_config.filters, stack_config.v1_filter_indices, builder);
   auto terminal_filter_list =
-      SelectFiltersByPredicate<true>(stack_config.terminators, builder);
+      SelectFiltersByPredicate<true>(stack_config.terminators, {}, builder);
 
   if (terminal_filter_list.size() != 1) {
     int filter_count = terminal_filter_list.size();
