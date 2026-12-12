@@ -50,6 +50,7 @@ namespace testing {
 class Chttp2ServerListenerTestPeer;
 class ActiveConnectionTestPeer;
 class HandshakingStateTestPeer;
+class HandshakingConnectionTestPeer;
 }  // namespace testing
 
 // New ChttpServerListener
@@ -140,41 +141,30 @@ class NewChttp2ServerListener : public Server::ListenerInterface {
     bool shutdown_ = false;
   };
 
-  // Keeps state for an individual connection. Lifetime: Internally refcounted
-  // and owned by Server::ListenerState.
-  // TODO(roth): In a subsequent PR, change this object to exist only
-  // while handshaking is in progress.
-  class HandshakingConnection : public LogicalConnection {
+  // State for an incoming connection while handshaking is in progress.
+  // Owned by the server.
+  class HandshakingConnection
+      : public InternallyRefCounted<HandshakingConnection> {
    public:
     HandshakingConnection(RefCountedPtr<Server::ListenerState> listener_state,
                           grpc_tcp_server* tcp_server,
                           grpc_pollset* accepting_pollset, AcceptorPtr acceptor,
-                          const ChannelArgs& args, MemoryOwner memory_owner);
+                          const ChannelArgs& args);
 
     ~HandshakingConnection() override;
 
     void Start(OrphanablePtr<grpc_endpoint> endpoint, const ChannelArgs& args);
 
-    void SendGoAway() override;
-    void DisconnectImmediately() override;
-
     void Orphan() override;
 
-    // Needed to be able to grab an external weak ref in
-    // NewChttp2ServerListener::OnAccept()
-    using InternallyRefCounted<LogicalConnection>::RefAsSubclass;
-
    private:
+    friend class NewChttp2ServerListener;  // For access to Ref().
+
+    friend class grpc_core::testing::HandshakingConnectionTestPeer;
+
     void StartLocked(OrphanablePtr<grpc_endpoint> endpoint,
                      const ChannelArgs& args);
     void OnHandshakeDoneLocked(absl::StatusOr<HandshakerArgs*> result);
-
-    void OnClose();
-
-    void SendGoAwayImplLocked();
-    void DisconnectImmediatelyImplLocked();
-
-    void MaybeShutdownHandshakeLocked();
 
     const RefCountedPtr<Server::ListenerState> listener_state_;
     WorkSerializer work_serializer_;
@@ -184,16 +174,9 @@ class NewChttp2ServerListener : public Server::ListenerInterface {
     grpc_pollset_set* const interested_parties_;
     const Timestamp deadline_;
 
-    // Remaining fields are protected by WorkSerializer.
-
-    // Gets reset to null when handshaking is done or when it gets
-    // cancelled.
+    // If null, that means we're shutting down.
+    // Protected by WorkSerializer.
     RefCountedPtr<HandshakeManager> handshake_mgr_;
-
-    // Set to the transport when handshaking completes successfully.
-    std::variant<RefCountedPtr<grpc_chttp2_transport>,
-                 RefCountedPtr<http2::Http2ServerTransport>>
-        transport_;
   };
 
   static grpc_error_handle Create(

@@ -33,6 +33,7 @@
 #include <variant>
 
 #include "src/core/ext/transport/chttp2/transport/chttp2_transport.h"
+#include "src/core/ext/transport/chttp2/transport/flow_control.h"
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
@@ -112,17 +113,19 @@ class Http2SettingsHandshaker final : public Handshaker {
 void Http2SettingsHandshaker::DoHandshake(
     HandshakerArgs* args,
     absl::AnyInvocable<void(absl::Status)> on_handshake_done) {
-  if (args->exit_early || args->endpoint == nullptr) {
+  if (args->endpoint == nullptr) {
     InvokeOnHandshakeDone(args, std::move(on_handshake_done), absl::OkStatus());
     return;
   }
   MutexLock lock(mu_);
   args_ = args;
   on_handshake_done_ = std::move(on_handshake_done);
-  // Initialize local settings from channel args.
+  // Initialize local settings from channel args and initial flow control.
   InitLocalSettings(settings_.mutable_local(), is_client_);
   ReadSettingsFromChannelArgs(args_->args, settings_.mutable_local(),
                               is_client_);
+  chttp2::ApplyInitialFlowControlSettings(args_->args,
+                                          settings_.mutable_local());
   // Prepare outgoing connection preface (client only) and initial SETTINGS
   // frame.
   if (is_client_) {
@@ -239,7 +242,8 @@ void Http2SettingsHandshaker::OnReadDoneLocked(absl::Status error) {
     uint8_t buf[kFrameHeaderSize];
     read_buffer_.CopyFirstNBytesIntoBuffer(kFrameHeaderSize, buf);
     Http2FrameHeader hdr = Http2FrameHeader::Parse(buf);
-    if (hdr.type != GRPC_CHTTP2_FRAME_SETTINGS || hdr.flags != 0) {
+    if (hdr.type != GRPC_CHTTP2_FRAME_SETTINGS ||
+        (hdr.flags & GRPC_CHTTP2_FLAG_ACK) != 0) {
       read_done_ = true;
       HandshakeFailedLocked(GRPC_ERROR_CREATE(absl::StrFormat(
           "Expected SETTINGS frame as the first frame, got frame type %d, "
@@ -330,7 +334,7 @@ void Http2SettingsHandshaker::MaybeFinishLocked() {
     read_buffer_.Swap(&args_->read_buffer);
     args_->args =
         args_->args.SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
-            settings_.local(), settings_.peer(), settings_sent_time_));
+            settings_, settings_sent_time_));
   }
   InvokeOnHandshakeDone(args_, std::move(on_handshake_done_),
                         std::move(status_));

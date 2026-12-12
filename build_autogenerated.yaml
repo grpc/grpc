@@ -16766,6 +16766,17 @@ targets:
   deps:
   - gtest
   - grpc_test_util
+- name: inproc_transport_test
+  gtest: true
+  build: test
+  language: c++
+  headers: []
+  src:
+  - test/core/transport/inproc_transport_test.cc
+  deps:
+  - gtest
+  - grpc
+  uses_polling: false
 - name: insecure_credentials_test
   gtest: true
   build: test
@@ -23474,6 +23485,17 @@ targets:
   - gtest
   - grpc_test_util
   uses_polling: false
+- name: server_connection_management_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/event_engine/mock_event_engine.h
+  src:
+  - test/core/server/server_connection_management_test.cc
+  deps:
+  - gtest
+  - grpc_test_util
 - name: server_context_test_spouse_test
   gtest: true
   build: test

@@ -855,14 +855,7 @@ absl::Status Http2ClientTransport::PrepareControlFrames() {
   }
 
   if (apply_settings_result.should_spawn_security_frame_loop) {
-    EventEngine::Endpoint* const endpoint =
-        endpoint_.GetEventEngineEndpoint().get();
-    const SecurityFrameHandler::EndpointExtensionState state =
-        security_frame_handler_->Initialize(endpoint, event_engine_);
-    if (state.is_set) {
-      SpawnInfallibleTransportParty("SecurityFrameLoop",
-                                    UntilTransportClosed(SecurityFrameLoop()));
-    }
+    MaybeInitializeSecurityFrameHandler();
   }
 
   if (!goaway_manager_.IsImmediateGoAway() &&
@@ -1252,10 +1245,9 @@ Http2ClientTransport::Http2ClientTransport(
   const auto* handshake_result =
       channel_args.GetObject<Http2SettingsHandshakeResult>();
   if (handshake_result != nullptr) {
-    settings_->InitFromHandshake(handshake_result->local_settings_sent(),
-                                 handshake_result->peer_initial_settings(),
+    settings_->InitFromHandshake(handshake_result->settings(),
                                  handshake_result->settings_sent_time());
-    flow_control_.FlushedSettings();
+    flow_control_.InitFromHandshake(handshake_result->settings().local());
     EnforceLatestIncomingSettings();
     transport_write_context_.SetFirstWriteCompleted();
   }
@@ -1276,13 +1268,44 @@ Http2ClientTransport::Http2ClientTransport(
   GRPC_HTTP2_CLIENT_DLOG << "Http2ClientTransport::Http2ClientTransport End";
 }
 
+void Http2ClientTransport::MaybeInitializeSecurityFrameHandler() {
+  EventEngine::Endpoint* const endpoint =
+      endpoint_.GetEventEngineEndpoint().get();
+  const SecurityFrameHandler::EndpointExtensionState state =
+      security_frame_handler_->Initialize(endpoint, event_engine_);
+  if (state.is_set) {
+    SpawnInfallibleTransportParty("SecurityFrameLoop",
+                                  UntilTransportClosed(SecurityFrameLoop()));
+  }
+}
+
 void Http2ClientTransport::SpawnTransportLoops() {
   GRPC_HTTP2_CLIENT_DLOG << "Http2ClientTransport::SpawnTransportLoops Begin";
+  if (!transport_write_context_.IsFirstWrite()) {
+    SpawnGuardedTransportParty("SpawnTransportLoops",
+                               [self = RefAsSubclass<Http2ClientTransport>()] {
+                                 self->SpawnTransportLoopsInternal();
+                                 return absl::OkStatus();
+                               });
+    return;
+  }
+  SpawnTransportLoopsInternal();
+}
+
+void Http2ClientTransport::SpawnTransportLoopsInternal() {
+  GRPC_HTTP2_CLIENT_DLOG
+      << "Http2ClientTransport::SpawnTransportLoopsInternal Begin";
+  if (shutdown_tracker_.IsPartyShutdownInitiated()) {
+    return;
+  }
   MaybeSpawnKeepaliveLoop();
   if (!TriggerWriteCycleOrHandleError()) {
     return;
   }
   if (!transport_write_context_.IsFirstWrite()) {
+    if (settings_->IsSecurityFrameExpected()) {
+      MaybeInitializeSecurityFrameHandler();
+    }
     SpawnGuardedTransportParty("ReadLoop", UntilTransportClosed(ReadLoop()));
   }
   MaybeSpawnWaitForSettingsTimeout();
@@ -1302,7 +1325,8 @@ void Http2ClientTransport::SpawnTransportLoops() {
         });
   }
 
-  GRPC_HTTP2_CLIENT_DLOG << "Http2ClientTransport::SpawnTransportLoops End";
+  GRPC_HTTP2_CLIENT_DLOG
+      << "Http2ClientTransport::SpawnTransportLoopsInternal End";
 }
 
 void Http2ClientTransport::ReadChannelArgs(const ChannelArgs& channel_args,

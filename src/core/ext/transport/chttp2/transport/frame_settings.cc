@@ -33,6 +33,7 @@
 #include "src/core/ext/transport/chttp2/transport/internal.h"
 #include "src/core/ext/transport/chttp2/transport/legacy_frame.h"
 #include "src/core/lib/debug/trace.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/telemetry/stats.h"
@@ -71,13 +72,16 @@ grpc_error_handle grpc_chttp2_settings_parser_begin_frame(
   parser->incoming_settings.Init(settings);
   parser->is_ack = 0;
   parser->state = GRPC_CHTTP2_SPS_ID0;
-  if (flags == GRPC_CHTTP2_FLAG_ACK) {
+  const bool is_ack = grpc_core::IsServerConnectionManagementEnabled()
+                          ? (flags & GRPC_CHTTP2_FLAG_ACK) != 0
+                          : flags == GRPC_CHTTP2_FLAG_ACK;
+  if (is_ack) {
     parser->is_ack = 1;
     if (length != 0) {
       return GRPC_ERROR_CREATE("non-empty settings ack frame received");
     }
     return absl::OkStatus();
-  } else if (flags != 0) {
+  } else if (!grpc_core::IsServerConnectionManagementEnabled() && flags != 0) {
     return GRPC_ERROR_CREATE("invalid flags on settings frame");
   } else if (length % 6 != 0) {
     return GRPC_ERROR_CREATE("settings frames must be a multiple of six bytes");

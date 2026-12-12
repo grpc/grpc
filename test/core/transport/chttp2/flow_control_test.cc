@@ -14,6 +14,7 @@
 
 #include "src/core/ext/transport/chttp2/transport/flow_control.h"
 
+#include <grpc/impl/channel_arg_names.h>
 #include <grpc/support/port_platform.h>
 #include <grpc/support/time.h>
 
@@ -21,8 +22,10 @@
 #include <cstdint>
 #include <memory>
 #include <tuple>
+#include <utility>
 
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
+#include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/resource_quota/resource_quota.h"
@@ -410,6 +413,107 @@ TEST_F(FlowControlTest, ReportIfStalledReturnsExpectedStallType) {
                    /*expected_stream_remote_window=*/65535,
                    /*expected_transport_remote_window=*/0,
                    StallType::kTransportStalled);
+}
+
+TEST_F(FlowControlTest, ApplyInitialFlowControlSettingsLowMemoryPressure) {
+  auto* saved_mocker = std::exchange(
+      g_test_only_transport_target_window_estimates_mocker, nullptr);
+  auto quota = MakeResourceQuota("low_pressure_test");
+  ChannelArgs args = ChannelArgs().SetObject(quota);
+  Http2Settings local_settings;
+  ApplyInitialFlowControlSettings(args, local_settings);
+  EXPECT_EQ(local_settings.initial_window_size(), 4u * 1024 * 1024);
+  EXPECT_EQ(local_settings.max_frame_size(), 4u * 1024 * 1024);
+  EXPECT_EQ(local_settings.preferred_receive_crypto_message_size(), 0u);
+
+  TransportFlowControl tfc("test", /*enable_bdp_probe=*/true, &memory_owner_);
+  tfc.InitFromHandshake(local_settings);
+  EXPECT_EQ(tfc.test_only_target_window(), 4 * 1024 * 1024);
+  EXPECT_EQ(tfc.test_only_sent_init_window(), 4u * 1024 * 1024);
+  EXPECT_EQ(tfc.test_only_acked_init_window(), 65535u);
+  EXPECT_EQ(tfc.test_only_target_frame_size(), 4 * 1024 * 1024);
+  EXPECT_EQ(tfc.test_only_target_preferred_rx_crypto_frame_size(), INT_MAX);
+  EXPECT_EQ(tfc.DesiredAnnounceSize(/*writing_anyway=*/true),
+            4u * 1024 * 1024 - 65535u);
+  // Once the handshake SETTINGS ACK arrives, no second SETTINGS is needed.
+  EXPECT_EQ(tfc.SetAckedInitialWindow(local_settings.initial_window_size())
+                .send_initial_window_update(),
+            FlowControlAction::Urgency::NO_ACTION_NEEDED);
+
+  // When preferred rx crypto frame advertisement is enabled alongside TCP
+  // frame size tuning, preferred_receive_crypto_message_size is also updated.
+  ChannelArgs crypto_args =
+      args.Set(GRPC_ARG_EXPERIMENTAL_HTTP2_PREFERRED_CRYPTO_FRAME_SIZE, true);
+  Http2Settings crypto_settings;
+  crypto_settings.SetPreferredReceiveCryptoMessageSize(INT_MAX);
+  ApplyInitialFlowControlSettings(crypto_args, crypto_settings);
+  if (IsTcpFrameSizeTuningEnabled()) {
+    EXPECT_EQ(crypto_settings.preferred_receive_crypto_message_size(),
+              8u * 1024 * 1024);
+    TransportFlowControl crypto_tfc("test", /*enable_bdp_probe=*/true,
+                                    &memory_owner_);
+    crypto_tfc.InitFromHandshake(crypto_settings);
+    EXPECT_EQ(crypto_tfc.test_only_target_preferred_rx_crypto_frame_size(),
+              8 * 1024 * 1024);
+  } else {
+    EXPECT_EQ(crypto_settings.preferred_receive_crypto_message_size(),
+              static_cast<uint32_t>(INT_MAX));
+  }
+  g_test_only_transport_target_window_estimates_mocker = saved_mocker;
+}
+
+TEST_F(FlowControlTest, ApplyInitialFlowControlSettingsHighMemoryPressure) {
+  auto* saved_mocker = std::exchange(
+      g_test_only_transport_target_window_estimates_mocker, nullptr);
+  auto quota = MakeResourceQuota("high_pressure_test");
+  quota->memory_quota()->SetSize(0);
+  ChannelArgs args = ChannelArgs().SetObject(quota);
+  Http2Settings local_settings;
+  ApplyInitialFlowControlSettings(args, local_settings);
+  EXPECT_EQ(local_settings.initial_window_size(), 0u);
+  EXPECT_EQ(local_settings.max_frame_size(), 16384u);
+
+  TransportFlowControl tfc("test", /*enable_bdp_probe=*/true, &memory_owner_);
+  tfc.InitFromHandshake(local_settings);
+  EXPECT_EQ(tfc.test_only_sent_init_window(), 0u);
+  EXPECT_EQ(tfc.test_only_target_frame_size(), 16384);
+  EXPECT_EQ(tfc.DesiredAnnounceSize(/*writing_anyway=*/true), 0u);
+  g_test_only_transport_target_window_estimates_mocker = saved_mocker;
+}
+
+TEST_F(FlowControlTest, ApplyInitialFlowControlSettingsBdpDisabled) {
+  auto* saved_mocker = std::exchange(
+      g_test_only_transport_target_window_estimates_mocker, nullptr);
+  auto quota = MakeResourceQuota("bdp_disabled_test");
+  ChannelArgs args =
+      ChannelArgs().SetObject(quota).Set(GRPC_ARG_HTTP2_BDP_PROBE, false);
+  Http2Settings local_settings;
+  local_settings.SetInitialWindowSize(100000);
+  ApplyInitialFlowControlSettings(args, local_settings);
+  EXPECT_EQ(local_settings.initial_window_size(), 100000u);
+  EXPECT_EQ(local_settings.max_frame_size(), 16384u);
+  g_test_only_transport_target_window_estimates_mocker = saved_mocker;
+}
+
+TEST_F(FlowControlTest, ApplyInitialFlowControlSettingsUsesTestMocker) {
+  // Uses the global TransportTargetWindowEstimatesMocker installed in main(),
+  // which returns 16384 whenever current_target > 16384 and 1 MiB otherwise.
+  auto quota = MakeResourceQuota("mocker_test");
+  Http2Settings local_settings;
+  ApplyInitialFlowControlSettings(ChannelArgs().SetObject(quota),
+                                  local_settings);
+  EXPECT_EQ(local_settings.initial_window_size(), 16384u);
+  EXPECT_EQ(local_settings.max_frame_size(), 16384u);
+
+  // With GRPC_ARG_HTTP2_STREAM_LOOKAHEAD_BYTES <= 16384, mocker sees
+  // current_target == 16384 and returns 1 MiB.
+  Http2Settings local_settings_small;
+  ApplyInitialFlowControlSettings(
+      ChannelArgs().SetObject(quota).Set(GRPC_ARG_HTTP2_STREAM_LOOKAHEAD_BYTES,
+                                         16384),
+      local_settings_small);
+  EXPECT_EQ(local_settings_small.initial_window_size(), 1024u * 1024);
+  EXPECT_EQ(local_settings_small.max_frame_size(), 1024u * 1024);
 }
 }  // namespace chttp2
 }  // namespace grpc_core
