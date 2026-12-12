@@ -52,7 +52,7 @@ let package = Package(
 
   dependencies: [
     .package(url: "https://github.com/firebase/abseil-cpp-SwiftPM.git", "0.20260526.0"..<"0.20260527.0"),
-    .package(url: "https://github.com/firebase/boringssl-SwiftPM.git", "0.41.0"..<"0.42.0"),
+    .package(url: "https://github.com/firebase/boringssl-SwiftPM.git", "0.44.0"..<"0.45.0"),
   ],
 
   targets: [
@@ -471,6 +471,8 @@ let package = Package(
         "src/core/ext/transport/chttp2/transport/http2_server_transport.h",
         "src/core/ext/transport/chttp2/transport/http2_settings.cc",
         "src/core/ext/transport/chttp2/transport/http2_settings.h",
+        "src/core/ext/transport/chttp2/transport/http2_settings_handshaker.cc",
+        "src/core/ext/transport/chttp2/transport/http2_settings_handshaker.h",
         "src/core/ext/transport/chttp2/transport/http2_settings_manager.cc",
         "src/core/ext/transport/chttp2/transport/http2_settings_manager.h",
         "src/core/ext/transport/chttp2/transport/http2_settings_promises.h",

@@ -107,6 +107,7 @@ ServerConfigSelectorInterceptor::ServerConfigSelectorInterceptor(
 }
 
 void ServerConfigSelectorInterceptor::Init(const ChannelArgs& /*args*/) {
+  MutexLock lock(mu_);
   // Start watch for ServerConfigSelector.
   watcher_ = std::make_shared<Watcher>(
       WeakRef().TakeAsSubclass<ServerConfigSelectorInterceptor>());
@@ -164,6 +165,8 @@ class FilterChainBuilderImpl final : public FilterChainBuilder {
 
 void ServerConfigSelectorInterceptor::OnConfigSelectorUpdate(
     absl::StatusOr<RefCountedPtr<ServerConfigSelector>> config_selector) {
+  MutexLock lock(mu_);
+  if (shutdown_) return;
   if (!config_selector.ok()) {
     config_selector_.Set(config_selector.status());
     return;
@@ -176,6 +179,8 @@ void ServerConfigSelectorInterceptor::OnConfigSelectorUpdate(
 }
 
 void ServerConfigSelectorInterceptor::Orphaned() {
+  MutexLock lock(mu_);
+  shutdown_ = true;
   args_ = ChannelArgs();
   server_config_selector_provider_->CancelWatch(std::move(watcher_));
   server_config_selector_provider_.reset();
