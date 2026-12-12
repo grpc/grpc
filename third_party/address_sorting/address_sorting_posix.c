@@ -63,9 +63,10 @@ static bool posix_source_addr_factory_get_source_addr(
                 (socklen_t)dest_addr->len) != -1) {
       address_sorting_address found_source_addr;
       memset(&found_source_addr, 0, sizeof(found_source_addr));
-      found_source_addr.len = sizeof(found_source_addr.addr);
+      socklen_t found_source_addr_len = sizeof(found_source_addr.addr);
       if (getsockname(s, (struct sockaddr*)&found_source_addr.addr,
-                      (socklen_t*)&found_source_addr.len) != -1) {
+                      &found_source_addr_len) != -1) {
+        found_source_addr.len = found_source_addr_len;
         source_addr_exists = true;
         *source_addr = found_source_addr;
       }
