@@ -51,9 +51,26 @@ build:macos   --host_cxxopt='-std=c++17'
 build:freebsd   --cxxopt='-std=c++17'
 build:freebsd   --host_cxxopt='-std=c++17'
 
+# TODO(weizheyuan): Remove -Wno-invalid-partial-specialization
+# after upgrading to abseil 20260817.0.
+# Needed for compiling with abseil on Clang < 16
+# See also
+#   - https://github.com/abseil/abseil-cpp/issues/2073)
+#   - https://github.com/grpc/grpc/issues/43837
+build:linux   --cxxopt=-Wno-invalid-partial-specialization
+build:linux   --host_cxxopt=-Wno-invalid-partial-specialization
+build:macos   --cxxopt=-Wno-invalid-partial-specialization
+build:macos   --host_cxxopt=-Wno-invalid-partial-specialization
+build:freebsd --cxxopt=-Wno-invalid-partial-specialization
+build:freebsd --host_cxxopt=-Wno-invalid-partial-specialization
+
 # Don't trigger --config=<host platform> when cross-compiling.
 build:android --noenable_platform_specific_config
+build:android --cxxopt=-Wno-invalid-partial-specialization
+build:android --host_cxxopt=-Wno-invalid-partial-specialization
 build:ios --noenable_platform_specific_config
+build:ios --cxxopt=-Wno-invalid-partial-specialization
+build:ios --host_cxxopt=-Wno-invalid-partial-specialization
 
 build --client_env=CC=clang
 build --copt=-DGRPC_BAZEL_BUILD
@@ -77,6 +94,8 @@ build:clang-cl --extra_execution_platforms=//:x64_windows-clang-cl
 build:clang-cl --incompatible_enable_cc_toolchain_resolution
 build:clang-cl --define=use_strict_warning_windows=true
 build:clang-cl --compiler=clang-cl
+build:clang-cl --cxxopt=-Wno-invalid-partial-specialization
+build:clang-cl --host_cxxopt=-Wno-invalid-partial-specialization
 
 build:asan --strip=never
 build:asan --copt=-fsanitize=address
