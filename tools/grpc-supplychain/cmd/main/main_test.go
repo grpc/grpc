@@ -95,7 +95,7 @@ func getSortedDepSlice(depMap map[string]sbomDep) []sbomDep {
 func TestDfsBazelGraph(t *testing.T) {
 	depRoot, err := getBazelDepGraphData()
 	if err != nil {
-		t.Error("unable to fetch bazel dependency graph data from bazel_mod_graph.json")
+		t.Fatalf("unable to fetch bazel dependency graph data from bazel_mod_graph.json with err:\n%s", err)
 	}
 	depMap := map[string]sbomDep{}
 	dfsBazelGraph(*depRoot, depMap)
@@ -212,11 +212,10 @@ func TestGetRoot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getRoot returned error: %v", err)
 	}
-	rootCpe := fmt.Sprintf("cpe:%s:a:grpc:grpc:%s:*:*:*:*:*:*:*", cpeVersion, version)
 	moduleKey := name + "@" + version
 	dependencies := []string{"abseil-cpp@20260526.0", "bazel_skylib@1.9.0"}
 	purl := "pkg:github/" + name + "/" + name + "@" + rootHash
-	expectedRootDep := sbomDep{Key: moduleKey, Name: name, Version: version, ApparentName: "com_github_grpc_grpc", DependsOn: dependencies, BomRef: moduleKey, Purl: purl, Cpe: rootCpe, Type: "library"}
+	expectedRootDep := sbomDep{Key: moduleKey, Name: name, Version: version, ApparentName: "com_github_grpc_grpc", DependsOn: dependencies, BomRef: moduleKey, Purl: purl, Type: "library"}
 
 	if !sbomDepEqual(rootDep, expectedRootDep) {
 		t.Errorf("expected root:\n%+v\ngot:\n%+v\n", expectedRootDep, rootDep)
@@ -272,7 +271,7 @@ func TestHashToVersion(t *testing.T) {
 	for _, purl := range expectedPurls {
 		urlObject, err := packageurl.FromString(purl)
 		if err != nil {
-			t.Errorf("fatal error parsing PURL %s", purl)
+			t.Fatalf("fatal error parsing PURL %s with error:\n%s", purl, err.Error())
 		}
 		purlVersions = append(purlVersions, urlObject.Version)
 		repoUrl, err := getRepoUrl(urlObject)
@@ -336,12 +335,14 @@ func TestCompleteDepMetadata(t *testing.T) {
 
 func TestAddPipDeps(t *testing.T) {
 	depMap := map[string]sbomDep{}
-	addPipDeps(depMap, filepath.Join(getTestDataPath(), "fixture-requirements.bazel.lock"))
+	rootDep := sbomDep{}
+	addPipDeps(depMap, filepath.Join(getTestDataPath(), "fixture-requirements.bazel.lock"), &rootDep)
 	for i, dep := range getSortedDepSlice(depMap) {
 		if !sbomDepEqual(dep, expectedPipThinSboms[i]) {
 			t.Errorf("\nexpected:\n%+v\ngot:\n%+v\n", expectedPipThinSboms[i], dep)
 		}
 	}
+	// TODO: test rootDep
 }
 
 var fakeCompleteMetadataPipRunner commandRunner = func(_, _ string, _ ...string) ([]byte, []byte, error) {
@@ -350,13 +351,15 @@ var fakeCompleteMetadataPipRunner commandRunner = func(_, _ string, _ ...string)
 
 func TestPipCompleteDepMetadata(t *testing.T) {
 	depMap := map[string]sbomDep{}
-	addPipDeps(depMap, filepath.Join(getTestDataPath(), "fixture-requirements.bazel.lock"))
+	rootDep := sbomDep{}
+	addPipDeps(depMap, filepath.Join(getTestDataPath(), "fixture-requirements.bazel.lock"), &rootDep)
 	for i, dep := range getSortedDepSlice(depMap) {
 		completeDepMetadata(&dep, fakeCompleteMetadataPipRunner)
 		if !sbomDepEqual(dep, expectedPipSboms[i]) {
 			t.Errorf("\nexpected:\n%+v\ngot:\n%+v\n", expectedPipSboms[i], dep)
 		}
 	}
+	// TODO: test rootDep
 }
 
 // embedded test fixtures for bazel dependencies
@@ -700,8 +703,9 @@ var (
 			},
 			Properties: []sbomProperty{{"grpc:pip:marker", "python_version < \"3.15\""}}},
 		sbomDep{Key: "pypi:twisted@24.11.0",
-			Name:    "twisted",
-			Version: "24.11.0",
+			Name:      "twisted",
+			Version:   "24.11.0",
+			DependsOn: []string{"pypi:attrs@25.1.0", "pypi:automat@24.8.1"},
 			Hash: []string{
 				"sha256-695d0556d5ec579dcc464d2856b634880ed1319f45b10d19043f2b57eb0115b5",
 				"sha256-fe403076c71f04d5d2d789a755b687c5637ec3bcd3b2b8252d76f2ba65f54261",
@@ -772,12 +776,13 @@ var (
 			Properties: []sbomProperty{{"grpc:pip:marker", "python_version < \"3.15\""}},
 		},
 		sbomDep{Key: "pypi:twisted@24.11.0",
-			Name:    "twisted",
-			Version: "24.11.0",
-			Purl:    "pkg:pypi/twisted@24.11.0",
-			BomRef:  "pypi:twisted@24.11.0",
-			Cpe:     fmt.Sprintf("cpe:%s:a:twisted:twisted:24.11.0:*:*:*:*:*:*:*", cpeVersion),
-			Type:    "library",
+			Name:      "twisted",
+			Version:   "24.11.0",
+			DependsOn: []string{"pypi:attrs@25.1.0", "pypi:automat@24.8.1"},
+			Purl:      "pkg:pypi/twisted@24.11.0",
+			BomRef:    "pypi:twisted@24.11.0",
+			Cpe:       fmt.Sprintf("cpe:%s:a:twisted:twisted:24.11.0:*:*:*:*:*:*:*", cpeVersion),
+			Type:      "library",
 			Hash: []string{
 				"sha256-695d0556d5ec579dcc464d2856b634880ed1319f45b10d19043f2b57eb0115b5",
 				"sha256-fe403076c71f04d5d2d789a755b687c5637ec3bcd3b2b8252d76f2ba65f54261",

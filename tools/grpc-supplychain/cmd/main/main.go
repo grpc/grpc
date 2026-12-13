@@ -113,6 +113,8 @@ const httpArchiveUsageSuffix = "%@bazel_tools//tools/build_defs/repo:http.bzl ht
 
 const mirrorPrefix = "/grpc-bazel-mirror/"
 
+const pipLockfileName = "requirements.bazel.txt"
+
 type commandRunner func(dir, name string, args ...string) (stdout, stderr []byte, err error)
 
 // This is always used as the commandRunner for the application proper,
@@ -226,7 +228,7 @@ func genSupplyChain() {
 	depMap := map[string]sbomDep{}
 	root := addBazelGraph(depMap, runCommand)
 	if pyReqFile, err := findPyReqFile(workingDir); err == nil {
-		addPipDeps(depMap, pyReqFile)
+		addPipDeps(depMap, pyReqFile, &root)
 	}
 	depKeys := slices.Sorted(maps.Keys(depMap))
 	for _, k := range depKeys {
@@ -471,9 +473,7 @@ func getRootPurl(root bazelDep, command commandRunner) (purl string, err error) 
 	return "pkg:" + string(repoType) + "/" + root.Name + "/" + root.Name + "@" + commitHash, nil
 }
 
-// TODO: unit test
 func getRoot(root bazelDep, command commandRunner) (rootDep sbomDep, err error) {
-	// TODO: dependsOn is missing http_archives and direct extension hub pins
 	var dependsOn []string
 	for _, dep := range root.Dependencies {
 		dependsOn = append(dependsOn, dep.Key)
@@ -485,8 +485,7 @@ func getRoot(root bazelDep, command commandRunner) (rootDep sbomDep, err error) 
 		return sbomDep{}, err
 	}
 
-	// This is a stopgap.
-	rootCpe := fmt.Sprintf("cpe:%s:a:grpc:grpc:%s:*:*:*:*:*:*:*", cpeVersion, root.Version)
+	// note that the root lacks a CPE
 	return sbomDep{
 		Key:          rootKey,
 		Name:         root.Name,
@@ -495,13 +494,14 @@ func getRoot(root bazelDep, command commandRunner) (rootDep sbomDep, err error) 
 		DependsOn:    dependsOn,
 		BomRef:       rootKey,
 		Purl:         rootPurl,
-		Cpe:          rootCpe,
 		Type:         "library",
 	}, nil
 }
 
 // Return value gives hub repo names from the root module imports so that
 // handling dependencies from hubs downstream has necessary metadata.
+// Right now, this is a little crude, in that it works partly by mutating
+// depMap and partly be returning the root as an sbomDep struct.
 func addBazelGraph(depMap map[string]sbomDep, command commandRunner) sbomDep {
 	// including extension_info=repos let's us include any repos imported with
 	// use_repo under extensionUsages on nodes.
@@ -523,16 +523,18 @@ func addBazelGraph(depMap map[string]sbomDep, command commandRunner) sbomDep {
 	// It's assumed that no dependency will be listed multiple times
 	// with different versions in the `bazel mod graph` output.
 	dfsBazelGraph(depGraph, depMap)
-	addRootHttpArchive(depGraph, depMap)
+	var httpArchives []string
+	addRootHttpArchive(depGraph, depMap, &httpArchives)
 
 	root, err := getRoot(depGraph, command)
 	if err != nil {
 		panic(err)
 	}
+	root.DependsOn = append(root.DependsOn, httpArchives...)
 	return root
 }
 
-func addRootHttpArchive(root bazelDep, depMap map[string]sbomDep) {
+func addRootHttpArchive(root bazelDep, depMap map[string]sbomDep, httpArchives *[]string) {
 	for _, usage := range root.ExtensionUsages {
 		if !strings.HasSuffix(usage.Key, httpArchiveUsageSuffix) {
 			continue
@@ -542,6 +544,7 @@ func addRootHttpArchive(root bazelDep, depMap map[string]sbomDep) {
 			if _, exists := depMap[key]; !exists {
 				depMap[key] = sbomDep{Key: key, Name: name, ApparentName: name}
 			}
+			*httpArchives = append(*httpArchives, key)
 		}
 	}
 }
@@ -640,9 +643,7 @@ func findPyReqFile(dir string) (string, error) {
 	return "", fmt.Errorf("ERROR: %s not found in %s", lockFileName, workspace)
 }
 
-// NOTE: for now, ignore hashes from lock file
-
-func processPipDep(depMap map[string]sbomDep, lineBuffer []string) {
+func processPipDep(depMap map[string]sbomDep, lineBuffer []string, lockFileName string, root *sbomDep, depEdges map[string][]string, packageNameToKey map[string]string) {
 	whiteSpaceIdx := strings.IndexFunc(lineBuffer[0], unicode.IsSpace)
 	var packageString string
 	var pipMarker string
@@ -663,24 +664,62 @@ func processPipDep(depMap map[string]sbomDep, lineBuffer []string) {
 		properties = append(properties, sbomProperty{"grpc:pip:marker", pipMarker})
 	}
 	moduleKey := fmt.Sprintf("%s:%s@%s", extensionPrefixes["pip"], name, version)
+	packageNameToKey[name] = moduleKey
 
 	var hashes []string
-	if len(lineBuffer) > 1 {
-		for _, line := range lineBuffer[1:] {
-			line = strings.TrimSuffix(strings.TrimSpace(line), " \\")
-			if strings.HasPrefix(line, "--hash") {
-				_, hashVal, found := strings.Cut(line, "=")
-				if !found {
-					panic(fmt.Sprintf("ERROR: fatal error parsing pip package hashes for lock data %v", lineBuffer))
-				}
-				algorithm, hash, found := strings.Cut(hashVal, ":")
-				if !found {
-					panic(fmt.Sprintf("ERROR: fatal error parsing pip package hashes for lock data %v", lineBuffer))
-				}
-				hashes = append(hashes, algorithm+"-"+hash)
+	i := 1
+	for i < len(lineBuffer) {
+		line := lineBuffer[i]
+		line = strings.TrimSuffix(strings.TrimSpace(line), " \\")
+		if strings.HasPrefix(line, "--hash") {
+			_, hashVal, found := strings.Cut(line, "=")
+			if !found {
+				panic(fmt.Sprintf("ERROR: fatal error parsing pip package hashes for lock data %v", lineBuffer))
 			}
-
+			algorithm, hash, found := strings.Cut(hashVal, ":")
+			if !found {
+				panic(fmt.Sprintf("ERROR: fatal error parsing pip package hashes for lock data %v", lineBuffer))
+			}
+			hashes = append(hashes, algorithm+"-"+hash)
+			i++
+		} else if strings.HasPrefix(line, "# via") {
+			// Assume that dependency lines will immediately follow `# via` line, and that
+			// parent package be listed per line in the via block (the first line can have
+			// zero).
+			remLine := strings.TrimSpace(strings.TrimPrefix(line, "# via"))
+			if remLine == "-r "+lockFileName {
+				root.DependsOn = append(root.DependsOn, moduleKey)
+			} else if len(remLine) > 0 {
+				lineFields := strings.Fields(remLine)
+				if len(lineFields) != 1 {
+					panic("ERROR: unexpected formatting for dependency edges in pip lock file")
+				}
+				depEdges[remLine] = append(depEdges[remLine], moduleKey)
+			}
+			i++
+			for i < len(lineBuffer) {
+				line = strings.TrimSpace(lineBuffer[i])
+				if len(line) <= 2 || line[0] != byte('#') {
+					break
+				}
+				line = strings.TrimSpace(strings.TrimPrefix(line, "#"))
+				if line == "-r "+lockFileName {
+					root.DependsOn = append(root.DependsOn, moduleKey)
+					i++
+					continue
+				}
+				lineFields := strings.Fields(line)
+				if len(lineFields) != 1 {
+					break
+				}
+				remLine = lineFields[0]
+				depEdges[remLine] = append(depEdges[remLine], moduleKey)
+				i++
+			}
+		} else {
+			i++
 		}
+
 	}
 	depMap[moduleKey] = sbomDep{Key: moduleKey, Name: name, Version: version, Hash: hashes, Properties: properties}
 }
@@ -699,14 +738,21 @@ func processPipDep(depMap map[string]sbomDep, lineBuffer []string) {
 //and urls, identified by canonicalName.
 
 // Extension-generated packages aren't in bazel mod graph.
-// TODO: record edges in pip dependency graph.
-func addPipDeps(depMap map[string]sbomDep, pyReqPath string) {
+// Expects pointer to root sbomDep to avoid excessive copying for a node with
+// a relatively large amount of data.
+func addPipDeps(depMap map[string]sbomDep, pyReqPath string, root *sbomDep) {
 	// Contents of the requirements.bazel.lock file (pyReqPath) include all
 	// pip-managed dependencies needed at build time
 	fileBytes, err := os.ReadFile(pyReqPath)
 	if err != nil {
 		panic(err)
 	}
+
+	// There's no guarantee that a package is encountered after the package that depends on it.
+	// Additionally, `# via` lines give the plain package name, not a usable key for depMap.
+	// So these edges have to be added after we've added all the pip dependencies to depMap.
+	depEdges := make(map[string][]string)
+	packageNameToKey := make(map[string]string)
 
 	var lineBuffer []string
 	lines := strings.Split(string(fileBytes), "\n")
@@ -716,6 +762,9 @@ func addPipDeps(depMap map[string]sbomDep, pyReqPath string) {
 			continue
 		}
 		if line[0] == byte('#') {
+			if len(lineBuffer) > 0 {
+				lineBuffer = append(lineBuffer, line)
+			}
 			continue
 		}
 		firstRune, _ := utf8.DecodeRuneInString(line)
@@ -724,13 +773,27 @@ func addPipDeps(depMap map[string]sbomDep, pyReqPath string) {
 			continue
 		}
 		if len(lineBuffer) > 0 {
-			processPipDep(depMap, lineBuffer)
+			processPipDep(depMap, lineBuffer, pipLockfileName, root, depEdges, packageNameToKey)
 		}
 		lineBuffer = lineBuffer[:0]
 		lineBuffer = append(lineBuffer, line)
 	}
 	if len(lineBuffer) > 0 {
-		processPipDep(depMap, lineBuffer)
+		processPipDep(depMap, lineBuffer, pipLockfileName, root, depEdges, packageNameToKey)
+	}
+
+	for depName, children := range depEdges {
+		depKey, ok := packageNameToKey[depName]
+		if !ok {
+			panic(fmt.Sprintf("ERROR: depName from pip packages %s not recognized", depName))
+		}
+		updatedSbom, ok := depMap[depKey]
+		// this is probably not necessary, but good to ensure the invariant holds
+		if !ok {
+			panic(fmt.Sprintf("ERROR: module key from pip packages %s not recognized", depKey))
+		}
+		updatedSbom.DependsOn = append(updatedSbom.DependsOn, children...)
+		depMap[depKey] = updatedSbom
 	}
 }
 
