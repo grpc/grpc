@@ -18,19 +18,25 @@
 
 #include "src/core/ext/transport/chttp2/transport/read_context.h"
 
+#include <grpc/event_engine/event_engine.h>
+
+#include <cstdint>
 #include <optional>
 #include <utility>
 
+#include "src/core/call/metadata_info.h"
 #include "src/core/ext/transport/chttp2/transport/frame.h"
+#include "src/core/ext/transport/chttp2/transport/hpack_parser.h"
+#include "src/core/ext/transport/chttp2/transport/hpack_parser_table.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
 #include "src/core/ext/transport/chttp2/transport/http2_transport.h"
 #include "src/core/ext/transport/chttp2/transport/http2_transport_stats.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
-#include "src/core/util/grpc_check.h"
 #include "test/core/transport/chttp2/http2_common_test_inputs.h"
 #include "test/core/transport/util/mock_promise_endpoint.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/log/log.h"
 
@@ -41,6 +47,10 @@ namespace testing {
 ///////////////////////////////////////////////////////////////////////////////
 // ReadContextTest
 
+// Note: Once any read-path operation returns a connection error, the transport
+// terminates the read loop and stops reading or processing further frames.
+// Tests should not continue feeding frames into `readContext` after a
+// connection error.
 class ReadContextTest : public ::testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
@@ -60,6 +70,10 @@ TEST_P(ReadContextTest, InitialState) {
   // frames.
   EXPECT_FALSE(readContext->IsWaitingForContinuationFrame());
   EXPECT_EQ(readContext->max_new_streams_per_read_cycle(), 32u);
+  EXPECT_FALSE(readContext->IsDiscardingIncomingStream());
+  EXPECT_EQ(readContext->soft_limit(),
+            static_cast<uint32_t>(DEFAULT_MAX_HEADER_LIST_SIZE_SOFT_LIMIT));
+  EXPECT_FALSE(readContext->HasReceivedSettingsAck());
 }
 
 TEST_P(ReadContextTest, MaxNewStreamsZeroIsInvalid) {
@@ -228,6 +242,18 @@ TEST(GetPeerStringTest, GetPeerString) {
       /*ping_on_rst_stream_percent=*/0u, Http2TransportStats(ChannelArgs()));
   EXPECT_EQ(readContext.peer_string(),
             Slice::FromCopiedString("ipv4:127.0.0.1:1234"));
+
+  // Default-constructed ResolvedAddress is empty and fails URI conversion.
+  const grpc_event_engine::experimental::EventEngine::ResolvedAddress
+      invalid_address;
+  EXPECT_CALL(*mock_endpoint.endpoint, GetPeerAddress())
+      .WillRepeatedly(::testing::ReturnRef(invalid_address));
+  const ReadContext unknown_peer_context(
+      /*max_new_streams_per_read_cycle=*/32u, mock_endpoint.promise_endpoint,
+      /*is_client=*/true, GrpcErrors::kMaxSecurityFrameSize,
+      /*ping_on_rst_stream_percent=*/0u, Http2TransportStats(ChannelArgs()));
+  EXPECT_EQ(unknown_peer_context.peer_string(),
+            Slice::FromCopiedString("unknown"));
 }
 
 TEST(GetLocalAddressStringTest, GetLocalAddressString) {
@@ -238,6 +264,18 @@ TEST(GetLocalAddressStringTest, GetLocalAddressString) {
       /*ping_on_rst_stream_percent=*/0u, Http2TransportStats(ChannelArgs()));
   EXPECT_EQ(readContext.local_address_string(),
             Slice::FromCopiedString("ipv4:127.0.0.1:5678"));
+
+  // Default-constructed ResolvedAddress is empty and fails URI conversion.
+  const grpc_event_engine::experimental::EventEngine::ResolvedAddress
+      invalid_address;
+  EXPECT_CALL(*mock_endpoint.endpoint, GetLocalAddress())
+      .WillRepeatedly(::testing::ReturnRef(invalid_address));
+  const ReadContext unknown_local_context(
+      /*max_new_streams_per_read_cycle=*/32u, mock_endpoint.promise_endpoint,
+      /*is_client=*/true, GrpcErrors::kMaxSecurityFrameSize,
+      /*ping_on_rst_stream_percent=*/0u, Http2TransportStats(ChannelArgs()));
+  EXPECT_EQ(unknown_local_context.local_address_string(),
+            Slice::FromCopiedString("unknown"));
 }
 
 TEST_P(ReadContextTest, PeerString) {
@@ -372,8 +410,12 @@ TEST_P(ReadContextTest, MaxInducedFramesPausesReadLoop) {
       /*should_pause=*/false));
 
   // Receiving one more induced frame pushes the counter to the limit.
+  // Use a PING frame here to verify that both SETTINGS and PING frames
+  // increment the shared induced-frames counter and trigger the pause limit.
+  frame_header.length = 8u;
+  frame_header.type = 6u;  // PING frame
   readContext->SetCurrentFrameHeader(frame_header);
-  readContext->OnSettingsFrameReceived();
+  readContext->OnPingFrameReceived();
 
   // The counts should reset upon entering the pause state.
   EXPECT_TRUE(readContext->TestOnlyCheckCounters(
@@ -444,6 +486,8 @@ TEST_P(ReadContextTest, MaxFramesPerReadCyclePausesReadLoop) {
       /*expected_bytes_read=*/expected_total_bytes,
       /*expected_read_count=*/expected_total_frames,
       /*should_pause=*/false));
+  EXPECT_EQ(readContext->GetCurrentFrameHeader(), frame_header);
+  EXPECT_TRUE(readContext->MaybePauseReadLoop().ready());
 
   // Sending one more frame hits the limit and triggers SetPauseReadLoop()
   readContext->SetCurrentFrameHeader(frame_header);
@@ -453,6 +497,12 @@ TEST_P(ReadContextTest, MaxFramesPerReadCyclePausesReadLoop) {
       /*expected_bytes_read=*/0u,
       /*expected_read_count=*/0u,
       /*should_pause=*/true));
+  // Resuming the read loop does not change the counters.
+  readContext->ResumeReadLoopIfPaused();
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/0u,
+      /*expected_read_count=*/0u,
+      /*should_pause=*/false));
 }
 
 TEST_P(ReadContextTest, OnResetFrameEnqueuedIncrementsInducedFrames) {
@@ -529,6 +579,14 @@ TEST_P(ReadContextTest, ResetFrameTriggersPingBasedOnPercent) {
   // increased
   EXPECT_TRUE(
       context_100.OnResetFrameReceived().should_send_ping_on_rst_stream);
+  // While the ping is in flight, additional RST_STREAM frames must not trigger
+  // another ping until the in-flight ping completes.
+  context_100.SetPingOnRstStreamInProgress(true);
+  EXPECT_FALSE(
+      context_100.OnResetFrameReceived().should_send_ping_on_rst_stream);
+  context_100.SetPingOnRstStreamInProgress(false);
+  EXPECT_TRUE(
+      context_100.OnResetFrameReceived().should_send_ping_on_rst_stream);
 
   // Scenario 2: 0% chance to ping
   ReadContext context_0(
@@ -586,6 +644,11 @@ TEST_P(ReadContextTest, ParseAndDiscardHeadersCorruptedBufferedFragments) {
 }
 
 TEST_P(ReadContextTest, ParseAndDiscardHeadersValidData) {
+  readContext->set_soft_limit(12345u);
+  EXPECT_EQ(readContext->soft_limit(), 12345u);
+  readContext->SetMaxHeaderTableSize(1024u);
+  EXPECT_EQ(readContext->parser().hpack_table()->max_bytes(), 1024u);
+
   SliceBuffer valid_hpack_buffer;
   // 0x82 is the HPACK indexed representation for ":method: GET"
   valid_hpack_buffer.Append(Slice::FromCopiedString("\x82"));
@@ -742,6 +805,244 @@ TEST_P(ReadContextTest, ValidateHeaderContinuationForWrongStream) {
   // The validator must reject this because the stream IDs don't match.
   EXPECT_FALSE(result.IsOk());
   EXPECT_EQ(result.GetConnectionErrorCode(), Http2ErrorCode::kProtocolError);
+}
+
+TEST_P(ReadContextTest, DiscardingIncomingStream) {
+  // Verifies that incoming stream discarding defaults to false and reflects
+  // updates via SetIsDiscardingIncomingStream.
+  EXPECT_FALSE(readContext->IsDiscardingIncomingStream());
+  readContext->SetIsDiscardingIncomingStream(true);
+  EXPECT_TRUE(readContext->IsDiscardingIncomingStream());
+  readContext->SetIsDiscardingIncomingStream(false);
+  EXPECT_FALSE(readContext->IsDiscardingIncomingStream());
+}
+
+TEST_P(ReadContextTest, IncomingStreamLimitBeforeSettingsAck) {
+  // Verifies that before the first SETTINGS ACK is received, only the
+  // configured number of incoming streams is accepted, further streams are
+  // rejected with ENHANCE_YOUR_CALM, and receiving SETTINGS ACK lifts the
+  // limit. Applies only to servers.
+  if (GetParam()) return;
+  readContext->SetNumIncomingStreamsBeforeSettingsAck(/*limit=*/1u);
+
+  // One incoming stream fits within the limit.
+  EXPECT_TRUE(
+      readContext->ValidateIncomingStreamBeforeSettingsAck(/*stream_id=*/1u)
+          .IsOk());
+  readContext->ConsumeIncomingStreamBeforeSettingsAck();
+
+  // The second incoming stream exceeds the limit and is rejected.
+  const Http2Status status =
+      readContext->ValidateIncomingStreamBeforeSettingsAck(/*stream_id=*/3u);
+  EXPECT_EQ(status.GetType(), Http2Status::Http2ErrorType::kStreamError);
+  EXPECT_EQ(status.GetStreamErrorCode(), Http2ErrorCode::kEnhanceYourCalm);
+  EXPECT_EQ(status.GetAbslStreamError().message(),
+            GrpcErrors::kRejectStreamBeforeSettingsAck);
+  readContext->ConsumeIncomingStreamBeforeSettingsAck();
+  EXPECT_FALSE(
+      readContext->ValidateIncomingStreamBeforeSettingsAck(/*stream_id=*/3u)
+          .IsOk());
+
+  // Receiving the first SETTINGS ACK removes the limit permanently.
+  readContext->OnSettingsAckReceived();
+  EXPECT_TRUE(readContext->HasReceivedSettingsAck());
+  readContext->ConsumeIncomingStreamBeforeSettingsAck();
+  readContext->SetNumIncomingStreamsBeforeSettingsAck(/*limit=*/0u);
+  EXPECT_TRUE(
+      readContext->ValidateIncomingStreamBeforeSettingsAck(/*stream_id=*/5u)
+          .IsOk());
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Security Frames Limit Testing.
+
+TEST_P(ReadContextTest, ValidateHeaderMaxSecurityFramesPerReadCycle) {
+  // Up to kCurrentCycleMaxSecurityFrames SECURITY frames (mixing empty and
+  // non-empty payloads) are allowed in a single read cycle.
+  Http2FrameHeader security_header;
+  security_header.type = kSecurityFrameType;
+  security_header.flags = 0u;
+  security_header.stream_id = 0u;
+
+  uint64_t expected_bytes_read = 0u;
+  for (uint32_t i = 0u; i < kCurrentCycleMaxSecurityFrames; ++i) {
+    security_header.length = (i % 2u == 0u) ? 0u : 32u;
+    const Http2Status result = readContext->ValidateHeader(
+        /*max_frame_size_setting=*/16384u, security_header,
+        /*last_stream_id=*/0u, /*is_first_settings_processed=*/true);
+    EXPECT_TRUE(result.IsOk());
+    readContext->SetCurrentFrameHeader(security_header);
+    expected_bytes_read += kFrameHeaderSize + security_header.length;
+  }
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/expected_bytes_read,
+      /*expected_read_count=*/kCurrentCycleMaxSecurityFrames,
+      /*should_pause=*/false,
+      /*expected_security_frames=*/kCurrentCycleMaxSecurityFrames));
+
+  // The next SECURITY frame in the same read cycle must trigger an
+  // ENHANCE_YOUR_CALM connection error.
+  security_header.length = 0u;
+  const Http2Status overflow_result = readContext->ValidateHeader(
+      /*max_frame_size_setting=*/16384u, security_header,
+      /*last_stream_id=*/0u, /*is_first_settings_processed=*/true);
+  EXPECT_FALSE(overflow_result.IsOk());
+  EXPECT_EQ(overflow_result.GetType(),
+            Http2Status::Http2ErrorType::kConnectionError);
+  EXPECT_EQ(overflow_result.GetConnectionErrorCode(),
+            Http2ErrorCode::kEnhanceYourCalm);
+  EXPECT_EQ(overflow_result.GetAbslConnectionError().message(),
+            GrpcErrors::kTooManySecurityFrames);
+}
+
+TEST_P(ReadContextTest, ValidateHeaderSecurityFramesResetAcrossReadCycles) {
+  // Verifies that both SetPauseReadLoop() and ResumeReadLoopIfPaused() reset
+  // the per-read-cycle SECURITY frame counter, allowing full quotas in
+  // subsequent cycles until a single cycle exceeds the limit.
+  Http2FrameHeader security_header;
+  security_header.length = 16u;
+  security_header.type = kSecurityFrameType;
+  security_header.flags = 0u;
+  security_header.stream_id = 0u;
+  const uint64_t expected_cycle_bytes =
+      (kFrameHeaderSize + security_header.length) *
+      kCurrentCycleMaxSecurityFrames;
+
+  // Consume the full security frame quota.
+  for (uint32_t i = 0u; i < kCurrentCycleMaxSecurityFrames; ++i) {
+    EXPECT_TRUE(readContext
+                    ->ValidateHeader(/*max_frame_size_setting=*/16384u,
+                                     security_header, /*last_stream_id=*/0u,
+                                     /*is_first_settings_processed=*/true)
+                    .IsOk());
+    readContext->SetCurrentFrameHeader(security_header);
+  }
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/expected_cycle_bytes,
+      /*expected_read_count=*/kCurrentCycleMaxSecurityFrames,
+      /*should_pause=*/false,
+      /*expected_security_frames=*/kCurrentCycleMaxSecurityFrames));
+
+  // Resuming the read loop (e.g., when a write cycle completes) resets the
+  // counter so another full quota succeeds.
+  readContext->ResumeReadLoopIfPaused();
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/0u, /*expected_read_count=*/0u,
+      /*should_pause=*/false, /*expected_security_frames=*/0u));
+  for (uint32_t i = 0u; i < kCurrentCycleMaxSecurityFrames; ++i) {
+    EXPECT_TRUE(readContext
+                    ->ValidateHeader(/*max_frame_size_setting=*/16384u,
+                                     security_header, /*last_stream_id=*/0u,
+                                     /*is_first_settings_processed=*/true)
+                    .IsOk());
+    readContext->SetCurrentFrameHeader(security_header);
+  }
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/expected_cycle_bytes,
+      /*expected_read_count=*/kCurrentCycleMaxSecurityFrames,
+      /*should_pause=*/false,
+      /*expected_security_frames=*/kCurrentCycleMaxSecurityFrames));
+
+  // Pausing the read loop (e.g., due to other read-cycle thresholds)
+  // resets the counter so another full quota succeeds once resumed.
+  for (uint32_t i = 0u; i < GrpcErrors::kDefaultMaxPendingInducedFrames; ++i) {
+    readContext->OnPingFrameReceived();
+  }
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/0u, /*expected_read_count=*/0u,
+      /*should_pause=*/true, /*expected_security_frames=*/0u));
+  readContext->ResumeReadLoopIfPaused();
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/0u, /*expected_read_count=*/0u,
+      /*should_pause=*/false, /*expected_security_frames=*/0u));
+  for (uint32_t i = 0u; i < kCurrentCycleMaxSecurityFrames; ++i) {
+    EXPECT_TRUE(readContext
+                    ->ValidateHeader(/*max_frame_size_setting=*/16384u,
+                                     security_header, /*last_stream_id=*/0u,
+                                     /*is_first_settings_processed=*/true)
+                    .IsOk());
+    readContext->SetCurrentFrameHeader(security_header);
+  }
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/expected_cycle_bytes,
+      /*expected_read_count=*/kCurrentCycleMaxSecurityFrames,
+      /*should_pause=*/false,
+      /*expected_security_frames=*/kCurrentCycleMaxSecurityFrames));
+
+  // The next SECURITY frame in the same read cycle must trigger an
+  // ENHANCE_YOUR_CALM connection error.
+  const Http2Status overflow_result = readContext->ValidateHeader(
+      /*max_frame_size_setting=*/16384u, security_header,
+      /*last_stream_id=*/0u, /*is_first_settings_processed=*/true);
+  EXPECT_FALSE(overflow_result.IsOk());
+  EXPECT_EQ(overflow_result.GetType(),
+            Http2Status::Http2ErrorType::kConnectionError);
+  EXPECT_EQ(overflow_result.GetConnectionErrorCode(),
+            Http2ErrorCode::kEnhanceYourCalm);
+  EXPECT_EQ(overflow_result.GetAbslConnectionError().message(),
+            GrpcErrors::kTooManySecurityFrames);
+}
+
+TEST_P(ReadContextTest, ValidateHeaderSecurityFrameBeforeFirstSettings) {
+  // Receiving a SECURITY frame before the first SETTINGS frame is processed
+  // must fail with a PROTOCOL_ERROR connection error.
+  Http2FrameHeader security_header;
+  security_header.length = 0u;
+  security_header.type = kSecurityFrameType;
+  security_header.flags = 0u;
+  security_header.stream_id = 0u;
+
+  const Http2Status pre_settings_result = readContext->ValidateHeader(
+      /*max_frame_size_setting=*/16384u, security_header,
+      /*last_stream_id=*/0u, /*is_first_settings_processed=*/false);
+  EXPECT_FALSE(pre_settings_result.IsOk());
+  EXPECT_EQ(pre_settings_result.GetType(),
+            Http2Status::Http2ErrorType::kConnectionError);
+  EXPECT_EQ(pre_settings_result.GetConnectionErrorCode(),
+            Http2ErrorCode::kProtocolError);
+}
+
+TEST_P(ReadContextTest, ValidateHeaderOversizedSecurityFrameAtLimit) {
+  // Verifies that size validation runs before the count limit on security
+  // frames. After consuming the full per-read-cycle SECURITY frame quota,
+  // an oversized next SECURITY frame must fail with FRAME_SIZE_ERROR
+  // rather than ENHANCE_YOUR_CALM.
+  Http2FrameHeader security_header;
+  security_header.length = 0u;
+  security_header.type = kSecurityFrameType;
+  security_header.flags = 0u;
+  security_header.stream_id = 0u;
+  const uint64_t expected_cycle_bytes =
+      (kFrameHeaderSize + security_header.length) *
+      kCurrentCycleMaxSecurityFrames;
+
+  for (uint32_t i = 0u; i < kCurrentCycleMaxSecurityFrames; ++i) {
+    EXPECT_TRUE(readContext
+                    ->ValidateHeader(/*max_frame_size_setting=*/65535u,
+                                     security_header, /*last_stream_id=*/0u,
+                                     /*is_first_settings_processed=*/true)
+                    .IsOk());
+    readContext->SetCurrentFrameHeader(security_header);
+  }
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/expected_cycle_bytes,
+      /*expected_read_count=*/kCurrentCycleMaxSecurityFrames,
+      /*should_pause=*/false,
+      /*expected_security_frames=*/kCurrentCycleMaxSecurityFrames));
+
+  Http2FrameHeader oversized_security_header;
+  oversized_security_header.length = GrpcErrors::kMaxSecurityFrameSize + 1u;
+  oversized_security_header.type = kSecurityFrameType;
+  oversized_security_header.flags = 0u;
+  oversized_security_header.stream_id = 0u;
+  const Http2Status oversized_result = readContext->ValidateHeader(
+      /*max_frame_size_setting=*/65535u, oversized_security_header,
+      /*last_stream_id=*/0u, /*is_first_settings_processed=*/true);
+  EXPECT_FALSE(oversized_result.IsOk());
+  EXPECT_EQ(oversized_result.GetType(),
+            Http2Status::Http2ErrorType::kConnectionError);
+  EXPECT_EQ(oversized_result.GetConnectionErrorCode(),
+            Http2ErrorCode::kFrameSizeError);
 }
 
 INSTANTIATE_TEST_SUITE_P(ReadContext, ReadContextTest, ::testing::Bool());

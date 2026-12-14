@@ -56,6 +56,7 @@ Run these after any PH2 code change:
 | `write_cycle_test.cc` | `write_cycle_test` | `grpc_cc_test` | `write_cycle.{h,cc}` |
 | `stream_test.cc` | `stream_test` | `grpc_cc_test` | `stream.h` |
 | `flow_control_manager_test.cc` | `flow_control_manager_test` | `grpc_cc_test` | `flow_control_manager.h` |
+| `http2_transport_stats_test.cc` | `http2_transport_stats_test` | `grpc_cc_test` | `http2_transport_stats.h` |
 
 Notes:
 
@@ -75,7 +76,7 @@ Shared promise-transport helpers in `test/core/transport/util/`:
     `Http2TransportTest`. `EventSequenceEndpoint` scripts endpoint reads and
     writes. Also used by Chaotic Good tests.
 *   `mock_promise_endpoint.h`: gMock `MockEndpoint` and `MockPromiseEndpoint`.
-    Used by `http2_transport_test.cc` and `read_context_test.cc`.
+    Used by `http2_transport_test.cc`, `read_context_test.cc`, and `http2_security_frame_test.cc`.
 
 ## Common Component Tests (Shared by CHTTP2 and PH2)
 
@@ -121,6 +122,7 @@ Notes:
 
 | File | BUILD Target |
 |---|---|
+| `chttp2_security_frame_test.cc` | `chttp2_security_frame_test` |
 | `graceful_shutdown_test.cc` | `graceful_shutdown_test` |
 | `ping_configuration_test.cc` | `ping_configuration_test` |
 | `remove_stream_from_stalled_lists_test.cc` | `remove_stream_from_stalled_lists_test` |
@@ -146,8 +148,6 @@ Notes:
 
 *   `end2end_posix` configs are `#ifdef`-gated. Count is for Linux.
 *   Socketpair configs create the CHTTP2 transport directly. No client channel.
-*   `end2end_vrpc` runs VRPC over CHTTP2 with 3 configs. Gated on
-    `event_engine_client` and `event_engine_listener`.
 
 ## PH2 End-to-End Tests
 
@@ -159,7 +159,7 @@ Notes:
 | Configuration | Experiment Gate | Coverage |
 |---|---|---|
 | PH2 client vs CHTTP2 server | `ph2_client` | 17 configs |
-| CHTTP2 client vs PH2 server | `ph2_server` | 1 insecure config |
+| CHTTP2 client vs PH2 server | `ph2_server` | 16 configs |
 | PH2 client vs PH2 server | `ph2_client_server` | 1 insecure config |
 
 *   C++ end2end skips: see `test/cpp/end2end/AGENTS.md`.

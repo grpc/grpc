@@ -44,6 +44,7 @@
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
 #include "src/core/ext/transport/chttp2/transport/http2_transport.h"
+#include "src/core/ext/transport/chttp2/transport/read_context.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
@@ -3025,6 +3026,278 @@ TEST_F(Http2ServerTransportTest,
       endpoint()->NewStep();
   AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/5u);
   teardown_step->Wait();
+}
+
+TEST_F(Http2ServerTransportTest, TestHttp2ServerTransportRecordsStats) {
+  // Verifies that Http2ServerTransport records all Http2TransportStats metrics
+  // (excluding window update periods):
+  // 1. BeginWrite (http2_writes_begun and http2_write_target_size).
+  // 2. RecordSettingsWrites (non-ACK SETTINGS only).
+  // 3. RecordPingsSent (non-ACK PING only).
+  // 4. RecordSendMessageSize, RecordWriteDataFrameSize, and
+  //    RecordReadDataFrameSize.
+  // 5. MaybeRecordStall (http2_stream_stalls and http2_transport_stalls).
+  // 6. RecordStreamWindowUpdate and RecordTransportWindowUpdate increments.
+  ExecCtx ctx;
+  const Http2GlobalStatsTestHelper stats_helper;
+
+  // Step 1: Initialize the server transport with BDP probe and keepalive
+  // disabled, and exchange initial settings.
+  InitTransport(
+      GetChannelArgs()
+          .Set(GRPC_ARG_KEEPALIVE_TIME_MS, std::numeric_limits<int>::max())
+          .Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
+  SpawnTransportLoopsAndExchangeSettings();
+
+  // Step 2: Client sets INITIAL_WINDOW_SIZE = 0 and MAX_FRAME_SIZE = 65535.
+  const std::shared_ptr<EventSequenceEndpoint::Step> settings_step =
+      endpoint()->NewStep();
+  const std::vector<Http2SettingsFrame::Setting> peer_settings = {
+      {Http2Settings::kInitialWindowSizeWireId, 0u},
+      {Http2Settings::kMaxFrameSizeWireId, 65535u},
+  };
+  settings_step->ThenPerformRead({
+      helper_.SerializedSettingsFrame(peer_settings),
+  });
+  settings_step->ThenExpectWrite({
+      helper_.SerializedSettingsFrameAck(),
+  });
+  settings_step->Wait();
+
+  // Step 3: Server sends an outgoing PING and receives PING ACK.
+  StrictMock<MockFunction<void()>> ping_ack_received;
+  EXPECT_CALL(ping_ack_received, Call());
+  uint64_t opaque_id = 0u;
+  const std::shared_ptr<EventSequenceEndpoint::Step> ping_step =
+      endpoint()->NewStep();
+  ping_step->ThenExpectWrite([this, &opaque_id](SliceBuffer& buffer) {
+    opaque_id = VerifyPingFrameAndReturnOpaqueId(buffer, /*is_ack=*/false);
+  });
+  server_transport()->TestOnlySpawnPromise("PingRequest", [this,
+                                                           &ping_ack_received] {
+    return Map(
+        TrySeq(
+            [this] { return server_transport()->TestOnlyTriggerWriteCycle(); },
+            [this] { return server_transport()->TestOnlySendPing([] {}); }),
+        [&ping_ack_received](const absl::Status status) {
+          EXPECT_TRUE(status.ok());
+          ping_ack_received.Call();
+          return Empty{};
+        });
+  });
+  ping_step->Wait();
+  event_engine()->Tick();
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> ping_ack_step =
+      endpoint()->NewStep();
+  ping_ack_step->ThenPerformRead(
+      {helper_.SerializedPingFrame(/*ack=*/true, /*opaque=*/opaque_id)});
+  ping_ack_step->Wait();
+  event_engine()->Tick();
+
+  // Step 4: Register a server stream handler that pulls client initial metadata
+  // and request message, then pushes server initial metadata, two response
+  // messages, and trailing metadata.
+  const std::string large_server_message_payload(
+      Http2Settings::kDefaultInitialWindowSize - kGrpcHeaderSizeInBytes, 'a');
+
+  AddStream([large_server_message_payload](CallHandler call_handler) {
+    return [call_handler, large_server_message_payload]() mutable {
+      return TrySeq(
+          call_handler.PullClientInitialMetadata(),
+          [call_handler](ClientMetadataHandle /*metadata*/) mutable {
+            return Map(call_handler.PullMessage(),
+                       [](ClientToServerNextMessage next_msg) -> StatusFlag {
+                         EXPECT_TRUE(next_msg.ok());
+                         EXPECT_TRUE(next_msg.has_value());
+                         return Success{};
+                       });
+          },
+          [call_handler]() mutable {
+            return call_handler.PushServerInitialMetadata(
+                ServerMetadataFromStatus(absl::OkStatus()));
+          },
+          [call_handler, large_server_message_payload]() mutable {
+            return call_handler.PushMessage(Arena::MakePooled<Message>(
+                SliceBuffer(
+                    Slice::FromCopiedString(large_server_message_payload)),
+                0u));
+          },
+          [call_handler]() mutable {
+            return call_handler.PushMessage(Arena::MakePooled<Message>(
+                SliceBuffer(Slice::FromCopiedString(kString1)), 0u));
+          },
+          [call_handler]() mutable {
+            const StatusFlag push_status =
+                call_handler.PushServerTrailingMetadata(
+                    ServerMetadataFromStatus(absl::CancelledError()));
+            EXPECT_TRUE(push_status.ok());
+          });
+    };
+  });
+
+  // Step 5: Client sends HEADERS, a request DATA frame, and an empty
+  // end-of-stream DATA frame. Server writes transport WINDOW_UPDATE and initial
+  // metadata HEADERS, recording a stream stall because the client's initial
+  // stream window is 0 while the transport window is 65535.
+  const size_t expected_read_data_frame_size =
+      kString3.size() + kGrpcHeaderSizeInBytes;
+  const std::shared_ptr<EventSequenceEndpoint::Step> headers_step =
+      endpoint()->NewStep();
+  headers_step->ThenPerformRead({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false),
+      helper_.SerializedDataFrame(kString3, /*stream_id=*/1u,
+                                  /*end_stream=*/false),
+      helper_.SerializedEmptyDataFrame(/*stream_id=*/1u, /*end_stream=*/true),
+  });
+  headers_step->ThenExpectWrite({
+      helper_.SerializedWindowUpdateFrame(
+          /*stream_id=*/0u,
+          /*increment=*/static_cast<uint32_t>(expected_read_data_frame_size)),
+      helper_.SerializedHeaderFrame(
+          std::string(kGrpcStatusOK.begin(), kGrpcStatusOK.end()),
+          /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false),
+  });
+  headers_step->Wait();
+
+  // Step 6: Client sends stream WINDOW_UPDATE(stream_id=1, increment=131070).
+  // Sending the first DATA frame consumes the entire 65535 transport window
+  // while the second message is still queued, recording a transport stall.
+  const std::shared_ptr<EventSequenceEndpoint::Step> first_data_step =
+      endpoint()->NewStep();
+  first_data_step->ThenPerformRead({
+      helper_.SerializedWindowUpdateFrame(/*stream_id=*/1u,
+                                          /*increment=*/131070u),
+  });
+  first_data_step->ThenExpectWrite({
+      helper_.SerializedDataFrame(large_server_message_payload,
+                                  /*stream_id=*/1u, /*end_stream=*/false),
+  });
+  first_data_step->Wait();
+
+  // Step 7: Client sends transport WINDOW_UPDATE(stream_id=0, increment=65535).
+  // Server writes the remaining DATA frame, trailing metadata HEADERS, and
+  // RST_STREAM(NO_ERROR).
+  const std::shared_ptr<EventSequenceEndpoint::Step> finish_step =
+      endpoint()->NewStep();
+  finish_step->ThenPerformRead({
+      helper_.SerializedWindowUpdateFrame(/*stream_id=*/0u,
+                                          /*increment=*/65535u),
+  });
+  finish_step->ThenExpectWrite({
+      helper_.SerializedDataFrame(kString1, /*stream_id=*/1u,
+                                  /*end_stream=*/false),
+      helper_.SerializedHeaderFrame(
+          std::string(kGrpcStatusCancelled.begin(), kGrpcStatusCancelled.end()),
+          /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/true),
+      helper_.SerializedResetStreamFrame(
+          /*stream_id=*/1u,
+          /*error_code=*/static_cast<uint32_t>(Http2ErrorCode::kNoError)),
+  });
+  finish_step->Wait();
+
+  // Step 8: Validate all recorded transport stats.
+  constexpr int kInitialWriteTargetSize = 128 * 1024;
+  stats_helper.ExpectWritesBegun(/*expected_count=*/6u);
+  stats_helper.ExpectWriteTargetSize(/*value=*/kInitialWriteTargetSize,
+                                     /*expected_count=*/6u);
+  stats_helper.ExpectSettingsWrites(/*expected_count=*/1u);
+  stats_helper.ExpectPingsSent(/*expected_count=*/1u);
+
+  stats_helper.ExpectSendMessageSize(
+      /*value=*/static_cast<int>(large_server_message_payload.size()),
+      /*expected_count=*/1u);
+  stats_helper.ExpectSendMessageSize(
+      /*value=*/static_cast<int>(kString1.size()),
+      /*expected_count=*/1u);
+
+  stats_helper.ExpectWriteDataFrameSize(
+      /*value=*/static_cast<int>(large_server_message_payload.size() +
+                                 kGrpcHeaderSizeInBytes),
+      /*expected_count=*/1u);
+  stats_helper.ExpectWriteDataFrameSize(
+      /*value=*/static_cast<int>(kString1.size() + kGrpcHeaderSizeInBytes),
+      /*expected_count=*/1u);
+
+  stats_helper.ExpectReadDataFrameSize(
+      /*value=*/static_cast<int>(expected_read_data_frame_size),
+      /*expected_count=*/1u);
+  stats_helper.ExpectReadDataFrameSize(/*value=*/0, /*expected_count=*/1u);
+
+  stats_helper.ExpectStreamStalls(/*expected_count=*/1u);
+  stats_helper.ExpectTransportStalls(/*expected_count=*/1u);
+  stats_helper.ExpectStreamRemoteWindowUpdate(/*value=*/131070,
+                                              /*expected_count=*/1u);
+  stats_helper.ExpectTransportRemoteWindowUpdate(/*value=*/65535,
+                                                 /*expected_count=*/1u);
+
+  // Step 9: Teardown the transport.
+  const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/1u);
+  teardown_step->Wait();
+}
+
+TEST_F(Http2ServerTransportTest,
+       TestHttp2ServerTransportMaxSecurityFramesPerReadCycle) {
+  // Verifies that up to kCurrentCycleMaxSecurityFrames SECURITY frames are
+  // allowed per read cycle, completing a write cycle resets the counter, and
+  // exceeding kCurrentCycleMaxSecurityFrames in a single cycle closes the
+  // connection with GOAWAY(ENHANCE_YOUR_CALM).
+  ExecCtx ctx;
+  InitTransport(GetChannelArgs());
+  SpawnTransportLoopsAndExchangeSettings();
+
+  // Client sends kCurrentCycleMaxSecurityFrames SECURITY frames followed by a
+  // SETTINGS frame. Server writes a SETTINGS ACK back, completing a write cycle
+  // and resetting the read-cycle counters.
+  const std::shared_ptr<EventSequenceEndpoint::Step> step1 =
+      endpoint()->NewStep();
+  step1->ThenPerformRead([this](SliceBuffer& buf) {
+    for (uint32_t i = 0u; i < kCurrentCycleMaxSecurityFrames; ++i) {
+      EventEngineSlice frame =
+          helper_.SerializedSecurityFrame((i % 2u == 0u) ? "" : "key");
+      buf.Append(Slice(frame.TakeCSlice()));
+    }
+    EventEngineSlice settings = helper_.SerializedSettingsFrame({});
+    buf.Append(Slice(settings.TakeCSlice()));
+  });
+  step1->ThenExpectWrite({
+      helper_.SerializedSettingsFrameAck(),
+  });
+  step1->Wait();
+  event_engine()->Tick();
+
+  // Verify that another kCurrentCycleMaxSecurityFrames frames from client will
+  // not trigger a GOAWAY because the counter was reset.
+  const std::shared_ptr<EventSequenceEndpoint::Step> step2 =
+      endpoint()->NewStep();
+  step2->ThenPerformRead([this](SliceBuffer& buf) {
+    for (uint32_t i = 0u; i < kCurrentCycleMaxSecurityFrames; ++i) {
+      EventEngineSlice frame =
+          helper_.SerializedSecurityFrame((i % 2u == 0u) ? "" : "payload");
+      buf.Append(Slice(frame.TakeCSlice()));
+    }
+  });
+  step2->Wait();
+  event_engine()->Tick();
+
+  // One more SECURITY frame must trigger GOAWAY(ENHANCE_YOUR_CALM).
+  const std::shared_ptr<EventSequenceEndpoint::Step> step3 =
+      endpoint()->NewStep();
+  step3->ThenPerformRead({
+      helper_.SerializedSecurityFrame("overflow"),
+  });
+  step3->ThenExpectWrite({
+      helper_.SerializedGoawayFrame(
+          /*debug_data=*/GrpcErrors::kTooManySecurityFrames,
+          /*last_stream_id=*/0u,
+          /*error_code=*/
+          static_cast<uint32_t>(Http2ErrorCode::kEnhanceYourCalm)),
+  });
+  step3->Wait();
 }
 
 }  // namespace testing

@@ -59,9 +59,11 @@
 #include "src/core/ext/transport/chttp2/transport/stream_data_queue.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
 #include "src/core/lib/channel/channel_args.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/closure.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/promise/all_ok.h"
+#include "src/core/lib/promise/context.h"
 #include "src/core/lib/promise/for_each.h"
 #include "src/core/lib/promise/if.h"
 #include "src/core/lib/promise/loop.h"
@@ -82,6 +84,7 @@
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/promise_endpoint.h"
 #include "src/core/lib/transport/transport.h"
+#include "src/core/telemetry/metrics.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/latent_see.h"
@@ -156,6 +159,7 @@ void Http2ServerTransport::SpawnAddChannelzData(RefCountedPtr<Party> party,
                                                 channelz::DataSink sink) {
   SpawnInfallible(
       std::move(party), "AddData",
+      // This promise may be polled after CloseTransport() has already run.
       [self = RefAsSubclass<Http2ServerTransport>(),
        sink = std::move(sink)]() mutable {
         GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::SpawnAddChannelzData";
@@ -171,8 +175,8 @@ void Http2ServerTransport::SpawnAddChannelzData(RefCountedPtr<Party> party,
                 .Set("flow_control",
                      self->flow_control_.stats().ChannelzProperties())
                 .Set("tarpit", self->tarpit_manager_.ChannelzProperties()));
-        self->transport_party_->ExportToChannelz("Http2ServerTransport Party",
-                                                 sink);
+        GetContext<Party>()->ExportToChannelz("Http2ServerTransport Party",
+                                              std::move(sink));
         GRPC_HTTP2_SERVER_DLOG
             << "Http2ServerTransport::SpawnAddChannelzData End";
         return Empty{};
@@ -273,8 +277,9 @@ auto Http2ServerTransport::SerializeAndWrite() {
             << "Http2ServerTransport::SerializeAndWrite frame count: "
             << frame_count;
         ztrace_collector_->Append(PromiseEndpointWriteTrace{frame_count});
-        return EndpointWrite(write_cycle.SerializeRegularFrames(
-            WriteCycle::SerializeStats{should_reset_ping_clock_}));
+        return EndpointWrite(
+            write_cycle.SerializeRegularFrames(WriteCycle::SerializeStats{
+                should_reset_ping_clock_, http2_transport_stats_}));
       },
       []() { return absl::OkStatus(); }));
 }
@@ -290,6 +295,7 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
       << ", payload length=" << frame.payload.Length() << "}";
 
   ping_manager_->ReceivedDataFrame();
+  http2_transport_stats_.RecordReadDataFrameSize(frame.payload.Length());
 
   const RefCountedPtr<Stream> stream = LookupStream(frame.stream_id);
 
@@ -654,7 +660,7 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(
   }
 
   const bool should_trigger_write = ProcessIncomingWindowUpdateFrameFlowControl(
-      frame, flow_control_, stream.get());
+      frame, flow_control_, stream.get(), http2_transport_stats_);
 
   if (should_trigger_write) {
     return ToHttpOkOrConnError(TriggerWriteCycle());
@@ -805,8 +811,7 @@ auto Http2ServerTransport::ReadAndProcessOneFrame() {
                                         TakeValue(std::move(payload)));
                   if (GPR_UNLIKELY(!frame.IsOk())) {
                     return HandleError(
-                        LookupStream(
-                            read_context_.GetCurrentFrameHeader().stream_id),
+                        read_context_.GetCurrentFrameHeader().stream_id,
                         ValueOrHttp2Status<Http2Frame>::TakeStatus(
                             std::move(frame)));
                   }
@@ -814,8 +819,7 @@ auto Http2ServerTransport::ReadAndProcessOneFrame() {
                       ProcessOneIncomingFrame(TakeValue(std::move(frame)));
                   if (GPR_UNLIKELY(!status.IsOk())) {
                     return HandleError(
-                        LookupStream(
-                            read_context_.GetCurrentFrameHeader().stream_id),
+                        read_context_.GetCurrentFrameHeader().stream_id,
                         std::move(status));
                   }
                   return absl::OkStatus();
@@ -904,7 +908,11 @@ absl::Status Http2ServerTransport::PrepareControlFrames() {
     MaybeSpawnDelayedPing(ping_manager_->MaybeGetSerializedPingFrames(
         frame_sender, NextAllowedPingInterval()));
     MaybeGetWindowUpdateFrames(frame_sender);
-    security_frame_handler_->MaybeAppendSecurityFrame(frame_sender);
+    Http2Status security_frame_status =
+        security_frame_handler_->MaybeAppendSecurityFrame(frame_sender);
+    if (GPR_UNLIKELY(!security_frame_status.IsOk())) {
+      return HandleError(/*stream=*/nullptr, std::move(security_frame_status));
+    }
   }
 
   if (apply_status != http2::Http2ErrorCode::kNoError) {
@@ -926,8 +934,9 @@ auto Http2ServerTransport::MaybeWriteUrgentFrames() {
         GRPC_HTTP2_SERVER_DLOG
             << "Http2ServerTransport::MaybeWriteUrgentFrames frame count: "
             << buffer_length;
-        return EndpointWrite(write_cycle.SerializeUrgentFrames(
-            WriteCycle::SerializeStats{should_reset_ping_clock_}));
+        return EndpointWrite(
+            write_cycle.SerializeUrgentFrames(WriteCycle::SerializeStats{
+                should_reset_ping_clock_, http2_transport_stats_}));
       },
       []() { return absl::OkStatus(); }));
 }
@@ -958,14 +967,22 @@ absl::Status Http2ServerTransport::DequeueStreamFrames(
   const uint32_t stream_flow_control_tokens =
       static_cast<uint32_t>(GetStreamFlowControlTokens(
           stream->GetStreamFlowControl(), settings_->peer()));
-  stream->GetStreamFlowControl().ReportIfStalled(
-      /*is_client=*/kIsClient, stream->GetStreamId(), settings_->peer());
   StreamDataQueue<ServerMetadataHandle>::DequeueResult result =
       stream->DequeueFrames(tokens, stream_flow_control_tokens,
                             settings_->peer().max_frame_size(), encoder_,
                             frame_sender);
   ProcessOutgoingDataFrameFlowControl(stream->GetStreamFlowControl(),
                                       result.flow_control_tokens_consumed);
+  // Only checks for flow control stalls when the stream still has pending DATA
+  // frame bytes to send. Non-DATA frames (such as metadata or RST_STREAM) do
+  // not consume flow control tokens, and a stream with no remaining DATA bytes
+  // is not blocked by flow control even if the window is exhausted.
+  if (result.is_next_frame_data) {
+    http2_transport_stats_.MaybeRecordStall(
+        stream->GetStreamFlowControl().ReportIfStalled(
+            /*is_client=*/kIsClient, stream->GetStreamId(), settings_->peer()));
+  }
+
   if (result.is_writable) {
     // Stream is still writable. Enqueue it back to the writable
     // stream list.
@@ -1029,7 +1046,8 @@ auto Http2ServerTransport::MultiplexerLoop() {
               if (GPR_UNLIKELY(!status.ok())) {
                 return status.status();
               }
-              transport_write_context_.StartWriteCycle();
+              StartWriteCycle();
+
               GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::MultiplexerLoop "
                                         "Start Iteration: "
                                      << transport_write_context_.DebugString();
@@ -1121,6 +1139,8 @@ auto Http2ServerTransport::WaitForSettingsTimeoutOnDone() {
           /*stream=*/nullptr, Http2Status::Http2ConnectionError(
                                   Http2ErrorCode::kProtocolError,
                                   std::string(RFC9113::kSettingsTimeout)));
+    } else if (self->settings_->local() != self->settings_->acked()) {
+      self->TriggerWriteCycleOrHandleError();
     }
   };
 }
@@ -1297,6 +1317,7 @@ absl::Status Http2ServerTransport::MaybeAddStreamToWritableStreamList(
 auto Http2ServerTransport::HandleMetadataAndMessages(
     RefCountedPtr<Stream> stream) {
   auto send_message = [this, stream](MessageHandle&& message) mutable {
+    http2_transport_stats_.RecordSendMessageSize(message->payload()->Length());
     return TrySeq(HandleStreamErrorOnFailure(
                       stream->EnqueueMessage(std::move(message)), stream),
                   [this, stream](const StreamWritabilityUpdate result) mutable {
@@ -1515,14 +1536,22 @@ Http2Status Http2ServerTransport::ValidateIncomingStream(
   return Http2Status::Ok();
 }
 
+RefCountedPtr<Arena> Http2ServerTransport::MakeStreamArena() {
+  RefCountedPtr<Arena> arena = call_arena_allocator_->MakeArena();
+  arena->SetContext<EventEngine>(event_engine_.get());
+  if (IsCallTracerInTransportEnabled() && stats_plugin_group_ != nullptr) {
+    stats_plugin_group_->AddServerCallTracers(arena.get(),
+                                              /*additional_tracers=*/{});
+  }
+  return arena;
+}
+
 Http2Status Http2ServerTransport::IncomingStream(
     ClientMetadataHandle&& metadata, const uint32_t stream_id) {
   GRPC_DCHECK(LookupStream(stream_id) == nullptr);
 
-  RefCountedPtr<Arena> arena = call_arena_allocator_->MakeArena();
-  arena->SetContext<EventEngine>(event_engine_.get());
   CallInitiatorAndHandler call =
-      MakeCallPair(std::move(metadata), std::move(arena));
+      MakeCallPair(std::move(metadata), MakeStreamArena());
 
   // TODO(akshitpatel) : [PH2][P2] : For the server side, MakeStream most likely
   // will not fail. Evaluate this.
@@ -1590,7 +1619,7 @@ void Http2ServerTransport::BeginCloseStream(
         std::move(trailing_metadata_status));
     if (GPR_UNLIKELY(!tarpit_status.ok())) {
       GRPC_UNUSED const absl::Status unused = HandleError(
-          std::move(stream),
+          /*stream=*/nullptr,
           Http2Status::Http2ConnectionError(Http2ErrorCode::kInternalError,
                                             "Failed to enqueue tarpit entry"),
           whence);
@@ -2200,7 +2229,10 @@ Http2ServerTransport::Http2ServerTransport(
           &memory_owner_),
       security_frame_handler_(MakeRefCounted<SecurityFrameHandler>()),
       ztrace_collector_(std::make_shared<PromiseHttp2ZTraceCollector>()),
-      tarpit_manager_(channel_args) {
+      tarpit_manager_(channel_args),
+      stats_plugin_group_(
+          channel_args
+              .GetObjectRef<GlobalStatsPluginRegistry::StatsPluginGroup>()) {
   GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport Constructor Begin";
 
   // Initialize the general party and write party.
@@ -2211,6 +2243,16 @@ Http2ServerTransport::Http2ServerTransport(
   InitLocalSettings(settings_->mutable_local(), /*is_client=*/kIsClient);
   TransportChannelArgs args;
   ReadChannelArgs(channel_args, args);
+  const auto* handshake_result =
+      channel_args.GetObject<Http2SettingsHandshakeResult>();
+  if (handshake_result != nullptr) {
+    settings_->InitFromHandshake(handshake_result->local_settings_sent(),
+                                 handshake_result->peer_initial_settings(),
+                                 handshake_result->settings_sent_time());
+    flow_control_.FlushedSettings();
+    EnforceLatestIncomingSettings();
+    transport_write_context_.SetFirstWriteCompleted();
+  }
 
   ping_manager_.emplace(channel_args, kIsClient, args.ping_timeout,
                         PingSystemInterfaceImpl::Make(this), event_engine_);
@@ -2312,6 +2354,7 @@ void Http2ServerTransport::SpawnTransportLoops() {
   // ReadLoop is spawned after the first write.
   // For Server, read happens before write. So ReadLoop is spawned first.
   SpawnGuardedTransportParty("ReadLoop", UntilTransportClosed(ReadLoop()));
+  MaybeSpawnWaitForSettingsTimeout();
   GRPC_DCHECK(!is_multiplexer_loop_spawned_);
   SpawnGuardedTransportParty("MultiplexerLoop",
                              UntilTransportClosed(MultiplexerLoop()));
@@ -2327,6 +2370,14 @@ void Http2ServerTransport::SpawnTransportLoops() {
 }
 
 void Http2ServerTransport::InitializeAndSpawnTransportLoops() {
+  if (!transport_write_context_.IsFirstWrite()) {
+    SpawnGuardedTransportParty("SpawnTransportLoops",
+                               [self = RefAsSubclass<Http2ServerTransport>()] {
+                                 self->SpawnTransportLoops();
+                                 return absl::OkStatus();
+                               });
+    return;
+  }
   SpawnGuardedTransportParty(
       "SpawnTransportLoops", [self = RefAsSubclass<Http2ServerTransport>()] {
         return Map(self->EndpointReadSlice(GRPC_CHTTP2_CLIENT_CONNECT_STRLEN),

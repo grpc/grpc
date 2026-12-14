@@ -128,6 +128,8 @@ grpc_cc_benchmark(
     monitoring = HISTORY,
     deps = [
         "//:grpc",
+        "//:ref_counted_ptr",
+        "//src/core:histogram",
         "//src/core:instrument",
         "//test/core/test_util:grpc_test_util",
     ],

@@ -80,6 +80,7 @@ grpc_cc_test(
         "otel/api",
         "otel/sdk/src/metrics",
         "absl/functional:any_invocable",
+        "absl/strings:string_view",
         "otel/sdk:headers",
     ],
     tags = [
@@ -160,6 +161,7 @@ grpc_cc_test(
         "//:grpc++_base",
         "//:grpc_base",
         "//src/core:channel_args_endpoint_config",
+        "//src/core:histogram",
         "//src/core:instrument",
         "//src/cpp/ext/otel:otel_plugin",
         "//test/core/promise:test_context",

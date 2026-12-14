@@ -89,11 +89,7 @@ void SimpleRequestBody(CoreEnd2endTest& test) {
     SCOPED_TRACE(absl::StrCat("local: ", local_address, " peer: ", peer));
     if (peer.empty() || peer == "unknown") {
       // Transports that don't report a peer address (e.g. inproc,
-      // chaotic_good) don't report a local address either. The vrpc fixtures
-      // report an empty peer instead of "unknown": their server transport runs
-      // over a SessionEndpoint (tunneled through a gRPC call, not a socket),
-      // whose GetPeerAddress() is unimplemented and returns an empty address,
-      // which the iomgr endpoint shim converts to "".
+      // chaotic_good) don't report a local address either.
       EXPECT_EQ(local_address, "unknown");
     } else if (IsIpAddress(peer)) {
       // Both addresses describe the same socket, so they are either both IP
@@ -149,9 +145,8 @@ void SimpleRequestBody(CoreEnd2endTest& test) {
   // reports "unknown" even after receiving server initial metadata.
   EXPECT_EQ(c.GetLocalAddress(), "unknown");
   uint64_t expected_calls = 1;
-  if ((test.test_config()->feature_mask &
-       FEATURE_MASK_SUPPORTS_REQUEST_PROXYING) &&
-      !(test.test_config()->feature_mask & FEATURE_MASK_IS_VIRTUAL_RPC)) {
+  if (test.test_config()->feature_mask &
+      FEATURE_MASK_SUPPORTS_REQUEST_PROXYING) {
     expected_calls *= 2;
   }
   auto after = global_stats().Collect();

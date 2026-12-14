@@ -54,8 +54,8 @@ class XdsHttpExtProcFilterFactory final : public XdsHttpFilterFactory {
       RefCountedPtr<const FilterConfig> cluster_weight_override_config,
       XdsTransportFactory& transport_factory,
       Blackboard& blackboard) const override;
-  bool IsSupportedOnClients() const override { return true; }
-  bool IsSupportedOnServers() const override { return true; }
+  bool IsSupportedOnClients() const override;
+  bool IsSupportedOnServers() const override;
 };
 
 }  // namespace grpc_core

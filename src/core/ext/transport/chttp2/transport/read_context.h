@@ -48,6 +48,7 @@
 namespace grpc_core {
 namespace http2 {
 constexpr uint32_t kCurrentCycleMaxResetStreams = 1024u;
+constexpr uint32_t kCurrentCycleMaxSecurityFrames = 64u;
 
 inline bool ShouldSendPingOnRstStream(
     const uint8_t ping_on_rst_stream_percent) {
@@ -317,7 +318,7 @@ class ReadContext {
                              const bool is_first_settings_processed) {
     GRPC_HTTP2_COMMON_DLOG << "ReadContext::ValidateHeader "
                            << current_frame_header.ToString();
-    return ValidateFrameHeader(
+    Http2Status status = ValidateFrameHeader(
         /*max_frame_size_setting=*/max_frame_size_setting,
         /*incoming_header_in_progress=*/
         metadata_state_.IsWaitingForContinuationFrame(),
@@ -328,6 +329,23 @@ class ReadContext {
         /*is_first_settings_processed=*/is_first_settings_processed,
         /*tracker=*/tracker_,
         /*max_security_frame_size=*/max_security_frame_size_);
+    if (GPR_UNLIKELY(!status.IsOk())) {
+      return status;
+    }
+    if (GPR_UNLIKELY(current_frame_header.type == kSecurityFrameType)) {
+      ++current_cycle_num_security_frames_;
+      if (GPR_UNLIKELY(current_cycle_num_security_frames_ >
+                       kCurrentCycleMaxSecurityFrames)) {
+        GRPC_HTTP2_COMMON_DLOG
+            << "ReadContext::ValidateHeader Too many security frames in "
+               "current read cycle: "
+            << current_cycle_num_security_frames_;
+        return Http2Status::Http2ConnectionError(
+            Http2ErrorCode::kEnhanceYourCalm,
+            std::string(GrpcErrors::kTooManySecurityFrames));
+      }
+    }
+    return status;
   }
 
   // Called when we are closing a stream.
@@ -504,11 +522,13 @@ class ReadContext {
     read_loop_manager_.ResumeReadLoopIfPaused();
   }
 
-  bool TestOnlyCheckCounters(uint64_t expected_bytes_read,
-                             uint16_t expected_read_count,
-                             bool should_pause) const {
+  bool TestOnlyCheckCounters(
+      const uint64_t expected_bytes_read, const uint16_t expected_read_count,
+      const bool should_pause,
+      const uint32_t expected_security_frames = 0u) const {
     return current_cycle_read_count_ == expected_read_count &&
            current_cycle_bytes_read_ == expected_bytes_read &&
+           current_cycle_num_security_frames_ == expected_security_frames &&
            read_loop_manager_.TestOnlyCheckCounters(should_pause);
   }
 
@@ -521,6 +541,8 @@ class ReadContext {
         ", max_new_streams_per_read_cycle : ", max_new_streams_per_read_cycle_,
         ", current_cycle_bytes_read : ", current_cycle_bytes_read_,
         ", current_cycle_read_count : ", current_cycle_read_count_,
+        ", current_cycle_num_security_frames : ",
+        current_cycle_num_security_frames_,
         ", current_frame_header : ", current_frame_header_.ToString(), "}");
   }
 
@@ -553,6 +575,7 @@ class ReadContext {
     current_cycle_num_induced_frames_ = 0u;
     current_cycle_num_new_streams_ = 0u;
     current_cycle_num_reset_streams_ = 0u;
+    current_cycle_num_security_frames_ = 0u;
   }
   void IncrementIncomingStreams() {
     ++current_cycle_num_new_streams_;
@@ -595,6 +618,7 @@ class ReadContext {
 
   uint32_t current_cycle_num_new_streams_ = 0u;
   uint32_t current_cycle_num_reset_streams_ = 0u;
+  uint32_t current_cycle_num_security_frames_ = 0u;
   // Unlike other limits, this cannot be a constexpr because it is set per
   // transport via a ChannelArg named "grpc.http2.max_requests_per_read".
   const uint32_t max_new_streams_per_read_cycle_;

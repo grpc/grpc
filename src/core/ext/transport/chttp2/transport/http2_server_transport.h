@@ -69,6 +69,7 @@
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/promise_endpoint.h"
 #include "src/core/lib/transport/transport.h"
+#include "src/core/telemetry/metrics.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted.h"
@@ -310,6 +311,12 @@ class Http2ServerTransport final : public ServerTransport,
   // do post processing after the write is done.
   void NotifyUrgentFramesWriteDone();
 
+  void StartWriteCycle() {
+    transport_write_context_.StartWriteCycle();
+    http2_transport_stats_.BeginWrite(
+        transport_write_context_.GetWriteCycle().GetTargetWriteSize());
+  }
+
   absl::Status DequeueStreamFrames(RefCountedPtr<Stream> stream,
                                    WriteCycle& write_cycle);
 
@@ -512,6 +519,9 @@ class Http2ServerTransport final : public ServerTransport,
   //////////////////////////////////////////////////////////////////////////////
   // Stream Operations
 
+  // Creates and initializes the Arena for a new incoming stream.
+  RefCountedPtr<Arena> MakeStreamArena();
+
   // Runs on the transport party.
   std::optional<RefCountedPtr<Stream>> MakeStream(
       CallInitiator&& call_initiator, uint32_t stream_id);
@@ -621,6 +631,18 @@ class Http2ServerTransport final : public ServerTransport,
   // corresponding (failed) absl status.
   absl::Status HandleError(RefCountedPtr<Stream> stream, Http2Status status,
                            DebugLocation whence = {});
+
+  // Handles the error by delegating to HandleError(RefCountedPtr<Stream>, ...).
+  // Looks up `stream_id` only for stream errors and passes nullptr for
+  // connection errors.
+  absl::Status HandleError(const uint32_t stream_id, Http2Status status,
+                           DebugLocation whence = {}) {
+    RefCountedPtr<Stream> stream =
+        status.GetType() == Http2Status::Http2ErrorType::kStreamError
+            ? LookupStream(stream_id)
+            : nullptr;
+    return HandleError(std::move(stream), std::move(status), whence);
+  }
 
   auto PingOnResetStream() {
     read_context_.SetPingOnRstStreamInProgress(true);
@@ -802,6 +824,10 @@ class Http2ServerTransport final : public ServerTransport,
   RefCountedPtr<SecurityFrameHandler> security_frame_handler_;
   std::shared_ptr<PromiseHttp2ZTraceCollector> ztrace_collector_;
   TarpitManager tarpit_manager_;
+
+  // Holds the stats plugins configured for the server.
+  const std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
+      stats_plugin_group_;
 };
 
 // TODO(tjagtap) : [PH2][P1] : Handle the case where a Server receives two

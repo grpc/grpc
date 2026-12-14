@@ -34,10 +34,12 @@
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/validation_errors.h"
+#include "src/core/xds/grpc/xds_bootstrap_grpc.h"
 #include "src/core/xds/grpc/xds_common_types.h"
 #include "src/core/xds/grpc/xds_common_types_parser.h"
 #include "src/core/xds/grpc/xds_grpc_service_parser.h"
 #include "src/core/xds/grpc/xds_server_grpc.h"
+#include "src/core/xds/grpc/xds_side_channel.h"
 #include "src/core/xds/xds_client/xds_resource_type.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -56,6 +58,14 @@ void XdsHttpExtProcFilterFactory::PopulateSymtab(upb_DefPool* symtab) const {
   envoy_extensions_filters_http_ext_proc_v3_ExternalProcessor_getmsgdef(symtab);
   envoy_extensions_filters_http_ext_proc_v3_ExtProcPerRoute_getmsgdef(symtab);
   envoy_extensions_filters_http_ext_proc_v3_ProcessingMode_getmsgdef(symtab);
+}
+
+bool XdsHttpExtProcFilterFactory::IsSupportedOnClients() const {
+  return XdsExtProcOnClientEnabled();
+}
+
+bool XdsHttpExtProcFilterFactory::IsSupportedOnServers() const {
+  return XdsExtProcOnServerEnabled();
 }
 
 void XdsHttpExtProcFilterFactory::AddFilter(
@@ -403,12 +413,11 @@ RefCountedPtr<const FilterConfig> XdsHttpExtProcFilterFactory::MergeConfigs(
   if (const auto* target =
           std::get_if<GrpcXdsServerTarget>(&config->channel_info);
       target != nullptr) {
-    config->channel_info = blackboard.GetOrSet<ExtProcFilter::ExtProcChannel>(
-        target->Key(), [&]() {
+    config->channel_info =
+        blackboard.GetOrSet<XdsSideChannel>(target->Key(), [&]() {
           absl::Status status;
           auto transport = transport_factory.GetTransport(*target, &status);
-          return MakeRefCounted<ExtProcFilter::ExtProcChannel>(
-              *target, std::move(transport));
+          return MakeRefCounted<XdsSideChannel>(*target, std::move(transport));
         });
   }
   return config;

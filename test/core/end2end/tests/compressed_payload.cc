@@ -363,7 +363,6 @@ class TestConfigurator {
 };
 
 CORE_END2END_TEST(Http2SingleHopTests, DisabledAlgorithmDecompressInCore) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ClientDefaultAlgorithm(GRPC_COMPRESS_GZIP)
       .DisableAlgorithmAtServer(GRPC_COMPRESS_GZIP)
@@ -371,7 +370,6 @@ CORE_END2END_TEST(Http2SingleHopTests, DisabledAlgorithmDecompressInCore) {
 }
 
 CORE_END2END_TEST(Http2SingleHopTests, DisabledAlgorithmDecompressInApp) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ClientDefaultAlgorithm(GRPC_COMPRESS_GZIP)
       .DisableAlgorithmAtServer(GRPC_COMPRESS_GZIP)
@@ -381,7 +379,6 @@ CORE_END2END_TEST(Http2SingleHopTests, DisabledAlgorithmDecompressInApp) {
 
 CORE_END2END_TEST(Http2SingleHopTests,
                   RequestWithExceptionallyUncompressedPayloadDecompressInCore) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ClientDefaultAlgorithm(GRPC_COMPRESS_GZIP)
       .ServerDefaultAlgorithm(GRPC_COMPRESS_GZIP)
@@ -390,7 +387,6 @@ CORE_END2END_TEST(Http2SingleHopTests,
 
 CORE_END2END_TEST(Http2SingleHopTests,
                   RequestWithExceptionallyUncompressedPayloadDecompressInApp) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ClientDefaultAlgorithm(GRPC_COMPRESS_GZIP)
       .ServerDefaultAlgorithm(GRPC_COMPRESS_GZIP)
@@ -401,19 +397,16 @@ CORE_END2END_TEST(Http2SingleHopTests,
 
 CORE_END2END_TEST(Http2SingleHopTests,
                   RequestWithUncompressedPayloadDecompressInCore) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this).RequestWithPayload(0, {});
 }
 
 CORE_END2END_TEST(Http2SingleHopTests,
                   RequestWithUncompressedPayloadDecompressInApp) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this).DecompressInApp().RequestWithPayload(0, {});
 }
 
 CORE_END2END_TEST(Http2SingleHopTests,
                   RequestWithCompressedPayloadDecompressInCore) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ClientDefaultAlgorithm(GRPC_COMPRESS_GZIP)
       .ServerDefaultAlgorithm(GRPC_COMPRESS_GZIP)
@@ -422,7 +415,6 @@ CORE_END2END_TEST(Http2SingleHopTests,
 
 CORE_END2END_TEST(Http2SingleHopTests,
                   RequestWithCompressedPayloadDecompressInApp) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ClientDefaultAlgorithm(GRPC_COMPRESS_GZIP)
       .ServerDefaultAlgorithm(GRPC_COMPRESS_GZIP)
@@ -434,7 +426,6 @@ CORE_END2END_TEST(Http2SingleHopTests,
 
 CORE_END2END_TEST(Http2SingleHopTests,
                   RequestWithSendMessageBeforeInitialMetadataDecompressInCore) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ClientDefaultAlgorithm(GRPC_COMPRESS_GZIP)
       .ServerDefaultAlgorithm(GRPC_COMPRESS_GZIP)
@@ -443,7 +434,6 @@ CORE_END2END_TEST(Http2SingleHopTests,
 
 CORE_END2END_TEST(Http2SingleHopTests,
                   RequestWithSendMessageBeforeInitialMetadataDecompressInApp) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ClientDefaultAlgorithm(GRPC_COMPRESS_GZIP)
       .ServerDefaultAlgorithm(GRPC_COMPRESS_GZIP)
@@ -454,12 +444,10 @@ CORE_END2END_TEST(Http2SingleHopTests,
 }
 
 CORE_END2END_TEST(Http2SingleHopTests, RequestWithServerLevelDecompressInCore) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this).RequestWithServerLevel(GRPC_COMPRESS_LEVEL_HIGH);
 }
 
 CORE_END2END_TEST(Http2SingleHopTests, RequestWithServerLevelDecompressInApp) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .DecompressInApp()
       .ExpectedAlgorithmFromServer(GRPC_COMPRESS_DEFLATE)
@@ -469,7 +457,6 @@ CORE_END2END_TEST(Http2SingleHopTests, RequestWithServerLevelDecompressInApp) {
 CORE_END2END_TEST(
     Http2SingleHopTests,
     RequestWithCompressedPayloadMetadataOverrideNoneToGzipDecompressInCore) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this).RequestWithPayload(
       0, {{"grpc-internal-encoding-request", "gzip"}});
 }
@@ -477,7 +464,6 @@ CORE_END2END_TEST(
 CORE_END2END_TEST(
     Http2SingleHopTests,
     RequestWithCompressedPayloadMetadataOverrideNoneToGzipDecompressInApp) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .DecompressInApp()
       .ExpectedAlgorithmFromClient(GRPC_COMPRESS_GZIP)
@@ -487,7 +473,6 @@ CORE_END2END_TEST(
 CORE_END2END_TEST(
     Http2SingleHopTests,
     RequestWithCompressedPayloadMetadataOverrideDeflateToGzipDecompressInCore) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ClientDefaultAlgorithm(GRPC_COMPRESS_DEFLATE)
       .RequestWithPayload(0, {{"grpc-internal-encoding-request", "gzip"}});
@@ -496,7 +481,6 @@ CORE_END2END_TEST(
 CORE_END2END_TEST(
     Http2SingleHopTests,
     RequestWithCompressedPayloadMetadataOverrideDeflateToGzipDecompressInApp) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ClientDefaultAlgorithm(GRPC_COMPRESS_DEFLATE)
       .DecompressInApp()
@@ -507,7 +491,6 @@ CORE_END2END_TEST(
 CORE_END2END_TEST(
     Http2SingleHopTests,
     RequestWithCompressedPayloadMetadataOverrideDeflateToIdentityDecompressInCore) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ClientDefaultAlgorithm(GRPC_COMPRESS_DEFLATE)
       .RequestWithPayload(0, {{"grpc-internal-encoding-request", "identity"}});
@@ -516,7 +499,6 @@ CORE_END2END_TEST(
 CORE_END2END_TEST(
     Http2SingleHopTests,
     RequestWithCompressedPayloadMetadataOverrideDeflateToIdentityDecompressInApp) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ClientDefaultAlgorithm(GRPC_COMPRESS_DEFLATE)
       .DecompressInApp()
@@ -528,7 +510,6 @@ CORE_END2END_TEST(
 // clear, this would need to change.
 CORE_END2END_TEST(Http2SingleHopTests,
                   RequestWithDefaultHighLevelDecompressInCore) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ServerDefaultCompressionLevel(GRPC_COMPRESS_LEVEL_HIGH)
       .DecompressInApp()
@@ -538,7 +519,6 @@ CORE_END2END_TEST(Http2SingleHopTests,
 
 CORE_END2END_TEST(Http2SingleHopTests,
                   RequestWithDefaultMediumLevelDecompressInCore) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ServerDefaultCompressionLevel(GRPC_COMPRESS_LEVEL_MED)
       .DecompressInApp()
@@ -548,7 +528,6 @@ CORE_END2END_TEST(Http2SingleHopTests,
 
 CORE_END2END_TEST(Http2SingleHopTests,
                   RequestWithDefaultLowLevelDecompressInCore) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ServerDefaultCompressionLevel(GRPC_COMPRESS_LEVEL_LOW)
       .DecompressInApp()
@@ -558,7 +537,6 @@ CORE_END2END_TEST(Http2SingleHopTests,
 
 CORE_END2END_TEST(Http2SingleHopTests,
                   RequestWithDefaultNoneLevelDecompressInCore) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .ServerDefaultCompressionLevel(GRPC_COMPRESS_LEVEL_NONE)
       .DecompressInApp()
@@ -567,12 +545,10 @@ CORE_END2END_TEST(Http2SingleHopTests,
 }
 
 CORE_END2END_TEST(Http2SingleHopTests, CompressedBitWithIdentityFails) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this).CompressedBitWithIdentityTest();
 }
 
 CORE_END2END_TEST(Http2SingleHopTests, ClientUnsupportedAlgorithmFails) {
-  SKIP_IF_VIRTUAL();
   TestConfigurator(*this)
       .DisableAlgorithmAtClient(GRPC_COMPRESS_GZIP)
       .ServerDefaultAlgorithm(GRPC_COMPRESS_GZIP)
