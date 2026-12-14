@@ -14,6 +14,6 @@
 
 module GRPC
   module Tools
-    VERSION = '1.86.0'
+    VERSION = '1.86.1'
   end
 end
