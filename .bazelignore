@@ -41,3 +41,7 @@ tools/distrib/python/grpcio_tools/third_party/
 src/python/grpcio_observability/build/
 src/python/grpcio_observability/grpc_root/
 src/python/grpcio_observability/third_party/
+
+# Pre-generated upb files for non-Bazel builds (Bazel generates these via upb rules).
+src/core/ext/upb-gen
+src/core/ext/upbdefs-gen
