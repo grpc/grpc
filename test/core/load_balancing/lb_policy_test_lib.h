@@ -938,19 +938,16 @@ class LoadBalancingPolicyTest : public ::testing::Test {
         pick_result.result))
         << PickResultString(pick_result) << "\nat " << location.file() << ":"
         << location.line();
-    if (!std::holds_alternative<LoadBalancingPolicy::PickResult::Queue>(
-            pick_result.result)) {
-      return false;
-    }
-    const auto& queue =
-        std::get<LoadBalancingPolicy::PickResult::Queue>(pick_result.result);
-    EXPECT_FALSE(queue.delay_type.empty())
+    const auto* queue = std::get_if<LoadBalancingPolicy::PickResult::Queue>(
+        &pick_result.result);
+    if (queue == nullptr) return false;
+    EXPECT_FALSE(queue->delay_type.empty())
         << "at " << location.file() << ":" << location.line();
-    EXPECT_FALSE(queue.delay_reason.empty())
+    EXPECT_FALSE(queue->delay_reason.empty())
         << "at " << location.file() << ":" << location.line();
-    EXPECT_THAT(queue.delay_type, expected_delay_type)
+    EXPECT_THAT(queue->delay_type, expected_delay_type)
         << "at " << location.file() << ":" << location.line();
-    EXPECT_THAT(queue.delay_reason, expected_delay_reason)
+    EXPECT_THAT(queue->delay_reason, expected_delay_reason)
         << "at " << location.file() << ":" << location.line();
     return true;
   }

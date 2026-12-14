@@ -344,9 +344,9 @@ absl::Status CdsLb::UpdateLocked(UpdateArgs args) {
                   new_config->cluster().as_string_view());
   }
   // Start dynamic subscription if needed.
-  const bool newly_subscribed =
+  const bool start_dynamic_subscription =
       new_config->is_dynamic() && subscription_ == nullptr;
-  if (newly_subscribed) {
+  if (start_dynamic_subscription) {
     GRPC_TRACE_LOG(cds_lb, INFO)
         << "[cdslb " << this << "] obtaining dynamic subscription for cluster "
         << cluster_name_.as_string_view();
@@ -383,7 +383,7 @@ absl::Status CdsLb::UpdateLocked(UpdateArgs args) {
           << cluster_name_.as_string_view()
           << ", waiting for subsequent update";
       // Stay in CONNECTING until we get an update that has the cluster.
-      if (newly_subscribed && child_policy_ == nullptr) {
+      if (start_dynamic_subscription) {
         channel_control_helper()->UpdateState(
             GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
             MakeRefCounted<QueuePicker>(
