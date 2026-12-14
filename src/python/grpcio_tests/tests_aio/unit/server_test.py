@@ -13,11 +13,13 @@
 # limitations under the License.
 
 import asyncio
+import gc
 import logging
 import time
 import unittest
 
 import grpc
+from grpc._cython import cygrpc
 from grpc.experimental import aio
 
 from tests.unit import resources
@@ -757,6 +759,131 @@ class TestServer(AioTestBase):
             "Method not found",
             str(exception_ctx.exception.details()),
         )
+
+    async def test_invalid_utf8_method_name_does_not_crash_server(self):
+        # using directly an invalid UTF-8 string in unary_unary() call would
+        # fail the bazel typeguard hook
+        call = self._channel.unary_unary("/test/InvalidUtf8")
+        call._method = b"/test/InvalidUtf8\xff\xfe"
+
+        with self.assertRaises(aio.AioRpcError) as exception_ctx:
+            await call(_REQUEST, timeout=test_constants.SHORT_TIMEOUT)
+        self.assertEqual(
+            grpc.StatusCode.UNIMPLEMENTED, exception_ctx.exception.code()
+        )
+
+        # Verify both registered and generic handlers remain healthy afterwards.
+        registered_call = self._channel.unary_unary(
+            _SIMPLE_UNARY_UNARY_REGISTERED, _registered_method=True
+        )
+        self.assertEqual(
+            _REGISTERED_RESPONSE,
+            await registered_call(
+                _REQUEST, timeout=test_constants.SHORT_TIMEOUT
+            ),
+        )
+
+        generic_call = self._channel.unary_unary(_SIMPLE_UNARY_UNARY)
+        self.assertEqual(
+            _RESPONSE,
+            await generic_call(_REQUEST, timeout=test_constants.SHORT_TIMEOUT),
+        )
+
+    async def test_cancelled_request_call_keeps_rpc_state_alive(self):
+        def count_rpc_states():
+            gc.collect()
+            return sum(type(obj) is cygrpc.RPCState for obj in gc.get_objects())
+
+        # Let self._server's accept loop park its request-call tasks, so they're
+        # counted in the baseline.
+        await asyncio.sleep(0)
+        baseline = count_rpc_states()
+
+        server = aio.server()
+        server.add_insecure_port("[::]:0")
+        await server.start()
+
+        # Let the new server's accept loop park its own request-call tasks.
+        await asyncio.sleep(0)
+        parked = count_rpc_states()
+
+        request_task = asyncio.create_task(server._server._request_call())
+        await asyncio.sleep(0)
+        self.assertEqual(parked + 1, count_rpc_states())
+
+        request_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await request_task
+
+        # Core still holds pointers into RPCState until the request completes.
+        self.assertEqual(parked + 1, count_rpc_states())
+
+        # Stopping the server fails all pending request-calls in Core.
+        await server.stop(None)
+        self.assertEqual(baseline, count_rpc_states())
+
+    async def test_serving_task_crash_cancels_pending_accepts_and_shuts_down(
+        self,
+    ):
+        async def reg_handler(unused_request, unused_context):
+            return _REGISTERED_RESPONSE
+
+        generic_handler = _GenericHandler()
+        server = aio.server()
+        port = server.add_insecure_port("[::]:0")
+        server.add_generic_rpc_handlers((generic_handler,))
+        server.add_registered_method_handlers(
+            "test",
+            {
+                "RegOne": grpc.unary_unary_rpc_method_handler(reg_handler),
+                "RegTwo": grpc.unary_unary_rpc_method_handler(reg_handler),
+            },
+        )
+        await server.start()
+
+        loop = asyncio.get_running_loop()
+        original_create_task = loop.create_task
+        injected_error = RuntimeError("injected _server_main_loop failure")
+
+        def failing_create_task(coro, *args, **kwargs):
+            if kwargs.get("name") == "rpc_task":
+                coro.close()
+                raise injected_error
+            return original_create_task(coro, *args, **kwargs)
+
+        async with aio.insecure_channel("localhost:%d" % port) as channel:
+            # Keep an open in-flight RPC across the serving loop crash so
+            # shutdown(None) must run past _start_shutting_down() and call
+            # grpc_server_cancel_all_calls().
+            in_flight_call = channel.unary_unary(_BLOCK_FOREVER)(_REQUEST)
+            await asyncio.wait_for(
+                generic_handler.wait_for_call(), test_constants.SHORT_TIMEOUT
+            )
+
+            loop.create_task = failing_create_task
+            try:
+                with self.assertRaises(aio.AioRpcError):
+                    await asyncio.wait_for(
+                        channel.unary_unary(
+                            "/test/RegOne", _registered_method=True
+                        )(_REQUEST),
+                        test_constants.SHORT_TIMEOUT,
+                    )
+            finally:
+                loop.create_task = original_create_task
+
+            with self.assertRaises(RuntimeError) as exception_ctx:
+                await asyncio.wait_for(
+                    server.wait_for_termination(),
+                    test_constants.SHORT_TIMEOUT,
+                )
+            self.assertIs(injected_error, exception_ctx.exception)
+
+            with self.assertRaises(aio.AioRpcError):
+                await asyncio.wait_for(
+                    in_flight_call,
+                    test_constants.SHORT_TIMEOUT,
+                )
 
 
 if __name__ == "__main__":
