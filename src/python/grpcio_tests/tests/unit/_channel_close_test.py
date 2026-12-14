@@ -117,6 +117,34 @@ class ChannelCloseTest(unittest.TestCase):
     def tearDown(self):
         self._server.stop(None)
 
+    def test_registered_multicallable_construction_after_close(self):
+        unary_method = grpc._common.fully_qualified_method(
+            _SERVICE_NAME, _UNARY_URI
+        )
+        stream_method = grpc._common.fully_qualified_method(
+            _SERVICE_NAME, _STREAM_URI
+        )
+        with grpc.insecure_channel(
+            "localhost:{}".format(self._port)
+        ) as channel:
+            unary_unary = channel.unary_unary(
+                unary_method, _registered_method=True
+            )
+            stream_stream = channel.stream_stream(
+                stream_method, _registered_method=True
+            )
+
+            self.assertEqual(unary_unary(b"abc", timeout=_MORE_TIME), b"abcabc")
+            self.assertEqual(
+                list(stream_stream(iter((b"abc", b"def")), timeout=_MORE_TIME)),
+                [b"abcabc", b"defdef"],
+            )
+
+        with self.assertRaisesRegex(ValueError, "Cannot register call handle"):
+            channel.unary_unary(unary_method, _registered_method=True)
+        with self.assertRaisesRegex(ValueError, "Cannot register call handle"):
+            channel.stream_stream(stream_method, _registered_method=True)
+
     def test_close_immediately_after_call_invocation(self):
         channel = grpc.insecure_channel("localhost:{}".format(self._port))
         multi_callable = channel.stream_stream(

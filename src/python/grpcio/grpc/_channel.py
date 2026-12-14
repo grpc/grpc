@@ -2081,13 +2081,14 @@ class Channel(grpc.Channel):
 
         This is a semi-private method. It is intended for use only by gRPC generated code.
 
-        This method is not thread-safe.
-
         Args:
           method: Required, the method name for the RPC.
 
         Returns:
           The registered call handle pointer in the form of a Python Long.
+
+        Raises:
+          ValueError: If the channel is closed.
         """
         return self._channel.get_registered_call_handle(_common.encode(method))
 
