@@ -9988,6 +9988,7 @@ grpc_cc_library(
         "arena",
         "call_arena_allocator",
         "call_destination",
+        "call_final_info",
         "call_spine",
         "channel_args",
         "check_class_size",
@@ -11753,7 +11754,11 @@ grpc_cc_library(
     hdrs = [
         "lib/transport/call_final_info.h",
     ],
+    external_deps = [
+        "absl/base:core_headers",
+    ],
     deps = [
+        "sync",
         "//:gpr",
         "//:grpc_public_hdrs",
         "//:grpc_support_time",
@@ -11964,8 +11969,11 @@ grpc_cc_library(
         "call_arena_allocator",
         "call_channelz_context",
         "call_filters",
+        "call_final_info",
+        "context",
         "dual_ref_counted",
         "event_engine_context",
+        "experiments",
         "for_each",
         "grpc_check",
         "if",

@@ -2142,8 +2142,9 @@ class CallFilters {
     return call_state_.WasServerTrailingMetadataPulled();
   }
 
-  // Client & server: fill in final_info with the final status of the call.
-  void Finalize(const grpc_call_final_info* final_info);
+  // Client & server: invoke the OnFinalize hook of each registered filter with
+  // final_info.
+  void Finalize(const grpc_call_final_info& final_info);
 
   std::string DebugString() const;
 

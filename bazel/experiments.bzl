@@ -159,6 +159,9 @@ EXPERIMENTS = {
                 "tcp_frame_size_tuning",
                 "tcp_rcv_lowat",
             ],
+            "finalization_filter_test": [
+                "ph2_client_server",
+            ],
             "flow_control_test": [
                 "tcp_frame_size_tuning",
                 "tcp_rcv_lowat",
