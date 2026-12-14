@@ -14,5 +14,5 @@
 
 # GRPC contains the General RPC module.
 module GRPC
-  VERSION = '1.85.4'
+  VERSION = '1.85.5'
 end
