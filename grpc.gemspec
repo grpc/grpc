@@ -204,6 +204,8 @@ Gem::Specification.new do |s|
   s.files += %w( src/core/client_channel/client_channel_plugin.cc )
   s.files += %w( src/core/client_channel/client_channel_service_config.cc )
   s.files += %w( src/core/client_channel/client_channel_service_config.h )
+  s.files += %w( src/core/client_channel/client_channel_utils.cc )
+  s.files += %w( src/core/client_channel/client_channel_utils.h )
   s.files += %w( src/core/client_channel/config_selector.h )
   s.files += %w( src/core/client_channel/connector.h )
   s.files += %w( src/core/client_channel/direct_channel.cc )

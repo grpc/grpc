@@ -81,6 +81,7 @@
 #include "src/core/lib/resource_quota/telemetry.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/promise_endpoint.h"
 #include "src/core/lib/transport/transport.h"
@@ -1542,6 +1543,11 @@ RefCountedPtr<Arena> Http2ServerTransport::MakeStreamArena() {
   if (IsCallTracerInTransportEnabled() && stats_plugin_group_ != nullptr) {
     stats_plugin_group_->AddServerCallTracers(arena.get(),
                                               /*additional_tracers=*/{});
+  }
+  // TODO(akshitpatel): [PH2][P1] : Remove this once OnFinalize is removed.
+  if (IsPh2ServerEnabled() || IsPh2ClientServerEnabled()) {
+    arena->SetContext<SynchronizedCallFinalInfo>(
+        arena->New<SynchronizedCallFinalInfo>());
   }
   return arena;
 }
