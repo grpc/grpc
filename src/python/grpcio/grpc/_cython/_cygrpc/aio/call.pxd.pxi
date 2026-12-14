@@ -41,6 +41,7 @@ cdef class _AioCall(GrpcCallWrapper):
 
         int _send_initial_metadata_flags
         object _call_tracer_capsule
+        atomic[int] _has_status
 
     cdef void _create_grpc_call(self, object timeout, bytes method, CallCredentials credentials, object registered_call_handle) except *
     cdef void _maybe_save_registered_method(self, bytes method) except *

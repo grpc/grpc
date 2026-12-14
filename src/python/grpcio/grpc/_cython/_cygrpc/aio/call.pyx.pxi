@@ -52,6 +52,7 @@ cdef class _AioCall(GrpcCallWrapper):
         self._channel = channel
         self._loop = channel.loop
         self._status = None
+        self._has_status.store(False)
         self._initial_metadata = None
         self._waiters_status = []
         self._waiters_initial_metadata = []
@@ -177,6 +178,7 @@ cdef class _AioCall(GrpcCallWrapper):
 
         # No more waiters should be expected since status has been set.
         self._status = status
+        self._has_status.store(True)
 
         if self._initial_metadata is None:
             self._set_initial_metadata(_IMMUTABLE_EMPTY_METADATA)
@@ -258,10 +260,12 @@ cdef class _AioCall(GrpcCallWrapper):
         Checks if the status has been provided, either
         because the RPC finished or because was cancelled.
 
+        Can be executed on any thread (including finalizer threads).
+
         Returns:
             True if the RPC can be considered finished.
         """
-        return self._status is not None
+        return self._has_status.load() != 0
 
     def cancelled(self):
         """Returns if the RPC was cancelled.
