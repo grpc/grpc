@@ -450,8 +450,8 @@ void FilterStackCall::PublishAppMetadata(grpc_metadata_batch* b,
   if (dest->count + b->count() > dest->capacity) {
     dest->capacity =
         std::max(dest->capacity + b->count(), dest->capacity * 3 / 2);
-    dest->metadata = static_cast<grpc_metadata*>(
-        gpr_realloc(dest->metadata, sizeof(grpc_metadata) * dest->capacity));
+    dest->metadata = static_cast<grpc_metadata*>(gpr_realloc_array(
+        dest->metadata, dest->capacity, sizeof(grpc_metadata)));
   }
   PublishToAppEncoder encoder(dest, b, is_client());
   b->Encode(&encoder);

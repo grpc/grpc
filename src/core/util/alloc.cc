@@ -16,10 +16,14 @@
 //
 //
 
+#include "src/core/util/alloc.h"
+
 #include <grpc/support/alloc.h>
 #include <grpc/support/port_platform.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include <limits>
 
 #include "src/core/util/crash.h"
 #include "absl/log/check.h"
@@ -67,3 +71,23 @@ void* gpr_malloc_aligned(size_t size, size_t alignment) {
 }
 
 void gpr_free_aligned(void* ptr) { gpr_free((static_cast<void**>(ptr))[-1]); }
+
+namespace {
+// Returns num * size, aborting if the product would overflow size_t.
+size_t CheckedArraySize(size_t num, size_t size) {
+  CHECK(size == 0 || num <= std::numeric_limits<size_t>::max() / size);
+  return num * size;
+}
+}  // namespace
+
+void* gpr_malloc_array(size_t num, size_t size) {
+  return gpr_malloc(CheckedArraySize(num, size));
+}
+
+void* gpr_zalloc_array(size_t num, size_t size) {
+  return gpr_zalloc(CheckedArraySize(num, size));
+}
+
+void* gpr_realloc_array(void* p, size_t num, size_t size) {
+  return gpr_realloc(p, CheckedArraySize(num, size));
+}
