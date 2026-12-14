@@ -476,16 +476,16 @@ class ClientChannel::ClientChannelControlHelper
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(*client_channel_->work_serializer_) {
     if (client_channel_->resolver_ == nullptr) return;  // Shutting down.
     if (GRPC_TRACE_FLAG_ENABLED(client_channel)) {
-      const char* extra = client_channel_->disconnect_error_.ok()
-                              ? ""
-                              : " (ignoring -- channel shutting down)";
+      const char* extra = client_channel_->shutdown_
+                              ? " (ignoring -- channel shutting down)"
+                              : "";
       LOG(INFO) << "client_channel=" << client_channel_.get()
                 << ": update: state=" << ConnectivityStateName(state)
                 << " status=(" << status << ") picker=" << picker.get()
                 << extra;
     }
     // Do update only if not shutting down.
-    if (client_channel_->disconnect_error_.ok()) {
+    if (!client_channel_->shutdown_) {
       client_channel_->UpdateStateAndPickerLocked(state, status, "helper",
                                                   std::move(picker));
     }
@@ -659,12 +659,15 @@ void ClientChannel::Orphaned() {
   work_serializer_->Run(
       [self]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(*self->work_serializer_) {
         self->DestroyResolverAndLbPolicyLocked();
+        self->shutdown_ = true;
         // Fail calls that are waiting for an LB pick.  This is done here
         // rather than in DestroyResolverAndLbPolicyLocked(), which also runs
         // when the channel enters IDLE, where calls must keep waiting.  It is
         // also needed if the channel is already IDLE (no resolver).
-        self->picker_.Set(MakeRefCounted<LoadBalancingPolicy::DropPicker>(
-            absl::UnavailableError("Channel shutdown")));
+        self->UpdateStateAndPickerLocked(
+            GRPC_CHANNEL_SHUTDOWN, absl::Status(), "shutdown from API",
+            MakeRefCounted<LoadBalancingPolicy::DropPicker>(
+                absl::UnavailableError("Channel shutdown")));
       });
   // IncreaseCallCount() introduces a phony call and prevents the idle
   // timer from being reset by other threads.
@@ -1037,7 +1040,7 @@ void ClientChannel::DestroyResolverAndLbPolicyLocked() {
 }
 
 void ClientChannel::TryToConnectLocked() {
-  if (disconnect_error_.ok()) {
+  if (!shutdown_) {
     if (lb_policy_ != nullptr) {
       lb_policy_->ExitIdleLocked();
     } else if (resolver_ == nullptr) {

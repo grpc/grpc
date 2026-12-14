@@ -78,5 +78,14 @@ CORE_END2END_TEST(RetryHttp2Tests, ConnectivityWatch) {
   EXPECT_EQ(state, GRPC_CHANNEL_IDLE);
 }
 
+CORE_END2END_TEST(CoreClientChannelTests, ConnectivityWatchShutdown) {
+  InitClient(ChannelArgs());
+  EXPECT_EQ(CheckConnectivityState(false), GRPC_CHANNEL_IDLE);
+  WatchConnectivityState(GRPC_CHANNEL_IDLE, Duration::Seconds(30), 1);
+  ShutdownAndDestroyClient();
+  Expect(1, true);
+  Step(Duration::Seconds(5));
+}
+
 }  // namespace
 }  // namespace grpc_core

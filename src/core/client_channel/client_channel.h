@@ -231,7 +231,7 @@ class ClientChannel : public Channel {
   absl::flat_hash_map<Subchannel*, absl::flat_hash_set<SubchannelWrapper*>>
       subchannel_map_ ABSL_GUARDED_BY(*work_serializer_);
   Duration keepalive_time_ ABSL_GUARDED_BY(*work_serializer_);
-  absl::Status disconnect_error_ ABSL_GUARDED_BY(*work_serializer_);
+  bool shutdown_ ABSL_GUARDED_BY(*work_serializer_) = false;
 
   //
   // Fields accessed via GetChannelInfo().
