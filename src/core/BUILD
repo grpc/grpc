@@ -9620,7 +9620,6 @@ grpc_cc_library(
         "time",
         "transport_common",
         "//:chttp2_frame",
-        "//:chttp2_legacy_frame",
         "//:debug_location",
         "//:event_engine_base_hdrs",
         "//:exec_ctx",
