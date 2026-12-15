@@ -664,8 +664,7 @@ auto Http2ClientTransport::ReadAndProcessOneFrame() {
                                         TakeValue(std::move(payload)));
                   if (GPR_UNLIKELY(!frame.IsOk())) {
                     return HandleError(
-                        LookupStream(
-                            read_context_.GetCurrentFrameHeader().stream_id),
+                        read_context_.GetCurrentFrameHeader().stream_id,
                         ValueOrHttp2Status<Http2Frame>::TakeStatus(
                             std::move(frame)));
                   }
@@ -673,8 +672,7 @@ auto Http2ClientTransport::ReadAndProcessOneFrame() {
                       ProcessOneIncomingFrame(TakeValue(std::move(frame)));
                   if (GPR_UNLIKELY(!status.IsOk())) {
                     return HandleError(
-                        LookupStream(
-                            read_context_.GetCurrentFrameHeader().stream_id),
+                        read_context_.GetCurrentFrameHeader().stream_id,
                         std::move(status));
                   }
                   return absl::OkStatus();
@@ -875,7 +873,11 @@ absl::Status Http2ClientTransport::PrepareControlFrames() {
     MaybeSpawnDelayedPing(ping_manager_->MaybeGetSerializedPingFrames(
         frame_sender, NextAllowedPingInterval()));
     MaybeGetWindowUpdateFrames(frame_sender);
-    security_frame_handler_->MaybeAppendSecurityFrame(frame_sender);
+    Http2Status security_frame_status =
+        security_frame_handler_->MaybeAppendSecurityFrame(frame_sender);
+    if (GPR_UNLIKELY(!security_frame_status.IsOk())) {
+      return HandleError(/*stream=*/nullptr, std::move(security_frame_status));
+    }
   }
 
   if (apply_status != http2::Http2ErrorCode::kNoError) {
@@ -1176,6 +1178,8 @@ auto Http2ClientTransport::WaitForSettingsTimeoutOnDone() {
           /*stream=*/nullptr, Http2Status::Http2ConnectionError(
                                   Http2ErrorCode::kProtocolError,
                                   std::string(RFC9113::kSettingsTimeout)));
+    } else if (self->settings_->local() != self->settings_->acked()) {
+      self->TriggerWriteCycleOrHandleError();
     }
   };
 }
@@ -1245,6 +1249,16 @@ Http2ClientTransport::Http2ClientTransport(
   InitLocalSettings(settings_->mutable_local(), /*is_client=*/kIsClient);
   TransportChannelArgs args;
   ReadChannelArgs(channel_args, args);
+  const auto* handshake_result =
+      channel_args.GetObject<Http2SettingsHandshakeResult>();
+  if (handshake_result != nullptr) {
+    settings_->InitFromHandshake(handshake_result->local_settings_sent(),
+                                 handshake_result->peer_initial_settings(),
+                                 handshake_result->settings_sent_time());
+    flow_control_.FlushedSettings();
+    EnforceLatestIncomingSettings();
+    transport_write_context_.SetFirstWriteCompleted();
+  }
 
   ping_manager_.emplace(channel_args, kIsClient, args.ping_timeout,
                         PingSystemInterfaceImpl::Make(this), event_engine_);
@@ -1268,6 +1282,10 @@ void Http2ClientTransport::SpawnTransportLoops() {
   if (!TriggerWriteCycleOrHandleError()) {
     return;
   }
+  if (!transport_write_context_.IsFirstWrite()) {
+    SpawnGuardedTransportParty("ReadLoop", UntilTransportClosed(ReadLoop()));
+  }
+  MaybeSpawnWaitForSettingsTimeout();
   // For Client, write happens before read. So MultiplexerLoop is spawned first.
   // ReadLoop is spawned after the first write.
   // For Server, read happens before write. So ReadLoop is spawned first.
@@ -1328,6 +1346,7 @@ absl::Status Http2ClientTransport::HandleError(RefCountedPtr<Stream> stream,
         status.GetAbslStreamError(), whence);
     return absl::OkStatus();
   } else if (error_type == Http2Status::Http2ErrorType::kConnectionError) {
+    GRPC_DCHECK(stream == nullptr);
     GRPC_HTTP2_CLIENT_ERROR_DLOG
         << "Http2ClientTransport::HandleError Connection Error:"
         << status.DebugString();

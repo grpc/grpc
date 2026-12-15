@@ -974,6 +974,7 @@ include/grpcpp/generic/async_generic_service.h \
 include/grpcpp/generic/callback_generic_service.h \
 include/grpcpp/generic/generic_stub.h \
 include/grpcpp/generic/generic_stub_callback.h \
+include/grpcpp/google_c2p.h \
 include/grpcpp/grpcpp.h \
 include/grpcpp/health_check_service_interface.h \
 include/grpcpp/impl/allowed_call_context_types.h \
@@ -1171,6 +1172,8 @@ src/core/client_channel/client_channel_internal.h \
 src/core/client_channel/client_channel_plugin.cc \
 src/core/client_channel/client_channel_service_config.cc \
 src/core/client_channel/client_channel_service_config.h \
+src/core/client_channel/client_channel_utils.cc \
+src/core/client_channel/client_channel_utils.h \
 src/core/client_channel/config_selector.h \
 src/core/client_channel/connector.h \
 src/core/client_channel/direct_channel.cc \
@@ -1416,6 +1419,8 @@ src/core/ext/transport/chttp2/transport/http2_server_transport.cc \
 src/core/ext/transport/chttp2/transport/http2_server_transport.h \
 src/core/ext/transport/chttp2/transport/http2_settings.cc \
 src/core/ext/transport/chttp2/transport/http2_settings.h \
+src/core/ext/transport/chttp2/transport/http2_settings_handshaker.cc \
+src/core/ext/transport/chttp2/transport/http2_settings_handshaker.h \
 src/core/ext/transport/chttp2/transport/http2_settings_manager.cc \
 src/core/ext/transport/chttp2/transport/http2_settings_manager.h \
 src/core/ext/transport/chttp2/transport/http2_settings_promises.h \
@@ -2911,6 +2916,7 @@ src/core/resolver/endpoint_addresses.h \
 src/core/resolver/fake/fake_resolver.cc \
 src/core/resolver/fake/fake_resolver.h \
 src/core/resolver/google_c2p/google_c2p_resolver.cc \
+src/core/resolver/google_c2p/google_c2p_resolver.h \
 src/core/resolver/polling_resolver.cc \
 src/core/resolver/polling_resolver.h \
 src/core/resolver/resolver.cc \
@@ -3323,6 +3329,7 @@ src/cpp/client/create_channel_internal.cc \
 src/cpp/client/create_channel_internal.h \
 src/cpp/client/create_channel_posix.cc \
 src/cpp/client/global_callback_hook.cc \
+src/cpp/client/google_c2p.cc \
 src/cpp/client/insecure_credentials.cc \
 src/cpp/client/secure_credentials.cc \
 src/cpp/client/secure_credentials.h \

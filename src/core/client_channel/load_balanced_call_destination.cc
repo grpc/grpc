@@ -213,9 +213,22 @@ void LoadBalancedCallDestination::StartCall(
                       picker.Next(last_picker),
                       [unstarted_handler, &last_picker](
                           RefCountedPtr<LoadBalancingPolicy::SubchannelPicker>
-                              picker) mutable {
-                        CHECK_NE(picker.get(), nullptr);
+                              picker) mutable
+                          -> LoopCtl<absl::StatusOr<
+                              RefCountedPtr<UnstartedCallDestination>>> {
                         last_picker = std::move(picker);
+                        // The channel publishes a null picker when it enters
+                        // IDLE.  If that happened after this pick was queued,
+                        // keep waiting until the channel reconnects and
+                        // publishes a new picker.
+                        if (GPR_UNLIKELY(last_picker == nullptr)) {
+                          GRPC_TRACE_LOG(client_channel_lb_call, INFO)
+                              << "client_channel: "
+                              << GetContext<Activity>()->DebugTag()
+                              << " channel entered IDLE; waiting for a new "
+                                 "picker";
+                          return Continue{};
+                        }
                         // Returns 3 possible things:
                         // - Continue to queue the pick
                         // - non-OK status to fail the pick

@@ -18,6 +18,7 @@
 
 #include <grpc/grpc.h>
 #include <grpc/health/v1/health.grpc.pb.h>
+#include <grpc/impl/channel_arg_names.h>
 #include <grpc/support/alloc.h>
 #include <grpc/support/time.h>
 #include <grpcpp/channel.h>
@@ -28,10 +29,14 @@
 #include <grpcpp/server_builder.h>
 #include <grpcpp/server_context.h>
 #include <grpcpp/support/channel_arguments.h>
+#include <grpcpp/support/status.h>
 
 #include <cinttypes>
 #include <memory>
+#include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "src/core/client_channel/backup_poller.h"
 #include "src/core/config/config_vars.h"
@@ -53,6 +58,7 @@
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
 
 #ifdef GRPC_POSIX_SOCKET_EV
 #include "src/core/lib/iomgr/ev_posix.h"
@@ -2053,6 +2059,133 @@ std::vector<TestScenario> CreateTestScenarios(bool /*test_secure*/,
     }
   }
   return scenarios;
+}
+
+TEST(AsyncEnd2endMultiCqTest, CallsFromManyConnectionsUseSeveralCqs) {
+  constexpr int kNumServerCqs = 4;
+  constexpr int kNumChannels = 16;
+  constexpr int kRpcsPerChannel = 4;
+  // Each CQ alone has room for every RPC in the test, so a server that always
+  // starts matching at CQ 0 publishes all of them on CQ 0.
+  constexpr int kRequestedCallsPerCq = kNumChannels * kRpcsPerChannel;
+
+  struct RequestedCall {
+    ServerContext ctx;
+    EchoRequest request;
+    ServerAsyncResponseWriter<EchoResponse> responder{&ctx};
+    bool finishing = false;
+  };
+
+  std::string credentials_type = kInsecureCredentialsType;
+  if (GetCredentialsProvider()->GetChannelCredentials(kInsecureCredentialsType,
+                                                      nullptr) == nullptr) {
+    const std::vector<std::string> secure_types =
+        GetCredentialsProvider()->GetSecureCredentialsTypeList();
+    GRPC_CHECK(!secure_types.empty());
+    credentials_type = secure_types.front();
+  }
+
+  const int port = grpc_pick_unused_port_or_die();
+  const std::string server_address = absl::StrCat("localhost:", port);
+
+  EchoTestService::AsyncService service;
+  ServerBuilder builder;
+  builder.AddListeningPort(
+      server_address,
+      GetCredentialsProvider()->GetServerCredentials(credentials_type));
+  builder.RegisterService(&service);
+  std::vector<std::unique_ptr<ServerCompletionQueue>> cqs;
+  cqs.reserve(kNumServerCqs);
+  for (int cq_idx = 0; cq_idx < kNumServerCqs; ++cq_idx) {
+    cqs.push_back(builder.AddCompletionQueue());
+  }
+  std::unique_ptr<Server> server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+
+  std::vector<std::vector<std::unique_ptr<RequestedCall>>> requested_calls(
+      kNumServerCqs);
+  for (int cq_idx = 0; cq_idx < kNumServerCqs; ++cq_idx) {
+    requested_calls[cq_idx].reserve(kRequestedCallsPerCq);
+    for (int request_idx = 0; request_idx < kRequestedCallsPerCq;
+         ++request_idx) {
+      std::unique_ptr<RequestedCall> call = std::make_unique<RequestedCall>();
+      service.RequestEcho(&call->ctx, &call->request, &call->responder,
+                          cqs[cq_idx].get(), cqs[cq_idx].get(), call.get());
+      requested_calls[cq_idx].push_back(std::move(call));
+    }
+  }
+
+  // Each CQ thread writes only its own entry, read after the threads join.
+  std::vector<int> calls_per_cq(kNumServerCqs, 0);
+  std::vector<std::thread> cq_threads;
+  cq_threads.reserve(kNumServerCqs);
+  for (int cq_idx = 0; cq_idx < kNumServerCqs; ++cq_idx) {
+    cq_threads.emplace_back([&cqs, &calls_per_cq, cq_idx]() {
+      void* tag = nullptr;
+      bool ok = false;
+      while (cqs[cq_idx]->Next(&tag, &ok)) {
+        RequestedCall* const call = static_cast<RequestedCall*>(tag);
+        if (!ok || call->finishing) continue;
+        ++calls_per_cq[cq_idx];
+        call->finishing = true;
+        EchoResponse response;
+        response.set_message(
+            absl::StrCat(cq_idx, ":", call->request.message()));
+        call->responder.Finish(response, Status::OK, call);
+      }
+    });
+  }
+
+  for (int channel_idx = 0; channel_idx < kNumChannels; ++channel_idx) {
+    ChannelArguments args;
+    ApplyCommonChannelArguments(args);
+    // Gives every channel its own connection.
+    args.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
+    const std::shared_ptr<ChannelCredentials> channel_creds =
+        GetCredentialsProvider()->GetChannelCredentials(credentials_type,
+                                                        &args);
+    std::unique_ptr<EchoTestService::Stub> stub = EchoTestService::NewStub(
+        CreateCustomChannel(server_address, channel_creds, args));
+    std::string channel_cq_prefix;
+    for (int rpc_idx = 0; rpc_idx < kRpcsPerChannel; ++rpc_idx) {
+      ClientContext ctx;
+      EchoRequest request;
+      request.set_message(
+          absl::StrCat("channel ", channel_idx, " rpc ", rpc_idx));
+      EchoResponse response;
+      const Status status = stub->Echo(&ctx, request, &response);
+      EXPECT_TRUE(status.ok()) << status.error_message();
+      const std::string expected_suffix = absl::StrCat(":", request.message());
+      EXPECT_TRUE(absl::EndsWith(response.message(), expected_suffix))
+          << response.message();
+      if (!absl::EndsWith(response.message(), expected_suffix)) continue;
+      const std::string cq_prefix = response.message().substr(
+          0, response.message().size() - expected_suffix.size());
+      if (rpc_idx == 0) {
+        channel_cq_prefix = cq_prefix;
+      } else {
+        // Every call on the same connection starts matching at the same CQ.
+        EXPECT_EQ(cq_prefix, channel_cq_prefix) << "channel " << channel_idx;
+      }
+    }
+  }
+
+  server->Shutdown();
+  for (std::unique_ptr<ServerCompletionQueue>& cq : cqs) cq->Shutdown();
+  for (std::thread& thread : cq_threads) thread.join();
+  grpc_recycle_unused_port(port);
+
+  int cqs_with_calls = 0;
+  int total_calls = 0;
+  for (const int count : calls_per_cq) {
+    if (count > 0) ++cqs_with_calls;
+    total_calls += count;
+  }
+  EXPECT_EQ(total_calls, kNumChannels * kRpcsPerChannel);
+  // Each connection picks a CQ for its calls, so calls from 16 connections
+  // must not all land on a single CQ.
+  EXPECT_GT(cqs_with_calls, 1)
+      << "calls per CQ: " << absl::StrJoin(calls_per_cq, ", ");
 }
 
 INSTANTIATE_TEST_SUITE_P(AsyncEnd2end, AsyncEnd2endTest,
