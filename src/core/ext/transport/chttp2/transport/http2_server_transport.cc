@@ -81,6 +81,7 @@
 #include "src/core/lib/resource_quota/telemetry.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/promise_endpoint.h"
 #include "src/core/lib/transport/transport.h"
@@ -1543,6 +1544,11 @@ RefCountedPtr<Arena> Http2ServerTransport::MakeStreamArena() {
     stats_plugin_group_->AddServerCallTracers(arena.get(),
                                               /*additional_tracers=*/{});
   }
+  // TODO(akshitpatel): [PH2][P1] : Remove this once OnFinalize is removed.
+  if (IsPh2ServerEnabled() || IsPh2ClientServerEnabled()) {
+    arena->SetContext<SynchronizedCallFinalInfo>(
+        arena->New<SynchronizedCallFinalInfo>());
+  }
   return arena;
 }
 
@@ -2370,26 +2376,44 @@ void Http2ServerTransport::SpawnTransportLoops() {
 }
 
 void Http2ServerTransport::InitializeAndSpawnTransportLoops() {
-  if (!transport_write_context_.IsFirstWrite()) {
-    SpawnGuardedTransportParty("SpawnTransportLoops",
-                               [self = RefAsSubclass<Http2ServerTransport>()] {
-                                 self->SpawnTransportLoops();
-                                 return absl::OkStatus();
-                               });
+  RefCountedPtr<Party> party = GetTransportPartyIfNotShutdown();
+  if (GPR_UNLIKELY(party == nullptr)) {
+    GRPC_HTTP2_SERVER_DLOG
+        << "Http2ServerTransport::InitializeAndSpawnTransportLoops: Transport "
+           "is closed.";
     return;
   }
-  SpawnGuardedTransportParty(
-      "SpawnTransportLoops", [self = RefAsSubclass<Http2ServerTransport>()] {
-        return Map(self->EndpointReadSlice(GRPC_CHTTP2_CLIENT_CONNECT_STRLEN),
-                   [self](absl::StatusOr<Slice> status) -> absl::Status {
-                     Http2Status result =
-                         ValidateIncomingConnectionPreface(status);
-                     if (!result.IsOk()) {
-                       return self->HandleError(nullptr, std::move(result));
-                     }
-                     self->SpawnTransportLoops();
-                     return absl::OkStatus();
-                   });
+  SpawnGuarded(
+      party, "SpawnTransportLoops",
+      [self = RefAsSubclass<Http2ServerTransport>()]() {
+        return self->UntilTransportClosed(If(
+            // Must be a lambda (promise) rather than a bool so that If() defers
+            // constructing either branch until after UntilTransportClosed()
+            // checks that the transport has not already closed. With a bool
+            // condition, If<bool, ...> eagerly invokes the chosen branch
+            // factory in its constructor before Race() polls
+            // WaitShutdownComplete(), which would call SpawnTransportLoops() or
+            // EndpointReadSlice() on an already-closed transport.
+            [self]() -> Poll<bool> {
+              return !self->transport_write_context_.IsFirstWrite();
+            },
+            [self]() {
+              self->SpawnTransportLoops();
+              return Immediate(absl::OkStatus());
+            },
+            [self]() {
+              return Map(
+                  self->EndpointReadSlice(GRPC_CHTTP2_CLIENT_CONNECT_STRLEN),
+                  [self](absl::StatusOr<Slice> status) -> absl::Status {
+                    Http2Status result =
+                        ValidateIncomingConnectionPreface(status);
+                    if (!result.IsOk()) {
+                      return self->HandleError(nullptr, std::move(result));
+                    }
+                    self->SpawnTransportLoops();
+                    return absl::OkStatus();
+                  });
+            }));
       });
 }
 

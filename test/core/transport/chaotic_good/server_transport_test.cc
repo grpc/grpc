@@ -29,6 +29,7 @@
 
 #include "src/core/call/metadata_batch.h"
 #include "src/core/ext/transport/chaotic_good/chaotic_good_frame.pb.h"
+#include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/iomgr/timer_manager.h"
 #include "src/core/lib/promise/seq.h"
 #include "src/core/lib/resource_quota/arena.h"
@@ -36,8 +37,11 @@
 #include "src/core/lib/resource_quota/resource_quota.h"
 #include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/lib/slice/slice_internal.h"
+#include "src/core/lib/transport/connectivity_state.h"
+#include "src/core/lib/transport/transport.h"
 #include "src/core/telemetry/call_tracer.h"
 #include "src/core/telemetry/tcp_tracer.h"
+#include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h"
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.pb.h"
@@ -281,6 +285,240 @@ TEST_F(TransportTest, DeferTcpTracerInitialization) {
 
   event_engine()->TickUntilIdle();
   transport.reset();
+  event_engine()->TickUntilIdle();
+  event_engine()->UnsetGlobalHooks();
+}
+
+class RecordingConnectivityWatcher final
+    : public ConnectivityStateWatcherInterface {
+ public:
+  explicit RecordingConnectivityWatcher(
+      std::vector<std::pair<grpc_connectivity_state, absl::Status>>* states)
+      : states_(states) {}
+
+  void Notify(grpc_connectivity_state new_state,
+              const absl::Status& status) override {
+    states_->emplace_back(new_state, status);
+  }
+
+ private:
+  std::vector<std::pair<grpc_connectivity_state, absl::Status>>* states_;
+};
+
+TEST_F(TransportTest, PerformOpDisconnectBeforeSetCallDestination) {
+  auto owned_frame_transport =
+      MakeOrphanable<MockFrameTransport>(event_engine());
+  auto channel_args = MakeChannelArgs(event_engine());
+  auto transport = MakeOrphanable<ChaoticGoodServerTransport>(
+      channel_args, std::move(owned_frame_transport), MessageChunker(0, 1));
+  EXPECT_NE(transport->GetSocketNode(), nullptr);
+
+  {
+    ExecCtx exec_ctx;
+    grpc_transport_op* op = grpc_make_transport_op(nullptr);
+    op->disconnect_with_error = absl::UnavailableError("early disconnect");
+    transport->PerformOp(op);
+  }
+  EXPECT_EQ(transport->GetSocketNode(), nullptr);
+
+  // SetCallDestination() after disconnect is a safe no-op and orphans the
+  // destination.
+  auto call_destination = MakeRefCounted<StrictMock<MockCallDestination>>();
+  EXPECT_CALL(*call_destination, Orphaned()).Times(1);
+  transport->SetCallDestination(std::move(call_destination));
+
+  // Starting a connectivity watch after disconnect notifies SHUTDOWN.
+  std::vector<std::pair<grpc_connectivity_state, absl::Status>> states;
+  {
+    ExecCtx exec_ctx;
+    grpc_transport_op* op = grpc_make_transport_op(nullptr);
+    op->start_connectivity_watch_state = GRPC_CHANNEL_READY;
+    op->start_connectivity_watch =
+        MakeOrphanable<RecordingConnectivityWatcher>(&states);
+    transport->PerformOp(op);
+  }
+  ASSERT_EQ(states.size(), 1);
+  EXPECT_EQ(states[0].first, GRPC_CHANNEL_SHUTDOWN);
+
+  // Starting a watch with initial_state == SHUTDOWN does not notify.
+  std::vector<std::pair<grpc_connectivity_state, absl::Status>> noop_states;
+  {
+    ExecCtx exec_ctx;
+    grpc_transport_op* op = grpc_make_transport_op(nullptr);
+    op->start_connectivity_watch_state = GRPC_CHANNEL_SHUTDOWN;
+    op->start_connectivity_watch =
+        MakeOrphanable<RecordingConnectivityWatcher>(&noop_states);
+    transport->PerformOp(op);
+  }
+  EXPECT_TRUE(noop_states.empty());
+
+  transport.reset();
+  event_engine()->TickUntilIdle();
+  event_engine()->UnsetGlobalHooks();
+}
+
+TEST_F(TransportTest, PerformOpGoawayBeforeSetCallDestination) {
+  auto owned_frame_transport =
+      MakeOrphanable<MockFrameTransport>(event_engine());
+  auto channel_args = MakeChannelArgs(event_engine());
+  auto transport = MakeOrphanable<ChaoticGoodServerTransport>(
+      channel_args, std::move(owned_frame_transport), MessageChunker(0, 1));
+
+  {
+    ExecCtx exec_ctx;
+    grpc_transport_op* op = grpc_make_transport_op(nullptr);
+    op->goaway_error = absl::UnavailableError("early goaway");
+    transport->PerformOp(op);
+  }
+
+  auto call_destination = MakeRefCounted<StrictMock<MockCallDestination>>();
+  EXPECT_CALL(*call_destination, Orphaned()).Times(1);
+  transport->SetCallDestination(std::move(call_destination));
+
+  std::vector<std::pair<grpc_connectivity_state, absl::Status>> states;
+  {
+    ExecCtx exec_ctx;
+    grpc_transport_op* op = grpc_make_transport_op(nullptr);
+    op->start_connectivity_watch_state = GRPC_CHANNEL_READY;
+    op->start_connectivity_watch =
+        MakeOrphanable<RecordingConnectivityWatcher>(&states);
+    transport->PerformOp(op);
+  }
+  ASSERT_EQ(states.size(), 1);
+  EXPECT_EQ(states[0].first, GRPC_CHANNEL_SHUTDOWN);
+
+  transport.reset();
+  event_engine()->TickUntilIdle();
+  event_engine()->UnsetGlobalHooks();
+}
+
+TEST_F(TransportTest, ConnectivityWatchBeforeSetCallDestination) {
+  // Case 1: pending watch notified on pre-start disconnect; stopped watch is
+  // not notified.
+  {
+    auto owned_frame_transport =
+        MakeOrphanable<MockFrameTransport>(event_engine());
+    auto transport = MakeOrphanable<ChaoticGoodServerTransport>(
+        MakeChannelArgs(event_engine()), std::move(owned_frame_transport),
+        MessageChunker(0, 1));
+    std::vector<std::pair<grpc_connectivity_state, absl::Status>> kept_states;
+    std::vector<std::pair<grpc_connectivity_state, absl::Status>>
+        stopped_states;
+    auto stopped_watcher =
+        MakeOrphanable<RecordingConnectivityWatcher>(&stopped_states);
+    auto* stopped_ptr = stopped_watcher.get();
+    {
+      ExecCtx exec_ctx;
+      grpc_transport_op* op1 = grpc_make_transport_op(nullptr);
+      op1->start_connectivity_watch_state = GRPC_CHANNEL_READY;
+      op1->start_connectivity_watch =
+          MakeOrphanable<RecordingConnectivityWatcher>(&kept_states);
+      transport->PerformOp(op1);
+
+      grpc_transport_op* op2 = grpc_make_transport_op(nullptr);
+      op2->start_connectivity_watch_state = GRPC_CHANNEL_READY;
+      op2->start_connectivity_watch = std::move(stopped_watcher);
+      transport->PerformOp(op2);
+
+      grpc_transport_op* op3 = grpc_make_transport_op(nullptr);
+      op3->stop_connectivity_watch = stopped_ptr;
+      transport->PerformOp(op3);
+    }
+    EXPECT_TRUE(kept_states.empty());
+    EXPECT_TRUE(stopped_states.empty());
+    {
+      ExecCtx exec_ctx;
+      transport.reset();
+    }
+    ASSERT_EQ(kept_states.size(), 1);
+    EXPECT_EQ(kept_states[0].first, GRPC_CHANNEL_SHUTDOWN);
+    EXPECT_TRUE(stopped_states.empty());
+  }
+
+  // Case 2: pending watch forwarded on SetCallDestination() and notified on
+  // later Orphan().
+  {
+    auto owned_frame_transport =
+        MakeOrphanable<MockFrameTransport>(event_engine());
+    auto transport = MakeOrphanable<ChaoticGoodServerTransport>(
+        MakeChannelArgs(event_engine()), std::move(owned_frame_transport),
+        MessageChunker(0, 1));
+    std::vector<std::pair<grpc_connectivity_state, absl::Status>> states;
+    {
+      ExecCtx exec_ctx;
+      grpc_transport_op* op = grpc_make_transport_op(nullptr);
+      op->start_connectivity_watch_state = GRPC_CHANNEL_IDLE;
+      op->start_connectivity_watch =
+          MakeOrphanable<RecordingConnectivityWatcher>(&states);
+      transport->PerformOp(op);
+    }
+    EXPECT_TRUE(states.empty());
+
+    auto call_destination = MakeRefCounted<StrictMock<MockCallDestination>>();
+    EXPECT_CALL(*call_destination, Orphaned()).Times(1);
+    transport->SetCallDestination(std::move(call_destination));
+    ASSERT_EQ(states.size(), 1);
+    EXPECT_EQ(states[0].first, GRPC_CHANNEL_READY);
+
+    transport.reset();
+    event_engine()->TickUntilIdle();
+    ASSERT_EQ(states.size(), 2);
+    EXPECT_EQ(states[1].first, GRPC_CHANNEL_SHUTDOWN);
+  }
+
+  // Case 3: combined start_connectivity_watch + disconnect_with_error before
+  // SetCallDestination().
+  {
+    auto owned_frame_transport =
+        MakeOrphanable<MockFrameTransport>(event_engine());
+    auto transport = MakeOrphanable<ChaoticGoodServerTransport>(
+        MakeChannelArgs(event_engine()), std::move(owned_frame_transport),
+        MessageChunker(0, 1));
+    std::vector<std::pair<grpc_connectivity_state, absl::Status>> states;
+    {
+      ExecCtx exec_ctx;
+      grpc_transport_op* op = grpc_make_transport_op(nullptr);
+      op->start_connectivity_watch_state = GRPC_CHANNEL_READY;
+      op->start_connectivity_watch =
+          MakeOrphanable<RecordingConnectivityWatcher>(&states);
+      op->disconnect_with_error = absl::UnavailableError("combined");
+      transport->PerformOp(op);
+    }
+    ASSERT_EQ(states.size(), 1);
+    EXPECT_EQ(states[0].first, GRPC_CHANNEL_SHUTDOWN);
+    transport.reset();
+  }
+
+  event_engine()->TickUntilIdle();
+  event_engine()->UnsetGlobalHooks();
+}
+
+TEST_F(TransportTest, ConnectivityWatchAfterOrphanNotifiesShutdown) {
+  auto owned_frame_transport =
+      MakeOrphanable<MockFrameTransport>(event_engine());
+  auto transport = MakeOrphanable<ChaoticGoodServerTransport>(
+      MakeChannelArgs(event_engine()), std::move(owned_frame_transport),
+      MessageChunker(0, 1));
+  auto transport_ref = transport->RefAsSubclass<ChaoticGoodServerTransport>();
+  transport.reset();  // Calls Orphan().
+
+  std::vector<std::pair<grpc_connectivity_state, absl::Status>> states;
+  {
+    ExecCtx exec_ctx;
+    grpc_transport_op* op = grpc_make_transport_op(nullptr);
+    op->start_connectivity_watch_state = GRPC_CHANNEL_READY;
+    op->start_connectivity_watch =
+        MakeOrphanable<RecordingConnectivityWatcher>(&states);
+    transport_ref->PerformOp(op);
+  }
+  ASSERT_EQ(states.size(), 1);
+  EXPECT_EQ(states[0].first, GRPC_CHANNEL_SHUTDOWN);
+
+  auto call_destination = MakeRefCounted<StrictMock<MockCallDestination>>();
+  EXPECT_CALL(*call_destination, Orphaned()).Times(1);
+  transport_ref->SetCallDestination(std::move(call_destination));
+
+  transport_ref.reset();
   event_engine()->TickUntilIdle();
   event_engine()->UnsetGlobalHooks();
 }

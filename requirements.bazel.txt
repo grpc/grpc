@@ -59,7 +59,7 @@ protobuf~=7.35.1
 # TODO(sreenithi): enable it for Python 3.15 after pyyaml releases supported wheels
 pyyaml; python_version < "3.15"  # for DNS test
 requests
-setuptools>=77.0.1
+setuptools>=78.1.1
 typeguard~=4.2
 typing-extensions==4.12.2
 twisted  # for DNS test

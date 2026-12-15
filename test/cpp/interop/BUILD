@@ -169,12 +169,14 @@ grpc_cc_library(
     external_deps = [
         "absl/flags:flag",
         "absl/log",
+        "absl/status",
     ],
     deps = [
         ":client_helper_lib",
         "//:gpr",
         "//:grpc",
         "//:grpc++",
+        "//:grpc++_google_c2p",
         "//test/core/test_util:grpc_test_util",
         "//test/cpp/util:test_config",
     ],
