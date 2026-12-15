@@ -159,6 +159,9 @@ EXPERIMENTS = {
                 "tcp_frame_size_tuning",
                 "tcp_rcv_lowat",
             ],
+            "finalization_filter_test": [
+                "ph2_client_server",
+            ],
             "flow_control_test": [
                 "tcp_frame_size_tuning",
                 "tcp_rcv_lowat",
@@ -206,6 +209,9 @@ EXPERIMENTS = {
             ],
             "hpack_test": [
                 "map_host_header_to_authority",
+            ],
+            "http2_server_transport_test": [
+                "call_tracer_in_transport",
             ],
             "xds_end2end_test": [
                 "map_host_header_to_authority",

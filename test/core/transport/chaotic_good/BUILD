@@ -96,6 +96,7 @@ grpc_fuzz_test(
     name = "tcp_frame_transport_test",
     srcs = ["tcp_frame_transport_test.cc"],
     external_deps = [
+        "absl/functional:any_invocable",
         "absl/status",
         "absl/strings:str_format",
         "gtest",
@@ -106,6 +107,7 @@ grpc_fuzz_test(
     deps = [
         ":test_frame",
         ":test_frame_cc_proto",
+        "//:ref_counted_ptr",
         "//src/core:chaotic_good_frame_transport",
         "//src/core:chaotic_good_tcp_frame_transport",
         "//src/core:inter_activity_latch",
@@ -114,6 +116,7 @@ grpc_fuzz_test(
         "//test/core/event_engine/fuzzing_event_engine",
         "//test/core/event_engine/fuzzing_event_engine:fuzzing_event_engine_cc_proto",
         "//test/core/test_util:postmortem",
+        "//test/core/transport/util:mock_promise_endpoint",
         "@com_google_protobuf//:protobuf",
     ],
 )
@@ -279,6 +282,8 @@ grpc_fuzz_test(
     name = "control_endpoint_test",
     srcs = ["control_endpoint_test.cc"],
     external_deps = [
+        "absl/functional:any_invocable",
+        "absl/status",
         "fuzztest",
         "fuzztest_main",
         "gtest",
@@ -329,6 +334,7 @@ grpc_fuzz_test(
         "//src/core:match",
         "//src/core:message",
         "//src/core:mpsc",
+        "//src/core:poll",
         "//src/core:race",
         "//src/core:sleep",
         "//src/core:slice",
