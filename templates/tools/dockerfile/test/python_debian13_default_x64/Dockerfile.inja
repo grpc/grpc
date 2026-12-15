@@ -18,11 +18,7 @@ FROM python:3.14-trixie
 {% include "../../run_tests_addons.include" %}
 
 {% include "../../compile_python_310.include" %}
-{% include "../../compile_python_311.include" %}
 {% include "../../compile_python_312.include" %}
-{% include "../../compile_python_313.include" %}
-{% include "../../compile_python_314.include" %}
-{% include "../../compile_python_315.include" %}
 
 # Python test coverage requires libsqlite3, and it have
 # to be installed before Python.
@@ -35,4 +31,3 @@ RUN python3.10 -m pip install coverage
 
 {% include "../../cmake.include" %}
 {% include "../../ccache.include" %}
-
