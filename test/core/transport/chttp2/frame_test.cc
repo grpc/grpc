@@ -1655,12 +1655,11 @@ TEST_P(ValidateFrameHeaderTest, ValidateInitialSettingsFrameHeader) {
 
   // Valid SETTINGS frame with multiple-of-6 payload and undefined flags (which
   // RFC 9113 requires ignoring).
-  EXPECT_TRUE(
-      ValidateInitialSettingsFrameHeader(
-          Http2FrameHeader{/*length=*/12u, /*type=kSettings*/ 4u,
-                           /*flags=*/0xfeu, /*stream_id=*/0u},
-          kMaxFrameSize, is_client)
-          .IsOk());
+  EXPECT_TRUE(ValidateInitialSettingsFrameHeader(
+                  Http2FrameHeader{/*length=*/12u, /*type=kSettings*/ 4u,
+                                   /*flags=*/0xfeu, /*stream_id=*/0u},
+                  kMaxFrameSize, is_client)
+                  .IsOk());
 
   // Non-SETTINGS frame type rejected.
   EXPECT_THAT(ValidateInitialSettingsFrameHeader(
@@ -1704,14 +1703,12 @@ TEST_P(ValidateFrameHeaderTest, ValidateInitialSettingsFrameHeader) {
   // Non-zero stream_id rejected.
   Http2FrameHeader nonzero_stream{/*length=*/0u, /*type=kSettings*/ 4u,
                                   /*flags=*/0u, /*stream_id=*/1u};
-  EXPECT_THAT(
-      ValidateInitialSettingsFrameHeader(nonzero_stream, kMaxFrameSize,
-                                         is_client),
-      Http2StatusIs(
-          Http2Status::Http2ErrorType::kConnectionError,
-          Http2ErrorCode::kProtocolError,
-          absl::StrCat(RFC9113::kSettingsStreamIdMustBeZero,
-                       nonzero_stream.ToString())));
+  EXPECT_THAT(ValidateInitialSettingsFrameHeader(nonzero_stream, kMaxFrameSize,
+                                                 is_client),
+              Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
+                            Http2ErrorCode::kProtocolError,
+                            absl::StrCat(RFC9113::kSettingsStreamIdMustBeZero,
+                                         nonzero_stream.ToString())));
 
   // Length not a multiple of 6 rejected.
   Http2FrameHeader bad_length{/*length=*/7u, /*type=kSettings*/ 4u,
