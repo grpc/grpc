@@ -22,7 +22,7 @@
  <tr style="height: 56px;">
   <td id="projectalign" style="padding-left: 0.5em;">
    <div id="projectname">GRPC C++
-   &#160;<span id="projectnumber">1.85.0</span>
+   &#160;<span id="projectnumber">1.86.0</span>
    </div>
   </td>
  </tr>
@@ -126,12 +126,14 @@ $(function() {
 , <a class="el" href="classgrpc_1_1_serialization_traits_3_01_byte_buffer_00_01void_01_4.html#a5a4c3007da4742be050c0d58de8c0590">grpc::SerializationTraits&lt; ByteBuffer, void &gt;</a>
 , <a class="el" href="classgrpc_1_1_serialization_traits_3_01_t_00_01typename_01std_1_1enable__if_3_01std_1_1is__base_b37dbfcdf48c548179e7ce71324c558d.html#a1e1dda167ad461aa25c4b1bd5e3164ca">grpc::SerializationTraits&lt; T, typename std::enable_if&lt; std::is_base_of&lt; grpc::protobuf::MessageLite, T &gt;::value &gt;::type &gt;</a>
 </li>
+<li>Server()
+: <a class="el" href="classgrpc_1_1_server.html#a9405eb96ad7552ecb379bd3d546243ef">grpc::Server</a>
+</li>
 <li>server()
 : <a class="el" href="classgrpc_1_1_server.html#a01bdfb4554d12a10bdc9cf875ffa74dd">grpc::Server</a>
 </li>
-<li>Server()
-: <a class="el" href="classgrpc_1_1_server.html#a9405eb96ad7552ecb379bd3d546243ef">grpc::Server</a>
-, <a class="el" href="classgrpc_1_1_server_credentials.html#ac2055578ac48afabe5af487878450f68">grpc::ServerCredentials</a>
+<li>Server
+: <a class="el" href="classgrpc_1_1_server_credentials.html#ac2055578ac48afabe5af487878450f68">grpc::ServerCredentials</a>
 </li>
 <li>server()
 : <a class="el" href="classgrpc_1_1_server_interface.html#a8e9cf80377d3fd1f110089ad16ec79e7">grpc::ServerInterface</a>
@@ -322,6 +324,9 @@ $(function() {
 </li>
 <li>set_drain_grace_time()
 : <a class="el" href="classgrpc_1_1_xds_server_builder_1_1experimental__type.html#aba0f820dee583a0213f2ea638538339e">grpc::XdsServerBuilder::experimental_type</a>
+</li>
+<li>set_exported_keying_material_options()
+: <a class="el" href="classgrpc_1_1experimental_1_1_tls_credentials_options.html#acb6ae23213bba71149c72edb89e77900">grpc::experimental::TlsCredentialsOptions</a>
 </li>
 <li>set_fail_fast()
 : <a class="el" href="classgrpc_1_1_client_context.html#a1f20b0a60ed36d86bd1c5bee115b2a35">grpc::ClientContext</a>
@@ -602,7 +607,7 @@ $(function() {
 : <a class="el" href="classgrpc_1_1_channel_arguments.html#ae9399219c13808b45f3acad088fb0981">grpc::ChannelArguments</a>
 </li>
 <li>SetServingStatus()
-: <a class="el" href="classgrpc_1_1_health_check_service_interface.html#a2db64a471c343d96f4e8e191efce8c08">grpc::HealthCheckServiceInterface</a>
+: <a class="el" href="classgrpc_1_1_health_check_service_interface.html#a1e7a4131b8ccdd1cea34fb2ffc540fdd">grpc::HealthCheckServiceInterface</a>
 </li>
 <li>SetSocketMutator()
 : <a class="el" href="classgrpc_1_1_channel_arguments.html#a520690f499be85159a20200ddb986a96">grpc::ChannelArguments</a>
@@ -660,14 +665,14 @@ $(function() {
 </li>
 <li>Slice()
 : <a class="el" href="classgrpc_1_1_slice.html#a8c5179cf7a39f66d65887bf298dc548f">grpc::Slice</a>
-, <a class="el" href="classgrpc__event__engine_1_1experimental_1_1_slice.html#a2e2f9a4a1d885577a4a054a2f07bde28">grpc_event_engine::experimental::Slice</a>
+, <a class="el" href="classgrpc__event__engine_1_1experimental_1_1_slice.html#a278d471f8eb65d850d80b118c25b1425">grpc_event_engine::experimental::Slice</a>
 </li>
 <li>slice_buffer()
 : <a class="el" href="classgrpc_1_1_proto_buffer_writer.html#a2735ca72a039d465dd538c6f3fa06e20">grpc::ProtoBufferWriter</a>
 , <a class="el" href="structgrpc__byte__buffer_1_1grpc__byte__buffer__data_1_1grpc__compressed__buffer.html#a89f407381d073054e2227572dd920f37">grpc_byte_buffer::grpc_byte_buffer_data::grpc_compressed_buffer</a>
 </li>
 <li>SliceBuffer()
-: <a class="el" href="classgrpc__event__engine_1_1experimental_1_1_slice_buffer.html#a63efd26d98882e9247861e61550d8ad9">grpc_event_engine::experimental::SliceBuffer</a>
+: <a class="el" href="classgrpc__event__engine_1_1experimental_1_1_slice_buffer.html#a43c5d22b87a18752251ec8615a03614f">grpc_event_engine::experimental::SliceBuffer</a>
 </li>
 <li>slices
 : <a class="el" href="structgrpc__slice__buffer.html#ac37e9d19ec31eab8f429d2b4af908256">grpc_slice_buffer</a>
@@ -730,9 +735,9 @@ $(function() {
 </li>
 <li>StartWrite()
 : <a class="el" href="classgrpc_1_1_client_bidi_reactor.html#a177a3b5ce82b12a775b88f2a97b18a57">grpc::ClientBidiReactor&lt; Request, Response &gt;</a>
-, <a class="el" href="classgrpc_1_1_client_write_reactor.html#a34e5ff58a81fe1d3edf4bb85b7d32dd7">grpc::ClientWriteReactor&lt; Request &gt;</a>
-, <a class="el" href="classgrpc_1_1_server_bidi_reactor.html#a7b457aceeb312472835007c289c711e8">grpc::ServerBidiReactor&lt; Request, Response &gt;</a>
-, <a class="el" href="classgrpc_1_1_server_write_reactor.html#a5b6e9e57ea86029528a96bc34a87b4ec">grpc::ServerWriteReactor&lt; Response &gt;</a>
+, <a class="el" href="classgrpc_1_1_client_write_reactor.html#a5d1b16d5de5ac0c97213767ec64a95b3">grpc::ClientWriteReactor&lt; Request &gt;</a>
+, <a class="el" href="classgrpc_1_1_server_bidi_reactor.html#aceedcb52f4d8ffc1224af41262e0aeee">grpc::ServerBidiReactor&lt; Request, Response &gt;</a>
+, <a class="el" href="classgrpc_1_1_server_write_reactor.html#aaccd5a5151a39c82758f25f253a82d33">grpc::ServerWriteReactor&lt; Response &gt;</a>
 </li>
 <li>StartWriteAndFinish()
 : <a class="el" href="classgrpc_1_1_server_bidi_reactor.html#a783f5c223d3835b9e0c8e4d2acf2eea5">grpc::ServerBidiReactor&lt; Request, Response &gt;</a>
@@ -774,7 +779,7 @@ $(function() {
 , <a class="el" href="classgrpc_1_1_proto_buffer_reader.html#a50b5c353ac2d915b09e68bf9c1f7136e">grpc::ProtoBufferReader</a>
 </li>
 <li>Status()
-: <a class="el" href="classgrpc_1_1_status.html#a46537b45349a95126a16dcd67b5cf54c">grpc::Status</a>
+: <a class="el" href="classgrpc_1_1_status.html#a06f2d0d530322441627d3ab349ae0bda">grpc::Status</a>
 </li>
 <li>status
 : <a class="el" href="structgrpc_1_1_xds_server_serving_status_notifier_interface_1_1_serving_status_update.html#a5d367f59bb3c6bc3776d56d1328041fb">grpc::XdsServerServingStatusNotifierInterface::ServingStatusUpdate</a>
@@ -805,7 +810,7 @@ $(function() {
 , <a class="el" href="classgrpc__core_1_1experimental_1_1_json.html#a411f280e030186228c9ea18dce58219a">grpc_core::experimental::Json</a>
 </li>
 <li>string_ref()
-: <a class="el" href="classgrpc_1_1string__ref.html#a76c38b6cbf957f7b90ccff9e53c081b2">grpc::string_ref</a>
+: <a class="el" href="classgrpc_1_1string__ref.html#a3b6c90d10321a5636a134be68f2f6f18">grpc::string_ref</a>
 </li>
 <li>StubOptions()
 : <a class="el" href="classgrpc_1_1_stub_options.html#aefbc4ac4c7a050a6317c1beb5f3bacfd">grpc::StubOptions</a>
@@ -845,7 +850,7 @@ $(function() {
 </div><!-- contents -->
 <!-- start footer part -->
 <hr class="footer"/><address class="footer"><small>
-Generated on Mon Oct 26 2026 05:53:58 for GRPC C++ by &#160;<a href="http://www.doxygen.org/index.html">
+Generated on Thu Dec 3 2026 16:07:29 for GRPC C++ by &#160;<a href="http://www.doxygen.org/index.html">
 <img class="footer" src="doxygen.png" alt="doxygen"/>
 </a> 1.8.17
 </small></address>
