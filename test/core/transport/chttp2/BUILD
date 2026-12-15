@@ -872,6 +872,7 @@ grpc_cc_test(
         "//:ref_counted_ptr",
         "//src/core:closure",
         "//src/core:default_event_engine",
+        "//src/core:filter_args",
         "//src/core:http2_settings",
         "//src/core:http2_settings_handshaker",
         "//src/core:http2_settings_manager",

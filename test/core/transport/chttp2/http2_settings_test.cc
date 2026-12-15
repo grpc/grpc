@@ -26,6 +26,7 @@
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings_handshaker.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
+#include "src/core/filter/filter_args.h"
 #include "src/core/handshaker/handshaker.h"
 #include "src/core/lib/event_engine/default_event_engine.h"
 #include "src/core/lib/iomgr/closure.h"
@@ -1015,6 +1016,58 @@ TEST_P(Http2SettingsHandshakerTest, AppliesInitialFlowControlSettings) {
   ASSERT_NE(no_bdp_result, nullptr);
   EXPECT_EQ(no_bdp_result->settings().local().initial_window_size(), 65535u);
   EXPECT_EQ(no_bdp_result->settings().local().max_frame_size(), 16384u);
+}
+
+TEST_P(Http2SettingsHandshakerTest, SkipsInitialFlowControlSettingsForV3Stack) {
+  const std::string incoming = MakeIncoming(
+      absl::string_view("\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9));
+
+  // Under low memory pressure, v3 keeps static defaults instead of jumping to
+  // 4 MiB, matching non-handshake PH2 behavior.
+  auto low_pressure_quota = MakeResourceQuota("handshaker_v3_low_pressure");
+  ChannelArgs low_out_args;
+  absl::Status status =
+      RunSettingsHandshaker(GetParam(), incoming, &low_out_args,
+                            ChannelArgs()
+                                .SetObject(low_pressure_quota)
+                                .Set(GRPC_ARG_USE_V3_STACK, true));
+  ASSERT_TRUE(status.ok()) << status;
+  const auto* low_result =
+      low_out_args.GetObject<Http2SettingsHandshakeResult>();
+  ASSERT_NE(low_result, nullptr);
+  EXPECT_EQ(low_result->settings().local().initial_window_size(), 65535u);
+  EXPECT_EQ(low_result->settings().local().max_frame_size(), 16384u);
+
+  // Under high memory pressure, v3 does not throttle initial window size to 0.
+  auto high_pressure_quota = MakeResourceQuota("handshaker_v3_high_pressure");
+  high_pressure_quota->memory_quota()->SetSize(0);
+  ChannelArgs high_out_args;
+  status = RunSettingsHandshaker(GetParam(), incoming, &high_out_args,
+                                 ChannelArgs()
+                                     .SetObject(high_pressure_quota)
+                                     .Set(GRPC_ARG_USE_V3_STACK, true));
+  ASSERT_TRUE(status.ok()) << status;
+  const auto* high_result =
+      high_out_args.GetObject<Http2SettingsHandshakeResult>();
+  ASSERT_NE(high_result, nullptr);
+  EXPECT_EQ(high_result->settings().local().initial_window_size(), 65535u);
+  EXPECT_EQ(high_result->settings().local().max_frame_size(), 16384u);
+
+  // Explicit lookahead channel arg is still respected on v3.
+  ChannelArgs lookahead_out_args;
+  status = RunSettingsHandshaker(
+      GetParam(), incoming, &lookahead_out_args,
+      ChannelArgs()
+          .SetObject(high_pressure_quota)
+          .Set(GRPC_ARG_USE_V3_STACK, true)
+          .Set(GRPC_ARG_HTTP2_STREAM_LOOKAHEAD_BYTES, 131072));
+  ASSERT_TRUE(status.ok()) << status;
+  const auto* lookahead_result =
+      lookahead_out_args.GetObject<Http2SettingsHandshakeResult>();
+  ASSERT_NE(lookahead_result, nullptr);
+  EXPECT_EQ(lookahead_result->settings().local().initial_window_size(),
+            131072u);
+  EXPECT_EQ(lookahead_result->settings().local().max_frame_size(), 16384u);
 }
 
 INSTANTIATE_TEST_SUITE_P(IsClient, Http2SettingsHandshakerTest,

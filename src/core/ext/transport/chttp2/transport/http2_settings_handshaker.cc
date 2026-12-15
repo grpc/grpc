@@ -39,6 +39,7 @@
 #include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
+#include "src/core/filter/filter_args.h"
 #include "src/core/handshaker/handshaker.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/iomgr/closure.h"
@@ -123,8 +124,14 @@ void Http2SettingsHandshaker::DoHandshake(
   InitLocalSettings(settings_.mutable_local(), is_client_);
   ReadSettingsFromChannelArgs(args_->args, settings_.mutable_local(),
                               is_client_);
-  chttp2::ApplyInitialFlowControlSettings(args_->args,
-                                          settings_.mutable_local());
+  // TODO(tjagtap) : [PH2][P0] : Enable initial flow control settings for PH2
+  // once PH2 supports recovering from INITIAL_WINDOW_SIZE == 0 (e.g., via
+  // SetMinProgressSize() / SetPendingSize()). Until then, skip this for v3 to
+  // match non-handshake PH2 behavior (see chttp2_transport.cc).
+  if (!args_->args.GetBool(GRPC_ARG_USE_V3_STACK).value_or(false)) {
+    chttp2::ApplyInitialFlowControlSettings(args_->args,
+                                            settings_.mutable_local());
+  }
   // Prepare outgoing connection preface (client only) and initial SETTINGS
   // frame.
   if (is_client_) {
