@@ -805,7 +805,7 @@ TEST_P(SettingsPromiseManagerTest,
 }
 
 TEST_P(SettingsPromiseManagerTest,
-       InitFromHandshakeAllowsFirstTimeCustomSettingsAfterEmptyInitialFrame) {
+       InitFromHandshakeLocksCustomSettingsAfterEmptyInitialFrame) {
   auto manager = MakeRefCountedManager();
   ExecCtx exec_ctx;
   Http2SettingsManager handshake_settings;
@@ -815,25 +815,98 @@ TEST_P(SettingsPromiseManagerTest,
             Http2ErrorCode::kNoError);
   manager->InitFromHandshake(handshake_settings, Timestamp::Now());
 
-  // First-time enabling of 65027 and 65029 in a subsequent SETTINGS frame
-  // should succeed.
+  auto event_engine = grpc_event_engine::experimental::GetDefaultEventEngine();
+  ApplySettingsResult apply_result;
+  // Enabling 65027 or 65029 in a subsequent SETTINGS frame should fail.
+  EXPECT_TRUE(manager
+                  ->BufferPeerSettings(
+                      {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 1}})
+                  .IsOk());
+  EXPECT_EQ(manager->MaybeReportAndApplyBufferedPeerSettings(event_engine.get(),
+                                                             apply_result),
+            Http2ErrorCode::kConnectError);
+
+  EXPECT_TRUE(manager
+                  ->BufferPeerSettings(
+                      {{Http2Settings::kGrpcAllowSecurityFrameWireId, 1}})
+                  .IsOk());
+  EXPECT_EQ(manager->MaybeReportAndApplyBufferedPeerSettings(event_engine.get(),
+                                                             apply_result),
+            Http2ErrorCode::kConnectError);
+
+  // Repeating the locked default value (0) should succeed.
+  EXPECT_TRUE(manager
+                  ->BufferPeerSettings(
+                      {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 0},
+                       {Http2Settings::kGrpcAllowSecurityFrameWireId, 0}})
+                  .IsOk());
+  EXPECT_EQ(manager->MaybeReportAndApplyBufferedPeerSettings(event_engine.get(),
+                                                             apply_result),
+            Http2ErrorCode::kNoError);
+}
+
+TEST_P(SettingsPromiseManagerTest,
+       MaybeReportBeforeFirstPeerSettingsDoesNotLockCustomSettings) {
+  auto manager = MakeRefCountedManager();
+  ExecCtx exec_ctx;
+  auto event_engine = grpc_event_engine::experimental::GetDefaultEventEngine();
+  ApplySettingsResult apply_result;
+
+  // Write cycle #1 may call MaybeReportAndApplyBufferedPeerSettings() before
+  // any peer SETTINGS frame arrives; this must not lock 65027/65029.
+  EXPECT_EQ(manager->MaybeReportAndApplyBufferedPeerSettings(event_engine.get(),
+                                                             apply_result),
+            Http2ErrorCode::kNoError);
+  EXPECT_FALSE(manager->IsFirstPeerSettingsApplied());
+
+  // Peer's actual first SETTINGS frame enabling 65027 and 65029 must succeed.
   EXPECT_TRUE(manager
                   ->BufferPeerSettings(
                       {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 1},
                        {Http2Settings::kGrpcAllowSecurityFrameWireId, 1}})
                   .IsOk());
-  auto event_engine = grpc_event_engine::experimental::GetDefaultEventEngine();
-  ApplySettingsResult apply_result;
   EXPECT_EQ(manager->MaybeReportAndApplyBufferedPeerSettings(event_engine.get(),
                                                              apply_result),
             Http2ErrorCode::kNoError);
+  EXPECT_TRUE(manager->IsFirstPeerSettingsApplied());
   EXPECT_TRUE(manager->peer().allow_true_binary_metadata());
   EXPECT_TRUE(manager->peer().allow_security_frame());
 
-  // Flipping them in another subsequent SETTINGS frame should fail.
+  // Changing them in a subsequent SETTINGS frame must be rejected.
   EXPECT_TRUE(manager
                   ->BufferPeerSettings(
                       {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 0}})
+                  .IsOk());
+  EXPECT_EQ(manager->MaybeReportAndApplyBufferedPeerSettings(event_engine.get(),
+                                                             apply_result),
+            Http2ErrorCode::kConnectError);
+}
+
+TEST_P(SettingsPromiseManagerTest,
+       LocksCustomSettingsAfterEmptyFirstPeerSettingsFrame) {
+  auto manager = MakeRefCountedManager();
+  ExecCtx exec_ctx;
+  auto event_engine = grpc_event_engine::experimental::GetDefaultEventEngine();
+  ApplySettingsResult apply_result;
+
+  // Empty first peer SETTINGS frame locks 65027 and 65029 at false.
+  EXPECT_TRUE(manager->BufferPeerSettings({}).IsOk());
+  EXPECT_EQ(manager->MaybeReportAndApplyBufferedPeerSettings(event_engine.get(),
+                                                             apply_result),
+            Http2ErrorCode::kNoError);
+  EXPECT_TRUE(manager->IsFirstPeerSettingsApplied());
+
+  EXPECT_TRUE(manager
+                  ->BufferPeerSettings(
+                      {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 1}})
+                  .IsOk());
+  EXPECT_EQ(manager->MaybeReportAndApplyBufferedPeerSettings(event_engine.get(),
+                                                             apply_result),
+            Http2ErrorCode::kConnectError);
+
+  EXPECT_TRUE(manager
+                  ->BufferPeerSettings(
+                      {{Http2Settings::kGrpcAllowSecurityFrameWireId, 1}})
                   .IsOk());
   EXPECT_EQ(manager->MaybeReportAndApplyBufferedPeerSettings(event_engine.get(),
                                                              apply_result),

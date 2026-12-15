@@ -1079,6 +1079,7 @@ grpc_cc_library(
         {
             ":grpc_no_xds": [],
             "//conditions:default": [
+                "grpc++_google_c2p",
                 "grpc++_xds_client",
                 "grpc++_xds_server",
             ],
@@ -1193,6 +1194,25 @@ grpc_cc_library(
         "@com_google_protobuf//upb/base",
         "@com_google_protobuf//upb/mem",
         "@com_google_protobuf//upb/message",
+    ],
+)
+
+grpc_cc_library(
+    name = "grpc++_google_c2p",
+    srcs = [
+        "src/cpp/client/google_c2p.cc",
+    ],
+    external_deps = [
+        "absl/status",
+    ],
+    public_hdrs = [
+        "include/grpcpp/google_c2p.h",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "gpr",
+        "grpc_public_hdrs",
+        "//src/core:grpc_resolver_c2p",
     ],
 )
 
@@ -4142,6 +4162,7 @@ grpc_cc_library(
         "//src/core:arena_promise",
         "//src/core:backend_metric_parser",
         "//src/core:call_destination",
+        "//src/core:call_final_info",
         "//src/core:call_spine",
         "//src/core:cancel_callback",
         "//src/core:channel_args",
@@ -4153,6 +4174,7 @@ grpc_cc_library(
         "//src/core:client_channel_backup_poller",
         "//src/core:client_channel_internal_header",
         "//src/core:client_channel_service_config",
+        "//src/core:client_channel_utils",
         "//src/core:closure",
         "//src/core:config_selector",
         "//src/core:connectivity_state",
@@ -4160,6 +4182,7 @@ grpc_cc_library(
         "//src/core:context",
         "//src/core:direct_channel",
         "//src/core:dual_ref_counted",
+        "//src/core:endpoint_transport",
         "//src/core:error",
         "//src/core:error_utils",
         "//src/core:exec_ctx_wakeup_scheduler",

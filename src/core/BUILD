@@ -3645,6 +3645,7 @@ grpc_cc_library(
     hdrs = [
         "util/per_cpu.h",
     ],
+    external_deps = ["absl/numeric:bits"],
     deps = [
         "useful",
         "//:gpr",
@@ -4068,6 +4069,25 @@ grpc_cc_library(
         "//:config",
         "//:gpr_platform",
         "//:ref_counted_ptr",
+    ],
+)
+
+grpc_cc_library(
+    name = "client_channel_utils",
+    srcs = [
+        "client_channel/client_channel_utils.cc",
+    ],
+    hdrs = [
+        "client_channel/client_channel_utils.h",
+    ],
+    external_deps = [
+        "absl/strings",
+    ],
+    deps = [
+        "channel_args",
+        "channel_args_endpoint_config",
+        "metrics",
+        "//:config",
     ],
 )
 
@@ -9303,8 +9323,13 @@ grpc_cc_library(
     srcs = [
         "resolver/google_c2p/google_c2p_resolver.cc",
     ],
+    hdrs = [
+        "resolver/google_c2p/google_c2p_resolver.h",
+    ],
     external_deps = [
+        "absl/base:core_headers",
         "absl/log",
+        "absl/status",
         "absl/status:statusor",
         "absl/strings",
     ],
@@ -9316,13 +9341,17 @@ grpc_cc_library(
         "grpc_xds_client",
         "json",
         "json_writer",
+        "no_destruct",
         "resource_quota",
+        "sync",
         "time",
+        "xds_bootstrap_grpc",
         "xds_bootstrap_grpc_builder",
         "//:alts_util",
         "//:config",
         "//:debug_location",
         "//:gpr",
+        "//:grpc_public_hdrs",
         "//:grpc_resolver",
         "//:iomgr",
         "//:orphanable",
@@ -9591,7 +9620,6 @@ grpc_cc_library(
         "time",
         "transport_common",
         "//:chttp2_frame",
-        "//:chttp2_legacy_frame",
         "//:debug_location",
         "//:event_engine_base_hdrs",
         "//:exec_ctx",
@@ -9972,6 +10000,7 @@ grpc_cc_library(
         "arena",
         "call_arena_allocator",
         "call_destination",
+        "call_final_info",
         "call_spine",
         "channel_args",
         "check_class_size",
@@ -10129,6 +10158,7 @@ grpc_cc_library(
     ],
     external_deps = [
         "absl/container:inlined_vector",
+        "absl/functional:function_ref",
         "absl/random",
         "absl/strings",
     ],
@@ -10138,6 +10168,7 @@ grpc_cc_library(
     ],
     deps = [
         "channel_args",
+        "chttp2_flow_control",
         "grpc_check",
         "grpc_promise_endpoint",
         "http2_settings",
@@ -10145,8 +10176,10 @@ grpc_cc_library(
         "write_size_policy",
         ":shared_bit_gen",
         ":time",
+        "//:call_tracer",
         "//:channel_arg_names",
         "//:chttp2_frame",
+        "//:gpr",
     ],
 )
 
@@ -10638,7 +10671,11 @@ grpc_cc_library(
     hdrs = [
         "ext/transport/chaotic_good/control_endpoint.h",
     ],
-    external_deps = ["absl/cleanup"],
+    external_deps = [
+        "absl/cleanup",
+        "absl/log",
+        "absl/status",
+    ],
     deps = [
         "1999",
         "chaotic_good_tcp_ztrace_collector",
@@ -10651,6 +10688,8 @@ grpc_cc_library(
         "loop",
         "sync",
         "try_seq",
+        "wait_set",
+        "//:gpr_platform",
         "//:ref_counted_ptr",
     ],
 )
@@ -10703,6 +10742,7 @@ grpc_cc_library(
         "event_engine_extensions",
         "event_engine_query_extensions",
         "event_engine_tcp_socket_utils",
+        "grpc_check",
         "grpc_promise_endpoint",
         "latent_see",
         "loop",
@@ -10793,6 +10833,7 @@ grpc_cc_library(
     deps = [
         "chaotic_good_send_rate",
         "chaotic_good_tcp_ztrace_collector",
+        "grpc_check",
         "shared_bit_gen",
     ],
 )
@@ -11729,7 +11770,11 @@ grpc_cc_library(
     hdrs = [
         "lib/transport/call_final_info.h",
     ],
+    external_deps = [
+        "absl/base:core_headers",
+    ],
     deps = [
+        "sync",
         "//:gpr",
         "//:grpc_public_hdrs",
         "//:grpc_support_time",
@@ -11940,8 +11985,11 @@ grpc_cc_library(
         "call_arena_allocator",
         "call_channelz_context",
         "call_filters",
+        "call_final_info",
+        "context",
         "dual_ref_counted",
         "event_engine_context",
+        "experiments",
         "for_each",
         "grpc_check",
         "if",
@@ -11992,7 +12040,9 @@ grpc_cc_library(
         "absl/status:statusor",
     ],
     deps = [
+        "client_channel_utils",
         "event_engine_context",
+        "metrics",
         "//:channel",
         "//:grpc_base",
     ],
