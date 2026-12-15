@@ -47,6 +47,7 @@
 #include "src/core/ext/transport/chttp2/transport/read_context.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
 #include "src/core/lib/channel/channel_args.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/promise/loop.h"
 #include "src/core/lib/promise/map.h"
@@ -56,11 +57,14 @@
 #include "src/core/lib/resource_quota/resource_quota.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/telemetry/call_tracer.h"
+#include "src/core/telemetry/metrics.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h"
+#include "test/core/test_util/fake_stats_plugin.h"
 #include "test/core/transport/chttp2/http2_common_test_inputs.h"
 #include "test/core/transport/chttp2/http2_frame_test_helper.h"
 #include "test/core/transport/util/transport_test.h"
@@ -216,6 +220,54 @@ class Http2ServerTransportTest : public Http2TransportTest {
             static_cast<uint32_t>(Http2ErrorCode::kInternalError)),
     });
   }
+
+  // Initializes the server transport with `channel_args`, runs a single stream,
+  // invokes `verify_arena` on the stream's arena, and closes the transport.
+  void RunSingleStreamAndVerifyArena(
+      ChannelArgs channel_args, absl::AnyInvocable<void(Arena*)> verify_arena) {
+    InitTransport(std::move(channel_args));
+    SpawnTransportLoopsAndExchangeSettings();
+
+    StrictMock<MockFunction<void()>> on_stream_verified;
+    EXPECT_CALL(on_stream_verified, Call());
+    AddStream([&on_stream_verified, &verify_arena](CallHandler call_handler) {
+      return [call_handler, &on_stream_verified, &verify_arena]() mutable {
+        return TrySeq(
+            call_handler.PullClientInitialMetadata(),
+            [call_handler, &on_stream_verified,
+             &verify_arena](ClientMetadataHandle /*metadata*/) mutable {
+              verify_arena(call_handler.arena());
+              on_stream_verified.Call();
+              return Map(call_handler.WasCancelled(),
+                         [](const bool /*cancelled*/) -> absl::Status {
+                           return absl::OkStatus();
+                         });
+            });
+      };
+    });
+
+    const std::shared_ptr<EventSequenceEndpoint::Step> step =
+        endpoint()->NewStep();
+    step->ThenPerformRead({
+        helper_.SerializedHeaderFrame(
+            /*payload=*/std::string(kPathDemoServiceStep.begin(),
+                                    kPathDemoServiceStep.end()),
+            /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false),
+    });
+    step->ThenPerformRead({
+        helper_.SerializedResetStreamFrame(
+            /*stream_id=*/1u,
+            /*error_code=*/static_cast<uint32_t>(Http2ErrorCode::kCancel)),
+    });
+    step->Wait();
+    event_engine()->Tick();
+
+    const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+        endpoint()->NewStep();
+    AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/1u);
+    teardown_step->Wait();
+  }
+
   static constexpr absl::string_view kGoawayDebugData =
       "Server is stopping to serve requests.";
 
@@ -3300,6 +3352,67 @@ TEST_F(Http2ServerTransportTest,
   step3->Wait();
 }
 
+TEST_F(Http2ServerTransportTest, StatsPluginGroupServerCallTracerInstallation) {
+  // Verifies that when a StatsPluginGroup is configured, Http2ServerTransport
+  // installs the plugin's ServerCallTracer (as CallSpan and CallTracer) on the
+  // stream arena if and only if call_tracer_in_transport is enabled.
+  ExecCtx ctx;
+
+  const std::shared_ptr<FakeServerCallTracerFactory>
+      server_call_tracer_factory =
+          std::make_shared<FakeServerCallTracerFactory>();
+  const std::shared_ptr<FakeStatsPlugin> stats_plugin =
+      FakeStatsPluginBuilder()
+          .SetServerCallTracerFactory(server_call_tracer_factory)
+          .Build();
+  const std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
+      stats_plugin_group =
+          std::make_shared<GlobalStatsPluginRegistry::StatsPluginGroup>();
+  stats_plugin_group->AddStatsPlugin(stats_plugin, /*config=*/nullptr);
+
+  RunSingleStreamAndVerifyArena(
+      GetChannelArgs().SetObject(stats_plugin_group),
+      [&server_call_tracer_factory](Arena* const arena) {
+        if (IsCallTracerInTransportEnabled()) {
+          const FakeServerCallTracer* const expected_tracer =
+              server_call_tracer_factory->GetLastFakeServerCallTracer();
+          EXPECT_NE(expected_tracer, nullptr);
+          CallSpan* const call_span = arena->GetContext<CallSpan>();
+          CallTracer* const call_tracer = arena->GetContext<CallTracer>();
+          EXPECT_NE(call_span, nullptr);
+          EXPECT_NE(call_tracer, nullptr);
+          if (call_span != nullptr) {
+            EXPECT_EQ(call_span->span_impl(), expected_tracer);
+          }
+          if (call_tracer != nullptr) {
+            EXPECT_EQ(call_tracer->span_impl(), expected_tracer);
+          }
+        } else {
+          EXPECT_EQ(arena->GetContext<CallSpan>(), nullptr);
+          EXPECT_EQ(arena->GetContext<CallTracer>(), nullptr);
+        }
+      });
+
+  if (IsCallTracerInTransportEnabled()) {
+    EXPECT_NE(server_call_tracer_factory->GetLastFakeServerCallTracer(),
+              nullptr);
+  } else {
+    EXPECT_EQ(server_call_tracer_factory->GetLastFakeServerCallTracer(),
+              nullptr);
+  }
+}
+
+TEST_F(Http2ServerTransportTest,
+       NoStatsPluginGroupDoesNotInstallServerCallTracer) {
+  // Verifies that incoming streams succeed without installing a
+  // ServerCallTracer when no StatsPluginGroup is passed in ChannelArgs.
+  ExecCtx ctx;
+
+  RunSingleStreamAndVerifyArena(GetChannelArgs(), [](Arena* const arena) {
+    EXPECT_EQ(arena->GetContext<CallSpan>(), nullptr);
+    EXPECT_EQ(arena->GetContext<CallTracer>(), nullptr);
+  });
+}
 }  // namespace testing
 }  // namespace http2
 }  // namespace grpc_core

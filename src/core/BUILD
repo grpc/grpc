@@ -10155,6 +10155,7 @@ grpc_cc_library(
     ],
     external_deps = [
         "absl/container:inlined_vector",
+        "absl/functional:function_ref",
         "absl/random",
         "absl/strings",
     ],
@@ -10164,6 +10165,7 @@ grpc_cc_library(
     ],
     deps = [
         "channel_args",
+        "chttp2_flow_control",
         "grpc_check",
         "grpc_promise_endpoint",
         "http2_settings",
@@ -10171,8 +10173,10 @@ grpc_cc_library(
         "write_size_policy",
         ":shared_bit_gen",
         ":time",
+        "//:call_tracer",
         "//:channel_arg_names",
         "//:chttp2_frame",
+        "//:gpr",
     ],
 )
 
