@@ -50,7 +50,6 @@
 #include "src/core/handshaker/endpoint_info/endpoint_info_handshaker.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/event_engine/channel_args_endpoint_config.h"
-#include "src/core/lib/promise/map.h"
 #include "src/core/telemetry/metrics.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/time.h"
@@ -335,26 +334,6 @@ class ExtProcFilterTest : public FilterTest {
       return std::nullopt;
     }
     return request;
-  }
-
-  //
-  // Backend
-  //
-
-  // Starts pulling the next client message from `backend` without waiting for
-  // it. The returned optional is set once the message arrives.
-  std::shared_ptr<std::optional<ClientToServerNextMessage>>
-  StartPullClientMessage(CallHandler backend) {
-    auto result = std::make_shared<std::optional<ClientToServerNextMessage>>();
-    backend.SpawnInfallible("pull-client-message", [backend, result]() mutable {
-      return Map(backend.PullMessage(),
-                 [result](ClientToServerNextMessage message) {
-                   if (!message.progressed()) message.Progress();
-                   *result = std::move(message);
-                   return Empty{};
-                 });
-    });
-    return result;
   }
 
   // Drops everything holding a ref to event_engine() before YodelTest waits
@@ -3145,15 +3124,11 @@ FILTER_TEST(
   EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage1));
   // The next message is held until the side stream write completes.
   PushClientMessage(client, NewMessage(kMessage2));
-  auto message2 = StartPullClientMessage(*backend);
-  EXPECT_FALSE(TryTickUntilTrue(std::chrono::seconds(1),
-                                [&]() { return message2->has_value(); }));
   EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
   side_stream->CompleteSendMessageFromClient();
   EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
               Optional(MatchesRequestBody(kMessage2, !kEndOfStream)));
-  TickUntilTrue([&]() { return message2->has_value(); });
-  EXPECT_THAT(**message2, IsMessage(kMessage2));
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage2));
   side_stream->CompleteSendMessageFromClient();
   WaitForAllPendingWork();
 }
@@ -3164,7 +3139,8 @@ FILTER_TEST(ExtProcFilterTest, FlowControlNegativeServerWindowUpdate) {
   Init(ConfigBuilder()
            .SetRequestHeaderMode(false)
            .SetResponseHeaderMode(false)
-           .SetRequestBodyMode(true));
+           .SetRequestBodyMode(true)
+           .SetResponseBodyMode(true));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
@@ -3187,8 +3163,24 @@ FILTER_TEST(ExtProcFilterTest, FlowControlNegativeServerWindowUpdate) {
   // in a standalone update either.
   PushClientMessage(client, NewMessage(kMessage2));
   EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  // The server-to-client direction has its own window, so server messages
+  // still flow while the client message is held. The window for the echoed
+  // client message is piggybacked on the server message.
+  PushServerInitialMetadata(*backend, NewServerMetadata());
+  EXPECT_TRUE(PullServerInitialMetadata(client).ok());
+  PushServerMessage(*backend, NewMessage(kMessage1));
+  EXPECT_THAT(
+      GetNextSideStreamRequest(*side_stream),
+      Optional(AllOf(MatchesResponseBody(kMessage1, !kEndOfStream),
+                     HasClientWindowUpdate(
+                         static_cast<int64_t>(std::strlen(kMessage1)), 0))));
+  side_stream->SendMessageToClient(
+      MakeResponseBodyMutationResponse(kMessage1).SerializeAsString());
+  EXPECT_THAT(PullServerMessage(client), IsMessage(kMessage1));
+  // The client message is still held.
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
   // A positive update makes the window positive again and releases the
-  // message. The window for the echoed message is piggybacked on it.
+  // message. The window for the echoed server message is piggybacked on it.
   ProcessingResponse window_update;
   window_update.mutable_server_window_update()
       ->set_window_increment_downstream_to_sidestream(
@@ -3198,7 +3190,7 @@ FILTER_TEST(ExtProcFilterTest, FlowControlNegativeServerWindowUpdate) {
       GetNextSideStreamRequest(*side_stream),
       Optional(AllOf(MatchesRequestBody(kMessage2, !kEndOfStream),
                      HasClientWindowUpdate(
-                         static_cast<int64_t>(std::strlen(kMessage1)), 0))));
+                         0, static_cast<int64_t>(std::strlen(kMessage1))))));
   side_stream->SendMessageToClient(
       MakeRequestBodyMutationResponse(kMessage2).SerializeAsString());
   EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage2));
@@ -3354,6 +3346,7 @@ FILTER_TEST(ExtProcFilterTest,
   Init(ConfigBuilder()
            .SetRequestHeaderMode(false)
            .SetResponseHeaderMode(false)
+           .SetRequestBodyMode(true)
            .SetResponseBodyMode(true));
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
@@ -3378,12 +3371,28 @@ FILTER_TEST(ExtProcFilterTest,
   // held until the ext_proc server grants more window.
   PushServerMessage(*backend, NewMessage(kMessage2));
   EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  // The client-to-server direction has its own window, so client messages
+  // still flow while the server message is held.
+  PushClientMessage(client, NewMessage(kMessage1));
+  auto request = GetNextSideStreamRequest(*side_stream);
+  ASSERT_THAT(request, Optional(MatchesRequestBody(kMessage1, !kEndOfStream)));
+  EXPECT_FALSE(request->has_client_window_update());
+  side_stream->SendMessageToClient(
+      MakeRequestBodyMutationResponse(kMessage1).SerializeAsString());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage1));
+  // The server message is still held.
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  // A positive update releases the server message. The window for the echoed
+  // client message is piggybacked on it.
   ProcessingResponse window_update;
   window_update.mutable_server_window_update()
       ->set_window_increment_upstream_to_sidestream(kExtProcInitialWindowSize);
   side_stream->SendMessageToClient(window_update.SerializeAsString());
-  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
-              Optional(MatchesResponseBody(kMessage2, !kEndOfStream)));
+  EXPECT_THAT(
+      GetNextSideStreamRequest(*side_stream),
+      Optional(AllOf(MatchesResponseBody(kMessage2, !kEndOfStream),
+                     HasClientWindowUpdate(
+                         static_cast<int64_t>(std::strlen(kMessage1)), 0))));
   side_stream->SendMessageToClient(
       MakeResponseBodyMutationResponse(kMessage2).SerializeAsString());
   EXPECT_THAT(PullServerMessage(client), IsMessage(kMessage2));

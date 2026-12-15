@@ -62,7 +62,6 @@ using ::grpc_core::EchoRequestMessageIs;
 using ::grpc_core::EchoResponseMessageIs;
 using ::grpc_core::GrpcStatusIs;
 using ::grpc_core::IsStatusOk;
-using ::grpc_core::kExtProcInitialWindowSize;
 using ::grpc_core::kExtProcWindowUpdateThreshold;
 using ::grpc_core::MakeImmediateResponse;
 using ::grpc_core::MakeRequestBodyDrainCompleteResponse;
@@ -1916,6 +1915,85 @@ TEST_P(XdsExtProcUntrustedXdsServerEnd2endTest,
                       kResponseHeadersMutatedHeaderKey, kHeaderMutatedValue))));
 }
 
+// Tests that the filter returns flow control window to the ext_proc server
+// for request messages received on the side-stream. The window for a message
+// is returned once it has been forwarded upstream. If the pending increment is
+// below kExtProcWindowUpdateThreshold, it is piggybacked on the next request
+// sent on the side-stream; otherwise, it is sent immediately in a standalone
+// ClientWindowUpdate request.
+TEST_P(XdsExtProcEnd2endTest, ExtProcFlowControlClientWindowUpdateForRequests) {
+  auto ext_proc_config = MakeFilterConfigBuilder()
+                             .SetRequestHeaderMode(false)
+                             .SetResponseHeaderMode(false)
+                             .SetRequestBodyMode(true)
+                             .Build();
+  SetFilterConfig(ext_proc_config);
+  StartBackendServer();
+  AsyncBidiStream stream;
+  stream.Start(stub_.get());
+  // The ext_proc server echoes a small message, which does not trigger an
+  // immediate window update.
+  EchoRequest request;
+  request.set_message(kMessage1);
+  stream.StartWrite(request);
+  auto ext_proc_stream = ext_proc_service().GetStream();
+  ASSERT_NE(ext_proc_stream, nullptr);
+  auto body_req = ext_proc_stream->GetNextRequest();
+  ASSERT_THAT(body_req, ::testing::Optional(MatchesRequestBody(
+                            EchoRequestMessageIs(kMessage1), !kEndOfStream)));
+  EXPECT_FALSE(body_req->has_client_window_update());
+  const int64_t small_body_size =
+      static_cast<int64_t>(body_req->request_body().body().size());
+  ASSERT_LT(small_body_size, kExtProcWindowUpdateThreshold);
+  ext_proc_stream->SendResponse(MakeRequestBodyMutationResponse(
+      body_req->request_body().body(), !kEndOfStream));
+  EXPECT_TRUE(stream.WaitForWrite());
+  EXPECT_THAT(stream.ReadMessage(),
+              ::testing::Optional(MatchesEchoResponse(kMessage1)));
+  // The next request sent on the side-stream carries the window update for
+  // the small message.
+  const std::string large_message(kExtProcWindowUpdateThreshold + 1000, 'x');
+  request.set_message(large_message);
+  stream.StartWrite(request);
+  body_req = ext_proc_stream->GetNextRequest();
+  ASSERT_THAT(body_req,
+              ::testing::Optional(MatchesRequestBody(
+                  EchoRequestMessageIs(large_message), !kEndOfStream)));
+  EXPECT_EQ(body_req->client_window_update()
+                .window_increment_sidestream_to_upstream(),
+            small_body_size);
+  EXPECT_EQ(body_req->client_window_update()
+                .window_increment_sidestream_to_downstream(),
+            0);
+  const int64_t large_body_size =
+      static_cast<int64_t>(body_req->request_body().body().size());
+  // The ext_proc server echoes a large message, which triggers an immediate
+  // standalone window update.
+  ext_proc_stream->SendResponse(MakeRequestBodyMutationResponse(
+      body_req->request_body().body(), !kEndOfStream));
+  auto update_req = ext_proc_stream->GetNextRequest();
+  ASSERT_TRUE(update_req.has_value());
+  EXPECT_FALSE(update_req->has_request_body());
+  EXPECT_EQ(update_req->client_window_update()
+                .window_increment_sidestream_to_upstream(),
+            large_body_size);
+  EXPECT_EQ(update_req->client_window_update()
+                .window_increment_sidestream_to_downstream(),
+            0);
+  EXPECT_TRUE(stream.WaitForWrite());
+  EXPECT_THAT(stream.ReadMessage(),
+              ::testing::Optional(MatchesEchoResponse(large_message)));
+  // Nothing is left to return.
+  stream.StartWritesDone();
+  auto eos_req = ext_proc_stream->GetNextRequest();
+  ASSERT_THAT(eos_req, ::testing::Optional(
+                           MatchesRequestBody(kEmptyBody, kEndOfStream)));
+  EXPECT_FALSE(eos_req->has_client_window_update());
+  ext_proc_stream->SendResponse(MakeRequestHalfCloseResponse());
+  EXPECT_FALSE(stream.ReadMessage().has_value());
+  EXPECT_THAT(stream.WaitForStatus(), ::testing::Optional(IsStatusOk()));
+}
+
 // Same as above, but for response messages, which use an independent flow
 // control window. The window for a message is returned once it has been
 // forwarded downstream.
@@ -1992,82 +2070,6 @@ TEST_P(XdsExtProcEnd2endTest,
               ::testing::Optional(MatchesResponseTrailers(::testing::_)));
   EXPECT_FALSE(trailers_req->has_client_window_update());
   ext_proc_stream->SendResponse(MakeResponseTrailersMutationResponse({}));
-  EXPECT_THAT(stream.WaitForStatus(), ::testing::Optional(IsStatusOk()));
-}
-
-// In GRPC body send mode a message may be sent whenever the flow control window
-// is positive, even if the message is larger than the window. The window then
-// goes negative and the next message must wait for a window update from the
-// ext_proc server.
-TEST_P(XdsExtProcEnd2endTest,
-       ExtProcFlowControlClientMessageLargerThanInitialWindow) {
-  auto ext_proc_config = MakeFilterConfigBuilder()
-                             .SetRequestHeaderMode(false)
-                             .SetResponseHeaderMode(false)
-                             .SetResponseTrailerMode(false)
-                             .SetRequestBodyMode(true)
-                             .Build();
-  SetFilterConfig(ext_proc_config);
-  StartBackendServer();
-  AsyncBidiStream stream;
-  stream.Start(stub_.get());
-  // The first message exceeds the initial window but must still be sent to
-  // the ext_proc server without waiting for a window update.
-  const std::string large_message(kExtProcInitialWindowSize + 1000, 'x');
-  EchoRequest request;
-  request.set_message(large_message);
-  stream.StartWrite(request);
-  auto ext_proc_stream = ext_proc_service().GetStream();
-  ASSERT_NE(ext_proc_stream, nullptr);
-  auto body_req = ext_proc_stream->GetNextRequest();
-  ASSERT_THAT(body_req,
-              ::testing::Optional(MatchesRequestBody(
-                  EchoRequestMessageIs(large_message), !kEndOfStream)));
-  ASSERT_TRUE(body_req->has_flow_control_init());
-  const int64_t large_body_size =
-      static_cast<int64_t>(body_req->request_body().body().size());
-  EXPECT_GT(large_body_size, kExtProcInitialWindowSize);
-  // Echo the message back without granting any window.
-  ext_proc_stream->SendResponse(MakeRequestBodyMutationResponse(
-      body_req->request_body().body(), !kEndOfStream));
-  // The echoed message exceeds the update threshold, so the filter returns
-  // the window for it in a standalone update.
-  auto update_req = ext_proc_stream->GetNextRequest();
-  ASSERT_TRUE(update_req.has_value());
-  ASSERT_TRUE(update_req->has_client_window_update());
-  EXPECT_EQ(update_req->client_window_update()
-                .window_increment_sidestream_to_upstream(),
-            large_body_size);
-  EXPECT_TRUE(stream.WaitForWrite());
-  EXPECT_THAT(stream.ReadMessage(),
-              ::testing::Optional(MatchesEchoResponse(large_message)));
-  // The downstream_to_sidestream window is now negative, so the next message
-  // must be held until the ext_proc server grants more window.
-  const std::string small_message = "small";
-  request.set_message(small_message);
-  stream.StartWrite(request);
-  EXPECT_FALSE(ext_proc_stream->GetNextRequest(absl::Seconds(1)).has_value());
-  ProcessingResponse window_update;
-  window_update.mutable_server_window_update()
-      ->set_window_increment_downstream_to_sidestream(
-          kExtProcInitialWindowSize);
-  ext_proc_stream->SendResponse(window_update);
-  body_req = ext_proc_stream->GetNextRequest();
-  ASSERT_THAT(body_req,
-              ::testing::Optional(MatchesRequestBody(
-                  EchoRequestMessageIs(small_message), !kEndOfStream)));
-  ext_proc_stream->SendResponse(MakeRequestBodyMutationResponse(
-      body_req->request_body().body(), !kEndOfStream));
-  EXPECT_TRUE(stream.WaitForWrite());
-  EXPECT_THAT(stream.ReadMessage(),
-              ::testing::Optional(MatchesEchoResponse(small_message)));
-  stream.StartWritesDone();
-  auto eos_req = ext_proc_stream->GetNextRequest();
-  ASSERT_THAT(eos_req, ::testing::Optional(
-                           MatchesRequestBody(kEmptyBody, kEndOfStream)));
-  EXPECT_TRUE(eos_req->request_body().end_of_stream_without_message());
-  ext_proc_stream->SendResponse(MakeRequestHalfCloseResponse());
-  EXPECT_FALSE(stream.ReadMessage().has_value());
   EXPECT_THAT(stream.WaitForStatus(), ::testing::Optional(IsStatusOk()));
 }
 
