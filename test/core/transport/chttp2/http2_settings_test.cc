@@ -717,7 +717,31 @@ TEST(Http2SettingsManagerTest,
             Http2ErrorCode::kProtocolError);
 }
 
-TEST(Http2SettingsManagerTest, HandshakeResultPreservesStateAndCountUpdates) {
+TEST(Http2SettingsManagerTest,
+     ApplyIncomingSettingsLocksCustomSettingsAfterEmptyFirstFrame) {
+  Http2SettingsManager settings_manager;
+  EXPECT_EQ(settings_manager.ApplyIncomingSettings({}),
+            Http2ErrorCode::kNoError);
+  EXPECT_FALSE(settings_manager.peer().allow_true_binary_metadata());
+  EXPECT_FALSE(settings_manager.peer().allow_security_frame());
+
+  // Changing either setting from its default (false) after the first frame is
+  // rejected.
+  EXPECT_EQ(settings_manager.ApplyIncomingSettings(
+                {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 1}}),
+            Http2ErrorCode::kConnectError);
+  EXPECT_EQ(settings_manager.ApplyIncomingSettings(
+                {{Http2Settings::kGrpcAllowSecurityFrameWireId, 1}}),
+            Http2ErrorCode::kConnectError);
+  // Repeating the locked default value (0) is allowed.
+  EXPECT_EQ(settings_manager.ApplyIncomingSettings(
+                {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 0},
+                 {Http2Settings::kGrpcAllowSecurityFrameWireId, 0}}),
+            Http2ErrorCode::kNoError);
+}
+
+TEST(Http2SettingsManagerTest,
+     HandshakeResultPreservesStateAndLocksCustomSettings) {
   // Initial SETTINGS frame omits 65027 and 65029.
   Http2SettingsManager handshaker_settings;
   handshaker_settings.mutable_local().SetInitialWindowSize(100000);
@@ -748,21 +772,19 @@ TEST(Http2SettingsManagerTest, HandshakeResultPreservesStateAndCountUpdates) {
   EXPECT_THAT(transport_settings.MaybeSendUpdate(),
               SettingsFrame(KeyValueVec{{6, 16384}}));
 
-  // Since 65027 and 65029 were omitted in the handshake SETTINGS frame, a
-  // subsequent SETTINGS frame enabling them for the first time must succeed.
+  // 65027 and 65029 are locked after the initial SETTINGS frame even when
+  // omitted, so enabling them in a subsequent frame is rejected.
   EXPECT_EQ(transport_settings.ApplyIncomingSettings(
-                {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 1},
-                 {Http2Settings::kGrpcAllowSecurityFrameWireId, 1}}),
+                {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 1}}),
+            Http2ErrorCode::kConnectError);
+  EXPECT_EQ(transport_settings.ApplyIncomingSettings(
+                {{Http2Settings::kGrpcAllowSecurityFrameWireId, 1}}),
+            Http2ErrorCode::kConnectError);
+  // Repeating the locked default value (0) is allowed.
+  EXPECT_EQ(transport_settings.ApplyIncomingSettings(
+                {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 0},
+                 {Http2Settings::kGrpcAllowSecurityFrameWireId, 0}}),
             Http2ErrorCode::kNoError);
-  EXPECT_TRUE(transport_settings.peer().allow_true_binary_metadata());
-  EXPECT_TRUE(transport_settings.peer().allow_security_frame());
-  // Changing them again in a later frame must be rejected.
-  EXPECT_EQ(transport_settings.ApplyIncomingSettings(
-                {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 0}}),
-            Http2ErrorCode::kConnectError);
-  EXPECT_EQ(transport_settings.ApplyIncomingSettings(
-                {{Http2Settings::kGrpcAllowSecurityFrameWireId, 0}}),
-            Http2ErrorCode::kConnectError);
 }
 
 TEST(Http2SettingsManagerTest,
@@ -900,7 +922,7 @@ TEST_P(Http2SettingsHandshakerTest, RejectsAckFlagOnInitialSettings) {
 }
 
 TEST_P(Http2SettingsHandshakerTest,
-       AcceptsDuplicateCustomSettingsLastWinsAndPreservesUnsetFlags) {
+       AcceptsDuplicateCustomSettingsLastWinsAndLocksAfterInitialFrame) {
   // Duplicate 65027 (0xfe03) and 65029 (0xfe05) entries: [(0), (1)] -> true.
   constexpr char kDupSettings[] =
       "\x00\x00\x18\x04\x00\x00\x00\x00\x00"
@@ -924,7 +946,7 @@ TEST_P(Http2SettingsHandshakerTest,
                 {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 0}}),
             Http2ErrorCode::kConnectError);
 
-  // Empty initial SETTINGS leaves 65027/65029 updatable once later.
+  // Empty initial SETTINGS locks 65027/65029 at false.
   ChannelArgs empty_out_args;
   status =
       RunSettingsHandshaker(GetParam(),
@@ -937,8 +959,14 @@ TEST_P(Http2SettingsHandshakerTest,
   ASSERT_NE(empty_result, nullptr);
   Http2SettingsManager empty_transport_settings = empty_result->settings();
   EXPECT_EQ(empty_transport_settings.ApplyIncomingSettings(
-                {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 1},
-                 {Http2Settings::kGrpcAllowSecurityFrameWireId, 1}}),
+                {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 1}}),
+            Http2ErrorCode::kConnectError);
+  EXPECT_EQ(empty_transport_settings.ApplyIncomingSettings(
+                {{Http2Settings::kGrpcAllowSecurityFrameWireId, 1}}),
+            Http2ErrorCode::kConnectError);
+  EXPECT_EQ(empty_transport_settings.ApplyIncomingSettings(
+                {{Http2Settings::kGrpcAllowTrueBinaryMetadataWireId, 0},
+                 {Http2Settings::kGrpcAllowSecurityFrameWireId, 0}}),
             Http2ErrorCode::kNoError);
 }
 
