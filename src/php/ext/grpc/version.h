@@ -20,6 +20,6 @@
 #ifndef VERSION_H
 #define VERSION_H
 
-#define PHP_GRPC_VERSION "1.84.4"
+#define PHP_GRPC_VERSION "1.84.5"
 
 #endif /* VERSION_H */
