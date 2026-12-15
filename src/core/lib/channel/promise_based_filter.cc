@@ -1406,12 +1406,14 @@ class ClientCallData::PollContext {
                   self_->recv_trailing_state_ == RecvTrailingState::kInitial ||
                   self_->recv_trailing_state_ == RecvTrailingState::kForwarded);
               self_->call_combiner()->Cancel(self_->cancelled_error_);
-              CapturedBatch b(grpc_make_transport_stream_op(GRPC_CLOSURE_CREATE(
-                  [](void* p, grpc_error_handle) {
-                    GRPC_CALL_COMBINER_STOP(static_cast<CallCombiner*>(p),
-                                            "finish_cancel");
-                  },
-                  self_->call_combiner(), nullptr)));
+              // Keep the call stack alive until the cancel batch completes.
+              GRPC_CALL_STACK_REF(self_->call_stack(), "finish_cancel");
+              CapturedBatch b(grpc_make_transport_stream_op(
+                  NewClosure([call_combiner = self_->call_combiner(),
+                              call_stack = self_->call_stack()](absl::Status) {
+                    GRPC_CALL_COMBINER_STOP(call_combiner, "finish_cancel");
+                    GRPC_CALL_STACK_UNREF(call_stack, "finish_cancel");
+                  })));
               b->cancel_stream = true;
               b->payload->cancel_stream.cancel_error = self_->cancelled_error_;
               b.ResumeWith(flusher_);
