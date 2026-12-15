@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <utility>
 
 #include "src/core/channelz/property_list.h"
 #include "src/core/lib/event_engine/event_engine_context.h"
@@ -578,6 +579,10 @@ void Party::Drop(WakeupMask) { Unref(); }
 
 void Party::PartyIsOver() {
   CancelRemainingParticipants();
+  {
+    const promise_detail::Context<Arena> arena_ctx(arena_.get());
+    OnPartyOver();
+  }
   auto arena = std::move(arena_);
   this->~Party();
 }

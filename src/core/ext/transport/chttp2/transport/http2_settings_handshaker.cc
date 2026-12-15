@@ -38,7 +38,6 @@
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
-#include "src/core/ext/transport/chttp2/transport/legacy_frame.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
 #include "src/core/handshaker/handshaker.h"
 #include "src/core/lib/channel/channel_args.h"
@@ -242,32 +241,11 @@ void Http2SettingsHandshaker::OnReadDoneLocked(absl::Status error) {
     uint8_t buf[kFrameHeaderSize];
     read_buffer_.CopyFirstNBytesIntoBuffer(kFrameHeaderSize, buf);
     Http2FrameHeader hdr = Http2FrameHeader::Parse(buf);
-    if (hdr.type != GRPC_CHTTP2_FRAME_SETTINGS ||
-        (hdr.flags & GRPC_CHTTP2_FLAG_ACK) != 0) {
+    http2::Http2Status header_status = ValidateInitialSettingsFrameHeader(
+        hdr, settings_.acked().max_frame_size(), is_client_);
+    if (!header_status.IsOk()) {
       read_done_ = true;
-      HandshakeFailedLocked(GRPC_ERROR_CREATE(absl::StrFormat(
-          "Expected SETTINGS frame as the first frame, got frame type %d, "
-          "flags %d",
-          hdr.type, hdr.flags)));
-      return;
-    }
-    if (hdr.stream_id != 0) {
-      read_done_ = true;
-      HandshakeFailedLocked(
-          GRPC_ERROR_CREATE("Settings frame received for non-zero stream"));
-      return;
-    }
-    if (hdr.length % 6 != 0) {
-      read_done_ = true;
-      HandshakeFailedLocked(
-          GRPC_ERROR_CREATE("settings frames must be a multiple of six bytes"));
-      return;
-    }
-    if (hdr.length > settings_.acked().max_frame_size()) {
-      read_done_ = true;
-      HandshakeFailedLocked(GRPC_ERROR_CREATE(
-          absl::StrFormat("Frame size %d larger than max frame size %d",
-                          hdr.length, settings_.acked().max_frame_size())));
+      HandshakeFailedLocked(GRPC_ERROR_CREATE(header_status.DebugString()));
       return;
     }
     read_buffer_.MoveFirstNBytesIntoBuffer(kFrameHeaderSize, buf);

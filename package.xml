@@ -187,6 +187,8 @@
     <file baseinstalldir="/" name="src/core/client_channel/client_channel_plugin.cc" role="src" />
     <file baseinstalldir="/" name="src/core/client_channel/client_channel_service_config.cc" role="src" />
     <file baseinstalldir="/" name="src/core/client_channel/client_channel_service_config.h" role="src" />
+    <file baseinstalldir="/" name="src/core/client_channel/client_channel_utils.cc" role="src" />
+    <file baseinstalldir="/" name="src/core/client_channel/client_channel_utils.h" role="src" />
     <file baseinstalldir="/" name="src/core/client_channel/config_selector.h" role="src" />
     <file baseinstalldir="/" name="src/core/client_channel/connector.h" role="src" />
     <file baseinstalldir="/" name="src/core/client_channel/direct_channel.cc" role="src" />
@@ -1930,6 +1932,7 @@
     <file baseinstalldir="/" name="src/core/resolver/fake/fake_resolver.cc" role="src" />
     <file baseinstalldir="/" name="src/core/resolver/fake/fake_resolver.h" role="src" />
     <file baseinstalldir="/" name="src/core/resolver/google_c2p/google_c2p_resolver.cc" role="src" />
+    <file baseinstalldir="/" name="src/core/resolver/google_c2p/google_c2p_resolver.h" role="src" />
     <file baseinstalldir="/" name="src/core/resolver/polling_resolver.cc" role="src" />
     <file baseinstalldir="/" name="src/core/resolver/polling_resolver.h" role="src" />
     <file baseinstalldir="/" name="src/core/resolver/resolver.cc" role="src" />

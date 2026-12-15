@@ -67,41 +67,26 @@ class Http2SettingsManager {
   http2::Http2ErrorCode ApplyIncomingSettings(
       const std::vector<Http2SettingsFrame::Setting>& settings) {
     Http2Settings incoming_peer = peer_;
-    bool seen_allow_true_binary_metadata = false;
-    bool seen_allow_security_frame = false;
     for (const auto& setting : settings) {
       http2::Http2ErrorCode error =
           incoming_peer.Apply(setting.id, setting.value);
       if (GPR_UNLIKELY(error != http2::Http2ErrorCode::kNoError)) {
         return error;
       }
-      if (setting.id == Http2Settings::kGrpcAllowTrueBinaryMetadataWireId) {
-        seen_allow_true_binary_metadata = true;
-      } else if (setting.id == Http2Settings::kGrpcAllowSecurityFrameWireId) {
-        seen_allow_security_frame = true;
-      }
     }
-    // These gRPC-defined settings must not change value across SETTINGS frames.
-    // Checking after applying all settings in this frame allows duplicate
-    // entries within a single frame to take effect last-wins per RFC 9113 §6.5.
-    if (seen_allow_true_binary_metadata &&
-        count_updates_.allow_true_binary_metadata_update &&
-        peer_.allow_true_binary_metadata() !=
-            incoming_peer.allow_true_binary_metadata()) {
-      return http2::Http2ErrorCode::kConnectError;
-    }
-    if (seen_allow_security_frame &&
-        count_updates_.allow_security_frame_update &&
-        peer_.allow_security_frame() != incoming_peer.allow_security_frame()) {
+    // These gRPC-defined settings are locked after the first peer SETTINGS
+    // frame and must not change in subsequent frames. Checking after applying
+    // all settings in this frame allows duplicate entries within a single frame
+    // to take effect last-wins per RFC 9113 §6.5.
+    if (is_first_peer_settings_applied_ &&
+        (peer_.allow_true_binary_metadata() !=
+             incoming_peer.allow_true_binary_metadata() ||
+         peer_.allow_security_frame() !=
+             incoming_peer.allow_security_frame())) {
       return http2::Http2ErrorCode::kConnectError;
     }
     peer_ = incoming_peer;
-    if (seen_allow_true_binary_metadata) {
-      count_updates_.allow_true_binary_metadata_update = true;
-    }
-    if (seen_allow_security_frame) {
-      count_updates_.allow_security_frame_update = true;
-    }
+    is_first_peer_settings_applied_ = true;
     return http2::Http2ErrorCode::kNoError;
   }
 
@@ -112,11 +97,7 @@ class Http2SettingsManager {
   bool IsAwaitingAck() const { return update_state_ == UpdateState::kSending; }
 
  private:
-  struct CountUpdates {
-    bool allow_true_binary_metadata_update = false;
-    bool allow_security_frame_update = false;
-  };
-  CountUpdates count_updates_;
+  bool is_first_peer_settings_applied_ = false;
 
   enum class UpdateState : uint8_t {
     kFirst,

@@ -251,6 +251,13 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
   http2::Http2ErrorCode MaybeReportAndApplyBufferedPeerSettings(
       grpc_event_engine::experimental::EventEngine* event_engine,
       ApplySettingsResult& apply_settings_result) {
+    if (state_ == SettingsState::kWaitingForFirstPeerSettings) {
+      GRPC_DCHECK(pending_peer_settings_.empty());
+      return http2::Http2ErrorCode::kNoError;
+    }
+    if (state_ == SettingsState::kReady && pending_peer_settings_.empty()) {
+      return http2::Http2ErrorCode::kNoError;
+    }
     const uint32_t old_setting = settings_.peer().max_concurrent_streams();
     std::vector<Http2SettingsFrame::Setting> settings_to_apply;
     settings_to_apply.reserve(pending_peer_settings_.size());

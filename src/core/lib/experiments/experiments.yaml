@@ -54,7 +54,7 @@
   description: Transport directly passes byte counts to CallTracer.
   expiry: 2027/02/01
   owner: roth@google.com
-  test_tags: []
+  test_tags: ["http2_server_transport_test"]
   allow_in_fuzzing_config: false
 - name: call_tracer_send_initial_metadata_is_an_annotation
   description: Use the new annotation-based CallTracer API.
@@ -244,7 +244,7 @@
     This experiment MUST be deleted when either ph2_server or ph2_client experiments are deleted.
   expiry: 2027/03/16
   owner: tjagtap@google.com
-  test_tags: ["core_end2end_test", "cpp_end2end_test", "xds_end2end_test"]
+  test_tags: ["core_end2end_test", "cpp_end2end_test", "xds_end2end_test", "finalization_filter_test"]
   allow_in_fuzzing_config: true
 - name: ph2_server
   description:

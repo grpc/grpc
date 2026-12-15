@@ -1103,7 +1103,10 @@ grpc_cc_test(
         "absl/strings",
         "gtest",
     ],
-    tags = ["no_windows"],
+    tags = [
+        "http2_server_transport_test",
+        "no_windows",
+    ],
     uses_polling = False,
     deps = [
         "http2_common_test_inputs",
@@ -1113,7 +1116,6 @@ grpc_cc_test(
         "//:channelz",
         "//:chttp2_frame",
         "//:config",
-        "//:config_vars",
         "//:event_engine_base_hdrs",
         "//:exec_ctx",
         "//:gpr",
@@ -1305,6 +1307,7 @@ grpc_cc_test(
     deps = [
         ":http2_common_test_inputs",
         ":http2_frame_test_helper",
+        "//:call_tracer",
         "//:chttp2_frame",
         "//:config",
         "//:event_engine_base_hdrs",
