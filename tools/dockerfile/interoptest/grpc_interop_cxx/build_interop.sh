@@ -35,7 +35,7 @@ cp etc/roots.pem /usr/local/share/grpc/roots.pem
 # Build C++ interop client, server, http2 client, and OTLP collector using Bazel.
 # Bazel is required because OpenTelemetry C++ dependencies and otlp_collector
 # are managed hermetically via Bazel/Bzlmod, whereas CMake does not vendor OTel.
-tools/bazel build //test/cpp/interop:interop_client //test/cpp/interop:interop_server //test/cpp/interop:http2_client //test/cpp/interop:otlp_collector
+tools/bazel build --config=opt //test/cpp/interop:interop_client //test/cpp/interop:interop_server //test/cpp/interop:http2_client //test/cpp/interop:otlp_collector
 
 # Place binaries in cmake/build/ to preserve the path contract expected by
 # run_interop_tests.py (CXXLanguage) and historical interop test harnesses.

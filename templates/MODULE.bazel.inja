@@ -60,6 +60,7 @@ bazel_dep(name = "googletest", version = "1.17.0", repo_name = "com_google_googl
 bazel_dep(name = "opencensus-cpp", version = "0.0.0-20230502-50eb5de.bcr.3", repo_name = "io_opencensus_cpp")
 bazel_dep(name = "openssl", version = "3.3.1.bcr.1")
 bazel_dep(name = "opentelemetry-cpp", version = "1.19.0.bcr.2", repo_name = "io_opentelemetry_cpp")
+
 bazel_dep(name = "opentelemetry-proto", version = "1.8.0", dev_dependency = True, repo_name = "opentelemetry_proto")
 
 # --- Protobuf related packages.

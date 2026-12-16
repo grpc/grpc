@@ -107,8 +107,8 @@ void ForceFlushOpenTelemetry() {
 #ifdef GRPC_HAS_OTEL_TRACING
   if (g_tracer_provider != nullptr) {
     g_tracer_provider->ForceFlush();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
 #endif
 }
 

@@ -57,7 +57,7 @@ def wait_for_port(port, host="localhost", timeout=5.0):
     return False
 
 
-def wait_for_server_ready(port, host="localhost", timeout=30.0):
+def wait_for_server_ready(port, host="localhost", timeout=60.0):
     """Waits until a server behind a docker port mapping is accepting RPCs.
 
     A plain TCP connect is not sufficient: docker-proxy accepts the connection
@@ -77,6 +77,7 @@ def wait_for_server_ready(port, host="localhost", timeout=30.0):
                         # Peer closed immediately: docker-proxy with no
                         # backend yet.
                         raise ConnectionResetError()
+                    return True
                 except socket.timeout:
                     # Server is holding the connection open waiting for us.
                     return True
@@ -1704,6 +1705,24 @@ if args.http2_server_interop:
 http2Interop = Http2Client() if args.http2_interop else None
 http2InteropServer = Http2Server() if args.http2_server_interop else None
 
+has_tracing = False
+if not args.manual_run:
+    tracing_test_enabled = (not args.test_case) or (
+        args.test_case == _OTEL_TRACING_TEST_CASE
+    )
+    has_tracing_client = bool(
+        _OTEL_TRACING_LANGUAGES.intersection(args.language)
+        or "all" in args.language
+    )
+    has_tracing_server = bool(
+        _OTEL_TRACING_LANGUAGES.intersection(servers)
+        or "all" in servers
+        or bool(args.override_server)
+    )
+    has_tracing = (
+        tracing_test_enabled and has_tracing_client and has_tracing_server
+    )
+
 docker_images = {}
 if args.use_docker:
     # languages for which to build docker images
@@ -1720,6 +1739,9 @@ if args.use_docker:
 
     if args.http2_server_interop:
         languages_to_build.add(http2InteropServer)
+
+    if has_tracing:
+        languages_to_build.add(_LANGUAGES["c++"])
 
     build_jobs = []
     for l in languages_to_build:
@@ -1771,21 +1793,6 @@ collector_proc = None
 collector_container_name = None
 try:
     if not args.manual_run:
-        tracing_test_enabled = (not args.test_case) or (
-            args.test_case == _OTEL_TRACING_TEST_CASE
-        )
-        has_tracing_client = bool(
-            _OTEL_TRACING_LANGUAGES.intersection(args.language)
-            or "all" in args.language
-        )
-        has_tracing_server = bool(
-            _OTEL_TRACING_LANGUAGES.intersection(servers)
-            or "all" in servers
-            or bool(args.override_server)
-        )
-        has_tracing = (
-            tracing_test_enabled and has_tracing_client and has_tracing_server
-        )
         if has_tracing:
             _collector_port = get_free_port()
             pid = os.getpid()
