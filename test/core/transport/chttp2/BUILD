@@ -661,6 +661,7 @@ grpc_cc_test(
     deps = [
         "//:channel_arg_names",
         "//:config",
+        "//:config_vars",
         "//:debug_location",
         "//:exec_ctx",
         "//:gpr",
@@ -680,6 +681,7 @@ grpc_cc_test(
         "//src/core:event_engine_common",
         "//src/core:event_engine_shim",
         "//src/core:event_engine_utils",
+        "//src/core:experiments",
         "//src/core:grpc_check",
         "//src/core:http2_settings",
         "//src/core:http2_settings_manager",
