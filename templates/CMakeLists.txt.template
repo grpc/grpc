@@ -282,6 +282,7 @@
 
   if(MSVC)
     include(cmake/msvc_static_runtime.cmake)
+    include(cmake/msvc_control_flow_guard.cmake)
     add_definitions(-D_WIN32_WINNT=0x600 -D_SCL_SECURE_NO_WARNINGS -D_CRT_SECURE_NO_WARNINGS -D_WINSOCK_DEPRECATED_NO_WARNINGS)
     # Set /MP option
     if (gRPC_BUILD_MSVC_MP_COUNT GREATER 0)
