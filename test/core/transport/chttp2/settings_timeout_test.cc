@@ -860,6 +860,71 @@ TEST(SettingsTimeout,
   }
 }
 
+TEST(SettingsTimeout, HandshakeDoesNotSendDuplicateTransportWindowUpdate) {
+  // Verifies that when Http2SettingsHandshaker already sent an initial
+  // connection-level WINDOW_UPDATE(0) and recorded it in
+  // Http2SettingsHandshakeResult, grpc_chttp2_transport does not send a
+  // duplicate WINDOW_UPDATE(0) on its initial write.
+  constexpr uint32_t kInitialWindow = 4u * 1024 * 1024;
+  constexpr uint32_t kWindowUpdateSent = kInitialWindow - 65535u;
+  constexpr absl::string_view kSettingsAck(
+      "\x00\x00\x00\x04\x01\x00\x00\x00\x00", 9);
+  for (bool is_client : {false, true}) {
+    SCOPED_TRACE(is_client ? "client" : "server");
+    Http2SettingsManager handshake_settings;
+    handshake_settings.mutable_local().SetInitialWindowSize(kInitialWindow);
+    handshake_settings.mutable_local().SetMaxFrameSize(kInitialWindow);
+    ASSERT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+    ASSERT_EQ(handshake_settings.ApplyIncomingSettings({}),
+              http2::Http2ErrorCode::kNoError);
+
+    ChannelArgs args =
+        ChannelArgs()
+            .SetObject(ResourceQuota::Default())
+            .SetObject(grpc_event_engine::experimental::GetDefaultEventEngine())
+            .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+                handshake_settings, Timestamp::Now(), kWindowUpdateSent));
+
+    auto ep_state = std::make_shared<FakeEndpointState>();
+    ep_state->hold_first_write = true;
+    OrphanablePtr<Transport> transport;
+    Notification closed;
+    {
+      ExecCtx exec_ctx;
+      transport = OrphanablePtr<Transport>(grpc_create_chttp2_transport(
+          args, FakeEndpoint::Create(ep_state), is_client));
+    }
+    // Wait for INITIAL_WRITE to start, then release it and start reading with
+    // a buffered SETTINGS ACK so the transport reaches steady state.
+    ep_state->write_started.WaitForNotification();
+    ep_state->ReleaseHeldWrite();
+    {
+      ExecCtx exec_ctx;
+      grpc_slice_buffer read_buf;
+      grpc_slice_buffer_init(&read_buf);
+      grpc_slice_buffer_add(&read_buf,
+                            grpc_slice_from_copied_buffer(kSettingsAck.data(),
+                                                          kSettingsAck.size()));
+      grpc_chttp2_transport_start_reading(
+          transport.get(), &read_buf,
+          /*notify_on_receive_settings=*/nullptr,
+          /*interested_parties_until_recv_settings=*/nullptr,
+          /*notify_on_close=*/[&closed]() { closed.Notify(); });
+      grpc_slice_buffer_destroy(&read_buf);
+    }
+    ep_state->read_started.WaitForNotification();
+    // Only the 9-byte SETTINGS ACK should have been written (no 13-byte
+    // WINDOW_UPDATE(0)).
+    EXPECT_EQ(ep_state->GetWrittenBytes(), kSettingsAck);
+
+    {
+      ExecCtx exec_ctx;
+      transport.reset();
+    }
+    closed.WaitForNotification();
+  }
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace grpc_core

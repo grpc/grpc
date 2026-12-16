@@ -1247,7 +1247,9 @@ Http2ClientTransport::Http2ClientTransport(
   if (handshake_result != nullptr) {
     settings_->InitFromHandshake(handshake_result->settings(),
                                  handshake_result->settings_sent_time());
-    flow_control_.InitFromHandshake(handshake_result->settings().local());
+    flow_control_.InitFromHandshake(
+        handshake_result->settings().local(),
+        handshake_result->initial_window_update_sent());
     EnforceLatestIncomingSettings();
     transport_write_context_.SetFirstWriteCompleted();
   }

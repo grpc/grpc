@@ -737,7 +737,8 @@ grpc_chttp2_transport::grpc_chttp2_transport(
     deframe_state = GRPC_DTS_FH_0;
     is_first_frame = false;
     settings = handshake_result->settings();
-    flow_control.InitFromHandshake(settings.local());
+    flow_control.InitFromHandshake(
+        settings.local(), handshake_result->initial_window_update_sent());
     http2_stats->IncrementHttp2SettingsWrites();
     grpc_chttp2_apply_peer_settings_from_handshake(this);
   }

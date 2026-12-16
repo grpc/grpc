@@ -16,11 +16,14 @@
 
 #include <grpc/grpc.h>
 #include <grpc/impl/channel_arg_names.h>
+#include <grpc/slice.h>
+#include <grpc/slice_buffer.h>
 
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "src/core/ext/transport/chttp2/transport/frame.h"
@@ -34,6 +37,7 @@
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/resource_quota/resource_quota.h"
 #include "src/core/lib/slice/slice.h"
+#include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/util/notification.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted_ptr.h"
@@ -819,14 +823,24 @@ namespace {
 
 struct FakeEndpoint {
   grpc_endpoint base;
+  std::string* written_bytes = nullptr;
 
   static void Read(grpc_endpoint*, grpc_slice_buffer*, grpc_closure* cb, bool,
                    int) {
     ExecCtx::Run(DEBUG_LOCATION, cb, absl::UnavailableError("EOF"));
   }
   static void Write(
-      grpc_endpoint*, grpc_slice_buffer*, grpc_closure* cb,
+      grpc_endpoint* ep, grpc_slice_buffer* slices, grpc_closure* cb,
       grpc_event_engine::experimental::EventEngine::Endpoint::WriteArgs) {
+    auto* self = reinterpret_cast<FakeEndpoint*>(ep);
+    if (self->written_bytes != nullptr) {
+      for (size_t i = 0; i < slices->count; ++i) {
+        self->written_bytes->append(
+            reinterpret_cast<const char*>(
+                GRPC_SLICE_START_PTR(slices->slices[i])),
+            GRPC_SLICE_LENGTH(slices->slices[i]));
+      }
+    }
     ExecCtx::Run(DEBUG_LOCATION, cb, absl::OkStatus());
   }
   static void AddToPollset(grpc_endpoint*, grpc_pollset*) {}
@@ -842,7 +856,8 @@ struct FakeEndpoint {
   static int GetFd(grpc_endpoint*) { return -1; }
   static bool CanTrackErr(grpc_endpoint*) { return false; }
 
-  static OrphanablePtr<grpc_endpoint> Create() {
+  static OrphanablePtr<grpc_endpoint> Create(
+      std::string* written_bytes = nullptr) {
     static const grpc_endpoint_vtable kVtable = {Read,
                                                  Write,
                                                  AddToPollset,
@@ -855,6 +870,7 @@ struct FakeEndpoint {
                                                  CanTrackErr};
     auto* ep = new FakeEndpoint();
     ep->base.vtable = &kVtable;
+    ep->written_bytes = written_bytes;
     return OrphanablePtr<grpc_endpoint>(&ep->base);
   }
 };
@@ -863,10 +879,11 @@ constexpr absl::string_view kClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 absl::Status RunSettingsHandshaker(bool is_client, absl::string_view peer_bytes,
                                    ChannelArgs* out_args = nullptr,
-                                   ChannelArgs in_args = ChannelArgs()) {
+                                   ChannelArgs in_args = ChannelArgs(),
+                                   std::string* written_bytes = nullptr) {
   auto handshaker = MakeHttp2SettingsHandshaker(is_client);
   HandshakerArgs args;
-  args.endpoint = FakeEndpoint::Create();
+  args.endpoint = FakeEndpoint::Create(written_bytes);
   args.args = std::move(in_args);
   auto event_engine = grpc_event_engine::experimental::GetDefaultEventEngine();
   args.event_engine = event_engine.get();
@@ -1068,6 +1085,127 @@ TEST_P(Http2SettingsHandshakerTest, SkipsInitialFlowControlSettingsForV3Stack) {
   EXPECT_EQ(lookahead_result->settings().local().initial_window_size(),
             131072u);
   EXPECT_EQ(lookahead_result->settings().local().max_frame_size(), 16384u);
+}
+
+std::vector<Http2Frame> ParseWrittenFrames(bool is_client,
+                                           absl::string_view written_bytes) {
+  if (is_client) {
+    EXPECT_GE(written_bytes.size(), kClientPreface.size());
+    EXPECT_EQ(written_bytes.substr(0, kClientPreface.size()), kClientPreface);
+    written_bytes.remove_prefix(kClientPreface.size());
+  }
+  std::vector<Http2Frame> frames;
+  while (!written_bytes.empty()) {
+    EXPECT_GE(written_bytes.size(), kFrameHeaderSize);
+    Http2FrameHeader hdr = Http2FrameHeader::Parse(
+        reinterpret_cast<const uint8_t*>(written_bytes.data()));
+    written_bytes.remove_prefix(kFrameHeaderSize);
+    EXPECT_GE(written_bytes.size(), hdr.length);
+    SliceBuffer payload;
+    payload.Append(Slice::FromCopiedBuffer(written_bytes.data(), hdr.length));
+    written_bytes.remove_prefix(hdr.length);
+    auto parsed = ParseFramePayload(hdr, std::move(payload));
+    EXPECT_TRUE(parsed.IsOk()) << parsed.DebugString();
+    if (parsed.IsOk()) {
+      frames.push_back(std::move(parsed.value()));
+    }
+  }
+  return frames;
+}
+
+TEST_P(Http2SettingsHandshakerTest, CoalescesInitialTransportWindowUpdate) {
+  const std::string incoming = MakeIncoming(
+      absl::string_view("\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9));
+
+  // Under low memory pressure (default), initial window is 4 MiB, so a
+  // connection-level WINDOW_UPDATE(0, 4 MiB - 65535) is coalesced after
+  // SETTINGS in the initial handshake write.
+  auto low_pressure_quota = MakeResourceQuota("handshaker_wu_low_pressure");
+  ChannelArgs low_out_args;
+  std::string low_written;
+  ASSERT_TRUE(RunSettingsHandshaker(GetParam(), incoming, &low_out_args,
+                                    ChannelArgs().SetObject(low_pressure_quota),
+                                    &low_written)
+                  .ok());
+  const auto* low_result =
+      low_out_args.GetObject<Http2SettingsHandshakeResult>();
+  ASSERT_NE(low_result, nullptr);
+  const uint32_t expected_low_increment = 4u * 1024 * 1024 - 65535u;
+  EXPECT_EQ(low_result->initial_window_update_sent(), expected_low_increment);
+  std::vector<Http2Frame> low_frames =
+      ParseWrittenFrames(GetParam(), low_written);
+  ASSERT_EQ(low_frames.size(), 2u);
+  EXPECT_TRUE(std::holds_alternative<Http2SettingsFrame>(low_frames[0]));
+  ASSERT_TRUE(std::holds_alternative<Http2WindowUpdateFrame>(low_frames[1]));
+  EXPECT_EQ(std::get<Http2WindowUpdateFrame>(low_frames[1]),
+            (Http2WindowUpdateFrame{/*stream_id=*/0, expected_low_increment}));
+
+  // Under high memory pressure (initial window 0), no WINDOW_UPDATE is sent.
+  auto high_pressure_quota = MakeResourceQuota("handshaker_wu_high_pressure");
+  high_pressure_quota->memory_quota()->SetSize(0);
+  ChannelArgs high_out_args;
+  std::string high_written;
+  ASSERT_TRUE(RunSettingsHandshaker(
+                  GetParam(), incoming, &high_out_args,
+                  ChannelArgs().SetObject(high_pressure_quota), &high_written)
+                  .ok());
+  const auto* high_result =
+      high_out_args.GetObject<Http2SettingsHandshakeResult>();
+  ASSERT_NE(high_result, nullptr);
+  EXPECT_EQ(high_result->initial_window_update_sent(), 0u);
+  std::vector<Http2Frame> high_frames =
+      ParseWrittenFrames(GetParam(), high_written);
+  ASSERT_EQ(high_frames.size(), 1u);
+  EXPECT_TRUE(std::holds_alternative<Http2SettingsFrame>(high_frames[0]));
+
+  // With BDP probing disabled and default 65535 window, no WINDOW_UPDATE is
+  // sent.
+  ChannelArgs no_bdp_out_args;
+  std::string no_bdp_written;
+  ASSERT_TRUE(RunSettingsHandshaker(GetParam(), incoming, &no_bdp_out_args,
+                                    ChannelArgs()
+                                        .SetObject(low_pressure_quota)
+                                        .Set(GRPC_ARG_HTTP2_BDP_PROBE, false),
+                                    &no_bdp_written)
+                  .ok());
+  const auto* no_bdp_result =
+      no_bdp_out_args.GetObject<Http2SettingsHandshakeResult>();
+  ASSERT_NE(no_bdp_result, nullptr);
+  EXPECT_EQ(no_bdp_result->initial_window_update_sent(), 0u);
+  std::vector<Http2Frame> no_bdp_frames =
+      ParseWrittenFrames(GetParam(), no_bdp_written);
+  ASSERT_EQ(no_bdp_frames.size(), 1u);
+  EXPECT_TRUE(std::holds_alternative<Http2SettingsFrame>(no_bdp_frames[0]));
+
+  // With BDP probing disabled and explicit lookahead > 65535, a matching
+  // WINDOW_UPDATE(0) is coalesced after SETTINGS.
+  constexpr uint32_t kExplicitLookahead = 1024u * 1024;
+  ChannelArgs lookahead_out_args;
+  std::string lookahead_written;
+  ASSERT_TRUE(
+      RunSettingsHandshaker(
+          GetParam(), incoming, &lookahead_out_args,
+          ChannelArgs()
+              .SetObject(low_pressure_quota)
+              .Set(GRPC_ARG_HTTP2_BDP_PROBE, false)
+              .Set(GRPC_ARG_HTTP2_STREAM_LOOKAHEAD_BYTES, kExplicitLookahead),
+          &lookahead_written)
+          .ok());
+  const auto* lookahead_result =
+      lookahead_out_args.GetObject<Http2SettingsHandshakeResult>();
+  ASSERT_NE(lookahead_result, nullptr);
+  const uint32_t expected_lookahead_increment = kExplicitLookahead - 65535u;
+  EXPECT_EQ(lookahead_result->initial_window_update_sent(),
+            expected_lookahead_increment);
+  std::vector<Http2Frame> lookahead_frames =
+      ParseWrittenFrames(GetParam(), lookahead_written);
+  ASSERT_EQ(lookahead_frames.size(), 2u);
+  EXPECT_TRUE(std::holds_alternative<Http2SettingsFrame>(lookahead_frames[0]));
+  ASSERT_TRUE(
+      std::holds_alternative<Http2WindowUpdateFrame>(lookahead_frames[1]));
+  EXPECT_EQ(
+      std::get<Http2WindowUpdateFrame>(lookahead_frames[1]),
+      (Http2WindowUpdateFrame{/*stream_id=*/0, expected_lookahead_increment}));
 }
 
 INSTANTIATE_TEST_SUITE_P(IsClient, Http2SettingsHandshakerTest,

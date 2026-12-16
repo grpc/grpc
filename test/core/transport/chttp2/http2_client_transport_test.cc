@@ -1952,6 +1952,54 @@ TEST_F(Http2ClientTransportTest, TestHandshakePipelinedSecurityFramePreserved) {
   event_engine()->TickUntilIdle();
 }
 
+TEST_F(Http2ClientTransportTest,
+       TestHandshakeDoesNotSendDuplicateTransportWindowUpdate) {
+  // Verifies that when Http2SettingsHandshakeResult records an initial
+  // connection-level WINDOW_UPDATE(0) already sent by the handshaker,
+  // Http2ClientTransport's first write emits only the SETTINGS ACK and no
+  // duplicate WINDOW_UPDATE(0).
+  ExecCtx ctx;
+  constexpr uint32_t kInitialWindow = 4u * 1024 * 1024;
+  constexpr uint32_t kWindowUpdateSent = kInitialWindow - 65535u;
+  Http2SettingsManager handshake_settings;
+  InitLocalSettings(handshake_settings.mutable_local(), /*is_client=*/true);
+  handshake_settings.mutable_local().SetInitialWindowSize(kInitialWindow);
+  handshake_settings.mutable_local().SetMaxFrameSize(kInitialWindow);
+  ASSERT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+  ASSERT_EQ(handshake_settings.ApplyIncomingSettings({}),
+            Http2ErrorCode::kNoError);
+  ChannelArgs channel_args =
+      GetChannelArgs().SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+          handshake_settings, Timestamp::Now(), kWindowUpdateSent));
+
+  endpoint()->promise_endpoint() = PromiseEndpoint();
+  SliceBuffer initial_read_buffer;
+  EventEngineSlice ack = helper_.SerializedSettingsFrameAck();
+  initial_read_buffer.Append(Slice(ack.TakeCSlice()));
+  PromiseEndpoint promise_endpoint(
+      std::make_unique<grpc_event_engine::experimental::MockEndpoint>(
+          endpoint()),
+      std::move(initial_read_buffer));
+  client_transport_ = MakeOrphanable<Http2ClientTransport>(
+      std::move(promise_endpoint), std::move(channel_args), event_engine(),
+      /*on_receive_settings=*/nullptr);
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> step =
+      endpoint()->NewStep();
+  // Strict write expectation: fails if a duplicate WINDOW_UPDATE(0) is written.
+  step->ThenExpectWrite({helper_.SerializedSettingsFrameAck()});
+  client_transport_->SpawnTransportLoops();
+  step->Wait();
+  event_engine()->TickUntilIdle();
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> close_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(close_step.get());
+  close_step->Wait();
+  client_transport_.reset();
+  event_engine()->TickUntilIdle();
+}
+
 // TODO(tjagtap) : [PH2][P4] Write tests similar to
 // TestHeaderDataHeaderFrameOrder for Continuation frame read.
 

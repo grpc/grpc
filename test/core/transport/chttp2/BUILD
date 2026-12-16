@@ -881,6 +881,7 @@ grpc_cc_test(
         "//src/core:notification",
         "//src/core:resource_quota",
         "//src/core:slice",
+        "//src/core:slice_buffer",
         "//src/core:time",
         "//test/core/test_util:grpc_test_util",
     ],
