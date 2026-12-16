@@ -274,7 +274,12 @@ class Http2ServerTransport final : public ServerTransport,
   Http2Status ProcessIncomingMetadata(T&& frame,
                                       const RefCountedPtr<Stream>& stream);
 
+  absl::Status ProcessFrameHeader(Slice header_bytes);
+  absl::Status ProcessFramePayload(absl::StatusOr<SliceBuffer>&& payload);
   auto ReadAndProcessOneFrame();
+  void OnHandshakeReadBufferDrained();
+  auto DrainHandshakeReadBuffer(size_t initial_buffered_bytes);
+  void SpawnReadLoop();
 
   // Returns a promise to keep reading in a Loop till a fail/close is received.
   auto ReadLoop();
