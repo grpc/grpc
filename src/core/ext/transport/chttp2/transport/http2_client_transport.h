@@ -716,6 +716,8 @@ class Http2ClientTransport final : public ClientTransport,
 
   RefCountedPtr<StateWatcher> watcher_ ABSL_GUARDED_BY(transport_mutex_);
 
+  // Only accessed on the transport party.
+  bool is_multiplexer_loop_spawned_ = false;
   bool should_reset_ping_clock_;
   Http2TransportStats http2_transport_stats_;
   ReadContext read_context_;

@@ -43,6 +43,7 @@
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
+#include "src/core/ext/transport/chttp2/transport/http2_transport.h"
 #include "src/core/ext/transport/chttp2/transport/read_context.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
 #include "src/core/lib/channel/channel_args.h"
@@ -57,6 +58,8 @@
 #include "src/core/lib/transport/transport_framing_endpoint_extension.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/orphanable.h"
+#include "src/core/util/ref_counted_ptr.h"
+#include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h"
 #include "test/core/test_util/mock_endpoint.h"
 #include "test/core/transport/chttp2/http2_common_test_inputs.h"
 #include "test/core/transport/chttp2/http2_frame_test_helper.h"
@@ -1998,6 +2001,89 @@ TEST_F(Http2ClientTransportTest,
   close_step->Wait();
   client_transport_.reset();
   event_engine()->TickUntilIdle();
+}
+
+TEST_F(Http2ClientTransportTest,
+       TestCloseBeforeSpawnTransportLoopsClosesImmediately) {
+  // Validates that closing the client transport before SpawnTransportLoops()
+  // completes immediately without sending GOAWAY or waiting for
+  // kGoawaySendTimeoutSeconds.
+  ExecCtx ctx;
+  std::shared_ptr<std::optional<absl::Status>> on_receive_settings_status =
+      std::make_shared<std::optional<absl::Status>>();
+
+  // 1. Initialize the transport without spawning transport loops.
+  InitTransport(GetChannelArgs(),
+                [on_receive_settings_status](absl::StatusOr<uint32_t> status) {
+                  *on_receive_settings_status = status.status();
+                });
+  // Empty step fails on any write, ensuring no GOAWAY frame is sent.
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+  event_engine()->TickUntilIdle();
+  ASSERT_FALSE(on_receive_settings_status->has_value());
+
+  // 2. Orphan the transport and verify close completes without waiting
+  //    kGoawaySendTimeoutSeconds.
+  const grpc_event_engine::experimental::FuzzingEventEngine::Time
+      close_start_time = event_engine()->Now();
+  client_transport_.reset();
+  event_engine()->TickUntilIdle();
+  ASSERT_TRUE(on_receive_settings_status->has_value());
+  EXPECT_EQ(on_receive_settings_status->value().code(),
+            absl::StatusCode::kUnavailable);
+  const int64_t close_elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          event_engine()->Now() - close_start_time)
+          .count();
+  EXPECT_LT(close_elapsed_ms,
+            static_cast<int64_t>(kGoawaySendTimeoutSeconds) * 1000);
+}
+
+TEST_F(Http2ClientTransportTest,
+       TestCloseBeforeMultiplexerLoopSpawnsClosesImmediately) {
+  // Validates that when CloseTransport polls on the transport party before
+  // SpawnTransportLoopsInternal() spawns MultiplexerLoop, teardown completes
+  // immediately without waiting for kGoawaySendTimeoutSeconds.
+  ExecCtx ctx;
+  std::shared_ptr<std::optional<absl::Status>> on_receive_settings_status =
+      std::make_shared<std::optional<absl::Status>>();
+
+  // 1. Initialize the transport and register an empty step that fails on any
+  //    write.
+  InitTransport(GetChannelArgs(),
+                [on_receive_settings_status](absl::StatusOr<uint32_t> status) {
+                  *on_receive_settings_status = status.status();
+                });
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+  event_engine()->TickUntilIdle();
+  ASSERT_FALSE(on_receive_settings_status->has_value());
+
+  // 2. Occupy the transport party while queueing CloseTransport ahead of
+  //    SpawnTransportLoops so CloseTransport polls before MultiplexerLoop is
+  //    spawned, and SpawnTransportLoopsInternal() subsequently exits early.
+  const grpc_event_engine::experimental::FuzzingEventEngine::Time
+      close_start_time = event_engine()->Now();
+  RefCountedPtr<Http2ClientTransport> transport_ref =
+      client_transport()->RefAsSubclass<Http2ClientTransport>();
+  client_transport()->TestOnlySpawnPromise(
+      "BlockParty", [this, transport_ref = std::move(transport_ref)]() {
+        client_transport_.reset();
+        transport_ref->SpawnTransportLoops();
+        return Empty{};
+      });
+
+  // 3. Verify close completes immediately without waiting
+  //    kGoawaySendTimeoutSeconds.
+  event_engine()->TickUntilIdle();
+  ASSERT_TRUE(on_receive_settings_status->has_value());
+  EXPECT_EQ(on_receive_settings_status->value().code(),
+            absl::StatusCode::kUnavailable);
+  const int64_t close_elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          event_engine()->Now() - close_start_time)
+          .count();
+  EXPECT_LT(close_elapsed_ms,
+            static_cast<int64_t>(kGoawaySendTimeoutSeconds) * 1000);
 }
 
 // TODO(tjagtap) : [PH2][P4] Write tests similar to

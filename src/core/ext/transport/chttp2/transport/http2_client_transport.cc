@@ -1310,12 +1310,14 @@ void Http2ClientTransport::SpawnTransportLoopsInternal() {
   // For Client, write happens before read. So MultiplexerLoop is spawned first.
   // ReadLoop is spawned after the first write.
   // For Server, read happens before write. So ReadLoop is spawned first.
+  GRPC_DCHECK(!is_multiplexer_loop_spawned_);
   SpawnGuardedTransportParty(
       "MultiplexerLoop",
 
       [self = RefAsSubclass<Http2ClientTransport>()]() {
         return self->UntilTransportClosed(self->MultiplexerLoop());
       });
+  is_multiplexer_loop_spawned_ = true;
   if (flow_control_.bdp_probe()) {
     SpawnGuardedTransportParty(
         "BdpLoop", [self = RefAsSubclass<Http2ClientTransport>()]() {
@@ -1513,22 +1515,35 @@ auto Http2ClientTransport::CloseTransportFactory(
     // the connection; a receiver of a GOAWAY that has no more use for the
     // connection SHOULD still send a GOAWAY frame before terminating the
     // connection.
-    return Map(
-        // TODO(akshitpatel) : [PH2][P4] : This is creating a copy of
-        // the debug data. Verify if this is causing a performance
-        // issue.
-        Race(AssertResultType<absl::Status>(self->goaway_manager_.RequestGoaway(
-                 http2_status.GetConnectionErrorCode(),
-                 /*debug_data=*/
-                 Slice::FromCopiedString(
-                     http2_status.GetAbslConnectionError().message()),
-                 kLastIncomingStreamIdClient, /*immediate=*/true)),
-             // Failsafe to close.
-             Sleep(Duration::Seconds(kGoawaySendTimeoutSeconds))),
-        [self](auto) mutable {
+    return AssertResultType<Empty>(Map(
+        If(
+            self->is_multiplexer_loop_spawned_,
+            [&self, &http2_status]() {
+              // TODO(akshitpatel) : [PH2][P4] : This is creating a copy of
+              // the debug data. Verify if this is causing a performance
+              // issue.
+              return Race(
+                  AssertResultType<absl::Status>(
+                      self->goaway_manager_.RequestGoaway(
+                          http2_status.GetConnectionErrorCode(),
+                          /*debug_data=*/
+                          Slice::FromCopiedString(
+                              http2_status.GetAbslConnectionError().message()),
+                          kLastIncomingStreamIdClient, /*immediate=*/true)),
+                  // Failsafe to close.
+                  Sleep(Duration::Seconds(kGoawaySendTimeoutSeconds)));
+            },
+            []() {
+              // MultiplexerLoop was never spawned. No GOAWAY can be written.
+              GRPC_HTTP2_CLIENT_DLOG
+                  << "Http2ClientTransport::CloseTransportFactory "
+                     "MultiplexerLoop not spawned. Closing immediately.";
+              return Immediate(absl::OkStatus());
+            }),
+        [self](absl::Status) mutable {
           self->CloseTransport();
           return Empty{};
-        });
+        }));
   };
 }
 
