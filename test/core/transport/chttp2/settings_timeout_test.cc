@@ -38,8 +38,10 @@
 #include "src/core/config/config_vars.h"
 #include "src/core/config/core_configuration.h"
 #include "src/core/ext/transport/chttp2/transport/chttp2_transport.h"
+#include "src/core/ext/transport/chttp2/transport/frame_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
+#include "src/core/ext/transport/chttp2/transport/internal.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/channel/channel_args_preconditioning.h"
 #include "src/core/lib/event_engine/channel_args_endpoint_config.h"
@@ -50,6 +52,7 @@
 #include "src/core/lib/experiments/config.h"
 #include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/closure.h"
+#include "src/core/lib/iomgr/combiner.h"
 #include "src/core/lib/iomgr/endpoint.h"
 #include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
@@ -786,6 +789,75 @@ TEST(SettingsTimeout,
     transport.reset();
   }
   closed.WaitForNotification();
+}
+
+TEST(SettingsTimeout,
+     HandshakeInitialWindowSizeZeroDoesNotPolluteInitialWindowUpdate) {
+  // Verifies that applying peer handshake settings with INITIAL_WINDOW_SIZE=0
+  // leaves t->initial_window_update at 0 so a subsequent peer SETTINGS frame
+  // raising INITIAL_WINDOW_SIZE (e.g. to 16384) produces a positive delta.
+  for (bool is_client : {false, true}) {
+    SCOPED_TRACE(is_client ? "client" : "server");
+    Http2SettingsManager handshake_settings;
+    ASSERT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+    ASSERT_EQ(handshake_settings.ApplyIncomingSettings(
+                  {{Http2Settings::kInitialWindowSizeWireId, 0}}),
+              http2::Http2ErrorCode::kNoError);
+
+    ChannelArgs args =
+        ChannelArgs()
+            .SetObject(ResourceQuota::Default())
+            .SetObject(grpc_event_engine::experimental::GetDefaultEventEngine())
+            .Set(GRPC_ARG_HTTP2_BDP_PROBE, false)
+            .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+                handshake_settings, Timestamp::Now()));
+
+    auto ep_state = std::make_shared<FakeEndpointState>();
+    grpc_chttp2_transport* t = nullptr;
+    {
+      ExecCtx exec_ctx;
+      t = reinterpret_cast<grpc_chttp2_transport*>(grpc_create_chttp2_transport(
+          args, FakeEndpoint::Create(ep_state), is_client));
+    }
+    ASSERT_NE(t, nullptr);
+
+    Notification checked;
+    {
+      ExecCtx exec_ctx;
+      t->combiner->Run(
+          NewClosure([t, &checked](grpc_error_handle) {
+            EXPECT_EQ(t->settings.peer().initial_window_size(), 0u);
+            EXPECT_EQ(t->initial_window_update, 0);
+
+            // Parse a subsequent peer SETTINGS frame raising
+            // INITIAL_WINDOW_SIZE from 0 to 16384 (0x00004000).
+            grpc_chttp2_settings_parser parser;
+            EXPECT_EQ(grpc_chttp2_settings_parser_begin_frame(
+                          &parser, /*length=*/6, /*flags=*/0,
+                          t->settings.mutable_peer()),
+                      absl::OkStatus());
+            grpc_slice payload =
+                grpc_slice_from_copied_buffer("\x00\x04\x00\x00\x40\x00", 6);
+            EXPECT_EQ(grpc_chttp2_settings_parser_parse(&parser, t,
+                                                        /*s=*/nullptr, payload,
+                                                        /*is_last=*/1),
+                      absl::OkStatus());
+            grpc_slice_unref(payload);
+            parser.incoming_settings.Destroy();
+
+            EXPECT_EQ(t->settings.peer().initial_window_size(), 16384u);
+            EXPECT_EQ(t->initial_window_update, 16384);
+            checked.Notify();
+          }),
+          absl::OkStatus());
+    }
+    checked.WaitForNotification();
+
+    {
+      ExecCtx exec_ctx;
+      t->Orphan();
+    }
+  }
 }
 
 }  // namespace
