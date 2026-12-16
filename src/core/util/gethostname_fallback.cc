@@ -23,8 +23,13 @@
 
 #ifdef GRPC_GETHOSTNAME_FALLBACK
 
-#include <stddef.h>
+#include <optional>
+#include <string>
 
-char* grpc_gethostname() { return NULL; }
+namespace grpc_core {
+
+std::optional<std::string> GetHostname() { return std::nullopt; }
+
+}  // namespace grpc_core
 
 #endif  // GRPC_GETHOSTNAME_FALLBACK
