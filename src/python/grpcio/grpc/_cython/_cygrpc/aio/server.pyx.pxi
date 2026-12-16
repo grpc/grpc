@@ -21,6 +21,7 @@ import functools
 cdef int _EMPTY_FLAG = 0
 cdef str _RPC_FINISHED_DETAILS = 'RPC already finished.'
 cdef str _SERVER_STOPPED_DETAILS = 'Server already stopped.'
+cdef str _COMPRESSION_TOO_LATE_DETAILS = 'Compression setting must be specified before sending initial metadata'
 
 cdef _augment_metadata(tuple metadata, object compression):
     if compression is None:
@@ -104,11 +105,16 @@ cdef class RPCState:
             return op
 
     def __dealloc__(self):
-        """Cleans the Core objects."""
-        grpc_call_details_destroy(&self.details)
-        grpc_metadata_array_destroy(&self.request_metadata)
+        """Cleans the Core objects.
+
+        Call object should be unref'ed first. It executes server call tracer
+        for observability (metrics and traces), which uses call details (e.g.
+        method name).
+        """
         if self.call:
             grpc_call_unref(self.call)
+        grpc_call_details_destroy(&self.details)
+        grpc_metadata_array_destroy(&self.request_metadata)
         shutdown_grpc_aio()
 
 
@@ -140,12 +146,18 @@ cdef class _ServicerContext:
     async def write(self, object message):
         self._rpc_state.raise_for_termination()
 
-        await _send_message(self._rpc_state,
-                            serialize(self._response_serializer, message),
-                            self._rpc_state.create_send_initial_metadata_op_if_not_sent(),
-                            self._rpc_state.get_write_flag(),
-                            self._loop)
+        serialized_message = serialize(self._response_serializer, message)
+        send_initial_metadata_op = (
+            self._rpc_state.create_send_initial_metadata_op_if_not_sent()
+        )
+        write_flag = self._rpc_state.get_write_flag()
         self._rpc_state.metadata_sent = True
+
+        await _send_message(self._rpc_state,
+                            serialized_message,
+                            send_initial_metadata_op,
+                            write_flag,
+                            self._loop)
 
     async def send_initial_metadata(self, object metadata):
         self._rpc_state.raise_for_termination()
@@ -153,13 +165,18 @@ cdef class _ServicerContext:
         if self._rpc_state.metadata_sent:
             raise UsageError('Send initial metadata failed: already sent')
         else:
-            await _send_initial_metadata(
-                self._rpc_state,
-                _augment_metadata(tuple(metadata), self._rpc_state.compression_algorithm),
-                _EMPTY_FLAG,
-                self._loop
-            )
             self._rpc_state.metadata_sent = True
+            try:
+                await _send_initial_metadata(
+                    self._rpc_state,
+                    _augment_metadata(tuple(metadata), self._rpc_state.compression_algorithm),
+                    _EMPTY_FLAG,
+                    self._loop
+                )
+            except Exception:
+                # The batch did not reach Core. A later attempt is still ok.
+                self._rpc_state.metadata_sent = False
+                raise
 
     async def abort(self,
               object code,
@@ -176,7 +193,8 @@ cdef class _ServicerContext:
             # Keeps track of the exception object. After abort happen, the RPC
             # should stop execution. However, if users decided to suppress it, it
             # could lead to undefined behavior.
-            self._rpc_state.abort_exception = AbortError('Locally aborted.')
+            abort_exception = AbortError('Locally aborted.')
+            self._rpc_state.abort_exception = abort_exception
 
             if trailing_metadata == _IMMUTABLE_EMPTY_METADATA and self._rpc_state.trailing_metadata:
                 trailing_metadata = self._rpc_state.trailing_metadata
@@ -203,7 +221,7 @@ cdef class _ServicerContext:
                 self._loop
             )
 
-            raise self._rpc_state.abort_exception
+            raise abort_exception
 
     async def abort_with_status(self, object status):
         await self.abort(status.code, status.details, status.trailing_metadata)
@@ -233,7 +251,7 @@ cdef class _ServicerContext:
 
     def set_compression(self, object compression):
         if self._rpc_state.metadata_sent:
-            raise RuntimeError('Compression setting must be specified before sending initial metadata')
+            raise RuntimeError(_COMPRESSION_TOO_LATE_DETAILS)
         else:
             self._rpc_state.compression_algorithm = compression
 
@@ -295,13 +313,20 @@ cdef class _ServicerContext:
 
 
 cdef class _SyncServicerContext:
-    """Sync servicer context for sync handler compatibility."""
+    """Sync servicer context for sync handler compatibility.
+
+    Created on the loop's owning thread. Its methods run on the handler's
+    threads. The setters only record their call postponing real execution until
+    loop's owning thread takes over.
+    """
 
     def __cinit__(self,
                   _ServicerContext context):
         self._context = context
-        self._callbacks_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._callbacks = []
+        self._setters = []
+        self._metadata_sent = False
         self._loop = context._loop
 
     def abort(self,
@@ -310,35 +335,54 @@ cdef class _SyncServicerContext:
               tuple trailing_metadata=_IMMUTABLE_EMPTY_METADATA):
         # Raises an AbortError
         _run_coro_threadsafe_and_wait(
-            self._context.abort(code, details, trailing_metadata),
+            _abort_after_settings(self, code, details, trailing_metadata),
             self._loop)
 
     def send_initial_metadata(self, object metadata):
         _run_coro_threadsafe_and_wait(
-            self._context.send_initial_metadata(metadata),
+            _send_initial_metadata_after_settings(self, metadata),
             self._loop)
+        with self._state_lock:
+            self._metadata_sent = True
 
     def set_trailing_metadata(self, object metadata):
-        self._context.set_trailing_metadata(metadata)
+        raise_if_not_valid_trailing_metadata(metadata)
+        self._record_setting(
+            _ServicerContext.set_trailing_metadata, (tuple(metadata),)
+        )
 
     def invocation_metadata(self):
         return self._context.invocation_metadata()
 
     def set_code(self, object code):
-        self._context.set_code(code)
+        self._record_setting(_ServicerContext.set_code, (code,))
 
     def set_details(self, str details):
-        self._context.set_details(details)
+        self._record_setting(_ServicerContext.set_details, (details,))
 
     def set_compression(self, object compression):
-        self._context.set_compression(compression)
+        with self._state_lock:
+            if self._metadata_sent:
+                raise RuntimeError(_COMPRESSION_TOO_LATE_DETAILS)
+            self._setters.append(
+                (_ServicerContext.set_compression, (compression,))
+            )
 
     def disable_next_message_compression(self):
-        self._context.disable_next_message_compression()
+        self._record_setting(
+            _ServicerContext.disable_next_message_compression, ()
+        )
+
+    cdef _record_setting(self, object setter, tuple args):
+        # Runs on a worker thread. `setter` is a function of `_ServicerContext`,
+        # not a method bound to the `self.context` of this RPC. This prevents on
+        # a free-threading builds keeping `RPCState` alive.
+        with self._state_lock:
+            self._setters.append((setter, args))
 
     cdef _run_callbacks(self):
         # Runs on the loop owning thread.
-        with self._callbacks_lock:
+        with self._state_lock:
             callbacks = self._callbacks
             self._callbacks = None
         for callback in callbacks:
@@ -349,12 +393,32 @@ cdef class _SyncServicerContext:
 
     def add_callback(self, object callback):
         # Runs on a worker thread
-        with self._callbacks_lock:
+        with self._state_lock:
             if self._callbacks is None:
                 # The RPC already finished
                 return False
             self._callbacks.append(callback)
             return True
+
+    cdef list _take_settings(self):
+        # Runs on a worker thread, when the handler has yielded a response.
+        with self._state_lock:
+            self._metadata_sent = True
+            setters = self._setters
+            self._setters = []
+        return setters
+
+    cdef _apply_settings(self, list setters=None):
+        # Runs on the loop owning thread.
+        if setters is None:
+            with self._state_lock:
+                setters = self._setters
+                self._setters = []
+        for func, args in setters:
+            try:
+                func(self._context, *args)
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.exception('Error in sync-stack setters')
 
     def peer(self):
         return self._context.peer()
@@ -370,6 +434,46 @@ cdef class _SyncServicerContext:
 
     def time_remaining(self):
         return self._context.time_remaining()
+
+
+cdef class _SyncResponsesWithSettings:
+    def __cinit__(
+        self, object responses, _SyncServicerContext sync_servicer_context
+    ):
+        self._responses = responses
+        self._iterator = None
+        self._sync_servicer_context = sync_servicer_context
+
+    def __iter__(self):
+        self._iterator = iter(self._responses)
+        return self
+
+    def __next__(self):
+        response = next(self._iterator)
+        return self._sync_servicer_context._take_settings(), response
+
+    def close(self):
+        close = getattr(self._iterator, 'close', None)
+        if close is not None:
+            close()
+
+
+# this free function exists to prevent exposing new coroutine to the users as a
+# part of `_SyncServicerContext` API
+async def _abort_after_settings(_SyncServicerContext sync_context,
+                                object code,
+                                str details,
+                                tuple trailing_metadata):
+    sync_context._apply_settings()
+    await sync_context._context.abort(code, details, trailing_metadata)
+
+
+# this free function exists to prevent exposing new coroutine to the users as a
+# part of `_SyncServicerContext` API
+async def _send_initial_metadata_after_settings(
+        _SyncServicerContext sync_context, object metadata):
+    sync_context._apply_settings()
+    await sync_context._context.send_initial_metadata(metadata)
 
 
 async def _run_interceptor(object interceptors, object query_handler,
@@ -460,6 +564,7 @@ async def _finish_handler_with_unary_response(RPCState rpc_state,
             )
         finally:
             sync_servicer_context._run_callbacks()
+            sync_servicer_context._apply_settings()
 
     # Raises exception if aborted
     rpc_state.raise_for_termination()
@@ -498,10 +603,16 @@ async def _finish_handler_with_unary_response(RPCState rpc_state,
 
 async def _send_stream_responses(RPCState rpc_state,
                                  _ServicerContext servicer_context,
-                                 object async_response_generator):
+                                 object async_response_generator,
+                                 _SyncServicerContext sync_servicer_context):
     # Consumes messages from the generator
     try:
-        async for response_message in async_response_generator:
+        async for item in async_response_generator:
+            if sync_servicer_context is None:
+                response_message = item
+            else:
+                settings, response_message = item
+                sync_servicer_context._apply_settings(settings)
             # Raises exception if aborted
             rpc_state.raise_for_termination()
 
@@ -546,7 +657,7 @@ async def _finish_handler_with_stream_responses(RPCState rpc_state,
             servicer_context,
         )
         await _send_stream_responses(
-            rpc_state, servicer_context, async_response_generator
+            rpc_state, servicer_context, async_response_generator, None
         )
     else:
         # Case 3: Sync handler - normal generator
@@ -566,13 +677,19 @@ async def _finish_handler_with_stream_responses(RPCState rpc_state,
                     sync_servicer_context,
                 )
             async_response_generator = generator_to_async_generator(
-                gen, loop, rpc_state.server.thread_pool()
+                _SyncResponsesWithSettings(gen, sync_servicer_context),
+                loop,
+                rpc_state.server.thread_pool()
             )
             await _send_stream_responses(
-                rpc_state, servicer_context, async_response_generator
+                rpc_state,
+                servicer_context,
+                async_response_generator,
+                sync_servicer_context,
             )
         finally:
             sync_servicer_context._run_callbacks()
+            sync_servicer_context._apply_settings()
 
     # Raises exception if aborted
     rpc_state.raise_for_termination()

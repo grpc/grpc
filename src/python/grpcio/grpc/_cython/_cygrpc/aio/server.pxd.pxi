@@ -52,11 +52,22 @@ cdef class _ServicerContext:
 
 cdef class _SyncServicerContext:
     cdef _ServicerContext _context
-    cdef object _callbacks_lock  # threading.Lock
+    cdef object _state_lock  # threading.Lock
     cdef list _callbacks
+    cdef list _setters
+    cdef bint _metadata_sent
     cdef object _loop  # asyncio.AbstractEventLoop
 
     cdef _run_callbacks(self)
+    cdef _record_setting(self, object setter, tuple args)
+    cdef list _take_settings(self)
+    cdef _apply_settings(self, list setters=*)
+
+
+cdef class _SyncResponsesWithSettings:
+    cdef object _responses
+    cdef object _iterator
+    cdef _SyncServicerContext _sync_servicer_context
 
 
 cdef class _MessageReceiver:
