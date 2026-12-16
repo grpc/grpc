@@ -35,10 +35,13 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/config/config_vars.h"
 #include "src/core/config/core_configuration.h"
 #include "src/core/ext/transport/chttp2/transport/chttp2_transport.h"
+#include "src/core/ext/transport/chttp2/transport/frame_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
+#include "src/core/ext/transport/chttp2/transport/internal.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/channel/channel_args_preconditioning.h"
 #include "src/core/lib/event_engine/channel_args_endpoint_config.h"
@@ -46,7 +49,10 @@
 #include "src/core/lib/event_engine/resolved_address_internal.h"
 #include "src/core/lib/event_engine/shim.h"
 #include "src/core/lib/event_engine/utils.h"
+#include "src/core/lib/experiments/config.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/closure.h"
+#include "src/core/lib/iomgr/combiner.h"
 #include "src/core/lib/iomgr/endpoint.h"
 #include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
@@ -604,6 +610,318 @@ TEST(SettingsTimeout, HandshakeExpiredTimeoutWithoutBufferedAck) {
   {
     ExecCtx exec_ctx;
     transport.reset();
+  }
+}
+
+class ScopedEnableMemoryOptimization02 {
+ public:
+  ScopedEnableMemoryOptimization02() {
+#ifndef GRPC_EXPERIMENTS_ARE_FINAL
+    ConfigVars::Overrides overrides;
+    overrides.experiments = "memory_optimization_02";
+    ConfigVars::SetOverrides(overrides);
+    TestOnlyReloadExperimentsFromConfigVariables();
+#endif
+  }
+  ~ScopedEnableMemoryOptimization02() {
+#ifndef GRPC_EXPERIMENTS_ARE_FINAL
+    ConfigVars::SetOverrides(ConfigVars::Overrides{});
+    TestOnlyReloadExperimentsFromConfigVariables();
+#endif
+  }
+};
+
+// Must match DEFAULT_MAX_PENDING_INDUCED_FRAMES in chttp2_transport.cc.
+constexpr size_t kDefaultMaxPendingInducedFrames = 10000;
+
+std::string MakeRepeatedEmptySettingsFrames(size_t count) {
+  constexpr absl::string_view kEmptySettings(
+      "\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9);
+  std::string out;
+  out.reserve(count * kEmptySettings.size());
+  for (size_t i = 0; i < count; ++i) {
+    out.append(kEmptySettings.data(), kEmptySettings.size());
+  }
+  return out;
+}
+
+TEST(SettingsTimeout,
+     HandshakeBufferedSettingsAckAfterMemoryOptimization02EarlyBreak) {
+  // Verifies that when memory_optimization_02 breaks out of the parse loop
+  // early after hitting DEFAULT_MAX_PENDING_INDUCED_FRAMES on slice 0,
+  // handshake_settings_sent_time does not fire inline before slice 1's
+  // buffered SETTINGS ACK is parsed.
+  ScopedEnableMemoryOptimization02 enable_experiment;
+  if (!IsMemoryOptimization02Enabled()) {
+    GTEST_SKIP() << "memory_optimization_02 cannot be enabled in this build";
+  }
+  auto ep_state = std::make_shared<FakeEndpointState>();
+  const Timestamp expired_sent_time = Timestamp::Now() - Duration::Seconds(5);
+  OrphanablePtr<Transport> transport;
+  Notification closed;
+  {
+    ExecCtx exec_ctx;
+    transport = OrphanablePtr<Transport>(grpc_create_chttp2_transport(
+        MakeHandshakeTransportArgs(expired_sent_time),
+        FakeEndpoint::Create(ep_state), /*is_client=*/false));
+    grpc_slice_buffer read_buf;
+    grpc_slice_buffer_init(&read_buf);
+    std::string burst =
+        MakeRepeatedEmptySettingsFrames(kDefaultMaxPendingInducedFrames);
+    grpc_slice_buffer_add(
+        &read_buf, grpc_slice_from_copied_buffer(burst.data(), burst.size()));
+    constexpr char kSettingsAck[] = "\x00\x00\x00\x04\x01\x00\x00\x00\x00";
+    grpc_slice_buffer_add(
+        &read_buf,
+        grpc_slice_from_copied_buffer(kSettingsAck, sizeof(kSettingsAck) - 1));
+    grpc_chttp2_transport_start_reading(
+        transport.get(), &read_buf,
+        /*notify_on_receive_settings=*/nullptr,
+        /*interested_parties_until_recv_settings=*/nullptr,
+        /*notify_on_close=*/[&closed]() { closed.Notify(); },
+        expired_sent_time);
+    grpc_slice_buffer_destroy(&read_buf);
+  }
+  ep_state->read_started.WaitForNotification();
+  EXPECT_FALSE(closed.HasBeenNotified());
+  EXPECT_THAT(ep_state->GetWrittenBytes(),
+              ::testing::Not(::testing::HasSubstr("settings_timeout")));
+  {
+    ExecCtx exec_ctx;
+    transport.reset();
+  }
+  closed.WaitForNotification();
+}
+
+TEST(SettingsTimeout,
+     HandshakeExpiredTimeoutAfterMemoryOptimization02EarlyBreakWithoutAck) {
+  // Verifies that when memory_optimization_02 breaks early on slice 0 and
+  // slice 1 also has no SETTINGS ACK, the expired handshake settings timeout
+  // still fires once all buffered handshake slices finish parsing.
+  ScopedEnableMemoryOptimization02 enable_experiment;
+  if (!IsMemoryOptimization02Enabled()) {
+    GTEST_SKIP() << "memory_optimization_02 cannot be enabled in this build";
+  }
+  auto ep_state = std::make_shared<FakeEndpointState>();
+  const Timestamp expired_sent_time = Timestamp::Now() - Duration::Seconds(5);
+  auto watcher = MakeRefCounted<DisconnectWatcher>();
+  OrphanablePtr<Transport> transport;
+  Notification closed;
+  {
+    ExecCtx exec_ctx;
+    transport = OrphanablePtr<Transport>(grpc_create_chttp2_transport(
+        MakeHandshakeTransportArgs(expired_sent_time),
+        FakeEndpoint::Create(ep_state), /*is_client=*/false));
+    transport->StartWatch(watcher);
+    grpc_slice_buffer read_buf;
+    grpc_slice_buffer_init(&read_buf);
+    std::string burst =
+        MakeRepeatedEmptySettingsFrames(kDefaultMaxPendingInducedFrames);
+    grpc_slice_buffer_add(
+        &read_buf, grpc_slice_from_copied_buffer(burst.data(), burst.size()));
+    std::string trailing = MakeRepeatedEmptySettingsFrames(1);
+    grpc_slice_buffer_add(&read_buf, grpc_slice_from_copied_buffer(
+                                         trailing.data(), trailing.size()));
+    grpc_chttp2_transport_start_reading(
+        transport.get(), &read_buf,
+        /*notify_on_receive_settings=*/nullptr,
+        /*interested_parties_until_recv_settings=*/nullptr,
+        /*notify_on_close=*/[&closed]() { closed.Notify(); },
+        expired_sent_time);
+    grpc_slice_buffer_destroy(&read_buf);
+  }
+  absl::Status disconnect_status = watcher->WaitForDisconnect();
+  closed.WaitForNotification();
+  EXPECT_THAT(disconnect_status.ToString(),
+              ::testing::HasSubstr("settings timeout"));
+  EXPECT_THAT(ep_state->GetWrittenBytes(),
+              ::testing::HasSubstr("settings_timeout"));
+  {
+    ExecCtx exec_ctx;
+    transport.reset();
+  }
+}
+
+TEST(SettingsTimeout,
+     HandshakeAckInFirstSliceBeforeMemoryOptimization02EarlyBreak) {
+  // Verifies that when slice 0 contains the handshake SETTINGS ACK followed by
+  // DEFAULT_MAX_PENDING_INDUCED_FRAMES induced frames (triggering early break),
+  // parsing clears handshake_settings_sent_time so draining slice 1 does not
+  // fire a spurious settings timeout.
+  ScopedEnableMemoryOptimization02 enable_experiment;
+  if (!IsMemoryOptimization02Enabled()) {
+    GTEST_SKIP() << "memory_optimization_02 cannot be enabled in this build";
+  }
+  auto ep_state = std::make_shared<FakeEndpointState>();
+  const Timestamp expired_sent_time = Timestamp::Now() - Duration::Seconds(5);
+  OrphanablePtr<Transport> transport;
+  Notification closed;
+  {
+    ExecCtx exec_ctx;
+    transport = OrphanablePtr<Transport>(grpc_create_chttp2_transport(
+        MakeHandshakeTransportArgs(expired_sent_time),
+        FakeEndpoint::Create(ep_state), /*is_client=*/false));
+    grpc_slice_buffer read_buf;
+    grpc_slice_buffer_init(&read_buf);
+    std::string first_slice("\x00\x00\x00\x04\x01\x00\x00\x00\x00", 9);
+    first_slice.append(
+        MakeRepeatedEmptySettingsFrames(kDefaultMaxPendingInducedFrames));
+    grpc_slice_buffer_add(
+        &read_buf,
+        grpc_slice_from_copied_buffer(first_slice.data(), first_slice.size()));
+    std::string trailing = MakeRepeatedEmptySettingsFrames(1);
+    grpc_slice_buffer_add(&read_buf, grpc_slice_from_copied_buffer(
+                                         trailing.data(), trailing.size()));
+    grpc_chttp2_transport_start_reading(
+        transport.get(), &read_buf,
+        /*notify_on_receive_settings=*/nullptr,
+        /*interested_parties_until_recv_settings=*/nullptr,
+        /*notify_on_close=*/[&closed]() { closed.Notify(); },
+        expired_sent_time);
+    grpc_slice_buffer_destroy(&read_buf);
+  }
+  ep_state->read_started.WaitForNotification();
+  EXPECT_FALSE(closed.HasBeenNotified());
+  EXPECT_THAT(ep_state->GetWrittenBytes(),
+              ::testing::Not(::testing::HasSubstr("settings_timeout")));
+  {
+    ExecCtx exec_ctx;
+    transport.reset();
+  }
+  closed.WaitForNotification();
+}
+
+TEST(SettingsTimeout,
+     HandshakeInitialWindowSizeZeroDoesNotPolluteInitialWindowUpdate) {
+  // Verifies that applying peer handshake settings with INITIAL_WINDOW_SIZE=0
+  // leaves t->initial_window_update at 0 so a subsequent peer SETTINGS frame
+  // raising INITIAL_WINDOW_SIZE (e.g. to 16384) produces a positive delta.
+  for (bool is_client : {false, true}) {
+    SCOPED_TRACE(is_client ? "client" : "server");
+    Http2SettingsManager handshake_settings;
+    ASSERT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+    ASSERT_EQ(handshake_settings.ApplyIncomingSettings(
+                  {{Http2Settings::kInitialWindowSizeWireId, 0}}),
+              http2::Http2ErrorCode::kNoError);
+
+    ChannelArgs args =
+        ChannelArgs()
+            .SetObject(ResourceQuota::Default())
+            .SetObject(grpc_event_engine::experimental::GetDefaultEventEngine())
+            .Set(GRPC_ARG_HTTP2_BDP_PROBE, false)
+            .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+                handshake_settings, Timestamp::Now()));
+
+    auto ep_state = std::make_shared<FakeEndpointState>();
+    grpc_chttp2_transport* t = nullptr;
+    {
+      ExecCtx exec_ctx;
+      t = reinterpret_cast<grpc_chttp2_transport*>(grpc_create_chttp2_transport(
+          args, FakeEndpoint::Create(ep_state), is_client));
+    }
+    ASSERT_NE(t, nullptr);
+
+    Notification checked;
+    {
+      ExecCtx exec_ctx;
+      t->combiner->Run(
+          NewClosure([t, &checked](grpc_error_handle) {
+            EXPECT_EQ(t->settings.peer().initial_window_size(), 0u);
+            EXPECT_EQ(t->initial_window_update, 0);
+
+            // Parse a subsequent peer SETTINGS frame raising
+            // INITIAL_WINDOW_SIZE from 0 to 16384 (0x00004000).
+            grpc_chttp2_settings_parser parser;
+            EXPECT_EQ(grpc_chttp2_settings_parser_begin_frame(
+                          &parser, /*length=*/6, /*flags=*/0,
+                          t->settings.mutable_peer()),
+                      absl::OkStatus());
+            grpc_slice payload =
+                grpc_slice_from_copied_buffer("\x00\x04\x00\x00\x40\x00", 6);
+            EXPECT_EQ(grpc_chttp2_settings_parser_parse(&parser, t,
+                                                        /*s=*/nullptr, payload,
+                                                        /*is_last=*/1),
+                      absl::OkStatus());
+            grpc_slice_unref(payload);
+            parser.incoming_settings.Destroy();
+
+            EXPECT_EQ(t->settings.peer().initial_window_size(), 16384u);
+            EXPECT_EQ(t->initial_window_update, 16384);
+            checked.Notify();
+          }),
+          absl::OkStatus());
+    }
+    checked.WaitForNotification();
+
+    {
+      ExecCtx exec_ctx;
+      t->Orphan();
+    }
+  }
+}
+
+TEST(SettingsTimeout, HandshakeDoesNotSendDuplicateTransportWindowUpdate) {
+  // Verifies that when Http2SettingsHandshaker already sent an initial
+  // connection-level WINDOW_UPDATE(0) and recorded it in
+  // Http2SettingsHandshakeResult, grpc_chttp2_transport does not send a
+  // duplicate WINDOW_UPDATE(0) on its initial write.
+  constexpr uint32_t kInitialWindow = 4u * 1024 * 1024;
+  constexpr uint32_t kWindowUpdateSent = kInitialWindow - 65535u;
+  constexpr absl::string_view kSettingsAck(
+      "\x00\x00\x00\x04\x01\x00\x00\x00\x00", 9);
+  for (bool is_client : {false, true}) {
+    SCOPED_TRACE(is_client ? "client" : "server");
+    Http2SettingsManager handshake_settings;
+    handshake_settings.mutable_local().SetInitialWindowSize(kInitialWindow);
+    handshake_settings.mutable_local().SetMaxFrameSize(kInitialWindow);
+    ASSERT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+    ASSERT_EQ(handshake_settings.ApplyIncomingSettings({}),
+              http2::Http2ErrorCode::kNoError);
+
+    ChannelArgs args =
+        ChannelArgs()
+            .SetObject(ResourceQuota::Default())
+            .SetObject(grpc_event_engine::experimental::GetDefaultEventEngine())
+            .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+                handshake_settings, Timestamp::Now(), kWindowUpdateSent));
+
+    auto ep_state = std::make_shared<FakeEndpointState>();
+    ep_state->hold_first_write = true;
+    OrphanablePtr<Transport> transport;
+    Notification closed;
+    {
+      ExecCtx exec_ctx;
+      transport = OrphanablePtr<Transport>(grpc_create_chttp2_transport(
+          args, FakeEndpoint::Create(ep_state), is_client));
+    }
+    // Wait for INITIAL_WRITE to start, then release it and start reading with
+    // a buffered SETTINGS ACK so the transport reaches steady state.
+    ep_state->write_started.WaitForNotification();
+    ep_state->ReleaseHeldWrite();
+    {
+      ExecCtx exec_ctx;
+      grpc_slice_buffer read_buf;
+      grpc_slice_buffer_init(&read_buf);
+      grpc_slice_buffer_add(&read_buf,
+                            grpc_slice_from_copied_buffer(kSettingsAck.data(),
+                                                          kSettingsAck.size()));
+      grpc_chttp2_transport_start_reading(
+          transport.get(), &read_buf,
+          /*notify_on_receive_settings=*/nullptr,
+          /*interested_parties_until_recv_settings=*/nullptr,
+          /*notify_on_close=*/[&closed]() { closed.Notify(); });
+      grpc_slice_buffer_destroy(&read_buf);
+    }
+    ep_state->read_started.WaitForNotification();
+    // Only the 9-byte SETTINGS ACK should have been written (no 13-byte
+    // WINDOW_UPDATE(0)).
+    EXPECT_EQ(ep_state->GetWrittenBytes(), kSettingsAck);
+
+    {
+      ExecCtx exec_ctx;
+      transport.reset();
+    }
+    closed.WaitForNotification();
   }
 }
 

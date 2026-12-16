@@ -86,6 +86,7 @@ class Chttp2Connector : public SubchannelConnector {
   Result* result_ = nullptr;
   grpc_closure* notify_ = nullptr;
   bool shutdown_ = false;
+  bool bound_endpoint_to_pollset_ = false;
   RefCountedPtr<HandshakeManager> handshake_mgr_;
 };
 

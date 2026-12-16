@@ -255,7 +255,12 @@ class Http2ClientTransport final : public ClientTransport,
   template <typename T>
   Http2Status ProcessIncomingMetadata(T&& frame);
 
+  absl::Status ProcessFrameHeader(Slice header_bytes);
+  absl::Status ProcessFramePayload(absl::StatusOr<SliceBuffer>&& payload);
   auto ReadAndProcessOneFrame();
+  void OnHandshakeReadBufferDrained();
+  auto DrainHandshakeReadBuffer(size_t initial_buffered_bytes);
+  void SpawnReadLoop();
 
   // Returns a promise to keep reading in a Loop till a fail/close is received.
   auto ReadLoop();
@@ -716,6 +721,8 @@ class Http2ClientTransport final : public ClientTransport,
 
   RefCountedPtr<StateWatcher> watcher_ ABSL_GUARDED_BY(transport_mutex_);
 
+  // Only accessed on the transport party.
+  bool is_multiplexer_loop_spawned_ = false;
   bool should_reset_ping_clock_;
   Http2TransportStats http2_transport_stats_;
   ReadContext read_context_;

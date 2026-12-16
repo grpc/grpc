@@ -9610,6 +9610,7 @@ grpc_cc_library(
         "chttp2_flow_control",
         "closure",
         "error",
+        "filter_args",
         "grpc_check",
         "http2_settings",
         "http2_settings_manager",
