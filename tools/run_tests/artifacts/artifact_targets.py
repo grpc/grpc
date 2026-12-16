@@ -372,6 +372,8 @@ class ProtocArtifact:
                     # See https://github.com/grpc/grpc/issues/38538
                     # and https://github.com/pypa/manylinux/issues/735.
                     environ["LDFLAGS"] += " -Wl,-z,max-page-size=65536"
+                if self.arch == "x64":
+                    environ["LDFLAGS"] += " -Wl,-z,relro,-z,now"
                 environ["LDFLAGS"] += " -static-libgcc -static-libstdc++ -s"
                 return create_docker_jobspec(
                     self.name,
