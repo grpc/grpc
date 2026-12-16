@@ -138,6 +138,9 @@ def _run_coro_threadsafe_and_wait(object coro, object loop):
     Must not be called from the loop's owning thread. The `future.result()` call
     from the loop's owning thread would wait it for itself (a deadlock).
     """
+    if asyncio._get_running_loop() is loop:
+        coro.close()
+        raise RuntimeError('Cannot wait for the event loop on its own thread')
     try:
         future = asyncio.run_coroutine_threadsafe(coro, loop)
     except RuntimeError:

@@ -48,16 +48,18 @@ cdef class _ServicerContext:
     cdef object _loop  # asyncio.AbstractEventLoop
     cdef object _request_deserializer  # Callable[[bytes], Any]
     cdef object _response_serializer  # Callable[[Any], bytes]
+    cdef object __weakref__
 
 
 cdef class _SyncServicerContext:
-    cdef _ServicerContext _context
+    cdef object _context_ref  # weakref.ref of the _ServicerContext
     cdef object _state_lock  # threading.Lock
     cdef list _callbacks
     cdef list _setters
     cdef bint _metadata_sent
     cdef object _loop  # asyncio.AbstractEventLoop
 
+    cdef _ServicerContext _attached(self)
     cdef _run_callbacks(self)
     cdef _record_setting(self, object setter, tuple args)
     cdef list _take_settings(self)
@@ -68,11 +70,16 @@ cdef class _SyncResponsesWithSettings:
     cdef object _responses
     cdef object _iterator
     cdef _SyncServicerContext _sync_servicer_context
+    cdef _ServicerContext _context
 
 
 cdef class _MessageReceiver:
     cdef _ServicerContext _servicer_context
     cdef object _agen
+
+
+cdef class _WeakMessageReceiver:
+    cdef object _context_ref  # weakref.ref of the _ServicerContext
 
 
 cdef class _MethodResolver:

@@ -16,6 +16,7 @@
 import inspect
 import traceback
 import functools
+import weakref
 
 
 cdef int _EMPTY_FLAG = 0
@@ -322,7 +323,7 @@ cdef class _SyncServicerContext:
 
     def __cinit__(self,
                   _ServicerContext context):
-        self._context = context
+        self._context_ref = weakref.ref(context)
         self._state_lock = threading.Lock()
         self._callbacks = []
         self._setters = []
@@ -352,7 +353,7 @@ cdef class _SyncServicerContext:
         )
 
     def invocation_metadata(self):
-        return self._context.invocation_metadata()
+        return self._attached().invocation_metadata()
 
     def set_code(self, object code):
         self._record_setting(_ServicerContext.set_code, (code,))
@@ -372,6 +373,12 @@ cdef class _SyncServicerContext:
         self._record_setting(
             _ServicerContext.disable_next_message_compression, ()
         )
+
+    cdef _ServicerContext _attached(self):
+        cdef _ServicerContext context = self._context_ref()
+        if context is None:
+            raise UsageError(_RPC_FINISHED_DETAILS)
+        return context
 
     cdef _record_setting(self, object setter, tuple args):
         # Runs on a worker thread. `setter` is a function of `_ServicerContext`,
@@ -414,26 +421,29 @@ cdef class _SyncServicerContext:
             with self._state_lock:
                 setters = self._setters
                 self._setters = []
+        if not setters:
+            return
+        context = self._attached()
         for func, args in setters:
             try:
-                func(self._context, *args)
+                func(context, *args)
             except Exception:  # pylint: disable=broad-except
                 _LOGGER.exception('Error in sync-stack setters')
 
     def peer(self):
-        return self._context.peer()
+        return self._attached().peer()
 
     def peer_identities(self):
-        return self._context.peer_identities()
+        return self._attached().peer_identities()
 
     def peer_identity_key(self):
-        return self._context.peer_identity_key()
+        return self._attached().peer_identity_key()
 
     def auth_context(self):
-        return self._context.auth_context()
+        return self._attached().auth_context()
 
     def time_remaining(self):
-        return self._context.time_remaining()
+        return self._attached().time_remaining()
 
 
 cdef class _SyncResponsesWithSettings:
@@ -443,19 +453,31 @@ cdef class _SyncResponsesWithSettings:
         self._responses = responses
         self._iterator = None
         self._sync_servicer_context = sync_servicer_context
+        self._context = None
 
     def __iter__(self):
+        # Runs on a worker thread, which starts to iterate the responses.
         self._iterator = iter(self._responses)
+        # Keeps the RPC until the handler is done with its responses
+        self._context = self._sync_servicer_context._context_ref()
         return self
 
     def __next__(self):
-        response = next(self._iterator)
+        try:
+            response = next(self._iterator)
+        except BaseException:
+            # The handler is done: it has returned, or raised
+            self._context = None
+            raise
         return self._sync_servicer_context._take_settings(), response
 
     def close(self):
-        close = getattr(self._iterator, 'close', None)
-        if close is not None:
-            close()
+        try:
+            close = getattr(self._iterator, 'close', None)
+            if close is not None:
+                close()
+        finally:
+            self._context = None
 
 
 # this free function exists to prevent exposing new coroutine to the users as a
@@ -465,7 +487,7 @@ async def _abort_after_settings(_SyncServicerContext sync_context,
                                 str details,
                                 tuple trailing_metadata):
     sync_context._apply_settings()
-    await sync_context._context.abort(code, details, trailing_metadata)
+    await sync_context._attached().abort(code, details, trailing_metadata)
 
 
 # this free function exists to prevent exposing new coroutine to the users as a
@@ -473,7 +495,7 @@ async def _abort_after_settings(_SyncServicerContext sync_context,
 async def _send_initial_metadata_after_settings(
         _SyncServicerContext sync_context, object metadata):
     sync_context._apply_settings()
-    await sync_context._context.send_initial_metadata(metadata)
+    await sync_context._attached().send_initial_metadata(metadata)
 
 
 async def _run_interceptor(object interceptors, object query_handler,
@@ -529,6 +551,17 @@ async def _find_method_handler(str method, tuple metadata,
         return query_handlers(handler_call_details)
 
 
+def _call_sync_handler(object handler,
+                       object request,
+                       _SyncServicerContext sync_servicer_context):
+    # Runs on a worker thread.
+    cdef _ServicerContext context = sync_servicer_context._attached()
+    try:
+        return handler(request, sync_servicer_context)
+    finally:
+        context = None
+
+
 async def _finish_handler_with_unary_response(RPCState rpc_state,
                                               object unary_handler,
                                               object request,
@@ -558,6 +591,7 @@ async def _finish_handler_with_unary_response(RPCState rpc_state,
         try:
             response_message = await loop.run_in_executor(
                 rpc_state.server.thread_pool(),
+                _call_sync_handler,
                 unary_handler,
                 request,
                 sync_servicer_context,
@@ -638,7 +672,6 @@ async def _finish_handler_with_stream_responses(RPCState rpc_state,
     stream-stream handlers.
     """
     cdef object async_response_generator
-    cdef object response_message
     cdef _SyncServicerContext sync_servicer_context
     install_context_from_request_call_event_aio(rpc_state)
 
@@ -672,6 +705,7 @@ async def _finish_handler_with_stream_responses(RPCState rpc_state,
                 # Run plain function (potentially blocking) in the thread pool
                 gen = await loop.run_in_executor(
                     rpc_state.server.thread_pool(),
+                    _call_sync_handler,
                     stream_handler,
                     request,
                     sync_servicer_context,
@@ -808,6 +842,17 @@ cdef class _MessageReceiver:
         return await self.__aiter__().__anext__()
 
 
+cdef class _WeakMessageReceiver:
+    def __cinit__(self, _ServicerContext servicer_context):
+        self._context_ref = weakref.ref(servicer_context)
+
+    async def __anext__(self):
+        cdef _ServicerContext context = self._context_ref()
+        if context is None:
+            return EOF
+        return await context.read()
+
+
 async def _handle_stream_unary_rpc(object method_handler,
                                    RPCState rpc_state,
                                    object loop):
@@ -825,8 +870,8 @@ async def _handle_stream_unary_rpc(object method_handler,
         request_iterator = _MessageReceiver(servicer_context)
     else:
         request_iterator = async_generator_to_generator(
-            _MessageReceiver(servicer_context),
-            loop
+            _WeakMessageReceiver(servicer_context),
+            loop,
         )
 
     # Finishes the application handler
@@ -857,8 +902,8 @@ async def _handle_stream_stream_rpc(object method_handler,
         request_iterator = _MessageReceiver(servicer_context)
     else:
         request_iterator = async_generator_to_generator(
-            _MessageReceiver(servicer_context),
-            loop
+            _WeakMessageReceiver(servicer_context),
+            loop,
         )
 
     # Finishes the application handler
