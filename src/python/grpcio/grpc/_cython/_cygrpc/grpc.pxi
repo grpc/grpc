@@ -57,6 +57,12 @@ cdef extern from "<condition_variable>" namespace "std" nogil:
     void notify_all()
     void wait(unique_lock[mutex]&)
 
+cdef extern from "<atomic>" namespace "std" nogil:
+  cdef cppclass atomic[T]:
+    atomic()
+    T load()
+    void store(T)
+
 # gRPC Core Declarations
 
 cdef extern from "src/core/telemetry/call_tracer.h" namespace "grpc_core":
@@ -508,6 +514,9 @@ cdef extern from "grpc/grpc.h":
   char* grpc_channelz_get_socket(intptr_t socket_id)
 
   grpc_slice grpc_dump_xds_configs() nogil
+
+  grpc_status_code grpc_google_c2p_set_universe_domain(
+      const char *universe_domain, char **error_message) nogil
 
   const char *GRPC_ARG_SERVER_CONFIG_FETCHER
   const grpc_arg_pointer_vtable *grpc_server_config_fetcher_arg_vtable() nogil

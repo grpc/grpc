@@ -64,6 +64,7 @@ namespace grpc_core {
 // }
 // Reference : https://www.rfc-editor.org/rfc/rfc9113.html#name-frame-format
 constexpr uint8_t kFrameHeaderSize = 9;
+constexpr uint8_t kSecurityFrameType = 200u;
 
 // DATA frame
 struct Http2DataFrame {
@@ -322,7 +323,7 @@ inline constexpr absl::string_view kHeaderStreamIdMustBeNonZero =
 inline constexpr absl::string_view kContinuationStreamIdMustBeNonZero =
     "RFC9113: CONTINUATION frames MUST be associated with a stream";
 inline constexpr absl::string_view kRstStreamStreamIdMustBeNonZero =
-    "RFC9113: RST_STREAM frames frames MUST be associated with a stream";
+    "RFC9113: RST_STREAM frames MUST be associated with a stream";
 
 // Zero Stream Identifier
 inline constexpr absl::string_view kPingStreamIdMustBeZero =
@@ -415,6 +416,8 @@ inline constexpr absl::string_view kIdleStreamError =
     "Stream Idle : Receiving any frame other than HEADERS or PRIORITY on a "
     "stream in this state MUST be treated as a connection error of type "
     "PROTOCOL_ERROR.";
+inline constexpr absl::string_view kMaxConcurrentStreamsExceeded =
+    "Exceeded MAX_CONCURRENT_STREAMS limit.";
 
 inline constexpr uint32_t kMaxStreamId31Bit = 0x7fffffffu;
 inline constexpr uint32_t kMaxSize31Bit = 0x7fffffffu;
@@ -423,6 +426,10 @@ inline constexpr uint32_t kMaximumFrameSize = 16777215;
 
 // Default Initial Window Size as per RFC 9113 Section 6.5.2
 inline constexpr uint32_t kHttp2InitialWindowSize = 65535u;
+
+// Subtract 8 bytes for the fixed GOAWAY payload fields
+// (4-byte Last-Stream-ID and 4-byte Error Code).
+inline constexpr uint32_t kMaxGoawayDebugDataLength = kMaximumFrameSize - 8u;
 
 }  // namespace RFC9113
 
@@ -445,6 +452,13 @@ inline constexpr absl::string_view kFailedToEnqueueStream =
     "gRPC Transport Error : Failed to enqueue stream to writable stream list";
 inline constexpr absl::string_view kStreamCreationFailed =
     "gRPC Transport Error : Stream creation failed";
+inline constexpr absl::string_view kTransportUnderHighMemoryPressure =
+    "gRPC Stream Error : Server is under memory pressure. Stream rejected.";
+inline constexpr absl::string_view kRejectStreamBeforeSettingsAck =
+    "gRPC Stream Error : Rejecting stream before settings have been "
+    "acknowledged.";
+inline constexpr absl::string_view kRejectStreamOverload =
+    "Rejecting stream due to overload protection.";
 
 inline constexpr uint32_t kDefaultMaxPendingInducedFrames = 10000u;
 
@@ -454,6 +468,8 @@ inline constexpr int kMinMaxSecurityFrameSize = 0;
 inline constexpr absl::string_view kSecurityFrameTooLarge =
     "gRPC Transport Error : Security frame is larger than the maximum allowed "
     "size : ";
+inline constexpr absl::string_view kTooManySecurityFrames =
+    "gRPC Transport Error : Received too many security frames";
 
 }  // namespace GrpcErrors
 

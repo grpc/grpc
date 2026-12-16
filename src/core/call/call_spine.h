@@ -26,6 +26,8 @@
 #include "src/core/call/message.h"
 #include "src/core/call/metadata.h"
 #include "src/core/channelz/channelz.h"
+#include "src/core/lib/experiments/experiments.h"
+#include "src/core/lib/promise/context.h"
 #include "src/core/lib/promise/detail/status.h"
 #include "src/core/lib/promise/if.h"
 #include "src/core/lib/promise/latch.h"
@@ -36,6 +38,7 @@
 #include "src/core/lib/promise/race.h"
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/promise/try_seq.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/util/dual_ref_counted.h"
 #include "src/core/util/grpc_check.h"
 
@@ -50,10 +53,16 @@ class CallSpine final : public Party, public channelz::DataSource {
   static RefCountedPtr<CallSpine> Create(
       ClientMetadataHandle client_initial_metadata,
       RefCountedPtr<Arena> arena) {
-    Arena* arena_ptr = arena.get();
+    Arena* const arena_ptr = arena.get();
     return RefCountedPtr<CallSpine>(arena_ptr->New<CallSpine>(
         std::move(client_initial_metadata), std::move(arena)));
   }
+
+  // CallSpine is neither copyable nor movable.
+  CallSpine(const CallSpine&) = delete;
+  CallSpine& operator=(const CallSpine&) = delete;
+  CallSpine(CallSpine&&) = delete;
+  CallSpine& operator=(CallSpine&&) = delete;
 
   ~CallSpine() override {
     CallOnDone(true);
@@ -127,11 +136,13 @@ class CallSpine final : public Party, public channelz::DataSource {
     return call_filters().PullServerToClientMessage();
   }
 
-  void PushServerTrailingMetadata(ServerMetadataHandle md) {
+  // Returns Failure if server trailing metadata had already been pushed (e.g.
+  // the call was already cancelled), in which case `md` is dropped.
+  StatusFlag PushServerTrailingMetadata(ServerMetadataHandle md) {
     GRPC_TRACE_LOG(call_state, INFO)
         << "[CallSpine " << this
         << "]: PushServerTrailingMetadata(): " << md->DebugString();
-    call_filters().PushServerTrailingMetadata(std::move(md));
+    return call_filters().PushServerTrailingMetadata(std::move(md));
   }
 
   void FinishSends() {
@@ -273,6 +284,37 @@ class CallSpine final : public Party, public channelz::DataSource {
         });
   }
 
+  // As SpawnPushServerToClientMessage, but returns a promise that resolves to a
+  // StatusFlag once the push has completed on this call's party, providing
+  // flow control feedback to the caller. If the push fails, the call is
+  // cancelled.
+  // Must be called from within an activity, and the returned promise must be
+  // polled by that same activity.
+  GRPC_MUST_USE_RESULT auto SpawnPushServerToClientMessageWithWaiting(
+      MessageHandle msg) {
+    return server_to_client_serializer()->SpawnWaitable(
+        [msg = std::move(msg), self = RefAsSubclass<CallSpine>()]() mutable {
+          return Map(self->PushServerToClientMessage(std::move(msg)),
+                     [self](StatusFlag r) {
+                       self->CancelIfFailed(r);
+                       return r;
+                     });
+        });
+  }
+
+  // As above, but for the client->server direction.
+  GRPC_MUST_USE_RESULT auto SpawnPushClientToServerMessageWithWaiting(
+      MessageHandle msg) {
+    return client_to_server_serializer()->SpawnWaitable(
+        [msg = std::move(msg), self = RefAsSubclass<CallSpine>()]() mutable {
+          return Map(self->PushClientToServerMessage(std::move(msg)),
+                     [self](StatusFlag r) {
+                       self->CancelIfFailed(r);
+                       return r;
+                     });
+        });
+  }
+
   void SpawnFinishSends() {
     client_to_server_serializer()->Spawn([self = RefAsSubclass<CallSpine>()]() {
       self->FinishSends();
@@ -347,6 +389,26 @@ class CallSpine final : public Party, public channelz::DataSource {
     SourceConstructed();
   }
 
+  // Invokes the OnFinalize hook of the registered filters when PH2 is enabled
+  // and SynchronizedCallFinalInfo is present on the Arena (installed by PH2
+  // client/server entry points). Invokes CallOnDone before filter finalization
+  // so that any registered OnDone callbacks run prior to filter Finalize()
+  // hooks.
+  // TODO(akshitpatel): [PH2][P1] : Remove this once we have a good long term
+  // solution.
+  void OnPartyOver() override {
+    if (IsPh2ClientEnabled() || IsPh2ServerEnabled() ||
+        IsPh2ClientServerEnabled()) {
+      const SynchronizedCallFinalInfo* const final_info_ctx =
+          MaybeGetContext<SynchronizedCallFinalInfo>();
+      if (final_info_ctx != nullptr) {
+        CallOnDone(/*cancelled=*/true);
+        const grpc_call_final_info final_info = final_info_ctx->Snapshot();
+        call_filters().Finalize(final_info);
+      }
+    }
+  }
+
   SpawnSerializer* client_to_server_serializer() {
     if (client_to_server_serializer_ == nullptr) {
       client_to_server_serializer_ = MakeSpawnSerializer();
@@ -404,6 +466,16 @@ class CallInitiator {
   void SpawnPushMessage(MessageHandle message) {
     GRPC_DCHECK_NE(spine_.get(), nullptr);
     spine_->SpawnPushClientToServerMessage(std::move(message));
+  }
+
+  // As SpawnPushMessage, but returns a promise that resolves to a StatusFlag
+  // once the push completes, providing flow control feedback to the caller.
+  // Must be called from within an activity, and the returned promise must be
+  // polled by that same activity.
+  GRPC_MUST_USE_RESULT auto SpawnPushMessageWithWaiting(MessageHandle message) {
+    GRPC_DCHECK_NE(spine_.get(), nullptr);
+    return spine_->SpawnPushClientToServerMessageWithWaiting(
+        std::move(message));
   }
 
   void FinishSends() {
@@ -530,8 +602,10 @@ class CallHandler {
     return spine_->SpawnPushServerInitialMetadata(std::move(md));
   }
 
-  void PushServerTrailingMetadata(ServerMetadataHandle status) {
-    spine_->PushServerTrailingMetadata(std::move(status));
+  // Returns Failure if server trailing metadata had already been pushed (e.g.
+  // the call was already cancelled), in which case `status` is dropped.
+  StatusFlag PushServerTrailingMetadata(ServerMetadataHandle status) {
+    return spine_->PushServerTrailingMetadata(std::move(status));
   }
 
   void SpawnPushServerTrailingMetadata(ServerMetadataHandle status) {
@@ -556,6 +630,15 @@ class CallHandler {
 
   void SpawnPushMessage(MessageHandle message) {
     spine_->SpawnPushServerToClientMessage(std::move(message));
+  }
+
+  // As SpawnPushMessage, but returns a promise that resolves to a StatusFlag
+  // once the push completes, providing flow control feedback to the caller.
+  // Must be called from within an activity, and the returned promise must be
+  // polled by that same activity.
+  GRPC_MUST_USE_RESULT auto SpawnPushMessageWithWaiting(MessageHandle message) {
+    return spine_->SpawnPushServerToClientMessageWithWaiting(
+        std::move(message));
   }
 
   auto PullMessage() { return spine_->PullClientToServerMessage(); }
@@ -615,8 +698,10 @@ class UnstartedCallHandler {
   explicit UnstartedCallHandler(RefCountedPtr<CallSpine> spine)
       : spine_(std::move(spine)) {}
 
-  void PushServerTrailingMetadata(ServerMetadataHandle status) {
-    spine_->PushServerTrailingMetadata(std::move(status));
+  // Returns Failure if server trailing metadata had already been pushed (e.g.
+  // the call was already cancelled), in which case `status` is dropped.
+  StatusFlag PushServerTrailingMetadata(ServerMetadataHandle status) {
+    return spine_->PushServerTrailingMetadata(std::move(status));
   }
 
   GRPC_MUST_USE_RESULT bool OnDone(absl::AnyInvocable<void(bool)>&& fn) {

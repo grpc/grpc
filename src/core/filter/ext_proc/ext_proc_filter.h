@@ -17,30 +17,33 @@
 #ifndef GRPC_SRC_CORE_FILTER_EXT_PROC_EXT_PROC_FILTER_H
 #define GRPC_SRC_CORE_FILTER_EXT_PROC_EXT_PROC_FILTER_H
 
+#include <grpc/event_engine/event_engine.h>
+
 #include <memory>
 #include <optional>
 #include <string>
 #include <variant>
 #include <vector>
 
+#include "src/core/call/call_spine.h"
+#include "src/core/call/evaluate_args.h"
 #include "src/core/filter/ext_proc/ext_proc_messages.h"
 #include "src/core/filter/filter_args.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/channel/promise_based_filter.h"
+#include "src/core/telemetry/instrument.h"
 #include "src/core/util/matchers.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/unique_type_name.h"
-#include "src/core/xds/grpc/blackboard.h"
 #include "src/core/xds/grpc/xds_common_types.h"
 #include "src/core/xds/grpc/xds_server_grpc.h"
-#include "src/core/xds/xds_client/xds_transport.h"
+#include "src/core/xds/grpc/xds_side_channel.h"
+#include "absl/strings/string_view.h"
 
 namespace grpc_core {
 
 class ExtProcFilter final : public V3InterceptorToV2Bridge<ExtProcFilter> {
  public:
-  class ExtProcChannel;
-
   using ProcessingMode = ExtProcProcessingMode;
 
   struct Config final : public FilterConfig {
@@ -57,11 +60,11 @@ class ExtProcFilter final : public V3InterceptorToV2Bridge<ExtProcFilter> {
     // used to establish the side-channel connection to the external processor
     // server as described in gRFC A102.
     // Or, a ref-counted handle to the persistent gRPC side-channel
-    // (ExtProcChannel) used to communicate with the external processing server
+    // (XdsSideChannel) used to communicate with the external processing server
     // across multiple data plane RPCs.
     // Holds a null RefCountedPtr when neither is set (e.g. in an empty
     // override config).
-    std::variant<RefCountedPtr<ExtProcChannel>, GrpcXdsServerTarget>
+    std::variant<RefCountedPtr<XdsSideChannel>, GrpcXdsServerTarget>
         channel_info;
     // If true, when an ext_proc stream fails or terminates with a non-OK
     // status, the data plane RPC is allowed to continue without error if the
@@ -102,8 +105,8 @@ class ExtProcFilter final : public V3InterceptorToV2Bridge<ExtProcFilter> {
     // its stream before forcibly closing the side-channel stream.
     Duration deferred_close_timeout;
 
-    RefCountedPtr<ExtProcChannel> channel() const {
-      auto* channel = std::get_if<RefCountedPtr<ExtProcChannel>>(&channel_info);
+    RefCountedPtr<XdsSideChannel> channel() const {
+      auto* channel = std::get_if<RefCountedPtr<XdsSideChannel>>(&channel_info);
       if (channel == nullptr) return nullptr;
       return *channel;
     }
@@ -117,37 +120,84 @@ class ExtProcFilter final : public V3InterceptorToV2Bridge<ExtProcFilter> {
       const ChannelArgs& args, ChannelFilter::Args filter_args);
 
   ExtProcFilter(const ChannelArgs& args, RefCountedPtr<const Config> config);
-
-  RefCountedPtr<const Config> config() const { return config_; }
-  RefCountedPtr<ExtProcChannel> channel() const { return config_->channel(); }
-
-  class ExtProcChannel final : public Blackboard::Entry {
-   public:
-    static UniqueTypeName Type() {
-      return GRPC_UNIQUE_TYPE_NAME_HERE("ext_proc_channel");
-    }
-    ExtProcChannel(std::shared_ptr<const XdsBootstrap::XdsServerTarget> server,
-                   RefCountedPtr<XdsTransportFactory> transport_factory);
-    ~ExtProcChannel() override;
-    std::shared_ptr<const XdsBootstrap::XdsServerTarget> server() const {
-      return server_;
-    }
-
-    RefCountedPtr<XdsTransportFactory::XdsTransport> transport() const {
-      return transport_;
-    }
-
-   private:
-    std::shared_ptr<const XdsBootstrap::XdsServerTarget> server_;
-    RefCountedPtr<XdsTransportFactory::XdsTransport> transport_;
-  };
+  ~ExtProcFilter() override;
 
  private:
-  void Orphaned() override {}
+  class ExtProcCall;
+
+  class ClientTelemetryDomain final
+      : public InstrumentDomain<ClientTelemetryDomain> {
+   public:
+    using Backend = HighContentionBackend;
+    static constexpr absl::string_view kName = "client_ext_proc";
+    GRPC_INSTRUMENT_DOMAIN_LABELS("target");
+
+    static DoubleHistogramHandle<ExponentialDoubleHistogramShape>
+        kClientHeadersDuration;
+    static DoubleHistogramHandle<ExponentialDoubleHistogramShape>
+        kClientHalfCloseDuration;
+    static DoubleHistogramHandle<ExponentialDoubleHistogramShape>
+        kServerHeadersDuration;
+    static DoubleHistogramHandle<ExponentialDoubleHistogramShape>
+        kServerTrailersDuration;
+  };
+
+  class ServerTelemetryDomain final
+      : public InstrumentDomain<ServerTelemetryDomain> {
+   public:
+    using Backend = HighContentionBackend;
+    static constexpr absl::string_view kName = "server_ext_proc";
+    GRPC_EMPTY_INSTRUMENT_DOMAIN_LABELS();
+
+    static DoubleHistogramHandle<ExponentialDoubleHistogramShape>
+        kClientHeadersDuration;
+    static DoubleHistogramHandle<ExponentialDoubleHistogramShape>
+        kClientHalfCloseDuration;
+    static DoubleHistogramHandle<ExponentialDoubleHistogramShape>
+        kServerHeadersDuration;
+    static DoubleHistogramHandle<ExponentialDoubleHistogramShape>
+        kServerTrailersDuration;
+  };
+
+  using TelemetryStorage =
+      std::variant<std::monostate,
+                   InstrumentStorageRefPtr<ClientTelemetryDomain>,
+                   InstrumentStorageRefPtr<ServerTelemetryDomain>>;
+
+  RefCountedPtr<XdsSideChannel> channel() const { return config_->channel(); }
+
+  const EvaluateArgs::PerChannelArgs* per_channel_evaluate_args() const {
+    return per_channel_evaluate_args_.has_value() ? &*per_channel_evaluate_args_
+                                                  : nullptr;
+  }
+
+  void RecordDuration(ClientTelemetryDomain::DoubleHistogramHandle<
+                          ExponentialDoubleHistogramShape>
+                          client_metric,
+                      ServerTelemetryDomain::DoubleHistogramHandle<
+                          ExponentialDoubleHistogramShape>
+                          server_metric,
+                      double duration_seconds) const;
+
+  void RecordClientHeadersDuration(double duration_seconds) const;
+  void RecordClientHalfCloseDuration(double duration_seconds) const;
+  void RecordServerHeadersDuration(double duration_seconds) const;
+  void RecordServerTrailersDuration(double duration_seconds) const;
+
+  void Orphaned() override;
 
   void InterceptCall(UnstartedCallHandler unstarted_call_handler) override;
 
+  const bool is_server_;
   RefCountedPtr<const Config> config_;
+  std::shared_ptr<grpc_event_engine::experimental::EventEngine> event_engine_;
+  Slice default_authority_;
+  RefCountedPtr<grpc_auth_context> auth_context_;
+  std::optional<EvaluateArgs::PerChannelArgs> per_channel_evaluate_args_;
+  std::string sha256_peer_certificate_digest_;
+  std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
+      stats_plugin_group_;
+  TelemetryStorage telemetry_storage_;
 };
 
 }  // namespace grpc_core

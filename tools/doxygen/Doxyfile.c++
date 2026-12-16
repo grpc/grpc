@@ -40,7 +40,7 @@ PROJECT_NAME           = "GRPC C++"
 # could be handy for archiving the generated documentation or if some version
 # control system is used.
 
-PROJECT_NUMBER         = 1.84.0-dev
+PROJECT_NUMBER         = 1.87.0-dev
 
 # Using the PROJECT_BRIEF tag one can provide an optional one line description
 # for a project that appears at the top of each page and should give viewer a
@@ -880,6 +880,7 @@ include/grpc++/support/time.h \
 include/grpc/byte_buffer.h \
 include/grpc/byte_buffer_reader.h \
 include/grpc/census.h \
+include/grpc/channel_factory.h \
 include/grpc/compression.h \
 include/grpc/context_types.h \
 include/grpc/create_channel_from_endpoint.h \
@@ -973,6 +974,7 @@ include/grpcpp/generic/async_generic_service.h \
 include/grpcpp/generic/callback_generic_service.h \
 include/grpcpp/generic/generic_stub.h \
 include/grpcpp/generic/generic_stub_callback.h \
+include/grpcpp/google_c2p.h \
 include/grpcpp/grpcpp.h \
 include/grpcpp/health_check_service_interface.h \
 include/grpcpp/impl/allowed_call_context_types.h \

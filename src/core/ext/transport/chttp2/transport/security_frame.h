@@ -20,12 +20,14 @@
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/support/port_platform.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 
 #include "src/core/ext/transport/chttp2/transport/frame.h"
+#include "src/core/ext/transport/chttp2/transport/http2_status.h"
 #include "src/core/ext/transport/chttp2/transport/write_cycle.h"
 #include "src/core/lib/debug/trace.h"
 #include "src/core/lib/event_engine/query_extensions.h"
@@ -39,6 +41,7 @@
 #include "src/core/util/sync.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/strings/str_format.h"
 
 namespace grpc_core {
@@ -46,7 +49,7 @@ namespace grpc_core {
 #define GRPC_HTTP2_SECURITY_FRAME_DLOG \
   DLOG_IF(INFO, GRPC_TRACE_FLAG_ENABLED(http2_ph2_transport))
 
-// Manages sending and receiving HTTP2 security frames (type 0x08).
+// Manages sending and receiving HTTP2 security frames (type 0xc8 / 200).
 // It bridges HTTP2 Transport and TransportFramingEndpointExtension.
 class SecurityFrameHandler final : public RefCounted<SecurityFrameHandler> {
  public:
@@ -67,12 +70,12 @@ class SecurityFrameHandler final : public RefCounted<SecurityFrameHandler> {
   auto SendFrameCallbackFactory(
       std::shared_ptr<grpc_event_engine::experimental::EventEngine>
           event_engine) {
-    return [self = this->Ref(), event_engine](SliceBuffer* data) {
-      event_engine->Run([self, data = std::move(*data)]() mutable {
+    return [self = this->Ref(), event_engine](SliceBuffer data) {
+      event_engine->Run([self, data = std::move(data)]() mutable {
         GRPC_HTTP2_SECURITY_FRAME_DLOG << "SecurityFrameHandler::Callback";
         bool call_wakeup = false;
         {
-          MutexLock lock(&self->mutex_);
+          MutexLock lock(self->mutex_);
           // In the rare possibility that we receive 2 quick callbacks in
           // succession before the transport is able to read the payload_
           // then we will apply the latest key and discard the old key.
@@ -96,19 +99,20 @@ class SecurityFrameHandler final : public RefCounted<SecurityFrameHandler> {
   };
 
   // Only run on the Transport Party
-  GRPC_MUST_USE_RESULT EndpointExtensionState Initialize(
-      std::shared_ptr<grpc_event_engine::experimental::EventEngine>
-          event_engine) {
+  GRPC_MUST_USE_RESULT EndpointExtensionState
+  Initialize(grpc_event_engine::experimental::EventEngine::Endpoint* endpoint,
+             std::shared_ptr<grpc_event_engine::experimental::EventEngine>
+                 event_engine) {
     GRPC_HTTP2_SECURITY_FRAME_DLOG << "SecurityFrameHandler::Initialize";
     endpoint_extension_ = grpc_event_engine::experimental::QueryExtension<
-        TransportFramingEndpointExtension>(event_engine.get());
+        TransportFramingEndpointExtension>(endpoint);
     if (endpoint_extension_ != nullptr) {
       endpoint_extension_->SetSendFrameCallback(
           SendFrameCallbackFactory(event_engine));
       return EndpointExtensionState{true};
     }
-    LOG(ERROR) << "SecurityFrameHandler::Initialize could not initialize "
-                  "TransportFramingEndpointExtension";
+    LOG(INFO) << "SecurityFrameHandler::Initialize could not initialize "
+                 "TransportFramingEndpointExtension";
     return EndpointExtensionState{false};
   }
 
@@ -121,7 +125,7 @@ class SecurityFrameHandler final : public RefCounted<SecurityFrameHandler> {
     if (endpoint_extension_ != nullptr && payload.Length() > 0) {
       bool should_receive = false;
       {
-        MutexLock lock(&mutex_);
+        MutexLock lock(mutex_);
         should_receive = !transport_closed_;
       }
       // Since transport_closed_ is only changed from the transport party, we
@@ -154,7 +158,7 @@ class SecurityFrameHandler final : public RefCounted<SecurityFrameHandler> {
       if (self->sleep_state_ == SleepState::kTransportClosed) {
         return Empty{};
       } else if (self->sleep_state_ == SleepState::kWaitingForFrame) {
-        MutexLock lock(&self->mutex_);
+        MutexLock lock(self->mutex_);
         if (self->payload_.Length() > 0) {
           self->sleep_state_ = SleepState::kWriteOneFrame;
           return Empty{};
@@ -188,26 +192,40 @@ class SecurityFrameHandler final : public RefCounted<SecurityFrameHandler> {
   // TODO(tjagtap) [PH2][P5] Simplify WaitForSecurityFrameSending and
   // TriggerWriteSecurityFrame by merging the two.
 
-  // Only run on the Transport Party - From MultiplexerLoop Promise
-  void MaybeAppendSecurityFrame(http2::FrameSender& frame_sender) {
+  // Only run on the Transport Party - From MultiplexerLoop Promise.
+  // Returns an Http2Status connection error (FailedPrecondition) without
+  // queuing a frame if the outgoing payload exceeds
+  // GrpcErrors::kMaxSecurityFrameSize.
+  http2::Http2Status MaybeAppendSecurityFrame(
+      http2::FrameSender& frame_sender) {
     GRPC_DCHECK(sleep_state_ != SleepState::kWriteOneFrame);
     if (sleep_state_ == SleepState::kScheduledWrite &&
         endpoint_extension_ != nullptr) {
+      sleep_state_ = SleepState::kWaitingForFrame;
       Http2Frame frame = Http2SecurityFrame();
       {
-        MutexLock lock(&mutex_);
-        GRPC_DCHECK(payload_.Length() != 0);
-        GRPC_DCHECK(payload_.Length() <= GrpcErrors::kMaxSecurityFrameSize);
-        GRPC_HTTP2_SECURITY_FRAME_DLOG
-            << "SecurityFrameHandler::MaybeAppendSecurityFrame Write Frame "
-               "Length "
-            << payload_.Length();
+        MutexLock lock(mutex_);
+        const size_t payload_length = payload_.Length();
+        GRPC_DCHECK(payload_length != 0u);
+        if (GPR_UNLIKELY(payload_length > GrpcErrors::kMaxSecurityFrameSize)) {
+          payload_.Clear();
+          LOG(ERROR) << "SecurityFrameHandler::MaybeAppendSecurityFrame "
+                        "Dropping outgoing security frame. Payload size : "
+                     << payload_length << " exceeds the maximum allowed size : "
+                     << GrpcErrors::kMaxSecurityFrameSize;
+          return http2::Http2Status::AbslConnectionError(
+              absl::StatusCode::kFailedPrecondition,
+              absl::StrFormat("%s%u, Payload size : %zu",
+                              GrpcErrors::kSecurityFrameTooLarge,
+                              GrpcErrors::kMaxSecurityFrameSize,
+                              payload_length));
+        }
         std::get<Http2SecurityFrame>(frame).payload.Swap(&payload_);
-        GRPC_DCHECK(payload_.Length() == 0);
+        GRPC_DCHECK(payload_.Length() == 0u);
       }
       frame_sender.AddRegularFrame(std::move(frame));
-      sleep_state_ = SleepState::kWaitingForFrame;
     }
+    return http2::Http2Status::Ok();
   }
 
   //////////////////////////////////////////////////////////////////////////////
@@ -216,11 +234,16 @@ class SecurityFrameHandler final : public RefCounted<SecurityFrameHandler> {
   // Only run on the Transport Party
   void OnTransportClosed() {
     GRPC_HTTP2_SECURITY_FRAME_DLOG << "SecurityFrameHandler::OnTransportClosed";
-    MutexLock lock(&mutex_);
-    transport_closed_ = true;
-    sleep_state_ = SleepState::kTransportClosed;
-    payload_.Clear();
-    waker_.Wakeup();  // To terminate the SecurityFrameLoop
+    {
+      MutexLock lock(mutex_);
+      transport_closed_ = true;
+      sleep_state_ = SleepState::kTransportClosed;
+      payload_.Clear();
+      waker_.Wakeup();  // To terminate the SecurityFrameLoop
+    }
+    if (endpoint_extension_ != nullptr) {
+      endpoint_extension_->SetSendFrameCallback(nullptr);
+    }
   }
 
   SleepState TestOnlySleepState() { return sleep_state_; }
@@ -241,7 +264,7 @@ class SecurityFrameHandler final : public RefCounted<SecurityFrameHandler> {
         sleep_state_str = "kTransportClosed";
         break;
     }
-    MutexLock lock(&mutex_);
+    MutexLock lock(mutex_);
     // Do not ever LOG the payload. It has a security key.
     return absl::StrFormat(
         "SecurityFrameHandler{endpoint_extension_=%s, sleep_state_=%s, "

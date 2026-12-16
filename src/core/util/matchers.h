@@ -105,7 +105,9 @@ class HeaderMatcher {
   static_assert(static_cast<StringMatcher::Type>(Type::kContains) ==
                 StringMatcher::Type::kContains);
 
-  // Creates HeaderMatcher instance. Returns error status on failure.
+  // Creates a HeaderMatcher instance. Returns an error status on failure.
+  // `name` is normalized to ASCII lowercase (matching HTTP/2 header names).
+  // `case_sensitive` applies only to the header value matcher, not `name`.
   static absl::StatusOr<HeaderMatcher> Create(absl::string_view name, Type type,
                                               absl::string_view matcher,
                                               int64_t range_start = 0,

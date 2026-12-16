@@ -62,9 +62,11 @@ cdef void _raise_call_error(c_call_error, metadata) except *:
   raise ValueError(_call_error(c_call_error, metadata))
 
 
-cdef _destroy_c_completion_queue(grpc_completion_queue *c_completion_queue):
-  grpc_completion_queue_shutdown(c_completion_queue)
-  grpc_completion_queue_destroy(c_completion_queue)
+cdef void _destroy_c_completion_queue(
+    grpc_completion_queue *c_completion_queue) noexcept nogil:
+  if c_completion_queue != NULL:
+    grpc_completion_queue_shutdown(c_completion_queue)
+    grpc_completion_queue_destroy(c_completion_queue)
 
 
 cdef class _CallState:
@@ -448,6 +450,9 @@ cdef _close(Channel channel, grpc_status_code code, object details,
     drain_calls):
   cdef _ChannelState state = channel._state
   cdef _CallState call_state
+  cdef grpc_completion_queue *c_call_cq
+  cdef grpc_completion_queue *c_conn_cq
+  cdef grpc_channel *c_channel
   encoded_details = _encode(details)
   with state.condition:
     if state.open:
@@ -474,11 +479,26 @@ cdef _close(Channel channel, grpc_status_code code, object details,
         while state.connectivity_due:
           state.condition.wait()
 
-      _destroy_c_completion_queue(state.c_call_completion_queue)
-      _destroy_c_completion_queue(state.c_connectivity_completion_queue)
-      grpc_channel_destroy(state.c_channel)
+      # Clear the state fields before releasing the GIL so that other Python
+      # threads never observe pointers that are about to be freed.
+      c_call_cq = state.c_call_completion_queue
+      c_conn_cq = state.c_connectivity_completion_queue
+      c_channel = state.c_channel
       state.c_channel = NULL
-      grpc_shutdown()
+      state.c_call_completion_queue = NULL
+      state.c_connectivity_completion_queue = NULL
+      # Releasing the GIL is required here: if this channel holds the last
+      # reference to the EventEngine, grpc_channel_destroy() may shut it down
+      # and block until its worker threads exit. Those workers may need the
+      # GIL to run Python callbacks (e.g. destroying call credentials plugins),
+      # so holding it here can deadlock. grpc_shutdown() can also block
+      # waiting on gRPC's background threads.
+      with nogil:
+        _destroy_c_completion_queue(c_call_cq)
+        _destroy_c_completion_queue(c_conn_cq)
+        if c_channel != NULL:
+          grpc_channel_destroy(c_channel)
+        grpc_shutdown()
       state.condition.notify_all()
     else:
       # Another call to close already completed in the past or is currently
@@ -548,18 +568,36 @@ cdef class Channel:
         operationses_and_tags, context, registered_call_handle)
 
   def next_call_event(self):
+    cdef grpc_completion_queue *c_call_cq
+
     def on_success(tag):
       if tag is not None:
         _process_integrated_call_tag(self._state, tag)
+
     if is_fork_support_enabled():
       queue_deadline = time.time() + 1.0
     else:
       queue_deadline = None
+
+    # Check the queue pointer rather than state.open: _close() sets open to
+    # False first and may still drain events through this method before it
+    # destroys the queue and sets the pointer to NULL. This only guards calls
+    # made after close(). A concurrent close() can still destroy the queue
+    # after this check, which is fine because gRPC only calls this from the
+    # channel spin thread, and that thread exits before the queue is
+    # destroyed.
+    c_call_cq = self._state.c_call_completion_queue
+    if c_call_cq == NULL:
+      raise ValueError(
+        f"Cannot get next call event: {self._state.closed_reason}"
+      )
+
     # NOTE(gnossen): It is acceptable for on_failure to be None here because
     # failure conditions can only ever happen on the main thread and this
     # method is only ever invoked on the channel spin thread.
-    return _next_call_event(self._state, self._state.c_call_completion_queue,
-                            on_success, None, queue_deadline)
+    return _next_call_event(
+      self._state, c_call_cq, on_success, None, queue_deadline
+    )
 
   def segregated_call(
       self, int flags, method, host, object deadline, object metadata,
@@ -606,3 +644,24 @@ cdef class Channel:
       self._registered_call_handles[method] = CallHandle(
         cpython.PyLong_FromVoidPtr(self._state.c_channel), method)
     return self._registered_call_handles[method].call_handle
+
+
+def google_c2p_set_universe_domain(str universe_domain):
+  cdef bytes domain_bytes = _encode(universe_domain)
+  cdef const char *c_domain = domain_bytes
+  cdef char *c_error_message = NULL
+  cdef grpc_status_code status_code
+  with nogil:
+    status_code = grpc_google_c2p_set_universe_domain(
+        c_domain, &c_error_message
+    )
+  if status_code != GRPC_STATUS_OK:
+    try:
+      if c_error_message != NULL:
+        error_str = _decode(c_error_message)
+      else:
+        error_str = "failed to set universe domain"
+    finally:
+      if c_error_message != NULL:
+        gpr_free(c_error_message)
+    raise ValueError(error_str)

@@ -49,8 +49,10 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "grpc/lookup/v1/rls.upb.h"
 #include "src/core/channelz/channelz.h"
 #include "src/core/config/core_configuration.h"
 #include "src/core/credentials/transport/fake/fake_credentials.h"
@@ -97,7 +99,6 @@
 #include "src/core/util/uuid_v4.h"
 #include "src/core/util/validation_errors.h"
 #include "src/core/util/work_serializer.h"
-#include "src/proto/grpc/lookup/v1/rls.upb.h"
 #include "upb/base/string_view.h"
 #include "upb/mem/arena.hpp"
 #include "absl/base/thread_annotations.h"
@@ -175,6 +176,7 @@ const auto kMetricFailedPicks =
         .Build();
 
 const char kGrpc[] = "grpc";
+constexpr char kDelayTypeRlsLookupPending[] = "rls_lookup_pending";
 const char* kRlsRequestPath = "/grpc.lookup.v1.RouteLookupService/RouteLookup";
 const char* kFakeTargetFieldValue = "fake_target_field_value";
 const char* kRlsHeaderKey = "x-google-rls-data";
@@ -346,6 +348,8 @@ class RlsLb final : public LoadBalancingPolicy {
     PickResult Pick(PickArgs args) override;
 
    private:
+    void Orphaned() override;
+
     PickResult PickFromDefaultTargetOrFail(const char* reason, PickArgs args,
                                            absl::Status status)
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(&RlsLb::mu_);
@@ -743,11 +747,16 @@ RlsLb::ChildPolicyWrapper::ChildPolicyWrapper(RefCountedPtr<RlsLb> lb_policy,
           GRPC_TRACE_FLAG_ENABLED(rls_lb) ? "ChildPolicyWrapper" : nullptr),
       lb_policy_(std::move(lb_policy)),
       target_(std::move(target)),
-      picker_(MakeRefCounted<QueuePicker>(nullptr)) {
+      picker_(MakeRefCounted<QueuePicker>(
+          nullptr, kDelayTypeConnecting,
+          "child policy has not yet returned a picker")) {
   lb_policy_->child_policy_map_.emplace(target_, this);
 }
 
 void RlsLb::ChildPolicyWrapper::Orphaned() {
+#ifndef NDEBUG
+  GRPC_DCHECK(lb_policy_->work_serializer()->RunningInWorkSerializer());
+#endif
   GRPC_TRACE_LOG(rls_lb, INFO)
       << "[rlslb " << lb_policy_.get() << "] ChildPolicyWrapper=" << this
       << " [" << target_ << "]: shutdown";
@@ -872,7 +881,7 @@ void RlsLb::ChildPolicyWrapper::ChildPolicyHelper::UpdateState(
       << ", status=" << status << ", picker=" << picker.get() << ")";
   if (wrapper_->is_shutdown_) return;
   {
-    MutexLock lock(&wrapper_->lb_policy_->mu_);
+    MutexLock lock(wrapper_->lb_policy_->mu_);
     // TODO(roth): It looks like this ignores subsequent TF updates that
     // might change the status used to fail picks, which seems wrong.
     if (wrapper_->connectivity_state_ == GRPC_CHANNEL_TRANSIENT_FAILURE &&
@@ -963,6 +972,20 @@ RlsLb::Picker::Picker(RefCountedPtr<RlsLb> lb_policy)
   }
 }
 
+void RlsLb::Picker::Orphaned() {
+  // The channel may release the last ref to the picker outside of the
+  // WorkSerializer, but if ours is the last ref to the default child
+  // policy, unreffing it will shut down the child policy and remove it
+  // from child_policy_map_, which must be done in the WorkSerializer.
+  if (default_child_policy_ != nullptr) {
+    lb_policy_->work_serializer()->Run(
+        [default_child_policy = std::move(default_child_policy_)]() mutable {
+          default_child_policy.reset(DEBUG_LOCATION, "Picker");
+        },
+        DEBUG_LOCATION);
+  }
+}
+
 LoadBalancingPolicy::PickResult RlsLb::Picker::Pick(PickArgs args) {
   // Construct key for request.
   RequestKey key = {
@@ -973,7 +996,7 @@ LoadBalancingPolicy::PickResult RlsLb::Picker::Pick(PickArgs args) {
       << "[rlslb " << lb_policy_.get() << "] picker=" << this
       << ": request keys: " << key.ToString();
   Timestamp now = Timestamp::Now();
-  MutexLock lock(&lb_policy_->mu_);
+  MutexLock lock(lb_policy_->mu_);
   if (lb_policy_->is_shutdown_) {
     return PickResult::Fail(
         absl::UnavailableError("LB policy already shut down"));
@@ -1024,7 +1047,10 @@ LoadBalancingPolicy::PickResult RlsLb::Picker::Pick(PickArgs args) {
   GRPC_TRACE_LOG(rls_lb, INFO)
       << "[rlslb " << lb_policy_.get() << "] picker=" << this
       << ": RLS request pending; queuing pick";
-  return PickResult::Queue();
+  return PickResult::Queue(
+      kDelayTypeRlsLookupPending,
+      absl::StrCat("rls: RLS query pending on ", config_->lookup_service(),
+                   " (request key: ", key.ToString(), ")"));
 }
 
 LoadBalancingPolicy::PickResult RlsLb::Picker::PickFromDefaultTargetOrFail(
@@ -1039,6 +1065,12 @@ LoadBalancingPolicy::PickResult RlsLb::Picker::PickFromDefaultTargetOrFail(
         << "[rlslb " << lb_policy_.get() << "] picker=" << this << ": "
         << reason << "; using default target";
     auto pick_result = default_child_policy_->Pick(args);
+    auto* queue = std::get_if<PickResult::Queue>(&pick_result.result);
+    if (queue != nullptr) {
+      queue->delay_reason =
+          absl::StrCat("rls: default target '", default_child_policy_->target(),
+                       "': ", queue->delay_reason);
+    }
     lb_policy_->MaybeExportPickCount(
         kMetricDefaultTargetPicks, config_->default_target(),
         config_->lookup_service(), pick_result, telemetry_label);
@@ -1090,7 +1122,7 @@ void RlsLb::Cache::Entry::BackoffTimer::Orphan() {
 
 void RlsLb::Cache::Entry::BackoffTimer::OnBackoffTimerLocked() {
   {
-    MutexLock lock(&entry_->lb_policy_->mu_);
+    MutexLock lock(entry_->lb_policy_->mu_);
     GRPC_TRACE_LOG(rls_lb, INFO)
         << "[rlslb " << entry_->lb_policy_.get()
         << "] cache entry=" << entry_.get() << " "
@@ -1187,6 +1219,12 @@ LoadBalancingPolicy::PickResult RlsLb::Cache::Entry::Pick(
     telemetry_label = label->value;
   }
   auto pick_result = child_policy_wrapper->Pick(args);
+  auto* queue = std::get_if<PickResult::Queue>(&pick_result.result);
+  if (queue != nullptr) {
+    queue->delay_reason =
+        absl::StrCat("rls: child target '", child_policy_wrapper->target(),
+                     "': ", queue->delay_reason);
+  }
   lb_policy_->MaybeExportPickCount(
       kMetricTargetPicks, child_policy_wrapper->target(), lookup_service,
       pick_result, telemetry_label);
@@ -1418,7 +1456,7 @@ void RlsLb::Cache::OnCleanupTimer() {
       << "[rlslb " << lb_policy_ << "] cache cleanup timer fired";
   std::vector<RefCountedPtr<ChildPolicyWrapper>>
       child_policy_wrappers_to_delete;
-  MutexLock lock(&lb_policy_->mu_);
+  MutexLock lock(lb_policy_->mu_);
   if (!cleanup_timer_handle_.has_value()) return;
   if (lb_policy_->is_shutdown_) return;
   for (auto it = map_.begin(); it != map_.end();) {
@@ -1473,7 +1511,7 @@ void RlsLb::RlsChannel::StateWatcher::OnConnectivityStateChange(
       << " StateWatcher=" << this << ": state changed to "
       << ConnectivityStateName(new_state) << " (" << status << ")";
   if (rls_channel_->is_shutdown_) return;
-  MutexLock lock(&lb_policy->mu_);
+  MutexLock lock(lb_policy->mu_);
   if (new_state == GRPC_CHANNEL_READY && was_transient_failure_) {
     was_transient_failure_ = false;
     // Reset the backoff of all cache entries, so that we don't
@@ -1540,9 +1578,15 @@ RlsLb::RlsChannel::RlsChannel(RefCountedPtr<RlsLb> lb_policy)
       lb_policy_->channel_control_helper()->GetUnsafeChannelCredentials();
   // Use the parent channel's authority.
   auto authority = lb_policy_->channel_control_helper()->GetAuthority();
-  ChannelArgs args = ChannelArgs()
-                         .Set(GRPC_ARG_DEFAULT_AUTHORITY, authority)
-                         .Set(GRPC_ARG_CHANNELZ_IS_INTERNAL_CHANNEL, 1);
+  ChannelArgs args;
+  const grpc_channel_args* child_args =
+      lb_policy_->channel_args_.GetPointer<grpc_channel_args>(
+          GRPC_ARG_CHILD_CHANNEL_ARGS);
+  if (child_args != nullptr) {
+    args = ChannelArgs::FromC(child_args).UnionWith(args);
+  }
+  args = args.Set(GRPC_ARG_DEFAULT_AUTHORITY, authority)
+             .Set(GRPC_ARG_CHANNELZ_IS_INTERNAL_CHANNEL, 1);
   // Propagate fake security connector expected targets, if any.
   // (This is ugly, but it seems better than propagating all channel args
   // from the parent channel by default and then having a giant
@@ -1685,7 +1729,7 @@ void RlsLb::RlsRequest::StartCall(void* arg, grpc_error_handle /*error*/) {
 
 void RlsLb::RlsRequest::StartCallLocked() {
   {
-    MutexLock lock(&lb_policy_->mu_);
+    MutexLock lock(lb_policy_->mu_);
     if (lb_policy_->is_shutdown_) return;
   }
   Timestamp now = Timestamp::Now();
@@ -1775,7 +1819,7 @@ void RlsLb::RlsRequest::OnRlsCallCompleteLocked(grpc_error_handle error) {
       child_policy_wrappers_to_delete;
   OrphanablePtr<ChildPolicyHandler> child_policy_to_delete;
   {
-    MutexLock lock(&lb_policy_->mu_);
+    MutexLock lock(lb_policy_->mu_);
     if (lb_policy_->is_shutdown_) return;
     rls_channel_->ReportResponseLocked(response.status.ok());
     Cache::Entry* cache_entry =
@@ -1898,7 +1942,8 @@ bool EndpointsEqual(
     size_t i = 0;
     bool different = false;
     (*endpoints2)->ForEach([&](const EndpointAddresses& endpoint) {
-      if (endpoint != e1_list[i++]) different = true;
+      if (i >= e1_list.size() || endpoint != e1_list[i]) different = true;
+      ++i;
     });
     if (different) return false;
     if (i != e1_list.size()) return false;
@@ -1963,7 +2008,7 @@ absl::Status RlsLb::UpdateLocked(UpdateArgs args) {
       child_policy_wrappers_to_delete;
   OrphanablePtr<ChildPolicyHandler> child_policy_to_delete;
   {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     // Swap out RLS channel if needed.
     if (old_config == nullptr ||
         config_->lookup_service() != old_config->lookup_service()) {
@@ -2020,7 +2065,7 @@ absl::Status RlsLb::UpdateLocked(UpdateArgs args) {
     registered_metric_callback_ =
         channel_control_helper()->GetStatsPluginGroup().RegisterCallback(
             [this](CallbackMetricReporter& reporter) {
-              MutexLock lock(&mu_);
+              MutexLock lock(mu_);
               cache_.ReportMetricsLocked(reporter);
             },
             Duration::Seconds(5), kMetricCacheSize, kMetricCacheEntries);
@@ -2041,7 +2086,7 @@ absl::Status RlsLb::UpdateLocked(UpdateArgs args) {
 }
 
 void RlsLb::ExitIdleLocked() {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   for (auto& [_, child] : child_policy_map_) {
     child->ExitIdleLocked();
   }
@@ -2049,7 +2094,7 @@ void RlsLb::ExitIdleLocked() {
 
 void RlsLb::ResetBackoffLocked() {
   {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     rls_channel_->ResetBackoff();
     cache_.ResetAllBackoff();
   }
@@ -2066,7 +2111,7 @@ void RlsLb::ShutdownLocked() {
       child_policy_wrappers_to_delete;
   OrphanablePtr<RlsChannel> rls_channel_to_delete;
   {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     is_shutdown_ = true;
     config_.reset(DEBUG_LOCATION, "ShutdownLocked");
     child_policy_wrappers_to_delete = cache_.Shutdown();
@@ -2099,7 +2144,7 @@ void RlsLb::UpdatePickerLocked() {
     int num_idle = 0;
     int num_connecting = 0;
     {
-      MutexLock lock(&mu_);
+      MutexLock lock(mu_);
       if (is_shutdown_) return;
       for (auto& [_, child] : child_policy_map_) {
         grpc_connectivity_state child_state = child->connectivity_state();

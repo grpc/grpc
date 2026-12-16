@@ -14,10 +14,15 @@
 
 #include "src/core/call/call_filters.h"
 
+#include <grpc/status.h>
+
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/core/channelz/property_list.h"
+#include "src/core/lib/promise/status_flag.h"
+#include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/upb_utils.h"
 #include "src/proto/grpc/channelz/v2/property_list.pb.h"
 #include "src/proto/grpc/channelz/v2/property_list.upb.h"
@@ -1258,7 +1263,8 @@ TEST(CallFiltersTest, UnaryCall) {
   auto pull_server_trailing_metadata = filters.PullServerTrailingMetadata();
   // Should be done
   EXPECT_THAT(pull_server_trailing_metadata(), IsReady());
-  filters.Finalize(nullptr);
+  const grpc_call_final_info final_info{};
+  filters.Finalize(final_info);
   EXPECT_THAT(steps,
               ::testing::ElementsAre(
                   "f1:OnClientInitialMetadata", "f2:OnClientInitialMetadata",
@@ -1356,7 +1362,8 @@ TEST(CallFiltersTest, UnaryCallWithMultiStack) {
   auto pull_server_trailing_metadata = filters.PullServerTrailingMetadata();
   // Should be done
   EXPECT_THAT(pull_server_trailing_metadata(), IsReady());
-  filters.Finalize(nullptr);
+  const grpc_call_final_info final_info{};
+  filters.Finalize(final_info);
   EXPECT_THAT(steps,
               ::testing::ElementsAre(
                   "f1:OnClientInitialMetadata", "f2:OnClientInitialMetadata",
@@ -1365,6 +1372,38 @@ TEST(CallFiltersTest, UnaryCallWithMultiStack) {
                   "f2:OnServerToClientMessage", "f1:OnServerToClientMessage",
                   "f2:OnServerTrailingMetadata", "f1:OnServerTrailingMetadata",
                   "f1:OnFinalize", "f2:OnFinalize"));
+}
+
+// Verifies that the first PushServerTrailingMetadata() succeeds and is
+// pulled, while a subsequent push fails and its metadata is dropped.
+TEST(CallFiltersTest, PushServerTrailingMetadataFailsIfAlreadyPushed) {
+  RefCountedPtr<Arena> arena = SimpleArenaAllocator()->MakeArena();
+  CallFilters filters(Arena::MakePooledForOverwrite<ClientMetadata>());
+  filters.Start();
+  promise_detail::Context<Arena> ctx(arena.get());
+  StrictMock<MockActivity> activity;
+  activity.Activate();
+  // First push of server trailing metadata must succeed.
+  ServerMetadataHandle first_trailers =
+      Arena::MakePooledForOverwrite<ServerMetadata>();
+  first_trailers->Set(GrpcStatusMetadata(), GRPC_STATUS_OK);
+  const StatusFlag first_push_status =
+      filters.PushServerTrailingMetadata(std::move(first_trailers));
+  EXPECT_TRUE(first_push_status.ok());
+  // Second push must fail since trailing metadata was already pushed.
+  ServerMetadataHandle second_trailers =
+      Arena::MakePooledForOverwrite<ServerMetadata>();
+  second_trailers->Set(GrpcStatusMetadata(), GRPC_STATUS_INTERNAL);
+  const StatusFlag second_push_status =
+      filters.PushServerTrailingMetadata(std::move(second_trailers));
+  EXPECT_FALSE(second_push_status.ok());
+  // The pulled trailing metadata must be the one from the first push.
+  Poll<ServerMetadataHandle> pulled_trailers =
+      filters.PullServerTrailingMetadata()();
+  ASSERT_TRUE(pulled_trailers.ready());
+  EXPECT_EQ(pulled_trailers.value()->get(GrpcStatusMetadata()), GRPC_STATUS_OK);
+  const grpc_call_final_info final_info{};
+  filters.Finalize(final_info);
 }
 
 struct ChannelzFilter1 {

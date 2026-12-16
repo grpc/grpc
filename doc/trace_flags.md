@@ -10,6 +10,7 @@ names or glob patterns that provide additional insight into how gRPC C core is
 processing requests via debug logs. Available tracers include:
 
   - api - API calls to the C core.
+  - autosharding_lb - AutoSharding load balancing policy.
   - backend_metric - C++ backend metric recorder APIs.
   - backend_metric_filter - Filter that populates backend metric data in server trailing metadata.
   - bdp_estimator - Behavior of bdp estimation logic.
@@ -66,7 +67,7 @@ processing requests via debug logs. Available tracers include:
   - rls_lb - RLS load balancing policy.
   - round_robin - Round robin load balancing policy.
   - secure_endpoint - Bytes flowing through encrypted channels.
-  - server_channel - Lightweight trace of significant server channel events.
+  - server - Traces significant server events.
   - server_config_selector_interceptor - Traces calls in the server config selector interceptor.
   - stateful_session_filter - Stateful session affinity.
   - subchannel - Connectivity state of subchannels.

@@ -174,26 +174,6 @@ grpc_cc_test(
 )
 
 grpc_cc_test(
-    name = "session_endpoint_test",
-    srcs = ["session_endpoint_test.cc"],
-    external_deps = [
-        "gtest",
-        "absl/status",
-    ],
-    deps = [
-        "//:exec_ctx",
-        "//:gpr",
-        "//:grpc",
-        "//src/core:channel_args",
-        "//src/core:grpc_transport_inproc",
-        "//src/core:notification",
-        "//src/core:session_endpoint",
-        "//test/core/end2end:cq_verifier",
-        "//test/core/test_util:grpc_test_util",
-    ],
-)
-
-grpc_cc_test(
     name = "client_initial_metadata_outstanding_token_test",
     srcs = ["client_initial_metadata_outstanding_token_test.cc"],
     external_deps = [
@@ -213,5 +193,33 @@ grpc_cc_test(
         "//src/core:resource_quota",
         "//src/core:seq",
         "//test/core/promise:test_wakeup_schedulers",
+    ],
+)
+
+grpc_cc_test(
+    name = "inproc_transport_test",
+    srcs = ["inproc_transport_test.cc"],
+    external_deps = [
+        "absl/status",
+        "gtest",
+    ],
+    uses_event_engine = False,
+    uses_polling = False,
+    deps = [
+        "//:config",
+        "//:exec_ctx",
+        "//:grpc",
+        "//:grpc_base",
+        "//:grpc_public_hdrs",
+        "//:iomgr",
+        "//:orphanable",
+        "//:ref_counted_ptr",
+        "//src/core:call_destination",
+        "//src/core:call_spine",
+        "//src/core:channel_args",
+        "//src/core:closure",
+        "//src/core:connectivity_state",
+        "//src/core:error",
+        "//src/core:grpc_transport_inproc",
     ],
 )

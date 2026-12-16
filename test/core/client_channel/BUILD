@@ -37,6 +37,7 @@ grpc_cc_test(
         "//:endpoint_addresses",
         "//:gpr_platform",
         "//:grpc_client_channel",
+        "//:grpc_public_hdrs",
         "//src/core:channel_args",
         "//src/core:subchannel_pool_interface",
         "//test/core/test_util:grpc_test_util",
@@ -107,14 +108,16 @@ grpc_fuzz_test(
         "fuzztest",
         "fuzztest_main",
         "absl/log:log",
+        "absl/status",
         "gtest",
         "absl/strings",
     ],
     deps = [
         "//:grpc",
-        "//src/core:resource_quota",
+        "//src/core:channel_args",
         "//src/core:retry_interceptor",
-        "//test/core/call/yodel:yodel_test",
+        "//test/core/filters:filter_matchers",
+        "//test/core/filters:filter_test",
     ],
 )
 

@@ -42,6 +42,7 @@
 #include "src/core/call/status_util.h"
 #include "src/core/client_channel/client_channel_internal.h"
 #include "src/core/client_channel/client_channel_service_config.h"
+#include "src/core/client_channel/client_channel_utils.h"
 #include "src/core/client_channel/config_selector.h"
 #include "src/core/client_channel/dynamic_filters.h"
 #include "src/core/client_channel/global_subchannel_pool.h"
@@ -56,6 +57,7 @@
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/debug/trace.h"
 #include "src/core/lib/event_engine/channel_args_endpoint_config.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/resolved_address.h"
 #include "src/core/lib/promise/context.h"
 #include "src/core/lib/promise/exec_ctx_wakeup_scheduler.h"
@@ -70,6 +72,7 @@
 #include "src/core/lib/surface/call.h"
 #include "src/core/lib/surface/channel.h"
 #include "src/core/lib/surface/completion_queue.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/load_balancing/child_policy_handler.h"
 #include "src/core/load_balancing/lb_policy.h"
@@ -79,6 +82,7 @@
 #include "src/core/resolver/resolver_registry.h"
 #include "src/core/service_config/service_config_impl.h"
 #include "src/core/telemetry/metrics.h"
+#include "src/core/transport/endpoint_transport.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/json/json.h"
@@ -604,33 +608,6 @@ absl::StatusOr<RefCountedPtr<Channel>> ClientChannel::Create(
       call_destination_factory);
 }
 
-namespace {
-
-std::string GetDefaultAuthorityFromChannelArgs(const ChannelArgs& channel_args,
-                                               absl::string_view target) {
-  std::optional<std::string> default_authority =
-      channel_args.GetOwnedString(GRPC_ARG_DEFAULT_AUTHORITY);
-  if (!default_authority.has_value()) {
-    return CoreConfiguration::Get().resolver_registry().GetDefaultAuthority(
-        target);
-  } else {
-    return std::move(*default_authority);
-  }
-}
-
-std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
-GetStatsPluginGroupFromChannelArgs(const ChannelArgs& channel_args,
-                                   absl::string_view target,
-                                   absl::string_view default_authority) {
-  grpc_event_engine::experimental::ChannelArgsEndpointConfig endpoint_config(
-      channel_args);
-  experimental::StatsPluginChannelScope scope(target, default_authority,
-                                              endpoint_config);
-  return GlobalStatsPluginRegistry::GetStatsPluginsForChannel(scope);
-}
-
-}  // namespace
-
 ClientChannel::ClientChannel(
     std::string target, ChannelArgs channel_args, std::string uri_to_resolve,
     RefCountedPtr<ServiceConfig> default_service_config,
@@ -682,6 +659,12 @@ void ClientChannel::Orphaned() {
   work_serializer_->Run(
       [self]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(*self->work_serializer_) {
         self->DestroyResolverAndLbPolicyLocked();
+        // Fail calls that are waiting for an LB pick.  This is done here
+        // rather than in DestroyResolverAndLbPolicyLocked(), which also runs
+        // when the channel enters IDLE, where calls must keep waiting.  It is
+        // also needed if the channel is already IDLE (no resolver).
+        self->picker_.Set(MakeRefCounted<LoadBalancingPolicy::DropPicker>(
+            absl::UnavailableError("Channel shutdown")));
       });
   // IncreaseCallCount() introduces a phony call and prevents the idle
   // timer from being reset by other threads.
@@ -718,7 +701,7 @@ class ExternalStateWatcher : public RefCounted<ExternalStateWatcher> {
                        Timestamp deadline)
       : channel_(std::move(channel)), cq_(cq), tag_(tag) {
     grpc_cq_begin_op(cq, tag);
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     // Start watch.  This inherits the ref from creation.
     auto watcher =
         MakeOrphanable<Watcher>(RefCountedPtr<ExternalStateWatcher>(this));
@@ -756,7 +739,7 @@ class ExternalStateWatcher : public RefCounted<ExternalStateWatcher> {
   // on the first call.  Subsequent calls will be ignored, because
   // events can come in asynchronously.
   void MaybeStartCompletion(absl::Status status) {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     if (watcher_ == nullptr) return;  // Ignore subsequent notifications.
     // Cancel watch.
     channel_->RemoveConnectivityWatcher(watcher_);
@@ -818,7 +801,7 @@ void ClientChannel::RemoveConnectivityWatcher(
 }
 
 void ClientChannel::GetInfo(const grpc_channel_info* info) {
-  MutexLock lock(&info_mu_);
+  MutexLock lock(info_mu_);
   if (info->lb_policy_name != nullptr) {
     *info->lb_policy_name = gpr_strdup(info_lb_policy_name_.c_str());
   }
@@ -870,17 +853,25 @@ grpc_call* ClientChannel::CreateCall(
     grpc_call* parent_call, uint32_t propagation_mask,
     grpc_completion_queue* cq, grpc_pollset_set* /*pollset_set_alternative*/,
     Slice path, std::optional<Slice> authority, Timestamp deadline,
-    bool /*registered_method*/,
+    bool registered_method,
     std::optional<absl::FunctionRef<void(Arena*)>> arena_init_function) {
-  auto arena = call_arena_allocator()->MakeArena();
+  RefCountedPtr<Arena> arena = call_arena_allocator()->MakeArena();
   arena->SetContext<grpc_event_engine::experimental::EventEngine>(
       event_engine());
+  // TODO(akshitpatel): [PH2][P1] : Remove this once OnFinalize is removed.
+  if ((IsPh2ClientEnabled() || IsPh2ClientServerEnabled()) &&
+      channel_args_.GetString(GRPC_ARG_PREFERRED_TRANSPORT_PROTOCOLS)
+              .value_or("h2") == "h2") {
+    arena->SetContext<SynchronizedCallFinalInfo>(
+        arena->New<SynchronizedCallFinalInfo>());
+  }
   if (arena_init_function.has_value()) {
     (*arena_init_function)(arena.get());
   }
   return MakeClientCall(parent_call, propagation_mask, cq, std::move(path),
-                        std::move(authority), false, deadline,
-                        compression_options(), std::move(arena), Ref());
+                        std::move(authority), registered_method, deadline,
+                        compression_options(), std::move(arena), Ref(),
+                        stats_plugin_group_.get());
 }
 
 namespace {
@@ -1041,8 +1032,6 @@ void ClientChannel::DestroyResolverAndLbPolicyLocked() {
           << "client_channel=" << this
           << ": shutting down lb_policy=" << lb_policy_.get();
       lb_policy_.reset();
-      picker_.Set(MakeRefCounted<LoadBalancingPolicy::DropPicker>(
-          absl::UnavailableError("Channel shutdown")));
     }
   }
 }
@@ -1312,7 +1301,9 @@ OrphanablePtr<LoadBalancingPolicy> ClientChannel::CreateLbPolicyLocked(
   // channel into TRANSIENT_FAILURE) and make sure we have a queueing picker.
   UpdateStateAndPickerLocked(
       GRPC_CHANNEL_CONNECTING, absl::Status(), "started resolving",
-      MakeRefCounted<LoadBalancingPolicy::QueuePicker>(nullptr));
+      MakeRefCounted<LoadBalancingPolicy::QueuePicker>(
+          nullptr, LoadBalancingPolicy::kDelayTypeConnecting,
+          "client_channel: waiting for initial picker from LB policy"));
   // Now create the LB policy.
   LoadBalancingPolicy::Args lb_policy_args;
   lb_policy_args.work_serializer = work_serializer_;
@@ -1345,7 +1336,7 @@ void ClientChannel::UpdateServiceConfigInControlPlaneLocked(
   saved_config_selector_ = std::move(config_selector);
   // Update the data used by GetChannelInfo().
   {
-    MutexLock lock(&info_mu_);
+    MutexLock lock(info_mu_);
     info_lb_policy_name_ = std::move(lb_policy_name);
     info_service_config_json_ = std::move(service_config_json);
   }
@@ -1438,18 +1429,49 @@ void ClientChannel::StartIdleTimer() {
         if (status.ok()) {
           self->work_serializer_->Run(
               [self]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(*self->work_serializer_) {
-                self->DestroyResolverAndLbPolicyLocked();
-                self->UpdateStateAndPickerLocked(
-                    GRPC_CHANNEL_IDLE, absl::OkStatus(),
-                    "channel entering IDLE", nullptr);
-                // TODO(roth): In case there's a race condition, we
-                // might need to check for any calls that are
-                // queued waiting for a resolver result or an LB
-                // pick.
+                self->EnterIdleLocked();
               });
         }
       },
       std::move(arena)));
+}
+
+void ClientChannel::EnterIdleLocked() {
+  // Do nothing if the channel is shutting down.  Orphaned() tears it down in
+  // its own WorkSerializer callback (which may already have run, in which case
+  // entering IDLE here would replace its DropPicker with a null picker), and
+  // reconnecting here would create a resolver that is never destroyed.
+  // Holding a strong ref also keeps the channel from being orphaned until this
+  // callback returns.
+  const RefCountedPtr<UnstartedCallDestination> strong_ref = RefIfNonZero();
+  if (strong_ref == nullptr) return;
+  // The idle timer saw no calls, but a call may have started since then.  If
+  // one is still in progress, the channel is not idle.
+  if (idle_state_.HasCallsInProgress()) {
+    GRPC_TRACE_LOG(client_channel, INFO)
+        << "client_channel=" << this
+        << ": call started after the idle timer fired; not entering IDLE";
+    return;
+  }
+  GRPC_TRACE_LOG(client_channel, INFO)
+      << "client_channel=" << this << ": entering IDLE";
+  // Publishes only a null picker (no DropPicker), so that calls waiting for
+  // an LB pick keep waiting instead of failing.
+  DestroyResolverAndLbPolicyLocked();
+  UpdateStateAndPickerLocked(GRPC_CHANNEL_IDLE, absl::OkStatus(),
+                             "channel entering IDLE", nullptr);
+  // A call that started after the check above may have seen the old state
+  // in StartCall() (so it did not ask to reconnect) and then found no resolver
+  // result or picker, so it would wait forever.  HasCallsInProgress() is
+  // ordered with the IncreaseCallCount() in StartCall(): any such call either
+  // saw IDLE (and asked to reconnect itself) or is counted here.  So
+  // reconnect on behalf of the calls counted here.
+  if (GPR_UNLIKELY(idle_state_.HasCallsInProgress())) {
+    GRPC_TRACE_LOG(client_channel, INFO)
+        << "client_channel=" << this
+        << ": call started while entering IDLE; reconnecting";
+    TryToConnectLocked();
+  }
 }
 
 absl::StatusOr<RefCountedPtr<const FilterChain>>

@@ -40,10 +40,12 @@
 #include "src/core/ext/transport/chttp2/transport/http2_settings_promises.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
 #include "src/core/ext/transport/chttp2/transport/http2_transport.h"
+#include "src/core/ext/transport/chttp2/transport/http2_transport_stats.h"
 #include "src/core/ext/transport/chttp2/transport/http2_ztrace_collector.h"
 #include "src/core/ext/transport/chttp2/transport/keepalive.h"
 #include "src/core/ext/transport/chttp2/transport/ping_promise.h"
 #include "src/core/ext/transport/chttp2/transport/read_context.h"
+#include "src/core/ext/transport/chttp2/transport/reclaimer.h"
 #include "src/core/ext/transport/chttp2/transport/security_frame.h"
 #include "src/core/ext/transport/chttp2/transport/stream.h"
 #include "src/core/ext/transport/chttp2/transport/stream_data_queue.h"
@@ -113,7 +115,7 @@ class Http2ClientTransport final : public ClientTransport,
   //////////////////////////////////////////////////////////////////////////////
   // Deprecated Stuff
 
-  // TODO(tjagtap) : [PH2][EXT] : Remove after event engine rollout
+  // TODO(tjagtap) [PH2][P4][EXT] Remove after event engine rollout
   void SetPollset(grpc_stream*, grpc_pollset*) override {}
   void SetPollsetSet(grpc_stream*, grpc_pollset_set*) override {}
 
@@ -289,6 +291,12 @@ class Http2ClientTransport final : public ClientTransport,
   // add frames to this buffer in PrepareControlFrames, they can use this to
   // do post processing after the write is done.
   void NotifyUrgentFramesWriteDone();
+
+  void StartWriteCycle() {
+    transport_write_context_.StartWriteCycle();
+    http2_transport_stats_.BeginWrite(
+        transport_write_context_.GetWriteCycle().GetTargetWriteSize());
+  }
 
   absl::Status DequeueStreamFrames(RefCountedPtr<Stream> stream,
                                    WriteCycle& write_cycle);
@@ -522,7 +530,8 @@ class Http2ClientTransport final : public ClientTransport,
   //////////////////////////////////////////////////////////////////////////////
   // Ping Keepalive and Goaway
 
-  void MaybeSpawnPingTimeout(std::optional<uint64_t> opaque_data);
+  void MaybeSpawnPingTimeout(
+      std::optional<PingManager::PingTimeoutArgs> ping_timeout_args);
   void MaybeSpawnDelayedPing(std::optional<Duration> delayed_ping_wait);
 
   auto SendPing(absl::AnyInvocable<void()> on_initiate, bool important) {
@@ -532,7 +541,7 @@ class Http2ClientTransport final : public ClientTransport,
   auto WaitForPingAck() { return ping_manager_->WaitForPingAck(); }
 
   Duration NextAllowedPingInterval() {
-    MutexLock lock(&transport_mutex_);
+    MutexLock lock(transport_mutex_);
     return (!keepalive_permit_without_calls_ &&
             GetActiveStreamCountLocked() == 0)
                ? Duration::Hours(2)
@@ -573,6 +582,18 @@ class Http2ClientTransport final : public ClientTransport,
   // corresponding (failed) absl status.
   absl::Status HandleError(RefCountedPtr<Stream> stream, Http2Status status,
                            DebugLocation whence = {});
+
+  // Handles the error by delegating to HandleError(RefCountedPtr<Stream>, ...).
+  // Looks up `stream_id` only for stream errors and passes nullptr for
+  // connection errors.
+  absl::Status HandleError(const uint32_t stream_id, Http2Status status,
+                           DebugLocation whence = {}) {
+    RefCountedPtr<Stream> stream =
+        status.GetType() == Http2Status::Http2ErrorType::kStreamError
+            ? LookupStream(stream_id)
+            : nullptr;
+    return HandleError(std::move(stream), std::move(status), whence);
+  }
 
   //////////////////////////////////////////////////////////////////////////////
   // Misc Transport Stuff
@@ -693,6 +714,7 @@ class Http2ClientTransport final : public ClientTransport,
   RefCountedPtr<StateWatcher> watcher_ ABSL_GUARDED_BY(transport_mutex_);
 
   bool should_reset_ping_clock_;
+  Http2TransportStats http2_transport_stats_;
   ReadContext read_context_;
 
   // Transport wide write context. This is used to track the state of the
