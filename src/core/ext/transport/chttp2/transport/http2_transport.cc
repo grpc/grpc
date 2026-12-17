@@ -62,6 +62,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 
 #define GRPC_ARG_HTTP2_PING_ON_RST_STREAM_PERCENT \
   "grpc.http2.ping_on_rst_stream_percent"
@@ -446,17 +447,30 @@ std::string TarpitEntry::DebugString() const {
 ///////////////////////////////////////////////////////////////////////////////
 // TarpitManager implementation
 
+namespace {
+
+Duration ReadTarpitDuration(const ChannelArgs& channel_args,
+                            const absl::string_view arg_name,
+                            const Duration default_duration) {
+  const Duration duration =
+      channel_args.GetDurationFromIntMillis(arg_name).value_or(
+          default_duration);
+  return Duration::Milliseconds(ClampToNonNegativeInt(duration.millis()));
+}
+
+}  // namespace
+
 TarpitManager::TarpitManager(const ChannelArgs& channel_args)
     : allow_tarpit_(
           channel_args.GetBool(GRPC_ARG_HTTP_ALLOW_TARPIT).value_or(true)),
-      min_tarpit_duration_(
-          channel_args
-              .GetDurationFromIntMillis(GRPC_ARG_HTTP_TARPIT_MIN_DURATION_MS)
-              .value_or(Duration::Milliseconds(100))),
-      max_tarpit_duration_(
-          channel_args
-              .GetDurationFromIntMillis(GRPC_ARG_HTTP_TARPIT_MAX_DURATION_MS)
-              .value_or(Duration::Seconds(1))),
+      min_tarpit_duration_(ReadTarpitDuration(
+          /*channel_args=*/channel_args,
+          /*arg_name=*/GRPC_ARG_HTTP_TARPIT_MIN_DURATION_MS,
+          /*default_duration=*/Duration::Milliseconds(100))),
+      max_tarpit_duration_(ReadTarpitDuration(
+          /*channel_args=*/channel_args,
+          /*arg_name=*/GRPC_ARG_HTTP_TARPIT_MAX_DURATION_MS,
+          /*default_duration=*/Duration::Seconds(1))),
       receiver_(std::numeric_limits<size_t>::max()),
       sender_(receiver_.MakeSender()) {
   GRPC_CHECK_LE(min_tarpit_duration_, max_tarpit_duration_);

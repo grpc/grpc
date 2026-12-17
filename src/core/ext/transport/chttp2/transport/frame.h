@@ -205,10 +205,10 @@ using Http2Frame =
 // No validation on the header is done during parsing - the fields should be
 // instead interpreted by the frame type parser.
 struct Http2FrameHeader {
-  uint32_t length;
-  uint8_t type;
-  uint8_t flags;
-  uint32_t stream_id;
+  uint32_t length = 0u;
+  uint8_t type = 0u;
+  uint8_t flags = 0u;
+  uint32_t stream_id = 0u;
   // Serialize header to 9 byte long buffer output
   // Crashes if length > 16777215 (as this is unencodable)
   void Serialize(uint8_t* output) const;
@@ -226,7 +226,7 @@ struct Http2FrameHeader {
 // Parsing & serialization
 
 struct SerializeReturn {
-  bool should_reset_ping_clock;
+  bool should_reset_ping_clock = false;
 };
 
 // Given a frame header and a payload, parse the payload into a frame and
