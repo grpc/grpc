@@ -332,136 +332,153 @@ TEST(ChannelInitServerFilterTest, BeforeAllBecomesSinkToBottom) {
   // The expected filter order, both old and new behavior should generate
   // this output.
   std::vector<std::string> expected_filters({"a", "b", "c", "terminator"});
-  {
-    ChannelInit::Builder b1{/*fix_v3_filter_stack_server_side_ordering=*/false};
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("a")).BeforeAll();
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("b"));
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("c"));
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator"))
-        .Terminal();
-    EXPECT_EQ(GetFilterNames(b1.Build(), GRPC_SERVER_CHANNEL, ChannelArgs()),
-              expected_filters);
-  }
-  {
-    ChannelInit::Builder b2{/*fix_v3_filter_stack_server_side_ordering=*/true};
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("a")).SinkToBottom();
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("b"));
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("c"));
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator"))
-        .Terminal();
-    EXPECT_EQ(GetFilterNames(b2.Build(), GRPC_SERVER_CHANNEL, ChannelArgs()),
-              expected_filters);
-  }
+  auto make_channel_init = [](bool fix_v3_filter_stack_server_side_ordering) {
+    ChannelInit::Builder b{fix_v3_filter_stack_server_side_ordering};
+    auto& reg_a = b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("a"));
+    if (fix_v3_filter_stack_server_side_ordering) {
+      reg_a.SinkToBottom();
+    } else {
+      reg_a.BeforeAll();
+    }
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("b"));
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("c"));
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator")).Terminal();
+    return b.Build();
+  };
+
+  EXPECT_EQ(
+      GetFilterNames(
+          make_channel_init(/*fix_v3_filter_stack_server_side_ordering=*/false),
+          GRPC_SERVER_CHANNEL, ChannelArgs()),
+      expected_filters);
+  EXPECT_EQ(
+      GetFilterNames(
+          make_channel_init(/*fix_v3_filter_stack_server_side_ordering=*/true),
+          GRPC_SERVER_CHANNEL, ChannelArgs()),
+      expected_filters);
 }
 
 TEST(ChannelInitServerFilterTest, OrderingConstraintsAreSatisfied) {
   std::vector<std::string> expected_filters({"c", "b", "a", "terminator"});
-  {
-    ChannelInit::Builder b1{/*fix_v3_filter_stack_server_side_ordering=*/false};
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("a")).SinkToBottom();
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("b"));
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("c")).FloatToTop();
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator"))
-        .Terminal();
-    EXPECT_EQ(GetFilterNames(b1.Build(), GRPC_SERVER_CHANNEL, ChannelArgs()),
-              std::vector<std::string>({"c", "b", "a", "terminator"}));
-  }
-  {
-    ChannelInit::Builder b2{/*fix_v3_filter_stack_server_side_ordering=*/true};
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("a")).FloatToTop();
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("b"));
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("c")).SinkToBottom();
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator"))
-        .Terminal();
-    EXPECT_EQ(GetFilterNames(b2.Build(), GRPC_SERVER_CHANNEL, ChannelArgs()),
-              std::vector<std::string>({"c", "b", "a", "terminator"}));
-  }
+  auto make_channel_init = [](bool fix_v3_filter_stack_server_side_ordering) {
+    ChannelInit::Builder b{fix_v3_filter_stack_server_side_ordering};
+    auto& reg_a = b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("a"));
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("b"));
+    auto& reg_c = b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("c"));
+    if (fix_v3_filter_stack_server_side_ordering) {
+      reg_a.FloatToTop();
+      reg_c.SinkToBottom();
+    } else {
+      reg_a.SinkToBottom();
+      reg_c.FloatToTop();
+    }
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator")).Terminal();
+    return b.Build();
+  };
+
+  EXPECT_EQ(
+      GetFilterNames(
+          make_channel_init(/*fix_v3_filter_stack_server_side_ordering=*/false),
+          GRPC_SERVER_CHANNEL, ChannelArgs()),
+      expected_filters);
+  EXPECT_EQ(
+      GetFilterNames(
+          make_channel_init(/*fix_v3_filter_stack_server_side_ordering=*/true),
+          GRPC_SERVER_CHANNEL, ChannelArgs()),
+      expected_filters);
 }
 
 TEST(ChannelInitServerFilterTest, AfterBecomesBefore) {
   std::vector<std::string> expected_filters(
       {"Filter2", "Filter1", "Filter3", "Terminator"});
-  {
-    ChannelInit::Builder b1{/*fix_v3_filter_stack_server_side_ordering=*/false};
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter2"));
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter1"))
-        .After({FilterNamed("Filter2")->name});
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter3"));
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Terminator"))
-        .Terminal();
-    EXPECT_EQ(GetFilterNames(b1.Build(), GRPC_SERVER_CHANNEL, ChannelArgs()),
-              expected_filters);
-  }
-  {
-    ChannelInit::Builder b2{/*fix_v3_filter_stack_server_side_ordering=*/true};
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter2"));
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter1"))
-        .Before({FilterNamed("Filter2")->name});
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter3"));
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Terminator"))
-        .Terminal();
-    EXPECT_EQ(GetFilterNames(b2.Build(), GRPC_SERVER_CHANNEL, ChannelArgs()),
-              expected_filters);
-  }
+  auto make_channel_init = [](bool fix_v3_filter_stack_server_side_ordering) {
+    ChannelInit::Builder b{fix_v3_filter_stack_server_side_ordering};
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter2"));
+    auto& reg_1 = b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter1"));
+    if (fix_v3_filter_stack_server_side_ordering) {
+      reg_1.Before({FilterNamed("Filter2")->name});
+    } else {
+      reg_1.After({FilterNamed("Filter2")->name});
+    }
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter3"));
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Terminator")).Terminal();
+    return b.Build();
+  };
+
+  EXPECT_EQ(
+      GetFilterNames(
+          make_channel_init(/*fix_v3_filter_stack_server_side_ordering=*/false),
+          GRPC_SERVER_CHANNEL, ChannelArgs()),
+      expected_filters);
+  EXPECT_EQ(
+      GetFilterNames(
+          make_channel_init(/*fix_v3_filter_stack_server_side_ordering=*/true),
+          GRPC_SERVER_CHANNEL, ChannelArgs()),
+      expected_filters);
 }
 
 TEST(ChannelInitServerFilterTest, BeforeBecomesAfter) {
   std::vector<std::string> expected_filters(
       {"Filter2", "Filter1", "Filter3", "Terminator"});
-  {
-    ChannelInit::Builder b1{/*fix_v3_filter_stack_server_side_ordering=*/false};
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter2"))
-        .Before({FilterNamed("Filter1")->name});
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter1"));
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter3"));
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Terminator"))
-        .Terminal();
-    EXPECT_EQ(GetFilterNames(b1.Build(), GRPC_SERVER_CHANNEL, ChannelArgs()),
-              expected_filters);
-  }
-  {
-    ChannelInit::Builder b2{/*fix_v3_filter_stack_server_side_ordering=*/true};
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter2"))
-        .After({FilterNamed("Filter1")->name});
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter1"));
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter3"));
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Terminator"))
-        .Terminal();
-    EXPECT_EQ(GetFilterNames(b2.Build(), GRPC_SERVER_CHANNEL, ChannelArgs()),
-              expected_filters);
-  }
+  auto make_channel_init = [](bool fix_v3_filter_stack_server_side_ordering) {
+    ChannelInit::Builder b{fix_v3_filter_stack_server_side_ordering};
+    auto& reg_2 = b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter2"));
+    if (fix_v3_filter_stack_server_side_ordering) {
+      reg_2.After({FilterNamed("Filter1")->name});
+    } else {
+      reg_2.Before({FilterNamed("Filter1")->name});
+    }
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter1"));
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Filter3"));
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("Terminator")).Terminal();
+    return b.Build();
+  };
+
+  EXPECT_EQ(
+      GetFilterNames(
+          make_channel_init(/*fix_v3_filter_stack_server_side_ordering=*/false),
+          GRPC_SERVER_CHANNEL, ChannelArgs()),
+      expected_filters);
+  EXPECT_EQ(
+      GetFilterNames(
+          make_channel_init(/*fix_v3_filter_stack_server_side_ordering=*/true),
+          GRPC_SERVER_CHANNEL, ChannelArgs()),
+      expected_filters);
 }
 
 TEST(ChannelInitServerFilterTest, SinkToBottomBecomesFloatToTop) {
   std::vector<std::string> expected_filters({"b", "c", "a", "terminator"});
-  {
-    ChannelInit::Builder b1{/*fix_v3_filter_stack_server_side_ordering=*/false};
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("a")).SinkToBottom();
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("b"));
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("c"));
-    b1.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator"))
-        .Terminal();
-    EXPECT_EQ(GetFilterNames(b1.Build(), GRPC_SERVER_CHANNEL, ChannelArgs()),
-              expected_filters);
-  }
-  {
-    ChannelInit::Builder b2{/*fix_v3_filter_stack_server_side_ordering=*/true};
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("a")).FloatToTop();
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("b"));
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("c"));
-    b2.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator"))
-        .Terminal();
-    EXPECT_EQ(GetFilterNames(b2.Build(), GRPC_SERVER_CHANNEL, ChannelArgs()),
-              expected_filters);
-  }
+  auto make_channel_init = [](bool fix_v3_filter_stack_server_side_ordering) {
+    ChannelInit::Builder b{fix_v3_filter_stack_server_side_ordering};
+    auto& reg_a = b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("a"));
+    if (fix_v3_filter_stack_server_side_ordering) {
+      reg_a.FloatToTop();
+    } else {
+      reg_a.SinkToBottom();
+    }
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("b"));
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("c"));
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator")).Terminal();
+    return b.Build();
+  };
+
+  EXPECT_EQ(
+      GetFilterNames(
+          make_channel_init(/*fix_v3_filter_stack_server_side_ordering=*/false),
+          GRPC_SERVER_CHANNEL, ChannelArgs()),
+      expected_filters);
+  EXPECT_EQ(
+      GetFilterNames(
+          make_channel_init(/*fix_v3_filter_stack_server_side_ordering=*/true),
+          GRPC_SERVER_CHANNEL, ChannelArgs()),
+      expected_filters);
 }
 
 TEST(ChannelInitClientV3FilterTest, ClientOrderingIsUnchanged) {
   std::vector<std::string> expected{"A", "B", "C"};
   auto get_registration_order =
       [](bool fix_v3_filter_stack_server_side_ordering) {
-        ChannelInit::Builder b{
-            /*fix_v3_filter_stack_server_side_ordering=*/true};
+        ChannelInit::Builder b{fix_v3_filter_stack_server_side_ordering};
         b.RegisterFilter<V3FilterA>(GRPC_CLIENT_CHANNEL).FloatToTop();
         b.RegisterFilter<V3FilterB>(GRPC_CLIENT_CHANNEL);
         b.RegisterFilter<V3FilterC>(GRPC_CLIENT_CHANNEL).SinkToBottom();
@@ -485,9 +502,16 @@ TEST(ChannelInitServerV3FilterTest, SinkToBottomBecomesFloatToTop) {
   auto get_registration_order =
       [](bool fix_v3_filter_stack_server_side_ordering) {
         ChannelInit::Builder b{fix_v3_filter_stack_server_side_ordering};
-        b.RegisterFilter<V3FilterA>(GRPC_SERVER_CHANNEL).FloatToTop();
+        auto& reg_a = b.RegisterFilter<V3FilterA>(GRPC_SERVER_CHANNEL);
         b.RegisterFilter<V3FilterB>(GRPC_SERVER_CHANNEL);
-        b.RegisterFilter<V3FilterC>(GRPC_SERVER_CHANNEL).SinkToBottom();
+        auto& reg_c = b.RegisterFilter<V3FilterC>(GRPC_SERVER_CHANNEL);
+        if (fix_v3_filter_stack_server_side_ordering) {
+          reg_a.FloatToTop();
+          reg_c.SinkToBottom();
+        } else {
+          reg_a.SinkToBottom();
+          reg_c.FloatToTop();
+        }
         auto init = b.Build();
         std::vector<std::string> order;
         ChannelArgs args = ChannelArgs().Set(
@@ -499,18 +523,23 @@ TEST(ChannelInitServerV3FilterTest, SinkToBottomBecomesFloatToTop) {
 
   EXPECT_EQ(get_registration_order(
                 /*fix_v3_filter_stack_server_side_ordering=*/false),
-            std::vector<std::string>({"A", "B", "C"}));
+            std::vector<std::string>({"C", "B", "A"}));
 
   EXPECT_EQ(
       get_registration_order(/*fix_v3_filter_stack_server_side_ordering=*/true),
-      std::vector<std::string>({"C", "B", "A"}));
+      std::vector<std::string>({"A", "B", "C"}));
 }
 
-TEST(ChannelInitServerV3FilterTest, BeforeAllBecomesTheLast) {
+TEST(ChannelInitServerV3FilterTest, BeforeAllBecomesSinkToBottom) {
   auto get_registration_order =
       [](bool fix_v3_filter_stack_server_side_ordering) {
         ChannelInit::Builder b{fix_v3_filter_stack_server_side_ordering};
-        b.RegisterFilter<V3FilterA>(GRPC_SERVER_CHANNEL).BeforeAll();
+        auto& reg_a = b.RegisterFilter<V3FilterA>(GRPC_SERVER_CHANNEL);
+        if (fix_v3_filter_stack_server_side_ordering) {
+          reg_a.SinkToBottom();
+        } else {
+          reg_a.BeforeAll();
+        }
         b.RegisterFilter<V3FilterB>(GRPC_SERVER_CHANNEL);
         b.RegisterFilter<V3FilterC>(GRPC_SERVER_CHANNEL);
         auto init = b.Build();
@@ -535,9 +564,44 @@ TEST(ChannelInitServerV3FilterTest, BeforeBecomesAfter) {
   auto get_registration_order =
       [](bool fix_v3_filter_stack_server_side_ordering) {
         ChannelInit::Builder b{fix_v3_filter_stack_server_side_ordering};
-        b.RegisterFilter<V3FilterA>(GRPC_SERVER_CHANNEL);
-        b.RegisterFilter<V3FilterB>(GRPC_SERVER_CHANNEL).Before<V3FilterA>();
-        b.RegisterFilter<V3FilterC>(GRPC_SERVER_CHANNEL).After<V3FilterA>();
+        b.RegisterFilter<V3FilterB>(GRPC_SERVER_CHANNEL);
+        b.RegisterFilter<V3FilterC>(GRPC_SERVER_CHANNEL);
+        auto& reg_a = b.RegisterFilter<V3FilterA>(GRPC_SERVER_CHANNEL);
+        if (fix_v3_filter_stack_server_side_ordering) {
+          reg_a.After<V3FilterB>().After<V3FilterC>();
+        } else {
+          reg_a.Before<V3FilterB>().Before<V3FilterC>();
+        }
+        auto init = b.Build();
+        std::vector<std::string> order;
+        ChannelArgs args = ChannelArgs().Set(
+            "ordering_tracker", ChannelArgs::UnownedPointer(&order));
+        InterceptionChainBuilder chain_builder{args};
+        init.AddToInterceptionChainBuilder(GRPC_SERVER_CHANNEL, chain_builder);
+        return order;
+      };
+
+  EXPECT_EQ(get_registration_order(
+                /*fix_v3_filter_stack_server_side_ordering=*/false),
+            std::vector<std::string>({"A", "B", "C"}));
+
+  EXPECT_EQ(
+      get_registration_order(/*fix_v3_filter_stack_server_side_ordering=*/true),
+      std::vector<std::string>({"B", "C", "A"}));
+}
+
+TEST(ChannelInitServerV3FilterTest, AfterBecomesBefore) {
+  auto get_registration_order =
+      [](bool fix_v3_filter_stack_server_side_ordering) {
+        ChannelInit::Builder b{fix_v3_filter_stack_server_side_ordering};
+        b.RegisterFilter<V3FilterB>(GRPC_SERVER_CHANNEL);
+        b.RegisterFilter<V3FilterC>(GRPC_SERVER_CHANNEL);
+        auto& reg_a = b.RegisterFilter<V3FilterA>(GRPC_SERVER_CHANNEL);
+        if (fix_v3_filter_stack_server_side_ordering) {
+          reg_a.Before<V3FilterB>();
+        } else {
+          reg_a.After<V3FilterB>();
+        }
         auto init = b.Build();
         std::vector<std::string> order;
         ChannelArgs args = ChannelArgs().Set(
@@ -553,7 +617,45 @@ TEST(ChannelInitServerV3FilterTest, BeforeBecomesAfter) {
 
   EXPECT_EQ(
       get_registration_order(/*fix_v3_filter_stack_server_side_ordering=*/true),
-      std::vector<std::string>({"C", "A", "B"}));
+      std::vector<std::string>({"A", "B", "C"}));
+}
+
+TEST(ChannelInitServerV3FilterTest, V1AndV3OrderOnSameChannelInit) {
+  ChannelInit::Builder b{/*fix_v3_filter_stack_server_side_ordering=*/true};
+  b.RegisterFilter<V3FilterA>(GRPC_SERVER_CHANNEL).FloatToTop();
+  b.RegisterFilter<V3FilterB>(GRPC_SERVER_CHANNEL);
+  b.RegisterFilter<V3FilterC>(GRPC_SERVER_CHANNEL).SinkToBottom();
+  b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator")).Terminal();
+  auto init = b.Build();
+
+  EXPECT_EQ(GetFilterNames(init, GRPC_SERVER_CHANNEL, ChannelArgs()),
+            std::vector<std::string>({"C", "B", "A", "terminator"}));
+
+  std::vector<std::string> v3_order;
+  ChannelArgs args = ChannelArgs().Set("ordering_tracker",
+                                       ChannelArgs::UnownedPointer(&v3_order));
+  InterceptionChainBuilder chain_builder{args};
+  init.AddToInterceptionChainBuilder(GRPC_SERVER_CHANNEL, chain_builder);
+  EXPECT_EQ(v3_order, std::vector<std::string>({"A", "B", "C"}));
+}
+
+TEST(ChannelInitServerV3FilterTest, UnconstrainedTieBreakingPreserved) {
+  ChannelInit::Builder b{/*fix_v3_filter_stack_server_side_ordering=*/true};
+  b.RegisterFilter<V3FilterC>(GRPC_SERVER_CHANNEL);
+  b.RegisterFilter<V3FilterA>(GRPC_SERVER_CHANNEL);
+  b.RegisterFilter<V3FilterB>(GRPC_SERVER_CHANNEL);
+  b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator")).Terminal();
+  auto init = b.Build();
+
+  EXPECT_EQ(GetFilterNames(init, GRPC_SERVER_CHANNEL, ChannelArgs()),
+            std::vector<std::string>({"A", "B", "C", "terminator"}));
+
+  std::vector<std::string> v3_order;
+  ChannelArgs args = ChannelArgs().Set("ordering_tracker",
+                                       ChannelArgs::UnownedPointer(&v3_order));
+  InterceptionChainBuilder chain_builder{args};
+  init.AddToInterceptionChainBuilder(GRPC_SERVER_CHANNEL, chain_builder);
+  EXPECT_EQ(v3_order, std::vector<std::string>({"A", "B", "C"}));
 }
 
 TEST(ChannelInitDeathTest, AmbiguousTopCrashes) {
