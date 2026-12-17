@@ -26,6 +26,9 @@
 
 #include <memory>
 #include <string>
+#include <thread>
+#include <tuple>
+#include <vector>
 
 #include "test/core/test_util/port.h"
 #include "test/core/test_util/postmortem.h"
@@ -35,6 +38,8 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/log/log.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 
 namespace grpc {
@@ -50,16 +55,32 @@ constexpr char kMessage[] = "Hello";
 
 class SslCredentialsTest : public ::testing::Test {
  protected:
-  void RunServer(absl::Notification* notification) {
-    std::string root_cert = grpc_core::testing::GetFileContents(kCaCertPath);
+  void RunServer(absl::Notification* notification,
+                 absl::string_view ca_cert_path = kCaCertPath,
+                 absl::string_view server_cert_path = kServerCertPath,
+                 absl::string_view server_key_path = kServerKeyPath,
+                 bool force_client_auth = true) {
+    RunServerWithRootCert(
+        notification,
+        force_client_auth
+            ? grpc_core::testing::GetFileContents(std::string(ca_cert_path))
+            : "",
+        server_cert_path, server_key_path, force_client_auth);
+  }
+
+  void RunServerWithRootCert(
+      absl::Notification* notification, const std::string& root_cert,
+      absl::string_view server_cert_path = kServerCertPath,
+      absl::string_view server_key_path = kServerKeyPath,
+      bool force_client_auth = true) {
     grpc::SslServerCredentialsOptions::PemKeyCertPair key_cert_pair = {
-        grpc_core::testing::GetFileContents(kServerKeyPath),
-        grpc_core::testing::GetFileContents(kServerCertPath)};
+        grpc_core::testing::GetFileContents(std::string(server_key_path)),
+        grpc_core::testing::GetFileContents(std::string(server_cert_path))};
     // TODO(gtcooke94) Parametrize this test for TLS and mTLS as well
     grpc::SslServerCredentialsOptions ssl_options;
     ssl_options.pem_key_cert_pairs.push_back(key_cert_pair);
     ssl_options.pem_root_certs = root_cert;
-    ssl_options.force_client_auth = true;
+    ssl_options.force_client_auth = force_client_auth;
 
     grpc::ServerBuilder builder;
     TestServiceImpl service_;
@@ -89,9 +110,12 @@ class SslCredentialsTest : public ::testing::Test {
 
 void DoRpc(const std::string& server_addr,
            const SslCredentialsOptions& ssl_options,
-           grpc_ssl_session_cache* cache, bool expect_session_reuse) {
+           grpc_ssl_session_cache* cache = nullptr,
+           bool expect_session_reuse = false) {
   ChannelArguments channel_args;
-  channel_args.SetPointer(std::string(GRPC_SSL_SESSION_CACHE_ARG), cache);
+  if (cache != nullptr) {
+    channel_args.SetPointer(std::string(GRPC_SSL_SESSION_CACHE_ARG), cache);
+  }
   channel_args.SetSslTargetNameOverride("foo.test.google.fr");
   channel_args.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
 
@@ -221,6 +245,143 @@ TEST_F(SslCredentialsTest, ResumptionFailsDueToNoCapacityInCache) {
 
   grpc_ssl_session_cache_destroy(cache);
 }
+
+#if defined(OPENSSL_IS_BORINGSSL) || OPENSSL_VERSION_NUMBER >= 0x30500000L
+constexpr absl::string_view kCaMldsa44CertPath =
+    "test/core/tsi/test_creds/mldsa/ca_mldsa44.pem";
+constexpr absl::string_view kServerMldsa44CertPath =
+    "test/core/tsi/test_creds/mldsa/server_mldsa44.pem";
+constexpr absl::string_view kServerMldsa44KeyPath =
+    "test/core/tsi/test_creds/mldsa/server_mldsa44.key";
+constexpr absl::string_view kClientMldsa44CertPath =
+    "test/core/tsi/test_creds/mldsa/client_mldsa44.pem";
+constexpr absl::string_view kClientMldsa44KeyPath =
+    "test/core/tsi/test_creds/mldsa/client_mldsa44.key";
+
+constexpr absl::string_view kCaMldsa65CertPath =
+    "test/core/tsi/test_creds/mldsa/ca_mldsa65.pem";
+constexpr absl::string_view kServerMldsa65CertPath =
+    "test/core/tsi/test_creds/mldsa/server_mldsa65.pem";
+constexpr absl::string_view kServerMldsa65KeyPath =
+    "test/core/tsi/test_creds/mldsa/server_mldsa65.key";
+constexpr absl::string_view kClientMldsa65CertPath =
+    "test/core/tsi/test_creds/mldsa/client_mldsa65.pem";
+constexpr absl::string_view kClientMldsa65KeyPath =
+    "test/core/tsi/test_creds/mldsa/client_mldsa65.key";
+
+constexpr absl::string_view kCaMldsa87CertPath =
+    "test/core/tsi/test_creds/mldsa/ca_mldsa87.pem";
+constexpr absl::string_view kServerMldsa87CertPath =
+    "test/core/tsi/test_creds/mldsa/server_mldsa87.pem";
+constexpr absl::string_view kServerMldsa87KeyPath =
+    "test/core/tsi/test_creds/mldsa/server_mldsa87.key";
+constexpr absl::string_view kClientMldsa87CertPath =
+    "test/core/tsi/test_creds/mldsa/client_mldsa87.pem";
+constexpr absl::string_view kClientMldsa87KeyPath =
+    "test/core/tsi/test_creds/mldsa/client_mldsa87.key";
+constexpr absl::string_view kServerChainMldsa87CertPath =
+    "test/core/tsi/test_creds/mldsa/server_chain_mldsa87.pem";
+constexpr absl::string_view kServerChainMldsa87KeyPath =
+    "test/core/tsi/test_creds/mldsa/server_chain_mldsa87.key";
+constexpr absl::string_view kClientChainMldsa87CertPath =
+    "test/core/tsi/test_creds/mldsa/client_chain_mldsa87.pem";
+constexpr absl::string_view kClientChainMldsa87KeyPath =
+    "test/core/tsi/test_creds/mldsa/client_chain_mldsa87.key";
+
+struct MldsaTestParam {
+  std::string test_name;
+  std::vector<absl::string_view> ca_cert_paths;
+  absl::string_view server_cert_path;
+  absl::string_view server_key_path;
+  absl::string_view client_cert_path;
+  absl::string_view client_key_path;
+};
+
+class SslMldsaCredentialsTest
+    : public SslCredentialsTest,
+      public ::testing::WithParamInterface<std::tuple<MldsaTestParam, bool>> {};
+
+TEST_P(SslMldsaCredentialsTest, HandshakeAndRpc) {
+  const MldsaTestParam& param = std::get<0>(GetParam());
+  const bool mutual_tls = std::get<1>(GetParam());
+  server_addr_ = absl::StrCat("127.0.0.1:",
+                              std::to_string(grpc_pick_unused_port_or_die()));
+  std::string root_cert;
+  for (absl::string_view path : param.ca_cert_paths) {
+    absl::StrAppend(&root_cert,
+                    grpc_core::testing::GetFileContents(std::string(path)));
+  }
+  absl::Notification notification;
+  server_thread_ = new std::thread([&]() {
+    RunServerWithRootCert(&notification, mutual_tls ? root_cert : "",
+                          param.server_cert_path, param.server_key_path,
+                          /*force_client_auth=*/mutual_tls);
+  });
+  notification.WaitForNotification();
+
+  grpc::SslCredentialsOptions ssl_options;
+  ssl_options.pem_root_certs = root_cert;
+  if (mutual_tls) {
+    ssl_options.pem_private_key =
+        grpc_core::testing::GetFileContents(std::string(param.client_key_path));
+    ssl_options.pem_cert_chain = grpc_core::testing::GetFileContents(
+        std::string(param.client_cert_path));
+  }
+
+  grpc_ssl_session_cache* cache = grpc_ssl_session_cache_create_lru(16);
+  DoRpc(server_addr_, ssl_options, cache, /*expect_session_reuse=*/false);
+  DoRpc(server_addr_, ssl_options, cache, /*expect_session_reuse=*/true);
+  grpc_ssl_session_cache_destroy(cache);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SslMldsaCredentialsTests, SslMldsaCredentialsTest,
+    ::testing::Combine(
+        ::testing::Values(MldsaTestParam{"Mldsa44",
+                                         {kCaMldsa44CertPath},
+                                         kServerMldsa44CertPath,
+                                         kServerMldsa44KeyPath,
+                                         kClientMldsa44CertPath,
+                                         kClientMldsa44KeyPath},
+                          MldsaTestParam{"Mldsa65",
+                                         {kCaMldsa65CertPath},
+                                         kServerMldsa65CertPath,
+                                         kServerMldsa65KeyPath,
+                                         kClientMldsa65CertPath,
+                                         kClientMldsa65KeyPath},
+                          MldsaTestParam{"Mldsa87",
+                                         {kCaMldsa87CertPath},
+                                         kServerMldsa87CertPath,
+                                         kServerMldsa87KeyPath,
+                                         kClientMldsa87CertPath,
+                                         kClientMldsa87KeyPath},
+                          MldsaTestParam{"Mldsa87Chain",
+                                         {kCaMldsa87CertPath},
+                                         kServerChainMldsa87CertPath,
+                                         kServerChainMldsa87KeyPath,
+                                         kClientChainMldsa87CertPath,
+                                         kClientChainMldsa87KeyPath},
+                          MldsaTestParam{
+                              "MixedMldsa87ServerAndMldsa44Client",
+                              {kCaMldsa87CertPath, kCaMldsa44CertPath},
+                              kServerMldsa87CertPath,
+                              kServerMldsa87KeyPath,
+                              kClientMldsa44CertPath,
+                              kClientMldsa44KeyPath},
+                          MldsaTestParam{"MixedRsaServerAndMldsa65Client",
+                                         {kCaCertPath, kCaMldsa65CertPath},
+                                         kServerCertPath,
+                                         kServerKeyPath,
+                                         kClientMldsa65CertPath,
+                                         kClientMldsa65KeyPath}),
+        ::testing::Bool()),
+    [](const ::testing::TestParamInfo<SslMldsaCredentialsTest::ParamType>&
+           info) {
+      return absl::StrCat(std::get<0>(info.param).test_name, "_",
+                          std::get<1>(info.param) ? "MutualTls" : "Tls");
+    });
+#endif  // defined(OPENSSL_IS_BORINGSSL) || OPENSSL_VERSION_NUMBER >=
+        // 0x30500000L
 
 }  // namespace
 }  // namespace testing
