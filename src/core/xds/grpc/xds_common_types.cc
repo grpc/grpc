@@ -41,11 +41,21 @@ namespace grpc_core {
 // HeaderMutationRules
 //
 
+namespace {
+
+// Headers that are never allowed to be mutated, no matter what the mutation
+// rules say, and even if no mutation rules are configured at all.
+bool IsMutationNeverAllowed(absl::string_view header_name) {
+  return absl::StartsWith(header_name, ":") ||
+         absl::StartsWith(header_name, "grpc-") || header_name == "host";
+}
+
+}  // namespace
+
 bool HeaderMutationRules::IsMutationAllowed(
     const std::string& header_name) const {
   // Regardless of the mutation rules, we never allow certain headers.
-  if (absl::StartsWith(header_name, ":") ||
-      absl::StartsWith(header_name, "grpc-") || header_name == "host") {
+  if (IsMutationNeverAllowed(header_name)) {
     return false;
   }
   // If true, all header mutations are disallowed, regardless of any other
@@ -150,12 +160,10 @@ void ApplyHeaderValueOptionMutation(const XdsHeaderValueOption& header,
 absl::Status ApplyXdsHeaderMutationsRemoval(absl::string_view remove_header,
                                             const HeaderMutationRules* rules,
                                             grpc_metadata_batch& md) {
-  bool allowed = true;
-  bool disallow_is_error = false;
-  if (rules != nullptr) {
-    allowed = rules->IsMutationAllowed(std::string(remove_header));
-    disallow_is_error = rules->disallow_is_error;
-  }
+  const bool allowed =
+      rules != nullptr ? rules->IsMutationAllowed(std::string(remove_header))
+                       : !IsMutationNeverAllowed(remove_header);
+  const bool disallow_is_error = rules != nullptr && rules->disallow_is_error;
   if (allowed) {
     md.Remove(absl::string_view(remove_header));
   } else if (disallow_is_error) {
@@ -168,12 +176,11 @@ absl::Status ApplyXdsHeaderMutationsRemoval(absl::string_view remove_header,
 absl::Status ApplyXdsHeaderMutationsAddition(
     const XdsHeaderValueOption& set_header, const HeaderMutationRules* rules,
     grpc_metadata_batch& md) {
-  bool allowed = true;
-  bool disallow_is_error = false;
-  if (rules != nullptr) {
-    allowed = rules->IsMutationAllowed(std::string(set_header.header.first));
-    disallow_is_error = rules->disallow_is_error;
-  }
+  const bool allowed =
+      rules != nullptr
+          ? rules->IsMutationAllowed(std::string(set_header.header.first))
+          : !IsMutationNeverAllowed(set_header.header.first);
+  const bool disallow_is_error = rules != nullptr && rules->disallow_is_error;
   if (allowed) {
     ApplyHeaderValueOptionMutation(set_header, md);
   } else if (disallow_is_error) {
