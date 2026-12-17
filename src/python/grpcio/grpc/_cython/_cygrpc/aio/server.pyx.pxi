@@ -243,7 +243,7 @@ cdef class _ServicerContext:
     def peer(self):
         cdef char *c_peer = NULL
         c_peer = grpc_call_get_peer(self._rpc_state.call)
-        peer = (<bytes>c_peer).decode('utf8')
+        peer = (<bytes>c_peer).decode('utf-8', 'replace')
         gpr_free(c_peer)
         return peer
 
@@ -260,7 +260,7 @@ cdef class _ServicerContext:
         identity_key = peer_identity_key(query_call)
         query_call.c_call = NULL
         if identity_key:
-            return identity_key.decode('utf8')
+            return identity_key.decode('utf-8', 'replace')
         else:
             return None
 
@@ -272,7 +272,7 @@ cdef class _ServicerContext:
         if bytes_ctx:
             ctx = {}
             for key in bytes_ctx:
-                ctx[key.decode('utf8')] = bytes_ctx[key]
+                ctx[key.decode('utf-8', 'replace')] = bytes_ctx[key]
             return ctx
         else:
             return {}
@@ -1010,7 +1010,9 @@ cdef class AioServer:
         self._shutdown_callback_wrapper = CallbackWrapper(
             self._shutdown_completed,
             self._loop,
-            SERVER_SHUTDOWN_FAILURE_HANDLER)
+            SERVER_SHUTDOWN_FAILURE_HANDLER,
+            None,
+        )
         self._crash_exception = None
 
         if interceptors:
@@ -1052,7 +1054,8 @@ cdef class AioServer:
         cdef CallbackWrapper wrapper = CallbackWrapper(
             future,
             self._loop,
-            REQUEST_REGISTERED_CALL_FAILURE_HANDLER)
+            REQUEST_REGISTERED_CALL_FAILURE_HANDLER,
+            rpc_state)
         cdef RegisteredMethod registered_method = self._server.registered_methods[method]
         error = grpc_server_request_registered_call(
             self._server.c_server, 
@@ -1078,7 +1081,8 @@ cdef class AioServer:
         cdef CallbackWrapper wrapper = CallbackWrapper(
             future,
             self._loop,
-            REQUEST_CALL_FAILURE_HANDLER)
+            REQUEST_CALL_FAILURE_HANDLER,
+            rpc_state)
         error = grpc_server_request_call(
             self._server.c_server, &rpc_state.call, &rpc_state.details,
             &rpc_state.request_metadata,
@@ -1138,9 +1142,9 @@ cdef class AioServer:
                 concurrency_exceeded = self._limiter.limiter_concurrency_exceeded
 
             if method_bytes is not None:
-                method_name = method_bytes.decode()
+                method_name = method_bytes.decode('utf-8', 'replace')
             else:
-                method_name = rpc_state.method().decode()
+                method_name = rpc_state.method().decode('utf-8', 'replace')
 
             # Creates the dedicated RPC coroutine. If we schedule it right now,
             # there is no guarantee if the cancellation listening coroutine is
@@ -1256,8 +1260,11 @@ cdef class AioServer:
         # Ensures the serving task (coroutine) exits.
         try:
             await self._serving_task
-        except _RequestCallError:
-            pass
+        except Exception:
+            # Crashes were already recorded and logged by
+            # _serving_task_crash_handler.
+            if self._crash_exception is None:
+                _LOGGER.exception('Serving task failed during shutdown')
 
     async def shutdown(self, grace):
         """Gracefully shutdown the Core server.

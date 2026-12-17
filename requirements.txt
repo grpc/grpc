@@ -5,4 +5,4 @@ cython==3.2.8
 protobuf>=7.35.1,<8.0.0
 typing-extensions==4.12.2
 wheel>=0.29
-setuptools>=77.0.1
+setuptools>=78.1.1

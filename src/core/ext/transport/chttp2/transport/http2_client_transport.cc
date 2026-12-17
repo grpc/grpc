@@ -78,6 +78,7 @@
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/promise_endpoint.h"
 #include "src/core/lib/transport/transport.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/latent_see.h"
@@ -590,12 +591,12 @@ Http2Status Http2ClientTransport::ProcessMetadata(
   GRPC_HTTP2_CLIENT_DLOG << "Http2ClientTransport::ProcessMetadata";
   if (assembler.IsReady()) {
     ValueOrHttp2Status<ServerMetadataHandle> read_result =
-        assembler.ReadMetadata(read_context_.parser(),
-                               !read_context_.HeaderHasEndStream(),
-                               /*max_header_list_size_soft_limit=*/
-                               read_context_.soft_limit(),
-                               /*max_header_list_size_hard_limit=*/
-                               settings_->acked().max_header_list_size());
+        assembler.ReadMetadata(
+            read_context_.parser(), !read_context_.HeaderHasEndStream(),
+            /*max_header_list_size_soft_limit=*/
+            read_context_.soft_limit(),
+            /*max_header_list_size_hard_limit=*/
+            settings_->acked().max_header_list_size(), stream->GetCallTracer());
     if (read_result.IsOk()) {
       ServerMetadataHandle metadata = TakeValue(std::move(read_result));
       if (read_context_.HeaderHasEndStream()) {
@@ -664,8 +665,7 @@ auto Http2ClientTransport::ReadAndProcessOneFrame() {
                                         TakeValue(std::move(payload)));
                   if (GPR_UNLIKELY(!frame.IsOk())) {
                     return HandleError(
-                        LookupStream(
-                            read_context_.GetCurrentFrameHeader().stream_id),
+                        read_context_.GetCurrentFrameHeader().stream_id,
                         ValueOrHttp2Status<Http2Frame>::TakeStatus(
                             std::move(frame)));
                   }
@@ -673,8 +673,7 @@ auto Http2ClientTransport::ReadAndProcessOneFrame() {
                       ProcessOneIncomingFrame(TakeValue(std::move(frame)));
                   if (GPR_UNLIKELY(!status.IsOk())) {
                     return HandleError(
-                        LookupStream(
-                            read_context_.GetCurrentFrameHeader().stream_id),
+                        read_context_.GetCurrentFrameHeader().stream_id,
                         std::move(status));
                   }
                   return absl::OkStatus();
@@ -875,7 +874,11 @@ absl::Status Http2ClientTransport::PrepareControlFrames() {
     MaybeSpawnDelayedPing(ping_manager_->MaybeGetSerializedPingFrames(
         frame_sender, NextAllowedPingInterval()));
     MaybeGetWindowUpdateFrames(frame_sender);
-    security_frame_handler_->MaybeAppendSecurityFrame(frame_sender);
+    Http2Status security_frame_status =
+        security_frame_handler_->MaybeAppendSecurityFrame(frame_sender);
+    if (GPR_UNLIKELY(!security_frame_status.IsOk())) {
+      return HandleError(/*stream=*/nullptr, std::move(security_frame_status));
+    }
   }
 
   if (apply_status != http2::Http2ErrorCode::kNoError) {
@@ -951,6 +954,21 @@ absl::Status Http2ClientTransport::DequeueStreamFrames(
       stream->DequeueFrames(tokens, stream_flow_control_tokens,
                             settings_->peer().max_frame_size(), encoder_,
                             frame_sender);
+  // Record kStart and kHeadWritten when initial metadata is dequeued, before
+  // consuming outgoing DATA frame flow-control tokens so flow-control
+  // snapshots reflect pre-DATA window state.
+  // TODO(vidhikpatel): [PH2][P2] Once MAX_CONCURRENT_STREAMS queuing is added
+  // for new streams, move kStart before that queuing check (ideally where a new
+  // stream is assigned its stream_id).
+  if (result.IsInitialMetadataDequeued()) {
+    CallTracer* const call_tracer = stream->GetCallTracer();
+    Http2TransportStats::MaybeRecordHttpAnnotation(
+        call_tracer, HttpAnnotation::Type::kStart, flow_control_,
+        stream->GetStreamFlowControl());
+    Http2TransportStats::MaybeRecordHttpAnnotation(
+        call_tracer, HttpAnnotation::Type::kHeadWritten, flow_control_,
+        stream->GetStreamFlowControl(), write_cycle.GetTargetWriteSize());
+  }
   ProcessOutgoingDataFrameFlowControl(stream->GetStreamFlowControl(),
                                       result.flow_control_tokens_consumed);
 
@@ -1001,6 +1019,9 @@ absl::Status Http2ClientTransport::DequeueStreamFrames(
     GRPC_HTTP2_CLIENT_DLOG << "Http2ClientTransport::DequeueStreamFrames "
                               "HalfCloseDequeued stream_id = "
                            << stream->GetStreamId();
+    Http2TransportStats::MaybeRecordHttpAnnotation(
+        stream->GetCallTracer(), HttpAnnotation::Type::kEnd, flow_control_,
+        stream->GetStreamFlowControl());
     HandleStreamStateChange(*stream, stream->OnHalfCloseSent());
   }
   if (result.IsResetStreamDequeued()) {
@@ -1344,6 +1365,7 @@ absl::Status Http2ClientTransport::HandleError(RefCountedPtr<Stream> stream,
         status.GetAbslStreamError(), whence);
     return absl::OkStatus();
   } else if (error_type == Http2Status::Http2ErrorType::kConnectionError) {
+    GRPC_DCHECK(stream == nullptr);
     GRPC_HTTP2_CLIENT_ERROR_DLOG
         << "Http2ClientTransport::HandleError Connection Error:"
         << status.DebugString();

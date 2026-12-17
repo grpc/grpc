@@ -234,6 +234,7 @@ libs:
   - src/core/client_channel/client_channel_filter.h
   - src/core/client_channel/client_channel_internal.h
   - src/core/client_channel/client_channel_service_config.h
+  - src/core/client_channel/client_channel_utils.h
   - src/core/client_channel/config_selector.h
   - src/core/client_channel/connector.h
   - src/core/client_channel/direct_channel.h
@@ -1222,6 +1223,7 @@ libs:
   - src/core/resolver/dns/service_config_helper.h
   - src/core/resolver/endpoint_addresses.h
   - src/core/resolver/fake/fake_resolver.h
+  - src/core/resolver/google_c2p/google_c2p_resolver.h
   - src/core/resolver/polling_resolver.h
   - src/core/resolver/resolver.h
   - src/core/resolver/resolver_factory.h
@@ -1450,6 +1452,7 @@ libs:
   - src/core/client_channel/client_channel_filter.cc
   - src/core/client_channel/client_channel_plugin.cc
   - src/core/client_channel/client_channel_service_config.cc
+  - src/core/client_channel/client_channel_utils.cc
   - src/core/client_channel/direct_channel.cc
   - src/core/client_channel/dynamic_filters.cc
   - src/core/client_channel/global_subchannel_pool.cc
@@ -2555,6 +2558,7 @@ libs:
   - src/core/client_channel/client_channel_filter.h
   - src/core/client_channel/client_channel_internal.h
   - src/core/client_channel/client_channel_service_config.h
+  - src/core/client_channel/client_channel_utils.h
   - src/core/client_channel/config_selector.h
   - src/core/client_channel/connector.h
   - src/core/client_channel/direct_channel.h
@@ -3135,6 +3139,7 @@ libs:
   - src/core/client_channel/client_channel_filter.cc
   - src/core/client_channel/client_channel_plugin.cc
   - src/core/client_channel/client_channel_service_config.cc
+  - src/core/client_channel/client_channel_utils.cc
   - src/core/client_channel/direct_channel.cc
   - src/core/client_channel/dynamic_filters.cc
   - src/core/client_channel/global_subchannel_pool.cc
@@ -4157,6 +4162,7 @@ libs:
   - include/grpcpp/generic/callback_generic_service.h
   - include/grpcpp/generic/generic_stub.h
   - include/grpcpp/generic/generic_stub_callback.h
+  - include/grpcpp/google_c2p.h
   - include/grpcpp/grpcpp.h
   - include/grpcpp/health_check_service_interface.h
   - include/grpcpp/impl/allowed_call_context_types.h
@@ -4309,6 +4315,7 @@ libs:
   - src/cpp/client/create_channel_internal.cc
   - src/cpp/client/create_channel_posix.cc
   - src/cpp/client/global_callback_hook.cc
+  - src/cpp/client/google_c2p.cc
   - src/cpp/client/insecure_credentials.cc
   - src/cpp/client/secure_credentials.cc
   - src/cpp/client/xds_credentials.cc
@@ -6034,7 +6041,8 @@ targets:
   gtest: true
   build: test
   language: c++
-  headers: []
+  headers:
+  - test/core/event_engine/util/delegating_event_engine.h
   src:
   - test/cpp/common/alarm_test.cc
   deps:
@@ -16761,6 +16769,17 @@ targets:
   deps:
   - gtest
   - grpc_test_util
+- name: inproc_transport_test
+  gtest: true
+  build: test
+  language: c++
+  headers: []
+  src:
+  - test/core/transport/inproc_transport_test.cc
+  deps:
+  - gtest
+  - grpc
+  uses_polling: false
 - name: insecure_credentials_test
   gtest: true
   build: test
@@ -27518,6 +27537,24 @@ targets:
   - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.cc
   - test/core/load_balancing/weighted_round_robin_test.cc
   - test/core/test_util/fake_stats_plugin.cc
+  deps:
+  - gtest
+  - protobuf
+  - grpc_test_util
+  uses_polling: false
+- name: weighted_target_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/event_engine/event_engine_test_utils.h
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h
+  - test/core/load_balancing/lb_policy_test_lib.h
+  src:
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.proto
+  - test/core/event_engine/event_engine_test_utils.cc
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.cc
+  - test/core/load_balancing/weighted_target_test.cc
   deps:
   - gtest
   - protobuf

@@ -37,7 +37,7 @@ pyasn1==0.6.1
 pyasn1-modules==0.4.1
 requests==2.32.3
 rsa==4.9
-setuptools==77.0.1
+setuptools==78.1.1
 typing-extensions==4.12.2
 urllib3==2.2.3
 wheel==0.46.1

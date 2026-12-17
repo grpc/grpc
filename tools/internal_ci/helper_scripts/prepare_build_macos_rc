@@ -267,7 +267,7 @@ then
   # (requirements.macos.txt), optional HTML test reports (Mako), and twisted
   # for test/cpp/naming/utils and test/http2_test.
   time retry_with_backoff pip install --user -r "${DIR}/requirements.macos.txt"
-  time retry_with_backoff pip install --user --upgrade pip wheel Mako tox setuptools==77.0.1 twisted
+  time retry_with_backoff pip install --user --upgrade pip wheel Mako tox setuptools==78.1.1 twisted
 
   # Install Python 3.10 if it doesn't exist
   if [ ! -f "/usr/local/bin/python3.10" ]; then
@@ -296,7 +296,7 @@ then
       --upgrade pip
   time retry_with_backoff "${PY310_PREWARM_VENV}/bin/python" -m pip wheel \
       --wheel-dir "${PIP_FIND_LINKS}" \
-      wheel 'setuptools==77.0.1' 'cython==3.2.8' 'protobuf>=7.35.1,<8.0.0'
+      wheel 'setuptools==78.1.1' 'cython==3.2.8' 'protobuf>=7.35.1,<8.0.0'
 
   # NOTE: For Python 3.10, gevent has to be built from source because upstream
   # does not publish 3.10 macOS wheels. This triggers PEP 517 build isolation,
