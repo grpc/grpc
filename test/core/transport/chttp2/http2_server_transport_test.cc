@@ -69,6 +69,7 @@
 #include "test/core/test_util/fake_stats_plugin.h"
 #include "test/core/transport/chttp2/http2_common_test_inputs.h"
 #include "test/core/transport/chttp2/http2_frame_test_helper.h"
+#include "test/core/transport/util/mock_promise_endpoint.h"
 #include "test/core/transport/util/transport_test.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -3497,6 +3498,59 @@ TEST_F(Http2ServerTransportTest,
     EXPECT_EQ(arena->GetContext<CallTracer>(), nullptr);
   });
 }
+
+// Inherits directly from TransportTest so MockPromiseEndpoint can be used
+// without creating an unused EventSequenceEndpoint.
+class Http2ServerTransportTcpTracingTest : public util::testing::TransportTest {
+ protected:
+  void TearDown() override {
+    event_engine()->TickUntilIdle();
+    event_engine()->UnsetGlobalHooks();
+  }
+};
+
+TEST_F(Http2ServerTransportTcpTracingTest, TcpTracingEnabledOnConstruction) {
+  ExecCtx ctx;
+  const std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
+      stats_plugin_group =
+          GlobalStatsPluginRegistry::GetStatsPluginsForServer(ChannelArgs());
+  util::testing::MockPromiseEndpoint mock_endpoint(/*port=*/1000);
+  StrictMock<MockTcpTraceExtension>* const tcp_trace_extension =
+      mock_endpoint.endpoint->AddExtension<StrictMock<MockTcpTraceExtension>>();
+  EXPECT_CALL(*tcp_trace_extension,
+              EnableTcpTelemetry(stats_plugin_group->GetCollectionScope(),
+                                 /*is_control_endpoint=*/false,
+                                 /*trace_full_buffer=*/false))
+      .Times(1);
+  EXPECT_CALL(*tcp_trace_extension, SetTcpTracer(::testing::NotNull()))
+      .Times(1);
+
+  const OrphanablePtr<Http2ServerTransport> transport =
+      MakeOrphanable<Http2ServerTransport>(
+          std::move(mock_endpoint.promise_endpoint),
+          GetChannelArgs()
+              .Set(GRPC_ARG_TCP_TRACING_ENABLED, true)
+              .SetObject(stats_plugin_group),
+          event_engine(), /*on_receive_settings=*/nullptr,
+          /*on_close_callback=*/nullptr);
+}
+
+TEST_F(Http2ServerTransportTcpTracingTest, TcpTracingDisabledByDefault) {
+  ExecCtx ctx;
+  const std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
+      stats_plugin_group =
+          GlobalStatsPluginRegistry::GetStatsPluginsForServer(ChannelArgs());
+  util::testing::MockPromiseEndpoint mock_endpoint(/*port=*/1000);
+  // StrictMock verifies no TCP tracing calls are made.
+  mock_endpoint.endpoint->AddExtension<StrictMock<MockTcpTraceExtension>>();
+
+  const OrphanablePtr<Http2ServerTransport> transport =
+      MakeOrphanable<Http2ServerTransport>(
+          std::move(mock_endpoint.promise_endpoint),
+          GetChannelArgs().SetObject(stats_plugin_group), event_engine(),
+          /*on_receive_settings=*/nullptr, /*on_close_callback=*/nullptr);
+}
+
 class RecordingConnectivityWatcher final
     : public ConnectivityStateWatcherInterface {
  public:

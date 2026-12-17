@@ -18,7 +18,10 @@
 
 #include "src/core/ext/transport/chttp2/transport/http2_transport_stats.h"
 
+#include <grpc/impl/channel_arg_names.h>
+
 #include <cstddef>
+#include <memory>
 #include <variant>
 
 #include "src/core/ext/transport/chttp2/transport/flow_control.h"
@@ -27,8 +30,11 @@
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/telemetry/metrics.h"
 #include "src/core/util/time.h"
 #include "test/core/transport/chttp2/http2_common_test_inputs.h"
+#include "test/core/transport/util/mock_promise_endpoint.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 namespace grpc_core {
@@ -172,6 +178,66 @@ TEST_F(Http2TransportStatsTest, WriteFrameStatsVisitorRecordsExpectedMetrics) {
   stats_helper_.ExpectWriteDataFrameSize(/*value=*/256, /*expected_count=*/1u);
   stats_helper_.ExpectSettingsWrites(/*expected_count=*/1u);
   stats_helper_.ExpectPingsSent(/*expected_count=*/1u);
+}
+
+TEST_F(Http2TransportStatsTest, MaybeEnableTcpTracingEnabled) {
+  util::testing::MockPromiseEndpoint mock_endpoint(/*port=*/1000);
+  ::testing::StrictMock<MockTcpTraceExtension>* const tcp_trace_extension =
+      mock_endpoint.endpoint
+          ->AddExtension<::testing::StrictMock<MockTcpTraceExtension>>();
+  const std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
+      stats_plugin_group =
+          GlobalStatsPluginRegistry::GetStatsPluginsForServer(ChannelArgs());
+  const ChannelArgs channel_args = ChannelArgs()
+                                       .Set(GRPC_ARG_TCP_TRACING_ENABLED, true)
+                                       .SetObject(stats_plugin_group);
+
+  EXPECT_CALL(*tcp_trace_extension,
+              EnableTcpTelemetry(stats_plugin_group->GetCollectionScope(),
+                                 /*is_control_endpoint=*/false,
+                                 /*trace_full_buffer=*/false))
+      .Times(1);
+  EXPECT_CALL(*tcp_trace_extension, SetTcpTracer(::testing::NotNull()))
+      .Times(1);
+
+  Http2TransportStats::MaybeEnableTcpTracing(
+      mock_endpoint.promise_endpoint.GetEventEngineEndpoint().get(),
+      channel_args);
+}
+
+TEST_F(Http2TransportStatsTest, MaybeEnableTcpTracingNoOpCases) {
+  const std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
+      stats_plugin_group =
+          GlobalStatsPluginRegistry::GetStatsPluginsForServer(ChannelArgs());
+
+  // StrictMock ensures neither EnableTcpTelemetry nor SetTcpTracer is invoked.
+  util::testing::MockPromiseEndpoint endpoint_with_ext(/*port=*/1000);
+  endpoint_with_ext.endpoint
+      ->AddExtension<::testing::StrictMock<MockTcpTraceExtension>>();
+
+  // Channel arg unset, explicitly false, or StatsPluginGroup missing.
+  Http2TransportStats::MaybeEnableTcpTracing(
+      endpoint_with_ext.promise_endpoint.GetEventEngineEndpoint().get(),
+      ChannelArgs().SetObject(stats_plugin_group));
+  Http2TransportStats::MaybeEnableTcpTracing(
+      endpoint_with_ext.promise_endpoint.GetEventEngineEndpoint().get(),
+      ChannelArgs()
+          .Set(GRPC_ARG_TCP_TRACING_ENABLED, false)
+          .SetObject(stats_plugin_group));
+  Http2TransportStats::MaybeEnableTcpTracing(
+      endpoint_with_ext.promise_endpoint.GetEventEngineEndpoint().get(),
+      ChannelArgs().Set(GRPC_ARG_TCP_TRACING_ENABLED, true));
+
+  // Endpoint without TcpTraceExtension and null endpoint.
+  util::testing::MockPromiseEndpoint endpoint_without_ext(/*port=*/1001);
+  const ChannelArgs enabled_args = ChannelArgs()
+                                       .Set(GRPC_ARG_TCP_TRACING_ENABLED, true)
+                                       .SetObject(stats_plugin_group);
+  Http2TransportStats::MaybeEnableTcpTracing(
+      endpoint_without_ext.promise_endpoint.GetEventEngineEndpoint().get(),
+      enabled_args);
+  Http2TransportStats::MaybeEnableTcpTracing(/*endpoint=*/nullptr,
+                                             enabled_args);
 }
 
 }  // namespace testing
