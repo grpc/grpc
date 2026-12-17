@@ -2280,6 +2280,8 @@ Http2ServerTransport::Http2ServerTransport(
           channel_args
               .GetObjectRef<GlobalStatsPluginRegistry::StatsPluginGroup>()) {
   GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport Constructor Begin";
+  Http2TransportStats::MaybeEnableTcpTracing(
+      endpoint_.GetEventEngineEndpoint().get(), channel_args);
 
   // Initialize the general party and write party.
   RefCountedPtr<Arena> party_arena = SimpleArenaAllocator(0)->MakeArena();

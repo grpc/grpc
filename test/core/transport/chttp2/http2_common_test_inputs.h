@@ -34,12 +34,15 @@
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
+#include "src/core/lib/event_engine/extensions/tcp_trace.h"
 #include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/transport/call_final_info.h"
 #include "src/core/telemetry/call_tracer.h"
 #include "src/core/telemetry/histogram_view.h"
+#include "src/core/telemetry/instrument.h"
 #include "src/core/telemetry/stats_data.h"
 #include "src/core/telemetry/tcp_tracer.h"
+#include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/ref_counted_string.h"
 #include "test/core/test_util/postmortem.h"
 #include "test/core/transport/chttp2/http2_frame_test_helper.h"
@@ -660,6 +663,25 @@ inline void ValidateHttpAnnotations(
   EXPECT_FALSE(end_ann.write_stats().has_value());
   EXPECT_LE(gpr_time_cmp(head_ann.time(), end_ann.time()), 0);
 }
+
+class MockTcpTraceExtension
+    : public grpc_event_engine::experimental::TcpTraceExtension {
+ public:
+  MockTcpTraceExtension() = default;
+  ~MockTcpTraceExtension() override = default;
+
+  MockTcpTraceExtension(const MockTcpTraceExtension&) = delete;
+  MockTcpTraceExtension& operator=(const MockTcpTraceExtension&) = delete;
+  MockTcpTraceExtension(MockTcpTraceExtension&&) = delete;
+  MockTcpTraceExtension& operator=(MockTcpTraceExtension&&) = delete;
+
+  MOCK_METHOD(void, SetTcpTracer, (std::shared_ptr<TcpConnectionTracer> tracer),
+              (override));
+  MOCK_METHOD(void, EnableTcpTelemetry,
+              (RefCountedPtr<CollectionScope> collection_scope,
+               bool is_control_endpoint, bool trace_full_buffer),
+              (override));
+};
 
 }  // namespace testing
 }  // namespace http2
