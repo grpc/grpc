@@ -23,6 +23,7 @@ cdef int _EMPTY_FLAG = 0
 cdef str _RPC_FINISHED_DETAILS = 'RPC already finished.'
 cdef str _SERVER_STOPPED_DETAILS = 'Server already stopped.'
 cdef str _COMPRESSION_TOO_LATE_DETAILS = 'Compression setting must be specified before sending initial metadata'
+cdef str _METADATA_ALREADY_SENT_DETAILS = 'Send initial metadata failed: already sent'
 
 cdef _augment_metadata(tuple metadata, object compression):
     if compression is None:
@@ -164,16 +165,23 @@ cdef class _ServicerContext:
         self._rpc_state.raise_for_termination()
 
         if self._rpc_state.metadata_sent:
-            raise UsageError('Send initial metadata failed: already sent')
+            raise UsageError(_METADATA_ALREADY_SENT_DETAILS)
         else:
+            augmented_metadata = _augment_metadata(
+                tuple(metadata), self._rpc_state.compression_algorithm
+            )
             self._rpc_state.metadata_sent = True
             try:
                 await _send_initial_metadata(
                     self._rpc_state,
-                    _augment_metadata(tuple(metadata), self._rpc_state.compression_algorithm),
+                    augmented_metadata,
                     _EMPTY_FLAG,
                     self._loop
                 )
+            except ExecuteBatchError:
+                # an ExecuteBatchError may happen after Core accepted
+                # the SendInitialMetadataOperation.
+                raise
             except Exception:
                 # The batch did not reach Core. A later attempt is still ok.
                 self._rpc_state.metadata_sent = False
@@ -327,6 +335,7 @@ cdef class _SyncServicerContext:
         self._state_lock = threading.Lock()
         self._callbacks = []
         self._setters = []
+        self._pending_setter_batches = []
         self._metadata_sent = False
         self._loop = context._loop
 
@@ -340,9 +349,17 @@ cdef class _SyncServicerContext:
             self._loop)
 
     def send_initial_metadata(self, object metadata):
-        _run_coro_threadsafe_and_wait(
-            _send_initial_metadata_after_settings(self, metadata),
-            self._loop)
+        with self._state_lock:
+            if self._metadata_sent:
+                raise UsageError(_METADATA_ALREADY_SENT_DETAILS)
+        try:
+            _run_coro_threadsafe_and_wait(
+                _send_initial_metadata_after_settings(self, metadata),
+                self._loop)
+        except ExecuteBatchError:
+            with self._state_lock:
+                self._metadata_sent = True
+            raise
         with self._state_lock:
             self._metadata_sent = True
 
@@ -356,6 +373,9 @@ cdef class _SyncServicerContext:
         return self._attached().invocation_metadata()
 
     def set_code(self, object code):
+        # Validate synchronously on the worker thread so invalid status code
+        # objects fail closed instead of being swallowed.
+        get_status_code(code)
         self._record_setting(_ServicerContext.set_code, (code,))
 
     def set_details(self, str details):
@@ -411,16 +431,35 @@ cdef class _SyncServicerContext:
         # Runs on a worker thread, when the handler has yielded a response.
         with self._state_lock:
             self._metadata_sent = True
-            setters = self._setters
-            self._setters = []
-        return setters
-
-    cdef _apply_settings(self, list setters=None):
-        # Runs on the loop owning thread.
-        if setters is None:
-            with self._state_lock:
-                setters = self._setters
+            if self._setters:
+                batch = [self._setters]
                 self._setters = []
+                self._pending_setter_batches.append(batch)
+            else:
+                batch = []
+        return batch
+
+    cdef _apply_settings(self, list batch=None):
+        # Runs on the loop owning thread.
+        cdef list setters = []
+        with self._state_lock:
+            if batch is not None:
+                if batch:
+                    setters = batch[0]
+                    try:
+                        self._pending_setter_batches.remove(batch)
+                    except ValueError:
+                        pass
+                    batch.clear()
+            else:
+                for pending in self._pending_setter_batches:
+                    if pending:
+                        setters.extend(pending[0])
+                        pending.clear()
+                self._pending_setter_batches = []
+                if self._setters:
+                    setters.extend(self._setters)
+                    self._setters = []
         if not setters:
             return
         context = self._attached()
@@ -457,9 +496,13 @@ cdef class _SyncResponsesWithSettings:
 
     def __iter__(self):
         # Runs on a worker thread, which starts to iterate the responses.
-        self._iterator = iter(self._responses)
-        # Keeps the RPC until the handler is done with its responses
+        # Keeps the RPC until the handler is done with its responses.
         self._context = self._sync_servicer_context._context_ref()
+        try:
+            self._iterator = iter(self._responses)
+        except BaseException:
+            self._context = None
+            raise
         return self
 
     def __next__(self):

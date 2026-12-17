@@ -138,7 +138,11 @@ def _run_coro_threadsafe_and_wait(object coro, object loop):
     Must not be called from the loop's owning thread. The `future.result()` call
     from the loop's owning thread would wait it for itself (a deadlock).
     """
-    if asyncio._get_running_loop() is loop:
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+    if running_loop is loop:
         coro.close()
         raise RuntimeError('Cannot wait for the event loop on its own thread')
     try:
@@ -191,12 +195,17 @@ def _yield_to_queue(
     iterator = None
     exhausted = False
     try:
+        if consumer_gone.is_set():
+            # Nobody is left to read: `gen` is not even started
+            return
         iterator = iter(gen)
         while not consumer_gone.is_set():
             try:
                 item = next(iterator)
             except StopIteration:
                 exhausted = True
+                break
+            if consumer_gone.is_set():
                 break
             _run_coro_threadsafe_and_wait(queue.put(item), loop)
     finally:

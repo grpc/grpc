@@ -56,6 +56,7 @@ cdef class _SyncServicerContext:
     cdef object _state_lock  # threading.Lock
     cdef list _callbacks
     cdef list _setters
+    cdef list _pending_setter_batches
     cdef bint _metadata_sent
     cdef object _loop  # asyncio.AbstractEventLoop
 
@@ -63,7 +64,7 @@ cdef class _SyncServicerContext:
     cdef _run_callbacks(self)
     cdef _record_setting(self, object setter, tuple args)
     cdef list _take_settings(self)
-    cdef _apply_settings(self, list setters=*)
+    cdef _apply_settings(self, list batch=*)
 
 
 cdef class _SyncResponsesWithSettings:
