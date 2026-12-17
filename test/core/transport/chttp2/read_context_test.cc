@@ -853,6 +853,99 @@ TEST_P(ReadContextTest, IncomingStreamLimitBeforeSettingsAck) {
           .IsOk());
 }
 
+TEST_P(ReadContextTest, ZeroLengthContinuationFrameLimit) {
+  // Verifies ReadContext tracks zero-length CONTINUATION frames across
+  // ValidateHeader calls and rejects the kMaxNoopContinuationFrames-th
+  // zero-length CONTINUATION frame without END_HEADERS with ENHANCE_YOUR_CALM.
+  constexpr uint32_t kMaxFrameSize = 16384u;
+  constexpr uint8_t kContinuationFrameType = 9u;
+  constexpr uint8_t kEndHeadersFlag = 4u;
+
+  // Step 1: Start a header block on stream 1 and send the maximum allowed
+  // zero-length CONTINUATION frames without END_HEADERS plus one non-empty
+  // CONTINUATION frame.
+  const Http2HeaderFrame stream1_headers = GenerateHeaderFrame(
+      "", /*stream_id=*/1u, /*end_headers=*/false, /*end_stream=*/false);
+  readContext->UpdateState(stream1_headers, /*is_existing_stream=*/false);
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+
+  const Http2FrameHeader stream1_empty_cont{
+      /*length=*/0u, kContinuationFrameType, /*flags=*/0u, /*stream_id=*/1u};
+  const Http2FrameHeader stream1_non_empty_cont{
+      /*length=*/10u, kContinuationFrameType, /*flags=*/0u, /*stream_id=*/1u};
+  const Http2ContinuationFrame stream1_cont_frame =
+      GenerateContinuationFrame("", /*stream_id=*/1u, /*end_headers=*/false);
+  for (uint16_t i = 0u; i < kMaxNoopContinuationFrames - 1u; ++i) {
+    EXPECT_TRUE(readContext
+                    ->ValidateHeader(kMaxFrameSize, stream1_empty_cont,
+                                     /*last_stream_id=*/1u,
+                                     /*is_first_settings_processed=*/true)
+                    .IsOk());
+    readContext->UpdateState(stream1_cont_frame, /*is_existing_stream=*/true);
+  }
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+  EXPECT_TRUE(readContext
+                  ->ValidateHeader(kMaxFrameSize, stream1_non_empty_cont,
+                                   /*last_stream_id=*/1u,
+                                   /*is_first_settings_processed=*/true)
+                  .IsOk());
+  readContext->UpdateState(stream1_cont_frame, /*is_existing_stream=*/true);
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+
+  // Step 2: End stream 1's header block with a zero-length CONTINUATION frame
+  // with END_HEADERS set. ValidateHeader must accept it, and UpdateState must
+  // reset the zero-length CONTINUATION counter.
+  const Http2FrameHeader stream1_end_cont{/*length=*/0u, kContinuationFrameType,
+                                          /*flags=*/kEndHeadersFlag,
+                                          /*stream_id=*/1u};
+  EXPECT_TRUE(readContext
+                  ->ValidateHeader(kMaxFrameSize, stream1_end_cont,
+                                   /*last_stream_id=*/1u,
+                                   /*is_first_settings_processed=*/true)
+                  .IsOk());
+  const Http2ContinuationFrame stream1_final_frame =
+      GenerateContinuationFrame("", /*stream_id=*/1u, /*end_headers=*/true);
+  readContext->UpdateState(stream1_final_frame, /*is_existing_stream=*/true);
+  EXPECT_FALSE(readContext->IsWaitingForContinuationFrame());
+
+  // Step 3: Start a second header block on stream 3. Because the counter was
+  // reset in Step 2, kMaxNoopContinuationFrames - 1 zero-length CONTINUATION
+  // frames without END_HEADERS must succeed again.
+  const Http2HeaderFrame stream3_headers = GenerateHeaderFrame(
+      "", /*stream_id=*/3u, /*end_headers=*/false, /*end_stream=*/false);
+  readContext->UpdateState(stream3_headers, /*is_existing_stream=*/false);
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+
+  const Http2FrameHeader stream3_empty_cont{
+      /*length=*/0u, kContinuationFrameType, /*flags=*/0u, /*stream_id=*/3u};
+  const Http2ContinuationFrame stream3_cont_frame =
+      GenerateContinuationFrame("", /*stream_id=*/3u, /*end_headers=*/false);
+  for (uint16_t i = 0u; i < kMaxNoopContinuationFrames - 1u; ++i) {
+    EXPECT_TRUE(readContext
+                    ->ValidateHeader(kMaxFrameSize, stream3_empty_cont,
+                                     /*last_stream_id=*/3u,
+                                     /*is_first_settings_processed=*/true)
+                    .IsOk());
+    readContext->UpdateState(stream3_cont_frame, /*is_existing_stream=*/true);
+  }
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+
+  // Step 4: A read cycle boundary (e.g. a completed write cycle resuming the
+  // read loop) resets the per-read-cycle counters but must not reset the
+  // zero-length CONTINUATION counter.
+  readContext->ResumeReadLoopIfPaused();
+
+  // Step 5: The kMaxNoopContinuationFrames-th zero-length CONTINUATION frame
+  // without END_HEADERS must fail with ENHANCE_YOUR_CALM.
+  const Http2Status status = readContext->ValidateHeader(
+      kMaxFrameSize, stream3_empty_cont, /*last_stream_id=*/3u,
+      /*is_first_settings_processed=*/true);
+  EXPECT_EQ(status.GetType(), Http2Status::Http2ErrorType::kConnectionError);
+  EXPECT_EQ(status.GetConnectionErrorCode(), Http2ErrorCode::kEnhanceYourCalm);
+  EXPECT_EQ(status.GetAbslConnectionError().message(),
+            GrpcErrors::kTooManyZeroLengthContinuationFrames);
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 // Security Frames Limit Testing.
 

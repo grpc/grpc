@@ -965,7 +965,7 @@ Http2Status ValidateFrameHeader(const uint32_t max_frame_size_setting,
     if (GPR_UNLIKELY(tracker.noop_continuation_frames >=
                      kMaxNoopContinuationFrames)) {
       return Http2Status::Http2ConnectionError(
-          Http2ErrorCode::kInternalError,
+          Http2ErrorCode::kEnhanceYourCalm,
           std::string(GrpcErrors::kTooManyZeroLengthContinuationFrames));
     }
   }
@@ -975,7 +975,7 @@ Http2Status ValidateFrameHeader(const uint32_t max_frame_size_setting,
     tracker.noop_data_frames++;
     if (GPR_UNLIKELY(tracker.noop_data_frames >= kMaxNoopDataFrames)) {
       return Http2Status::Http2ConnectionError(
-          Http2ErrorCode::kInternalError,
+          Http2ErrorCode::kEnhanceYourCalm,
           std::string(GrpcErrors::kTooManyZeroLengthDataFrames));
     }
   }
