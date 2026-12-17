@@ -50,6 +50,7 @@ grpc_cc_test(
         "absl/container:flat_hash_set",
         "absl/functional:any_invocable",
         "absl/status",
+        "absl/status:statusor",
         "absl/strings",
         "gtest",
     ],

@@ -307,7 +307,10 @@ class Server : public ServerInterface,
                            OrphanablePtr<ListenerInterface> l);
 
     void Start();
+    // TODO(roth): Remove this as part of removing the
+    // server_connection_management experiment.
     void Stop();
+    void StopLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(&Server::mu_global_);
 
     ListenerInterface* listener() { return listener_.get(); }
 
@@ -415,27 +418,27 @@ class Server : public ServerInterface,
       // Possible transitions from this state:
       // - kStarted: we receive a valid config
       // - kInvalidConfigBeforeStart: we receive an invalid config
-      // - kStopped: Stop() is called
+      // - kStopped: StopLocked() is called
       kAwaitingInitialConfig,
       // Transport listener has been started.
       // If we're using a config fetcher, the config is valid.
       // Possible transitions from this state:
       // - kInvalidConfig: we receive an invalid config
-      // - kStopped: Stop() is called
+      // - kStopped: StopLocked() is called
       kStarted,
       // Config is invalid.  Transport listener has been started.
       // Possible transitions from this state:
       // - kStarted: we receive a valid config
-      // - kStopped: Stop() is called
+      // - kStopped: StopLocked() is called
       kInvalidConfig,
       // Config is invalid and transport listener has NOT been started.
       // Possible transitions from this state:
       // - kStarted: we receive a valid config
-      // - kStopped: Stop() is called
+      // - kStopped: StopLocked() is called
       kInvalidConfigBeforeStart,
       // Transport listener has been stopped.
       // This is a terminal state.  Any subsequent calls to Start() or
-      // Stop() are no-ops.
+      // StopLocked() are no-ops.
       kStopped,
     };
 
@@ -485,6 +488,11 @@ class Server : public ServerInterface,
     void RemoveConnectionLocked(Connection* connection)
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(&Server::mu_global_);
 
+    void ScheduleFinishStopLocked(absl::flat_hash_set<OrphanablePtr<Orphanable>>
+                                      handshaking_connections = {})
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(&Server::mu_global_);
+    void FinishStop();
+
     static void OnDestroyDone(void* arg, grpc_error_handle error);
 
     RefCountedPtr<Server> const server_;
@@ -507,6 +515,7 @@ class Server : public ServerInterface,
     RefCountedPtr<ServerConfigFetcher::ConnectionManager> connection_manager_
         ABSL_GUARDED_BY(&Server::mu_global_);
     State state_ ABSL_GUARDED_BY(&Server::mu_global_) = State::kInit;
+    bool starting_listener_ ABSL_GUARDED_BY(&Server::mu_global_) = false;
     absl::flat_hash_set<OrphanablePtr<Orphanable>> handshaking_connections_
         ABSL_GUARDED_BY(&Server::mu_global_);
     ConnectionSet active_connections_ ABSL_GUARDED_BY(&Server::mu_global_);
@@ -627,7 +636,7 @@ class Server : public ServerInterface,
   void ShutdownAndNotify(grpc_completion_queue* cq, void* tag)
       ABSL_LOCKS_EXCLUDED(mu_global_, mu_call_);
 
-  void StopListening();
+  void StopListening() ABSL_LOCKS_EXCLUDED(mu_global_);
 
   void CancelAllCalls() ABSL_LOCKS_EXCLUDED(mu_global_);
 
@@ -905,6 +914,7 @@ class Server : public ServerInterface,
 
   void StartDrainingAllConnectionsLocked()
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
+  void StopListeningLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 
   // Performs the fallible part of setting up call linkage for `transport`
   // without starting call acceptance/reading, installs the owned

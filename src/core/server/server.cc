@@ -175,16 +175,26 @@ void Server::ListenerState::ConfigFetcherWatcher::UpdateConnectionManager(
   {
     MutexLock lock(listener_state_->server_->mu_global_);
     if (listener_state_->state_ == State::kStopped) return;
+    GRPC_DCHECK(!listener_state_->server_->ShutdownCalled());
     connection_manager_to_destroy = listener_state_->connection_manager_;
     listener_state_->connection_manager_ = std::move(connection_manager);
     listener_state_->DrainConnectionsOnConfigUpdateLocked();
     if (listener_state_->state_ == State::kAwaitingInitialConfig ||
         listener_state_->state_ == State::kInvalidConfigBeforeStart) {
       start_transport_listener = true;
+      GRPC_DCHECK(!listener_state_->starting_listener_);
+      listener_state_->starting_listener_ = true;
     }
     listener_state_->state_ = State::kStarted;
   }
-  if (start_transport_listener) listener_state_->listener_->Start();
+  if (start_transport_listener) {
+    listener_state_->listener_->Start();
+    MutexLock lock(listener_state_->server_->mu_global_);
+    listener_state_->starting_listener_ = false;
+    if (listener_state_->state_ == State::kStopped) {
+      listener_state_->ScheduleFinishStopLocked();
+    }
+  }
 }
 
 void Server::ListenerState::ConfigFetcherWatcher::StopServing() {
@@ -200,6 +210,7 @@ void Server::ListenerState::ConfigFetcherWatcher::StopServing() {
   }
   MutexLock lock(listener_state_->server_->mu_global_);
   if (listener_state_->state_ == State::kStopped) return;
+  GRPC_DCHECK(!listener_state_->server_->ShutdownCalled());
   if (listener_state_->state_ == State::kStarted) {
     listener_state_->state_ = State::kInvalidConfig;
   } else if (listener_state_->state_ == State::kAwaitingInitialConfig) {
@@ -255,29 +266,85 @@ void Server::ListenerState::Start() {
 }
 
 void Server::ListenerState::Stop() {
+  GRPC_DCHECK(!IsServerConnectionManagementEnabled());
   GRPC_TRACE_LOG(server, INFO) << "[server " << server_.get()
                                << " listener_state " << this << "] Stop()";
   absl::flat_hash_set<OrphanablePtr<ListenerInterface::LogicalConnection>>
       connections;
-  if (!IsServerConnectionManagementEnabled()) {
+  {
     MutexLock lock(mu_);
     // Orphan the connections so that they can start cleaning up.
     connections = std::move(connections_);
     connections_.clear();
     is_serving_ = false;
-  } else {
-    MutexLock lock(server_->mu_global_);
-    if (state_ == State::kStopped) return;
-    state_ = State::kStopped;
   }
   if (config_fetcher_watcher_ != nullptr) {
     GRPC_CHECK_NE(server_->config_fetcher(), nullptr);
     server_->config_fetcher()->CancelWatch(config_fetcher_watcher_);
   }
   GRPC_CLOSURE_INIT(&destroy_done_, OnDestroyDone, this, nullptr);
-  if (IsServerConnectionManagementEnabled() && listener_ == nullptr) {
+  listener_->SetOnDestroyDone(&destroy_done_);
+  listener_.reset();
+}
+
+void Server::ListenerState::StopLocked() {
+  GRPC_DCHECK(IsServerConnectionManagementEnabled());
+  GRPC_TRACE_LOG(server, INFO)
+      << "[server " << server_.get() << " listener_state " << this
+      << "] StopLocked()";
+  if (state_ == State::kStopped) return;
+  state_ = State::kStopped;
+  auto handshaking_connections = std::move(handshaking_connections_);
+  handshaking_connections_.clear();
+  if (starting_listener_) {
+    // UpdateConnectionManager() is currently calling listener_->Start()
+    // outside mu_global_; defer FinishStop() until Start() returns, while still
+    // orphaning any in-flight handshaking connections immediately.
+    if (!handshaking_connections.empty()) {
+      server_->event_engine_->Run([handshaking_connections = std::move(
+                                       handshaking_connections)]() mutable {
+        ExecCtx exec_ctx;
+        handshaking_connections.clear();  // While ExecCtx is in scope.
+      });
+    }
+    return;
+  }
+  ScheduleFinishStopLocked(std::move(handshaking_connections));
+}
+
+void Server::ListenerState::ScheduleFinishStopLocked(
+    absl::flat_hash_set<OrphanablePtr<Orphanable>> handshaking_connections) {
+  GRPC_DCHECK(state_ == State::kStopped);
+  GRPC_DCHECK(handshaking_connections_.empty());
+  server_->event_engine_->Run(
+      [self = Ref(),
+       handshaking_connections = std::move(handshaking_connections)]() mutable {
+        ExecCtx exec_ctx;
+        handshaking_connections.clear();
+        self->FinishStop();
+        exec_ctx.Flush();
+        self.reset();  // While ExecCtx is in scope.
+      });
+}
+
+void Server::ListenerState::FinishStop() {
+  GRPC_TRACE_LOG(server, INFO)
+      << "[server " << server_.get() << " listener_state " << this
+      << "] FinishStop()";
+  if (config_fetcher_watcher_ != nullptr) {
+    GRPC_CHECK_NE(server_->config_fetcher(), nullptr);
+    server_->config_fetcher()->CancelWatch(config_fetcher_watcher_);
+  }
+  GRPC_CLOSURE_INIT(&destroy_done_, OnDestroyDone, this, nullptr);
+  if (listener_ == nullptr) {
     ExecCtx::Run(DEBUG_LOCATION, &destroy_done_, absl::OkStatus());
     return;
+  }
+  channelz::ListenSocketNode* channelz_listen_socket_node =
+      listener_->channelz_listen_socket_node();
+  if (server_->channelz_node_ != nullptr &&
+      channelz_listen_socket_node != nullptr) {
+    channelz_listen_socket_node->RemoveParent(server_->channelz_node_.get());
   }
   listener_->SetOnDestroyDone(&destroy_done_);
   listener_.reset();
@@ -2390,6 +2457,7 @@ void Server::ShutdownAndNotify(grpc_completion_queue* cq, void* tag) {
     }
     if (IsServerConnectionManagementEnabled()) {
       StartDrainingAllConnectionsLocked();
+      StopListeningLocked();
     } else {
       broadcaster.FillChannelsLocked(GetChannelsLocked());
     }
@@ -2400,7 +2468,7 @@ void Server::ShutdownAndNotify(grpc_completion_queue* cq, void* tag) {
     }
     ShutdownUnrefOnShutdownCall();
   }
-  StopListening();
+  if (!IsServerConnectionManagementEnabled()) StopListening();
   broadcaster.BroadcastShutdown(/*send_goaway=*/true, absl::OkStatus());
   if (IsCallv3ServerShutdownBroadcastEnabled()) {
     MutexLock lock(mu_global_);
@@ -2415,9 +2483,13 @@ void Server::ShutdownAndNotify(grpc_completion_queue* cq, void* tag) {
 
 void Server::StopListening() {
   GRPC_TRACE_LOG(server, INFO) << "[server " << this << "] StopListening()";
+  if (IsServerConnectionManagementEnabled()) {
+    MutexLock lock(mu_global_);
+    StopListeningLocked();
+    return;
+  }
   for (auto& listener_state : listener_states_) {
     if (listener_state->listener() == nullptr) {
-      if (IsServerConnectionManagementEnabled()) listener_state->Stop();
       continue;
     }
     channelz::ListenSocketNode* channelz_listen_socket_node =
@@ -2426,6 +2498,12 @@ void Server::StopListening() {
       channelz_listen_socket_node->RemoveParent(channelz_node_.get());
     }
     listener_state->Stop();
+  }
+}
+
+void Server::StopListeningLocked() {
+  for (auto& listener_state : listener_states_) {
+    listener_state->StopLocked();
   }
 }
 

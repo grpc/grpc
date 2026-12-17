@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -36,6 +37,7 @@
 #include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/iomgr/resolved_address.h"
+#include "src/core/lib/iomgr/sockaddr.h"
 #include "src/core/lib/resource_quota/connection_quota.h"
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/transport.h"
@@ -54,6 +56,7 @@
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 
 namespace grpc_core {
@@ -84,6 +87,13 @@ class ListenerStateTestPeer {
     listener_state_->handshaking_connections_.clear();
   }
 
+  void AddHandshakingConnectionDirectlyLocked(
+      OrphanablePtr<Orphanable> handshaking_connection)
+      ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    listener_state_->handshaking_connections_.emplace(
+        std::move(handshaking_connection));
+  }
+
  private:
   Server::ListenerState* listener_state_;
 };
@@ -101,6 +111,11 @@ class ServerTestPeer {
   size_t DrainingBucketCount() {
     MutexLock lock(server_->mu_global_);
     return server_->draining_connections_.size();
+  }
+
+  size_t NumActiveConnections() {
+    MutexLock lock(server_->mu_global_);
+    return server_->NumActiveConnectionsLocked();
   }
 
   size_t NumDrainingConnections() {
@@ -195,6 +210,15 @@ class ServerTestPeer {
   void ClearHandshakingConnections(Server::ListenerState* listener_state) {
     MutexLock lock(server_->mu_global_);
     ListenerStateTestPeer(listener_state).ClearHandshakingConnectionsLocked();
+  }
+
+  void AddHandshakingConnectionDirectly(
+      Server::ListenerState* listener_state,
+      OrphanablePtr<Orphanable> handshaking_connection) {
+    MutexLock lock(server_->mu_global_);
+    ListenerStateTestPeer(listener_state)
+        .AddHandshakingConnectionDirectlyLocked(
+            std::move(handshaking_connection));
   }
 
  private:
@@ -344,9 +368,20 @@ class FakeEventEngine
 
 class FakeListener final : public Server::ListenerInterface {
  public:
-  FakeListener() { addr_.len = 0; }
+  explicit FakeListener(int* start_count = nullptr, int* orphan_count = nullptr,
+                        absl::AnyInvocable<void()> on_start = nullptr)
+      : start_count_(start_count),
+        orphan_count_(orphan_count),
+        on_start_(std::move(on_start)) {
+    auto* sin = reinterpret_cast<grpc_sockaddr_in*>(addr_.addr);
+    sin->sin_family = GRPC_AF_INET;
+    addr_.len = sizeof(grpc_sockaddr_in);
+  }
 
-  void Start() override {}
+  void Start() override {
+    if (start_count_ != nullptr) ++(*start_count_);
+    if (on_start_ != nullptr) on_start_();
+  }
   channelz::ListenSocketNode* channelz_listen_socket_node() const override {
     return nullptr;
   }
@@ -359,6 +394,7 @@ class FakeListener final : public Server::ListenerInterface {
     on_destroy_done_ = on_destroy_done;
   }
   void Orphan() override {
+    if (orphan_count_ != nullptr) ++(*orphan_count_);
     if (on_destroy_done_ != nullptr) {
       ExecCtx::Run(DEBUG_LOCATION, on_destroy_done_, absl::OkStatus());
     }
@@ -368,11 +404,56 @@ class FakeListener final : public Server::ListenerInterface {
  private:
   grpc_resolved_address addr_{};
   grpc_closure* on_destroy_done_ = nullptr;
+  int* start_count_ = nullptr;
+  int* orphan_count_ = nullptr;
+  absl::AnyInvocable<void()> on_start_;
+};
+
+class FakeConnectionManager final
+    : public ServerConfigFetcher::ConnectionManager {
+ public:
+  void Orphaned() override {}
+  absl::StatusOr<ChannelArgs> UpdateChannelArgsForConnection(
+      const ChannelArgs& args, grpc_endpoint* /*tcp*/) override {
+    return args;
+  }
+};
+
+class FakeConfigFetcher final : public ServerConfigFetcher {
+ public:
+  void StartWatch(std::string /*listening_address*/,
+                  std::unique_ptr<WatcherInterface> watcher) override {
+    watcher_ = std::move(watcher);
+  }
+
+  void CancelWatch(WatcherInterface* watcher) override {
+    EXPECT_EQ(watcher, watcher_.get());
+    ++cancel_watch_count_;
+    watcher_.reset();
+  }
+
+  grpc_pollset_set* interested_parties() override { return nullptr; }
+
+  WatcherInterface* watcher() const { return watcher_.get(); }
+  int cancel_watch_count() const { return cancel_watch_count_; }
+
+ private:
+  std::unique_ptr<WatcherInterface> watcher_;
+  int cancel_watch_count_ = 0;
 };
 
 class FakeHandshakingConnection final : public Orphanable {
  public:
-  void Orphan() override { delete this; }
+  explicit FakeHandshakingConnection(bool* orphaned = nullptr)
+      : orphaned_(orphaned) {}
+
+  void Orphan() override {
+    if (orphaned_ != nullptr) *orphaned_ = true;
+    delete this;
+  }
+
+ private:
+  bool* orphaned_ = nullptr;
 };
 
 class FakeServerTransport final : public ServerTransport {
@@ -1070,6 +1151,258 @@ TEST_F(ServerConnectionManagementTest,
   event_engine_->DrainRunQueue();
   EXPECT_EQ(transport_ref->disconnect_count(), 1);
   EXPECT_TRUE(transport_ref->orphaned());
+}
+
+TEST_F(ServerConnectionManagementTest,
+       ShutdownAndNotifyAtomicallyRejectsNewHandshakesAndLegacyConnections) {
+  ServerTestPeer peer(server_.get());
+  {
+    ExecCtx exec_ctx;
+    server_->ShutdownAndNotify(cq_, reinterpret_cast<void*>(2));
+  }
+  // Before DrainRunQueue() runs FinishStop(), listeners must already be
+  // kStopped so neither handshaking nor legacy connections enter active state.
+  EXPECT_FALSE(peer.IsShutdownPublished());
+  ASSERT_TRUE(listener_state_->connection_quota()->AllowIncomingConnection(
+      listener_state_->memory_quota(), "peer"));
+  bool handshaking_orphaned = false;
+  auto handshaking =
+      MakeOrphanable<FakeHandshakingConnection>(&handshaking_orphaned);
+  auto handshake_args = listener_state_->AddHandshakingConnection(
+      std::move(handshaking), args_, nullptr);
+  EXPECT_FALSE(handshake_args.has_value());
+  EXPECT_TRUE(handshaking_orphaned);
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      0);
+
+  auto legacy_transport = MakeOrphanable<FakeServerTransport>();
+  {
+    ExecCtx exec_ctx;
+    (void)server_->LegacyAddConnection(std::move(legacy_transport), nullptr,
+                                       args_);
+  }
+  EXPECT_EQ(peer.NumActiveConnections(), 0u);
+
+  {
+    ExecCtx exec_ctx;
+    server_->CancelAllCalls();
+  }
+  event_engine_->DrainRunQueue();
+  grpc_event ev = grpc_completion_queue_next(
+      cq_, gpr_inf_past(GPR_CLOCK_MONOTONIC), nullptr);
+  ASSERT_EQ(ev.type, GRPC_OP_COMPLETE);
+  EXPECT_EQ(ev.tag, reinterpret_cast<void*>(2));
+  EXPECT_TRUE(ev.success);
+}
+
+TEST_F(ServerConnectionManagementTest,
+       StopListeningOrphansHandshakingAsyncAndKeepsActiveConnections) {
+  auto server = MakeOrphanable<Server>(args_);
+  int orphan_count = 0;
+  server->AddListener(
+      MakeOrphanable<FakeListener>(/*start_count=*/nullptr, &orphan_count));
+  grpc_completion_queue* cq = grpc_completion_queue_create_for_next(nullptr);
+  server->RegisterCompletionQueue(cq);
+  {
+    ExecCtx exec_ctx;
+    server->Start();
+  }
+  ServerTestPeer peer(server.get());
+  Server::ListenerState* listener_state = peer.FirstListenerState();
+  listener_state->connection_quota()->SetMaxIncomingConnections(10);
+
+  // Add one active connection.
+  ASSERT_TRUE(listener_state->connection_quota()->AllowIncomingConnection(
+      listener_state->memory_quota(), "peer"));
+  auto active_hs = MakeOrphanable<FakeHandshakingConnection>();
+  auto* active_hs_ptr = active_hs.get();
+  auto active_args = listener_state->AddHandshakingConnection(
+      std::move(active_hs), args_, nullptr);
+  ASSERT_TRUE(active_args.has_value());
+  auto active_transport = MakeOrphanable<FakeServerTransport>();
+  auto active_transport_ref =
+      active_transport->RefAsSubclass<FakeServerTransport>();
+  {
+    ExecCtx exec_ctx;
+    ASSERT_TRUE(listener_state->OnHandshakeDone(
+        active_hs_ptr, std::move(active_transport), nullptr, *active_args));
+  }
+
+  // Add one handshaking connection.
+  ASSERT_TRUE(listener_state->connection_quota()->AllowIncomingConnection(
+      listener_state->memory_quota(), "peer"));
+  bool hs_orphaned = false;
+  auto hs = MakeOrphanable<FakeHandshakingConnection>(&hs_orphaned);
+  auto* hs_ptr = hs.get();
+  auto hs_args =
+      listener_state->AddHandshakingConnection(std::move(hs), args_, nullptr);
+  ASSERT_TRUE(hs_args.has_value());
+
+  {
+    ExecCtx exec_ctx;
+    server->StopListening();
+  }
+  // State transitions to kStopped synchronously; orphaning happens async.
+  EXPECT_FALSE(hs_orphaned);
+  EXPECT_EQ(orphan_count, 0);
+  ASSERT_TRUE(listener_state->connection_quota()->AllowIncomingConnection(
+      listener_state->memory_quota(), "peer"));
+  EXPECT_FALSE(
+      listener_state
+          ->AddHandshakingConnection(
+              MakeOrphanable<FakeHandshakingConnection>(), args_, nullptr)
+          .has_value());
+
+  // Second StopListening() is a no-op.
+  {
+    ExecCtx exec_ctx;
+    server->StopListening();
+  }
+  event_engine_->DrainRunQueue();
+  EXPECT_TRUE(hs_orphaned);
+  EXPECT_EQ(orphan_count, 1);
+  // Active connection remains active with no GOAWAY.
+  EXPECT_EQ(peer.NumActiveConnections(), 1u);
+  EXPECT_EQ(peer.NumDrainingConnections(), 0u);
+  EXPECT_EQ(active_transport_ref->goaway_count(), 0);
+
+  // Late OnHandshakeDone() for the removed handshaking connection drains.
+  auto late_transport = MakeOrphanable<FakeServerTransport>();
+  auto late_transport_ref =
+      late_transport->RefAsSubclass<FakeServerTransport>();
+  {
+    ExecCtx exec_ctx;
+    EXPECT_TRUE(listener_state->OnHandshakeDone(
+        hs_ptr, std::move(late_transport), nullptr, *hs_args));
+  }
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(peer.NumActiveConnections(), 1u);
+  EXPECT_EQ(peer.NumDrainingConnections(), 1u);
+  EXPECT_EQ(late_transport_ref->goaway_count(), 1);
+
+  {
+    ExecCtx exec_ctx;
+    server->ShutdownAndNotify(cq, reinterpret_cast<void*>(1));
+    server->CancelAllCalls();
+  }
+  event_engine_->DrainRunQueue();
+  grpc_event ev = grpc_completion_queue_next(
+      cq, gpr_inf_past(GPR_CLOCK_MONOTONIC), nullptr);
+  ASSERT_EQ(ev.type, GRPC_OP_COMPLETE);
+  EXPECT_TRUE(ev.success);
+  {
+    ExecCtx exec_ctx;
+    server.reset();
+  }
+  grpc_completion_queue_destroy(cq);
+}
+
+TEST_F(ServerConnectionManagementTest, ConfigUpdateAfterShutdownIsIgnored) {
+  auto config_fetcher = MakeRefCounted<FakeConfigFetcher>();
+  auto server = MakeOrphanable<Server>(
+      args_.SetObject<ServerConfigFetcher>(config_fetcher));
+  int start_count = 0;
+  int orphan_count = 0;
+  server->AddListener(
+      MakeOrphanable<FakeListener>(&start_count, &orphan_count));
+  grpc_completion_queue* cq = grpc_completion_queue_create_for_next(nullptr);
+  server->RegisterCompletionQueue(cq);
+  {
+    ExecCtx exec_ctx;
+    server->Start();
+  }
+  ASSERT_NE(config_fetcher->watcher(), nullptr);
+  EXPECT_EQ(start_count, 0);
+
+  {
+    ExecCtx exec_ctx;
+    server->ShutdownAndNotify(cq, reinterpret_cast<void*>(1));
+  }
+  // Deliver config updates before FinishStop() cancels the watch.
+  {
+    ExecCtx exec_ctx;
+    config_fetcher->watcher()->UpdateConnectionManager(
+        MakeRefCounted<FakeConnectionManager>());
+    config_fetcher->watcher()->StopServing();
+  }
+  EXPECT_EQ(start_count, 0);
+  EXPECT_EQ(config_fetcher->cancel_watch_count(), 0);
+
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(config_fetcher->cancel_watch_count(), 1);
+  EXPECT_EQ(orphan_count, 1);
+  grpc_event ev = grpc_completion_queue_next(
+      cq, gpr_inf_past(GPR_CLOCK_MONOTONIC), nullptr);
+  ASSERT_EQ(ev.type, GRPC_OP_COMPLETE);
+  EXPECT_TRUE(ev.success);
+  {
+    ExecCtx exec_ctx;
+    server.reset();
+  }
+  grpc_completion_queue_destroy(cq);
+}
+
+TEST_F(ServerConnectionManagementTest,
+       StopWhileListenerStartInFlightDefersFinishStop) {
+  auto config_fetcher = MakeRefCounted<FakeConfigFetcher>();
+  auto server = MakeOrphanable<Server>(
+      args_.SetObject<ServerConfigFetcher>(config_fetcher));
+  grpc_completion_queue* cq = grpc_completion_queue_create_for_next(nullptr);
+  server->RegisterCompletionQueue(cq);
+  int start_count = 0;
+  int orphan_count = 0;
+  bool hs_orphaned = false;
+  Server::ListenerState* listener_state = nullptr;
+  server->AddListener(
+      MakeOrphanable<FakeListener>(&start_count, &orphan_count, [&]() {
+        ServerTestPeer peer(server.get());
+        peer.AddHandshakingConnectionDirectly(
+            listener_state,
+            MakeOrphanable<FakeHandshakingConnection>(&hs_orphaned));
+        server->StopListening();
+        EXPECT_FALSE(hs_orphaned);
+        event_engine_->DrainRunQueue();
+        // Handshaking connection is orphaned immediately, while FinishStop() is
+        // deferred until listener_->Start() returns.
+        EXPECT_TRUE(hs_orphaned);
+        EXPECT_EQ(orphan_count, 0);
+        EXPECT_EQ(config_fetcher->cancel_watch_count(), 0);
+        server->ShutdownAndNotify(cq, reinterpret_cast<void*>(1));
+        event_engine_->DrainRunQueue();
+        EXPECT_EQ(orphan_count, 0);
+        EXPECT_FALSE(peer.IsShutdownPublished());
+      }));
+  {
+    ExecCtx exec_ctx;
+    server->Start();
+  }
+  listener_state = ServerTestPeer(server.get()).FirstListenerState();
+  ASSERT_NE(config_fetcher->watcher(), nullptr);
+
+  {
+    ExecCtx exec_ctx;
+    config_fetcher->watcher()->UpdateConnectionManager(
+        MakeRefCounted<FakeConnectionManager>());
+  }
+  EXPECT_EQ(start_count, 1);
+  // FinishStop() is scheduled asynchronously once Start() returns.
+  EXPECT_EQ(orphan_count, 0);
+  EXPECT_EQ(config_fetcher->cancel_watch_count(), 0);
+
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(config_fetcher->cancel_watch_count(), 1);
+  EXPECT_EQ(orphan_count, 1);
+  EXPECT_TRUE(ServerTestPeer(server.get()).IsShutdownPublished());
+  grpc_event ev = grpc_completion_queue_next(
+      cq, gpr_inf_past(GPR_CLOCK_MONOTONIC), nullptr);
+  ASSERT_EQ(ev.type, GRPC_OP_COMPLETE);
+  EXPECT_TRUE(ev.success);
+  {
+    ExecCtx exec_ctx;
+    server.reset();
+  }
+  grpc_completion_queue_destroy(cq);
 }
 
 }  // namespace
