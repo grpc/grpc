@@ -20,6 +20,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"maps"
 	"net/url"
 	"os"
@@ -28,13 +29,18 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/package-url/packageurl-go"
+
+	"grpc-supplychain/internal/sbomgen"
 )
 
 const cpeVersion string = "2.3"
@@ -49,13 +55,22 @@ var workingDir string
 var workingDirArg = flag.String("workspace", ".", "Working directory for bazel workspace to run bazel commands")
 var verifyCpes = flag.Bool("verify_cpes", false, "Check every CPE entry against the NVD CPE dictionary and CVEs in the NVD")
 var ignoreDevDependency = flag.Bool("ignore_dev_dependency", !includeDevDependencies, "Ignore dev dependencies for SBOM generation")
+var outputPath string
+var format string
 
 var runCtx = context.Background()
 
 func main() {
+	flag.StringVar(&outputPath, "output", "", "Path for output file, pass - to write to STDOUT")
+	flag.StringVar(&outputPath, "o", "", "Path for output file, pass - to write to STDOUT")
+	flag.StringVar(&format, "format", "cyclonedx", "Format for writing SBOM json file, e.g. cyclonedx")
+	flag.StringVar(&format, "f", "cyclonedx", "Format for writing SBOM json file, e.g. cyclonedx")
 	flag.Parse()
 	if *verifyCpes {
 		os.Exit(runVerifyCpes())
+	}
+	if !slices.Contains(sbomFormats, format) {
+		panic(fmt.Sprintf("ERROR: invalid format passed with --format/-f: %s", format))
 	}
 
 	// so that cleanup happens even when process killed by SIGTERM or SIGINT
@@ -79,7 +94,11 @@ func main() {
 		includeDevDependencies = false
 	}
 
-	genSupplyChain()
+	if outputPath == "" {
+		outputPath = workingDir
+	}
+
+	genSupplyChain(outputPath, sbomFormat(format))
 }
 
 // constants, module level variables, and types
@@ -159,34 +178,6 @@ type bazelDep struct {
 	ExtensionUsages      []extensionUsage `json:"extensionUsages"`
 }
 
-type sbomProperty struct {
-	Name  string
-	Value string
-}
-
-// This later needs to get restructured into the requested SBOM format, e.g. CycloneDX.
-// We use the github.com/google/licensecheck library to fill in license data.
-type sbomDep struct {
-	Key  string
-	Name string
-	// version from the initial action that finds the dependency
-	// e.g. `bazel mod graph` or reading requirements.bazel.txt
-	Version         string
-	InferredVersion string // preferred over Version for CPE
-	ApparentName    string
-	DependsOn       []string
-	BomRef          string
-	Cpe             string
-	FakeCpe         string
-	Description     string
-	Licenses        []string
-	Urls            []string
-	Purl            string
-	Type            string
-	Hash            []string // usually one hash, but several e.g. for pip deps
-	Properties      []sbomProperty
-}
-
 type repoRule struct {
 	CanonicalName    string      `json:"canonicalName"`
 	RepoRuleName     string      `json:"repoRuleName"`
@@ -216,7 +207,7 @@ var extensionPrefixes = map[string]string{
 	"pip": "pypi",
 }
 
-type extensionHandlerFunction = func(dep *sbomDep) error
+type extensionHandlerFunction = func(dep *sbomgen.SbomDep) error
 
 var extensionHandlers = map[string]extensionHandlerFunction{
 	"pypi": handlePypiDep,
@@ -224,8 +215,14 @@ var extensionHandlers = map[string]extensionHandlerFunction{
 
 // orchestrator for application logic
 
-func genSupplyChain() {
-	depMap := map[string]sbomDep{}
+type sbomFormat string
+
+const cyclonedx sbomFormat = "cyclonedx"
+
+var sbomFormats = []string{string(cyclonedx)}
+
+func genSupplyChain(outputPath string, format sbomFormat) {
+	depMap := map[string]sbomgen.SbomDep{}
 	root := addBazelGraph(depMap, runCommand)
 	if pyReqFile, err := findPyReqFile(workingDir); err == nil {
 		addPipDeps(depMap, pyReqFile, &root)
@@ -236,16 +233,36 @@ func genSupplyChain() {
 		completeDepMetadata(&dep, runCommand)
 		depMap[k] = dep
 	}
-	// Delete later
-	depMap["root"] = root
-	jsonBytes, err := json.Marshal(depMap)
-	if err != nil {
-		panic(err)
+
+	metadata := sbomgen.BomMetadata{Timestamp: time.Now().UTC(), ToolName: "grpc-supplychain", ToolVersion: toolVersion()}
+	// Not sure how relevant it is, but might as well respect SOURCE_DATE_EPOCH
+	if epochTime := os.Getenv("SOURCE_DATE_EPOCH"); epochTime != "" {
+		secs, err := strconv.ParseInt(epochTime, 10, 64)
+		if err == nil { // if no error
+			metadata.Timestamp = time.Unix(secs, 0).UTC()
+		} else {
+			fmt.Fprintf(os.Stderr, "WARNING: unable to parse SOURCE_DATE_EPOCH env variable which has %s, defaulting to current time\n", epochTime)
+		}
 	}
-	if err := os.WriteFile(filepath.Join(workingDir, "test_output.json"), jsonBytes, 0o644); err != nil {
-		panic(err)
+	switch format {
+	case cyclonedx:
+		// main ensures that outputPath isn't empty
+		if outputPath == "-" {
+			outputPath = ""
+		} else {
+			info, err := os.Stat(outputPath)
+			if err == nil && info.IsDir() {
+				outputPath = filepath.Join(outputPath, "sbom.cdx.json")
+			} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				panic(err)
+			}
+		}
+		if err := sbomgen.WriteCdxBom(root, depMap, metadata, outputPath); err != nil {
+			panic(err)
+		}
+	default:
+		panic(fmt.Sprintf("ERROR: unexpected SBOM format: %s", format))
 	}
-	// TODO: format dependencies for SBOM
 }
 
 // utils
@@ -287,6 +304,30 @@ func errorLines(stderr []byte) [][]byte {
 	return errs
 }
 
+func toolVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	var rev string
+	var dirty bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		}
+	}
+	if rev == "" {
+		return "unknown"
+	}
+	if dirty {
+		rev += "-dirty"
+	}
+	return rev
+}
+
 // bazel
 
 func validateBazelErrors(errs []byte) (string, bool) {
@@ -316,7 +357,7 @@ func validateExitError(commandErr error, stdoutBytes []byte, stderrBytes []byte,
 }
 
 // This works with the Unmarshalled output from `bazel mod graph --output=json`.
-func dfsBazelGraph(root bazelDep, depMap map[string]sbomDep) {
+func dfsBazelGraph(root bazelDep, depMap map[string]sbomgen.SbomDep) {
 	// Note that dependencies will only be listed for one node for a given dependency.
 	var dependsOn []string
 	for _, dep := range root.Dependencies {
@@ -325,7 +366,7 @@ func dfsBazelGraph(root bazelDep, depMap map[string]sbomDep) {
 	// Probably better to check if root == true
 	if _, exists := depMap[root.Key]; !exists && root.Key != "<root>" {
 		// Not the optimal solution, but fine for intended scale
-		curSbomDep := sbomDep{
+		curSbomDep := sbomgen.SbomDep{
 			Key:          root.Key,
 			Name:         root.Name,
 			Version:      root.Version,
@@ -473,7 +514,7 @@ func getRootPurl(root bazelDep, command commandRunner) (purl string, err error) 
 	return "pkg:" + string(repoType) + "/" + root.Name + "/" + root.Name + "@" + commitHash, nil
 }
 
-func getRoot(root bazelDep, command commandRunner) (rootDep sbomDep, err error) {
+func getRoot(root bazelDep, command commandRunner) (rootDep sbomgen.SbomDep, err error) {
 	var dependsOn []string
 	for _, dep := range root.Dependencies {
 		dependsOn = append(dependsOn, dep.Key)
@@ -482,11 +523,11 @@ func getRoot(root bazelDep, command commandRunner) (rootDep sbomDep, err error) 
 	rootKey := root.Name + "@" + root.Version
 	rootPurl, err := getRootPurl(root, command)
 	if err != nil {
-		return sbomDep{}, err
+		return sbomgen.SbomDep{}, err
 	}
 
 	// note that the root lacks a CPE
-	return sbomDep{
+	return sbomgen.SbomDep{
 		Key:          rootKey,
 		Name:         root.Name,
 		ApparentName: root.ApparentName,
@@ -502,7 +543,7 @@ func getRoot(root bazelDep, command commandRunner) (rootDep sbomDep, err error) 
 // handling dependencies from hubs downstream has necessary metadata.
 // Right now, this is a little crude, in that it works partly by mutating
 // depMap and partly be returning the root as an sbomDep struct.
-func addBazelGraph(depMap map[string]sbomDep, command commandRunner) sbomDep {
+func addBazelGraph(depMap map[string]sbomgen.SbomDep, command commandRunner) sbomgen.SbomDep {
 	// including extension_info=repos let's us include any repos imported with
 	// use_repo under extensionUsages on nodes.
 	args := []string{"mod", "graph", "--output", "json", "--extension_info=repos"}
@@ -534,7 +575,7 @@ func addBazelGraph(depMap map[string]sbomDep, command commandRunner) sbomDep {
 	return root
 }
 
-func addRootHttpArchive(root bazelDep, depMap map[string]sbomDep, httpArchives *[]string) {
+func addRootHttpArchive(root bazelDep, depMap map[string]sbomgen.SbomDep, httpArchives *[]string) {
 	for _, usage := range root.ExtensionUsages {
 		if !strings.HasSuffix(usage.Key, httpArchiveUsageSuffix) {
 			continue
@@ -542,7 +583,7 @@ func addRootHttpArchive(root bazelDep, depMap map[string]sbomDep, httpArchives *
 		for _, name := range usage.UsedRepos {
 			key := "@" + name
 			if _, exists := depMap[key]; !exists {
-				depMap[key] = sbomDep{Key: key, Name: name, ApparentName: name}
+				depMap[key] = sbomgen.SbomDep{Key: key, Name: name, ApparentName: name}
 			}
 			*httpArchives = append(*httpArchives, key)
 		}
@@ -617,13 +658,21 @@ func hashToVersion(sha string, repoUrl string, command commandRunner, modKey str
 // pip / pypi
 
 // this needs to be passed the wheel data as well
-func handlePypiDep(dep *sbomDep) error {
+func handlePypiDep(dep *sbomgen.SbomDep) error {
 	name, version, found := strings.Cut(strings.TrimPrefix(dep.Key, "pypi:"), "@")
 	if !found {
 		return errors.New("ERROR: invalid string passed to handlePypiDep")
 	}
 	urlObject := packageurl.NewPackageURL(packageurl.TypePyPi, "", name, version, nil, "")
 	dep.Purl = urlObject.ToString()
+
+	dep.ExternalReferences = []sbomgen.SbomExternalRef{{
+		Url: fmt.Sprintf("https://pypi.org/project/%s/%s/", name, version),
+		// "distribution" rather than "source-distribution" for pip
+		Type:    "distribution",
+		Comment: "hashes are the pinned hashes from pip-compile",
+		Hashes:  dep.Hash,
+	}}
 
 	return nil
 }
@@ -643,7 +692,7 @@ func findPyReqFile(dir string) (string, error) {
 	return "", fmt.Errorf("ERROR: %s not found in %s", lockFileName, workspace)
 }
 
-func processPipDep(depMap map[string]sbomDep, lineBuffer []string, lockFileName string, root *sbomDep, depEdges map[string][]string, packageNameToKey map[string]string) {
+func processPipDep(depMap map[string]sbomgen.SbomDep, lineBuffer []string, lockFileName string, root *sbomgen.SbomDep, depEdges map[string][]string, packageNameToKey map[string]string) {
 	whiteSpaceIdx := strings.IndexFunc(lineBuffer[0], unicode.IsSpace)
 	var packageString string
 	var pipMarker string
@@ -659,9 +708,9 @@ func processPipDep(depMap map[string]sbomDep, lineBuffer []string, lockFileName 
 	if !found {
 		panic(fmt.Sprintf("ERROR: fatal error parsing pip package name and version for package data %v", lineBuffer))
 	}
-	var properties []sbomProperty
+	var properties []sbomgen.SbomProperty
 	if len(pipMarker) > 0 {
-		properties = append(properties, sbomProperty{"grpc:pip:marker", pipMarker})
+		properties = append(properties, sbomgen.SbomProperty{Name: "grpc:pip:marker", Value: pipMarker})
 	}
 	moduleKey := fmt.Sprintf("%s:%s@%s", extensionPrefixes["pip"], name, version)
 	packageNameToKey[name] = moduleKey
@@ -721,7 +770,7 @@ func processPipDep(depMap map[string]sbomDep, lineBuffer []string, lockFileName 
 		}
 
 	}
-	depMap[moduleKey] = sbomDep{Key: moduleKey, Name: name, Version: version, Hash: hashes, Properties: properties}
+	depMap[moduleKey] = sbomgen.SbomDep{Key: moduleKey, Name: name, Version: version, Hash: hashes, Properties: properties}
 }
 
 // NOTE: we ignore `# via ...` lines for now, but those could be useful for
@@ -740,7 +789,7 @@ func processPipDep(depMap map[string]sbomDep, lineBuffer []string, lockFileName 
 // Extension-generated packages aren't in bazel mod graph.
 // Expects pointer to root sbomDep to avoid excessive copying for a node with
 // a relatively large amount of data.
-func addPipDeps(depMap map[string]sbomDep, pyReqPath string, root *sbomDep) {
+func addPipDeps(depMap map[string]sbomgen.SbomDep, pyReqPath string, root *sbomgen.SbomDep) {
 	// Contents of the requirements.bazel.lock file (pyReqPath) include all
 	// pip-managed dependencies needed at build time
 	fileBytes, err := os.ReadFile(pyReqPath)
@@ -813,18 +862,16 @@ func processGithubUrl(parse *url.URL) (purl string, err error) {
 }
 
 // PURL format: scheme:type/namespace/name@version?qualifiers#subpath
-// return array contains a stripped down url as the first element
-// and second element is the version.
+// Returned string is a PURL from an http_archive's URLs. Github URLs are
+// preferred, mirror URLs are resolved to their upstream, and the fallback is to a generic PURl with a download_url qualifier.
 func processUrls(urls []string) (string, error) {
 	for _, link := range urls {
+		if upstream, ok := mirrorOf(link); ok {
+			link = upstream
+		}
 		parse, err := url.Parse(link)
 		if err != nil {
 			continue
-		}
-		if parse.Host == "storage.googleapis.com" && strings.HasPrefix(parse.Path, mirrorPrefix) {
-			if parse, err = url.Parse("https://" + strings.TrimPrefix(parse.Path, mirrorPrefix)); err != nil {
-				continue
-			}
 		}
 		if parse.Host != "github.com" {
 			continue
@@ -834,45 +881,81 @@ func processUrls(urls []string) (string, error) {
 		}
 	}
 
-	// fall back if there's no github url
-	for _, link := range urls {
-		if name, version, err := getNamePlusVersion(link); err == nil {
-			qualifiers := packageurl.Qualifiers{{Key: "download_url", Value: link}}
-			return packageurl.NewPackageURL(packageurl.TypeGeneric, "", name, version, qualifiers, "").String(), nil
+	// fall back if there's no github URL, to a mirror only if no upstream URL can
+	// be parsed.
+	for _, useMirror := range []bool{false, true} {
+		for _, link := range urls {
+			if _, isMirror := mirrorOf(link); isMirror != useMirror {
+				continue
+			}
+			if name, version, err := getNamePlusVersion(link); err == nil {
+				qualifiers := packageurl.Qualifiers{{Key: "download_url", Value: link}}
+				return packageurl.NewPackageURL(packageurl.TypeGeneric, "", name, version, qualifiers, "").String(), nil
+			}
 		}
 	}
 
 	return "", fmt.Errorf("ERROR: unable to resolve PURL from %v", urls)
 }
 
-func getPurl(rule repoRule) (purl string, urls []string, hash []string, props []sbomProperty) {
+// Helper to figure out if an SbomExternalRef is a mirror and get upstream.
+// Currently, this is not exhaustive of the kinds of mirror urls a Bazel project
+// could include.
+func mirrorOf(refUrl string) (upstream string, isMirror bool) {
+	url, err := url.Parse(refUrl)
+	if err != nil {
+		return "", false
+	}
+	var path string
+	switch {
+	case url.Host == "mirror.bazel.build":
+		path = strings.Trim(url.Path, "/")
+	case url.Host == "storage.googleapis.com" && strings.HasPrefix(url.Path, mirrorPrefix):
+		path = strings.TrimPrefix(url.Path, mirrorPrefix)
+	default:
+		return "", false
+	}
+	if path == "" {
+		return "", false
+	}
+	return "https://" + path, true
+}
+
+// This function is meant for dependencies managed by bazel directly, not by a hub extension.
+func getPurl(rule repoRule) (purl string, externalRefs []sbomgen.SbomExternalRef, hash []string, props []sbomgen.SbomProperty) {
 	if rule.RepoRuleName == "local_repository" {
 		panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s points to a local repository, and may not have an upstream URL", rule.CanonicalName, rule.ModuleKey))
 	}
+
+	var urls []string
+
 	for _, attrib := range rule.Attribute {
 		// the integrity attribute is in base64, the sha256 attribute is hex
 		if attrib.Name == "integrity" {
 			if len(attrib.StringValue) > 0 {
-				algorithm, hashVal, found := strings.Cut(attrib.StringValue, "-")
-				if !found {
-					panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s has no algorithm specification for hash value %s", rule.CanonicalName, rule.ModuleKey, attrib.StringValue))
+				integrityHashes := strings.Fields(attrib.StringValue)
+				for _, integrityHash := range integrityHashes {
+					algorithm, hashVal, found := strings.Cut(integrityHash, "-")
+					if !found {
+						panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s has no algorithm specification for hash value %s", rule.CanonicalName, rule.ModuleKey, integrityHash))
+					}
+					byteHash, err := base64.StdEncoding.DecodeString(hashVal)
+					if err != nil {
+						panic(err)
+					}
+					hexHash := hex.EncodeToString(byteHash)
+					hash = append(hash, algorithm+"-"+hexHash)
 				}
-				byteHash, err := base64.StdEncoding.DecodeString(hashVal)
-				if err != nil {
-					panic(err)
-				}
-				hexHash := hex.EncodeToString(byteHash)
-				hash = append(hash, algorithm+"-"+hexHash)
 			} else if len(attrib.StringListValue) > 0 {
 				for _, hashVal := range attrib.StringListValue {
 					if len(hashVal) == 0 {
 						continue
 					}
-					algorithm, hashVal, found := strings.Cut(hashVal, "-")
+					algorithm, hashComponent, found := strings.Cut(hashVal, "-")
 					if !found {
-						panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s has no algorithm specification for hash value %s", rule.CanonicalName, rule.ModuleKey, attrib.StringValue))
+						panic(fmt.Sprintf("ERROR: rule with canonicalName %s and ModuleKey %s has no algorithm specification for hash value %s", rule.CanonicalName, rule.ModuleKey, hashVal))
 					}
-					byteHash, err := base64.StdEncoding.DecodeString(hashVal)
+					byteHash, err := base64.StdEncoding.DecodeString(hashComponent)
 					if err != nil {
 						panic(err)
 					}
@@ -934,8 +1017,21 @@ func getPurl(rule repoRule) (purl string, urls []string, hash []string, props []
 	if err != nil {
 		panic(fmt.Errorf("ERROR: not able to construct PURL for module with canonicalName %s and moduleKey %s\n%w", rule.CanonicalName, rule.ModuleKey, err))
 	}
-	props = []sbomProperty{{"grpc:bazel:repo_rule", rule.RepoRuleName}}
-	return purl, urls, hash, props
+	props = []sbomgen.SbomProperty{{Name: "grpc:bazel:repo_rule", Value: rule.RepoRuleName}}
+
+	externalRefs = make([]sbomgen.SbomExternalRef, 0, len(urls))
+	// Each ref gets the same set of hashes: if there are multiple hashes,
+	// these just reflect different hashing algorithms.
+	for _, url := range urls {
+		sbomExtRef := sbomgen.SbomExternalRef{Url: url, Type: "source-distribution", Hashes: hash}
+		upstream, isMirror := mirrorOf(url)
+		if isMirror {
+			sbomExtRef.Comment = "mirror of " + upstream
+		}
+		externalRefs = append(externalRefs, sbomExtRef)
+	}
+
+	return purl, externalRefs, hash, props
 }
 
 func getRepoUrl(urlObject packageurl.PackageURL) (string, error) {
@@ -1007,7 +1103,7 @@ func lookupCpe(cpeKey string) (cpe cpeProduct, acceptable bool, err error) {
 // version can't be resolved, we fall back to `*` for the version, which will
 // lead to false positives for CVEs (which is probably better than false
 // negatives) otherwise it populates dep.FakeCpe.
-func addCpe(dep *sbomDep) error {
+func addCpe(dep *sbomgen.SbomDep) error {
 	// CPE format for present purposes: cpe:<cpe_version>:<part>:<vendor>:<product>:<version>
 	// the full format is followed by
 	// :<update>:<edition>:<language>:<sw_edition>:<target_sw>:<target_hw>:<other>
@@ -1015,11 +1111,16 @@ func addCpe(dep *sbomDep) error {
 	if err != nil {
 		return err
 	}
-	typeName, namespace, name, version := packUrl.Type, packUrl.Namespace, packUrl.Name, packUrl.Version
-	// replace version with dep.InferredVersion if present
-	if dep.InferredVersion != "" {
+	var version string
+	switch {
+	case dep.InferredVersion != "":
 		version = dep.InferredVersion
+	case cpeVersionPattern.MatchString(dep.Version):
+		version = dep.Version
+	default:
+		version = packUrl.Version
 	}
+	typeName, namespace, name := packUrl.Type, packUrl.Namespace, packUrl.Name
 	cpeLookup := typeName
 	if namespace != "" {
 		cpeLookup += "/" + namespace
@@ -1054,7 +1155,7 @@ func isExtensionDep(moduleKey string) bool {
 
 // errors propagated to completeDepMetadata are handled via panic
 // non-fatal errors are instead logged to stderr by functions called by completeDepMetadata
-func completeDepMetadata(dep *sbomDep, command commandRunner) {
+func completeDepMetadata(dep *sbomgen.SbomDep, command commandRunner) {
 	if !isExtensionDep(dep.Key) {
 		args := []string{"mod", "show_repo", "--output=streamed_jsonproto"}
 		if !includeDevDependencies {
@@ -1075,7 +1176,7 @@ func completeDepMetadata(dep *sbomDep, command commandRunner) {
 		if err := json.Unmarshal(stdoutBytes, &rule); err != nil {
 			panic(err)
 		}
-		dep.Purl, dep.Urls, dep.Hash, dep.Properties = getPurl(rule)
+		dep.Purl, dep.ExternalReferences, dep.Hash, dep.Properties = getPurl(rule)
 		urlObject, err := packageurl.FromString(dep.Purl)
 		if err != nil {
 			dep.InferredVersion = "*"
@@ -1089,7 +1190,7 @@ func completeDepMetadata(dep *sbomDep, command commandRunner) {
 		purlVersionMatch := cpeVersionPattern.MatchString(purlVersion)
 		if bazelVersionMatch || purlVersionMatch {
 			if !bazelVersionMatch && purlVersionMatch {
-				dep.InferredVersion = purlVersion
+				dep.InferredVersion = versionPrefix.ReplaceAllString(purlVersion, "${1}")
 			}
 		} else if match := hashPattern.MatchString(purlVersion); match {
 			// Note that if git isn't able to find a version based on the hash,
@@ -1102,7 +1203,7 @@ func completeDepMetadata(dep *sbomDep, command commandRunner) {
 				if err != nil {
 					dep.InferredVersion = "*"
 				} else {
-					dep.InferredVersion = versionFromHash
+					dep.InferredVersion = versionPrefix.ReplaceAllString(versionFromHash, "${1}")
 				}
 			}
 		} else {

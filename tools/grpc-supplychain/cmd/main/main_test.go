@@ -16,6 +16,8 @@ import (
 	"testing"
 
 	"github.com/package-url/packageurl-go"
+
+	"grpc-supplychain/internal/sbomgen"
 )
 
 func TestMain(m *testing.M) {
@@ -60,29 +62,46 @@ func getBazelDepGraphData() (*bazelDep, error) {
 	return &depGraph, nil
 }
 
-func sbomPropertyEqual(a, b sbomProperty) bool {
+func sbomPropertyEqual(a, b sbomgen.SbomProperty) bool {
 	return a.Name == b.Name && a.Value == b.Value
 }
 
-func sbomDepEqual(a, b sbomDep) bool {
+// sourceDistRef builds an expected source-distribution external reference.
+// The comment is passed explicitly (rather than derived with mirrorOf) so the
+// fixtures independently check the mirror detection in getPurl.
+func sourceDistRef(url, comment string, hashes ...string) sbomgen.SbomExternalRef {
+	return sbomgen.SbomExternalRef{Url: url, Type: "source-distribution", Comment: comment, Hashes: hashes}
+}
+
+func sbomExternalRefEqual(a, b sbomgen.SbomExternalRef) bool {
+	return a.Url == b.Url &&
+		a.Type == b.Type &&
+		a.Comment == b.Comment &&
+		slices.Equal(a.Hashes, b.Hashes)
+}
+
+func sbomDepEqual(a, b sbomgen.SbomDep) bool {
 	return a.Key == b.Key &&
 		a.Name == b.Name &&
 		a.Version == b.Version &&
+		a.InferredVersion == b.InferredVersion &&
 		a.ApparentName == b.ApparentName &&
 		a.BomRef == b.BomRef &&
 		a.Cpe == b.Cpe &&
+		a.FakeCpe == b.FakeCpe &&
+		a.Description == b.Description &&
 		a.Purl == b.Purl &&
 		a.Type == b.Type &&
 		slices.Equal(a.DependsOn, b.DependsOn) &&
 		slices.Equal(a.Licenses, b.Licenses) &&
-		slices.Equal(a.Urls, b.Urls) &&
+		slices.EqualFunc(a.ExternalReferences, b.ExternalReferences, sbomExternalRefEqual) &&
 		slices.Equal(a.Hash, b.Hash) &&
 		slices.EqualFunc(a.Properties, b.Properties, sbomPropertyEqual)
 }
 
-func getSortedDepSlice(depMap map[string]sbomDep) []sbomDep {
+func getSortedDepSlice(depMap map[string]sbomgen.SbomDep) []sbomgen.SbomDep {
 	depKeys := slices.Sorted(maps.Keys(depMap))
-	var graphDeps []sbomDep
+	var graphDeps []sbomgen.SbomDep
 	for _, dep := range depKeys {
 		graphDeps = append(graphDeps, depMap[dep])
 	}
@@ -97,7 +116,7 @@ func TestDfsBazelGraph(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to fetch bazel dependency graph data from bazel_mod_graph.json with err:\n%s", err)
 	}
-	depMap := map[string]sbomDep{}
+	depMap := map[string]sbomgen.SbomDep{}
 	dfsBazelGraph(*depRoot, depMap)
 
 	bazelDeps := getSortedDepSlice(depMap)
@@ -178,7 +197,7 @@ var fakeShowRepoRunner commandRunner = func(_, name string, _ ...string) (stdout
 }
 
 func TestAddBazelGraph(t *testing.T) {
-	depMap := map[string]sbomDep{}
+	depMap := map[string]sbomgen.SbomDep{}
 	addBazelGraph(depMap, fakeBazelOrGitRunner)
 
 	bazelDeps := getSortedDepSlice(depMap)
@@ -215,7 +234,7 @@ func TestGetRoot(t *testing.T) {
 	moduleKey := name + "@" + version
 	dependencies := []string{"abseil-cpp@20260526.0", "bazel_skylib@1.9.0"}
 	purl := "pkg:github/" + name + "/" + name + "@" + rootHash
-	expectedRootDep := sbomDep{Key: moduleKey, Name: name, Version: version, ApparentName: "com_github_grpc_grpc", DependsOn: dependencies, BomRef: moduleKey, Purl: purl, Type: "library"}
+	expectedRootDep := sbomgen.SbomDep{Key: moduleKey, Name: name, Version: version, ApparentName: "com_github_grpc_grpc", DependsOn: dependencies, BomRef: moduleKey, Purl: purl, Type: "library"}
 
 	if !sbomDepEqual(rootDep, expectedRootDep) {
 		t.Errorf("expected root:\n%+v\ngot:\n%+v\n", expectedRootDep, rootDep)
@@ -223,17 +242,127 @@ func TestGetRoot(t *testing.T) {
 }
 
 func TestGetPurl(t *testing.T) {
-	depMap := map[string]sbomDep{}
+	depMap := map[string]sbomgen.SbomDep{}
 	addBazelGraph(depMap, fakeBazelOrGitRunner)
 
 	bazelDeps := getSortedDepSlice(depMap)
+	if len(bazelDeps) != len(expectedPurls) {
+		t.Fatalf("got %d bazel deps, expected %d", len(bazelDeps), len(expectedPurls))
+	}
 	for i, dep := range bazelDeps {
 		// dynamically bind getDynamicKey so fakeShowRepoRunner can access dep.Key
 		getDynamicKey = func() string { return dep.Key }
 		completeDepMetadata(&dep, fakeShowRepoRunner)
 		if expectedPurls[i] != dep.Purl {
-			t.Errorf("unexpected PURL generated:\n\ngenerated PURL:\n%s\n\nexpected PURL:\n%s", dep.Purl, expectedPurls[i])
+			t.Errorf("%s: unexpected PURL generated:\n\ngenerated PURL:\n%s\n\nexpected PURL:\n%s", dep.Key, dep.Purl, expectedPurls[i])
 		}
+	}
+}
+
+func TestMirrorOf(t *testing.T) {
+	tests := []struct {
+		name         string
+		url          string
+		wantUpstream string
+		wantMirror   bool
+	}{
+		{
+			name:         "grpc mirror of github",
+			url:          "https://storage.googleapis.com/grpc-bazel-mirror/github.com/madler/zlib/archive/f1f503da85d52e56aae11557b4d79a42bcaa2b86.tar.gz",
+			wantUpstream: "https://github.com/madler/zlib/archive/f1f503da85d52e56aae11557b4d79a42bcaa2b86.tar.gz",
+			wantMirror:   true,
+		},
+		{
+			name:         "grpc mirror of sourceforge",
+			url:          "https://storage.googleapis.com/grpc-bazel-mirror/sourceforge.net/projects/perfmon2/files/libpfm4/libpfm-4.11.0.tar.gz",
+			wantUpstream: "https://sourceforge.net/projects/perfmon2/files/libpfm4/libpfm-4.11.0.tar.gz",
+			wantMirror:   true,
+		},
+		{
+			name:         "bazel mirror",
+			url:          "https://mirror.bazel.build/github.com/bazelbuild/bazel-toolchains/releases/download/4.1.0/bazel-toolchains-4.1.0.tar.gz",
+			wantUpstream: "https://github.com/bazelbuild/bazel-toolchains/releases/download/4.1.0/bazel-toolchains-4.1.0.tar.gz",
+			wantMirror:   true,
+		},
+		{
+			name: "upstream github url",
+			url:  "https://github.com/google/re2/archive/2022-04-01.tar.gz",
+		},
+		{
+			name: "other bucket on storage.googleapis.com",
+			url:  "https://storage.googleapis.com/some-other-bucket/github.com/google/re2/archive/2022-04-01.tar.gz",
+		},
+		{
+			name: "grpc mirror prefix with no upstream path",
+			url:  "https://storage.googleapis.com/grpc-bazel-mirror/",
+		},
+		{
+			name: "bazel mirror with no upstream path",
+			url:  "https://mirror.bazel.build/",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream, isMirror := mirrorOf(tc.url)
+			if upstream != tc.wantUpstream || isMirror != tc.wantMirror {
+				t.Errorf("mirrorOf(%q) = (%q, %t), want (%q, %t)", tc.url, upstream, isMirror, tc.wantUpstream, tc.wantMirror)
+			}
+		})
+	}
+}
+
+func TestProcessUrls(t *testing.T) {
+	tests := []struct {
+		name    string
+		urls    []string
+		want    string
+		wantErr bool
+	}{
+		{
+			name: "grpc mirror only resolves to github purl",
+			urls: []string{"https://storage.googleapis.com/grpc-bazel-mirror/github.com/madler/zlib/archive/f1f503da85d52e56aae11557b4d79a42bcaa2b86.tar.gz"},
+			want: "pkg:github/madler/zlib@f1f503da85d52e56aae11557b4d79a42bcaa2b86",
+		},
+		{
+			name: "bazel mirror only resolves to github purl",
+			urls: []string{"https://mirror.bazel.build/github.com/bazelbuild/bazel-toolchains/releases/download/4.1.0/bazel-toolchains-4.1.0.tar.gz"},
+			want: "pkg:github/bazelbuild/bazel-toolchains@4.1.0",
+		},
+		{
+			name: "generic fallback prefers upstream url over earlier mirror",
+			urls: []string{
+				"https://storage.googleapis.com/grpc-bazel-mirror/sourceforge.net/projects/perfmon2/files/libpfm4/libpfm-4.11.0.tar.gz",
+				"https://sourceforge.net/projects/perfmon2/files/libpfm4/libpfm-4.11.0.tar.gz/download",
+			},
+			want: "pkg:generic/libpfm@4.11.0?download_url=https:%2F%2Fsourceforge.net%2Fprojects%2Fperfmon2%2Ffiles%2Flibpfm4%2Flibpfm-4.11.0.tar.gz%2Fdownload",
+		},
+		{
+			name: "generic fallback uses mirror when it is the only url",
+			urls: []string{"https://storage.googleapis.com/grpc-bazel-mirror/sourceforge.net/projects/perfmon2/files/libpfm4/libpfm-4.11.0.tar.gz"},
+			want: "pkg:generic/libpfm@4.11.0?download_url=https:%2F%2Fstorage.googleapis.com%2Fgrpc-bazel-mirror%2Fsourceforge.net%2Fprojects%2Fperfmon2%2Ffiles%2Flibpfm4%2Flibpfm-4.11.0.tar.gz",
+		},
+		{
+			name:    "no usable url",
+			urls:    []string{"https://example.com/"},
+			wantErr: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := processUrls(tc.urls)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("processUrls(%v) = %q, want error", tc.urls, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("processUrls(%v) returned error: %v", tc.urls, err)
+			}
+			if got != tc.want {
+				t.Errorf("processUrls(%v):\ngot  %s\nwant %s", tc.urls, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -315,10 +444,13 @@ var fakeCompleteMetadataRunner commandRunner = func(dir, name string, args ...st
 }
 
 func TestCompleteDepMetadata(t *testing.T) {
-	depMap := map[string]sbomDep{}
+	depMap := map[string]sbomgen.SbomDep{}
 	addBazelGraph(depMap, fakeBazelOrGitRunner)
 
 	depKeys := slices.Sorted(maps.Keys(depMap))
+	if len(depKeys) != len(expectedCompleteDeps) {
+		t.Fatalf("got %d bazel deps, expected %d", len(depKeys), len(expectedCompleteDeps))
+	}
 	for i, k := range depKeys {
 		dep := depMap[k]
 		getDynamicKey = func() string { return dep.Key }
@@ -326,7 +458,7 @@ func TestCompleteDepMetadata(t *testing.T) {
 		completeDepMetadata(&dep, fakeCompleteMetadataRunner)
 		depMap[k] = dep
 		if !sbomDepEqual(dep, expectedCompleteDeps[i]) {
-			t.Errorf("\nexpected:\n%+v\ngot:\n%+v\n", expectedCompleteDeps[i], dep)
+			t.Errorf("%s:\nexpected:\n%+v\ngot:\n%+v\n", k, expectedCompleteDeps[i], dep)
 		}
 	}
 }
@@ -334,15 +466,23 @@ func TestCompleteDepMetadata(t *testing.T) {
 // tests for pip-managed dependencies
 
 func TestAddPipDeps(t *testing.T) {
-	depMap := map[string]sbomDep{}
-	rootDep := sbomDep{}
+	depMap := map[string]sbomgen.SbomDep{}
+	rootDep := sbomgen.SbomDep{}
 	addPipDeps(depMap, filepath.Join(getTestDataPath(), "fixture-requirements.bazel.lock"), &rootDep)
-	for i, dep := range getSortedDepSlice(depMap) {
+	pipDeps := getSortedDepSlice(depMap)
+	if len(pipDeps) != len(expectedPipThinSboms) {
+		t.Fatalf("got %d pip deps, expected %d", len(pipDeps), len(expectedPipThinSboms))
+	}
+	for i, dep := range pipDeps {
 		if !sbomDepEqual(dep, expectedPipThinSboms[i]) {
-			t.Errorf("\nexpected:\n%+v\ngot:\n%+v\n", expectedPipThinSboms[i], dep)
+			t.Errorf("%s:\nexpected:\n%+v\ngot:\n%+v\n", dep.Key, expectedPipThinSboms[i], dep)
 		}
 	}
-	// TODO: test rootDep
+	// Direct dependencies (`-r` entries in the lock file, single-line and
+	// multi-line `# via` forms) are attached to the root, in file order.
+	if !slices.Equal(rootDep.DependsOn, expectedPipRootDependsOn) {
+		t.Errorf("root DependsOn:\nexpected %v\ngot      %v", expectedPipRootDependsOn, rootDep.DependsOn)
+	}
 }
 
 var fakeCompleteMetadataPipRunner commandRunner = func(_, _ string, _ ...string) ([]byte, []byte, error) {
@@ -350,21 +490,24 @@ var fakeCompleteMetadataPipRunner commandRunner = func(_, _ string, _ ...string)
 }
 
 func TestPipCompleteDepMetadata(t *testing.T) {
-	depMap := map[string]sbomDep{}
-	rootDep := sbomDep{}
+	depMap := map[string]sbomgen.SbomDep{}
+	rootDep := sbomgen.SbomDep{}
 	addPipDeps(depMap, filepath.Join(getTestDataPath(), "fixture-requirements.bazel.lock"), &rootDep)
-	for i, dep := range getSortedDepSlice(depMap) {
+	pipDeps := getSortedDepSlice(depMap)
+	if len(pipDeps) != len(expectedPipSboms) {
+		t.Fatalf("got %d pip deps, expected %d", len(pipDeps), len(expectedPipSboms))
+	}
+	for i, dep := range pipDeps {
 		completeDepMetadata(&dep, fakeCompleteMetadataPipRunner)
 		if !sbomDepEqual(dep, expectedPipSboms[i]) {
-			t.Errorf("\nexpected:\n%+v\ngot:\n%+v\n", expectedPipSboms[i], dep)
+			t.Errorf("%s:\nexpected:\n%+v\ngot:\n%+v\n", dep.Key, expectedPipSboms[i], dep)
 		}
 	}
-	// TODO: test rootDep
 }
 
 // embedded test fixtures for bazel dependencies
 var (
-	expectedGraphDeps = []sbomDep{
+	expectedGraphDeps = []sbomgen.SbomDep{
 		{Key: "abseil-cpp@20260526.0", Name: "abseil-cpp", Version: "20260526.0", ApparentName: "com_google_absl", DependsOn: []string{
 			"bazel_skylib@1.9.0", "platforms@1.1.0", "rules_cc@0.2.22",
 		}},
@@ -448,7 +591,7 @@ var (
 		"fixture-zlib.git",
 	}
 
-	expectedCompleteDeps = []sbomDep{
+	expectedCompleteDeps = []sbomgen.SbomDep{
 		{
 			Key:          "abseil-cpp@20260526.0",
 			Name:         "abseil-cpp",
@@ -456,12 +599,14 @@ var (
 			ApparentName: "com_google_absl",
 			DependsOn:    []string{"bazel_skylib@1.9.0", "platforms@1.1.0", "rules_cc@0.2.22"},
 			Cpe:          fmt.Sprintf("cpe:%s:a:abseil:common_libraries:20260526.0:*:*:*:*:*:*:*", cpeVersion),
-			Urls:         []string{"https://github.com/abseil/abseil-cpp/releases/download/20260526.0/abseil-cpp-20260526.0.tar.gz"},
-			Purl:         "pkg:github/abseil/abseil-cpp@20260526.0",
-			BomRef:       "abseil-cpp@20260526.0",
-			Type:         "library",
-			Hash:         []string{"sha256-6e1aee535473414164bf83e4ebc40240dec71a4701f8a642d906e95bea1aea0c"},
-			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
+			ExternalReferences: []sbomgen.SbomExternalRef{
+				sourceDistRef("https://github.com/abseil/abseil-cpp/releases/download/20260526.0/abseil-cpp-20260526.0.tar.gz", "", "sha256-6e1aee535473414164bf83e4ebc40240dec71a4701f8a642d906e95bea1aea0c"),
+			},
+			Purl:       "pkg:github/abseil/abseil-cpp@20260526.0",
+			BomRef:     "abseil-cpp@20260526.0",
+			Type:       "library",
+			Hash:       []string{"sha256-6e1aee535473414164bf83e4ebc40240dec71a4701f8a642d906e95bea1aea0c"},
+			Properties: []sbomgen.SbomProperty{{Name: "grpc:bazel:repo_rule", Value: "http_archive"}},
 		},
 		{
 			Key:          "aspect_bazel_lib@2.22.5",
@@ -470,12 +615,14 @@ var (
 			ApparentName: "aspect_bazel_lib",
 			DependsOn:    []string{"bazel_skylib@1.9.0", "platforms@1.1.0", "jq.bzl@0.1.0", "tar.bzl@0.5.1"},
 			FakeCpe:      fmt.Sprintf("cpe:%s:a:bazel-contrib:bazel-lib:2.22.5:*:*:*:*:*:*:*", cpeVersion),
-			Urls:         []string{"https://github.com/bazel-contrib/bazel-lib/releases/download/v2.22.5/bazel-lib-v2.22.5.tar.gz"},
-			Purl:         "pkg:github/bazel-contrib/bazel-lib@v2.22.5",
-			BomRef:       "aspect_bazel_lib@2.22.5",
-			Type:         "library",
-			Hash:         []string{"sha256-94e192033ca8027f26de71c9000a67ef9c73695c2b88e2c559045170917ead0c"},
-			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
+			ExternalReferences: []sbomgen.SbomExternalRef{
+				sourceDistRef("https://github.com/bazel-contrib/bazel-lib/releases/download/v2.22.5/bazel-lib-v2.22.5.tar.gz", "", "sha256-94e192033ca8027f26de71c9000a67ef9c73695c2b88e2c559045170917ead0c"),
+			},
+			Purl:       "pkg:github/bazel-contrib/bazel-lib@v2.22.5",
+			BomRef:     "aspect_bazel_lib@2.22.5",
+			Type:       "library",
+			Hash:       []string{"sha256-94e192033ca8027f26de71c9000a67ef9c73695c2b88e2c559045170917ead0c"},
+			Properties: []sbomgen.SbomProperty{{Name: "grpc:bazel:repo_rule", Value: "http_archive"}},
 		},
 		{
 			Key:          "bazel_skylib@1.9.0",
@@ -484,12 +631,14 @@ var (
 			ApparentName: "bazel_skylib",
 			DependsOn:    []string{"platforms@1.1.0", "rules_license@1.0.0"},
 			FakeCpe:      fmt.Sprintf("cpe:%s:a:bazelbuild:bazel-skylib:1.9.0:*:*:*:*:*:*:*", cpeVersion),
-			Urls:         []string{"https://github.com/bazelbuild/bazel-skylib/releases/download/1.9.0/bazel-skylib-1.9.0.tar.gz"},
-			Purl:         "pkg:github/bazelbuild/bazel-skylib@1.9.0",
-			BomRef:       "bazel_skylib@1.9.0",
-			Type:         "library",
-			Hash:         []string{"sha256-3b5b49006181f5f8ff626ef8ddceaa95e9bb8ad294f7b5d7b11ea9f7ddaf8c59"},
-			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
+			ExternalReferences: []sbomgen.SbomExternalRef{
+				sourceDistRef("https://github.com/bazelbuild/bazel-skylib/releases/download/1.9.0/bazel-skylib-1.9.0.tar.gz", "", "sha256-3b5b49006181f5f8ff626ef8ddceaa95e9bb8ad294f7b5d7b11ea9f7ddaf8c59"),
+			},
+			Purl:       "pkg:github/bazelbuild/bazel-skylib@1.9.0",
+			BomRef:     "bazel_skylib@1.9.0",
+			Type:       "library",
+			Hash:       []string{"sha256-3b5b49006181f5f8ff626ef8ddceaa95e9bb8ad294f7b5d7b11ea9f7ddaf8c59"},
+			Properties: []sbomgen.SbomProperty{{Name: "grpc:bazel:repo_rule", Value: "http_archive"}},
 		},
 		{
 			Key:             "envoy_api@0.0.0-20260901-005c18a.bcr.1",
@@ -499,12 +648,14 @@ var (
 			ApparentName:    "envoy_api",
 			DependsOn:       []string{"abseil-cpp@20260526.0", "bazel_skylib@1.9.0", "re2@_", "rules_cc@0.2.22", "aspect_bazel_lib@2.22.5"},
 			FakeCpe:         fmt.Sprintf("cpe:%s:a:envoyproxy:data-plane-api:*:*:*:*:*:*:*:*", cpeVersion),
-			Urls:            []string{"https://github.com/envoyproxy/data-plane-api/archive/005c18a923f166a793a1c227171398dab883cc5d.tar.gz"},
-			Purl:            "pkg:github/envoyproxy/data-plane-api@005c18a923f166a793a1c227171398dab883cc5d",
-			BomRef:          "envoy_api@0.0.0-20260901-005c18a.bcr.1",
-			Type:            "library",
-			Hash:            []string{"sha256-40ba505a3c8e0d56f10ad5b95c05d54138228ff521cff22393276bb67188dfc3"},
-			Properties:      []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
+			ExternalReferences: []sbomgen.SbomExternalRef{
+				sourceDistRef("https://github.com/envoyproxy/data-plane-api/archive/005c18a923f166a793a1c227171398dab883cc5d.tar.gz", "", "sha256-40ba505a3c8e0d56f10ad5b95c05d54138228ff521cff22393276bb67188dfc3"),
+			},
+			Purl:       "pkg:github/envoyproxy/data-plane-api@005c18a923f166a793a1c227171398dab883cc5d",
+			BomRef:     "envoy_api@0.0.0-20260901-005c18a.bcr.1",
+			Type:       "library",
+			Hash:       []string{"sha256-40ba505a3c8e0d56f10ad5b95c05d54138228ff521cff22393276bb67188dfc3"},
+			Properties: []sbomgen.SbomProperty{{Name: "grpc:bazel:repo_rule", Value: "http_archive"}},
 		},
 		{
 			Key:             "gawk@5.3.2.bcr.1",
@@ -514,12 +665,14 @@ var (
 			ApparentName:    "gawk",
 			DependsOn:       []string{"bazel_skylib@1.9.0", "platforms@1.1.0", "rules_cc@0.2.22"},
 			Cpe:             fmt.Sprintf("cpe:%s:a:fossies:gawk:5.3.2:*:*:*:*:*:*:*", cpeVersion),
-			Urls:            []string{"https://ftp.gnu.org/gnu/gawk/gawk-5.3.2.tar.xz"},
-			Purl:            "pkg:generic/gawk@5.3.2?download_url=https:%2F%2Fftp.gnu.org%2Fgnu%2Fgawk%2Fgawk-5.3.2.tar.xz",
-			BomRef:          "gawk@5.3.2.bcr.1",
-			Type:            "library",
-			Hash:            []string{"sha256-f8c3486509de705192138b00ef2c00bbbdd0e84c30d5c07d23fc73a9dc4cc9cc"},
-			Properties:      []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
+			ExternalReferences: []sbomgen.SbomExternalRef{
+				sourceDistRef("https://ftp.gnu.org/gnu/gawk/gawk-5.3.2.tar.xz", "", "sha256-f8c3486509de705192138b00ef2c00bbbdd0e84c30d5c07d23fc73a9dc4cc9cc"),
+			},
+			Purl:       "pkg:generic/gawk@5.3.2?download_url=https:%2F%2Fftp.gnu.org%2Fgnu%2Fgawk%2Fgawk-5.3.2.tar.xz",
+			BomRef:     "gawk@5.3.2.bcr.1",
+			Type:       "library",
+			Hash:       []string{"sha256-f8c3486509de705192138b00ef2c00bbbdd0e84c30d5c07d23fc73a9dc4cc9cc"},
+			Properties: []sbomgen.SbomProperty{{Name: "grpc:bazel:repo_rule", Value: "http_archive"}},
 		},
 		{
 			Key:          "jq.bzl@0.1.0",
@@ -528,12 +681,14 @@ var (
 			ApparentName: "jq.bzl",
 			DependsOn:    []string{"bazel_skylib@1.9.0", "platforms@1.1.0"},
 			FakeCpe:      fmt.Sprintf("cpe:%s:a:bazel-contrib:jq.bzl:0.1.0:*:*:*:*:*:*:*", cpeVersion),
-			Urls:         []string{"https://github.com/bazel-contrib/jq.bzl/releases/download/v0.1.0/jq.bzl-v0.1.0.tar.gz"},
-			Purl:         "pkg:github/bazel-contrib/jq.bzl@v0.1.0",
-			BomRef:       "jq.bzl@0.1.0",
-			Type:         "library",
-			Hash:         []string{"sha256-7b63435aa19cc6a0cfd1a82fbdf2c7a2f0a94db1a79ff7a4469ffa94286261ab"},
-			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
+			ExternalReferences: []sbomgen.SbomExternalRef{
+				sourceDistRef("https://github.com/bazel-contrib/jq.bzl/releases/download/v0.1.0/jq.bzl-v0.1.0.tar.gz", "", "sha256-7b63435aa19cc6a0cfd1a82fbdf2c7a2f0a94db1a79ff7a4469ffa94286261ab"),
+			},
+			Purl:       "pkg:github/bazel-contrib/jq.bzl@v0.1.0",
+			BomRef:     "jq.bzl@0.1.0",
+			Type:       "library",
+			Hash:       []string{"sha256-7b63435aa19cc6a0cfd1a82fbdf2c7a2f0a94db1a79ff7a4469ffa94286261ab"},
+			Properties: []sbomgen.SbomProperty{{Name: "grpc:bazel:repo_rule", Value: "http_archive"}},
 		},
 		{
 			Key:          "platforms@1.1.0",
@@ -542,12 +697,14 @@ var (
 			ApparentName: "platforms",
 			DependsOn:    []string{"rules_license@1.0.0"},
 			FakeCpe:      fmt.Sprintf("cpe:%s:a:bazelbuild:platforms:1.1.0:*:*:*:*:*:*:*", cpeVersion),
-			Urls:         []string{"https://github.com/bazelbuild/platforms/releases/download/1.1.0/platforms-1.1.0.tar.gz"},
-			Purl:         "pkg:github/bazelbuild/platforms@1.1.0",
-			BomRef:       "platforms@1.1.0",
-			Type:         "library",
-			Hash:         []string{"sha256-dbad4a23abcca6171e47b79edc53bd6a41067a3b75f9e8b104656b459ff25046"},
-			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
+			ExternalReferences: []sbomgen.SbomExternalRef{
+				sourceDistRef("https://github.com/bazelbuild/platforms/releases/download/1.1.0/platforms-1.1.0.tar.gz", "", "sha256-dbad4a23abcca6171e47b79edc53bd6a41067a3b75f9e8b104656b459ff25046"),
+			},
+			Purl:       "pkg:github/bazelbuild/platforms@1.1.0",
+			BomRef:     "platforms@1.1.0",
+			Type:       "library",
+			Hash:       []string{"sha256-dbad4a23abcca6171e47b79edc53bd6a41067a3b75f9e8b104656b459ff25046"},
+			Properties: []sbomgen.SbomProperty{{Name: "grpc:bazel:repo_rule", Value: "http_archive"}},
 		},
 		{
 			Key:             "re2@_",
@@ -556,15 +713,15 @@ var (
 			ApparentName:    "com_googlesource_code_re2",
 			DependsOn:       []string{"platforms@1.1.0", "rules_cc@0.2.22"},
 			FakeCpe:         fmt.Sprintf("cpe:%s:a:google:re2:2022-04-01:*:*:*:*:*:*:*", cpeVersion),
-			Urls: []string{
-				"https://storage.googleapis.com/grpc-bazel-mirror/github.com/google/re2/archive/2022-04-01.tar.gz",
-				"https://github.com/google/re2/archive/2022-04-01.tar.gz",
+			ExternalReferences: []sbomgen.SbomExternalRef{
+				sourceDistRef("https://storage.googleapis.com/grpc-bazel-mirror/github.com/google/re2/archive/2022-04-01.tar.gz", "mirror of https://github.com/google/re2/archive/2022-04-01.tar.gz", "sha256-1ae8ccfdb1066a731bba6ee0881baad5efd2cd661acd9569b689f2586e1a50e9"),
+				sourceDistRef("https://github.com/google/re2/archive/2022-04-01.tar.gz", "", "sha256-1ae8ccfdb1066a731bba6ee0881baad5efd2cd661acd9569b689f2586e1a50e9"),
 			},
 			Purl:       "pkg:github/google/re2@2022-04-01",
 			BomRef:     "re2@_",
 			Type:       "library",
 			Hash:       []string{"sha256-1ae8ccfdb1066a731bba6ee0881baad5efd2cd661acd9569b689f2586e1a50e9"},
-			Properties: []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
+			Properties: []sbomgen.SbomProperty{{Name: "grpc:bazel:repo_rule", Value: "http_archive"}},
 		},
 		{
 			Key:          "rules_cc@0.2.22",
@@ -573,12 +730,14 @@ var (
 			ApparentName: "rules_cc",
 			DependsOn:    []string{"bazel_skylib@1.9.0", "platforms@1.1.0"},
 			FakeCpe:      fmt.Sprintf("cpe:%s:a:bazelbuild:rules_cc:0.2.22:*:*:*:*:*:*:*", cpeVersion),
-			Urls:         []string{"https://github.com/bazelbuild/rules_cc/releases/download/0.2.22/rules_cc-0.2.22.tar.gz"},
-			Purl:         "pkg:github/bazelbuild/rules_cc@0.2.22",
-			BomRef:       "rules_cc@0.2.22",
-			Type:         "library",
-			Hash:         []string{"sha256-81c10a95a5c22d838276ee90d712635d6042419fdfca5ef88328226b6321e53b"},
-			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
+			ExternalReferences: []sbomgen.SbomExternalRef{
+				sourceDistRef("https://github.com/bazelbuild/rules_cc/releases/download/0.2.22/rules_cc-0.2.22.tar.gz", "", "sha256-81c10a95a5c22d838276ee90d712635d6042419fdfca5ef88328226b6321e53b"),
+			},
+			Purl:       "pkg:github/bazelbuild/rules_cc@0.2.22",
+			BomRef:     "rules_cc@0.2.22",
+			Type:       "library",
+			Hash:       []string{"sha256-81c10a95a5c22d838276ee90d712635d6042419fdfca5ef88328226b6321e53b"},
+			Properties: []sbomgen.SbomProperty{{Name: "grpc:bazel:repo_rule", Value: "http_archive"}},
 		},
 		{
 			Key:          "rules_license@1.0.0",
@@ -586,12 +745,14 @@ var (
 			Version:      "1.0.0",
 			ApparentName: "rules_license",
 			FakeCpe:      fmt.Sprintf("cpe:%s:a:bazelbuild:rules_license:1.0.0:*:*:*:*:*:*:*", cpeVersion),
-			Urls:         []string{"https://github.com/bazelbuild/rules_license/releases/download/1.0.0/rules_license-1.0.0.tar.gz"},
-			Purl:         "pkg:github/bazelbuild/rules_license@1.0.0",
-			BomRef:       "rules_license@1.0.0",
-			Type:         "library",
-			Hash:         []string{"sha256-26d4021f6898e23b82ef953078389dd49ac2b5618ac564ade4ef87cced147b38"},
-			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
+			ExternalReferences: []sbomgen.SbomExternalRef{
+				sourceDistRef("https://github.com/bazelbuild/rules_license/releases/download/1.0.0/rules_license-1.0.0.tar.gz", "", "sha256-26d4021f6898e23b82ef953078389dd49ac2b5618ac564ade4ef87cced147b38"),
+			},
+			Purl:       "pkg:github/bazelbuild/rules_license@1.0.0",
+			BomRef:     "rules_license@1.0.0",
+			Type:       "library",
+			Hash:       []string{"sha256-26d4021f6898e23b82ef953078389dd49ac2b5618ac564ade4ef87cced147b38"},
+			Properties: []sbomgen.SbomProperty{{Name: "grpc:bazel:repo_rule", Value: "http_archive"}},
 		},
 		{
 			Key:          "tar.bzl@0.5.1",
@@ -600,12 +761,14 @@ var (
 			ApparentName: "tar.bzl",
 			DependsOn:    []string{"bazel_skylib@1.9.0", "platforms@1.1.0", "gawk@5.3.2.bcr.1"},
 			FakeCpe:      fmt.Sprintf("cpe:%s:a:bazel-contrib:tar.bzl:0.5.1:*:*:*:*:*:*:*", cpeVersion),
-			Urls:         []string{"https://github.com/bazel-contrib/tar.bzl/releases/download/v0.5.1/tar.bzl-v0.5.1.tar.gz"},
-			Purl:         "pkg:github/bazel-contrib/tar.bzl@v0.5.1",
-			BomRef:       "tar.bzl@0.5.1",
-			Type:         "library",
-			Hash:         []string{"sha256-b47e3c83a0c1440ce335aa1ae18753da6eb7cd551d4946fa303de2abde07e20b"},
-			Properties:   []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
+			ExternalReferences: []sbomgen.SbomExternalRef{
+				sourceDistRef("https://github.com/bazel-contrib/tar.bzl/releases/download/v0.5.1/tar.bzl-v0.5.1.tar.gz", "", "sha256-b47e3c83a0c1440ce335aa1ae18753da6eb7cd551d4946fa303de2abde07e20b"),
+			},
+			Purl:       "pkg:github/bazel-contrib/tar.bzl@v0.5.1",
+			BomRef:     "tar.bzl@0.5.1",
+			Type:       "library",
+			Hash:       []string{"sha256-b47e3c83a0c1440ce335aa1ae18753da6eb7cd551d4946fa303de2abde07e20b"},
+			Properties: []sbomgen.SbomProperty{{Name: "grpc:bazel:repo_rule", Value: "http_archive"}},
 		},
 		{
 			Key:             "zlib@_",
@@ -615,15 +778,15 @@ var (
 			ApparentName:    "zlib",
 			DependsOn:       []string{"platforms@1.1.0", "rules_cc@0.2.22", "rules_license@1.0.0"},
 			Cpe:             fmt.Sprintf("cpe:%s:a:zlib:zlib:1.3.1:*:*:*:*:*:*:*", cpeVersion),
-			Urls: []string{
-				"https://storage.googleapis.com/grpc-bazel-mirror/github.com/madler/zlib/archive/f1f503da85d52e56aae11557b4d79a42bcaa2b86.tar.gz",
-				"https://github.com/madler/zlib/archive/f1f503da85d52e56aae11557b4d79a42bcaa2b86.tar.gz",
+			ExternalReferences: []sbomgen.SbomExternalRef{
+				sourceDistRef("https://storage.googleapis.com/grpc-bazel-mirror/github.com/madler/zlib/archive/f1f503da85d52e56aae11557b4d79a42bcaa2b86.tar.gz", "mirror of https://github.com/madler/zlib/archive/f1f503da85d52e56aae11557b4d79a42bcaa2b86.tar.gz", "sha256-da8937719bb6e9600a671f320934c0db3b8020c9c30fecda60b5a5ebdc9a1ea0"),
+				sourceDistRef("https://github.com/madler/zlib/archive/f1f503da85d52e56aae11557b4d79a42bcaa2b86.tar.gz", "", "sha256-da8937719bb6e9600a671f320934c0db3b8020c9c30fecda60b5a5ebdc9a1ea0"),
 			},
 			Purl:       "pkg:github/madler/zlib@f1f503da85d52e56aae11557b4d79a42bcaa2b86",
 			BomRef:     "zlib@_",
 			Type:       "library",
 			Hash:       []string{"sha256-da8937719bb6e9600a671f320934c0db3b8020c9c30fecda60b5a5ebdc9a1ea0"},
-			Properties: []sbomProperty{{"grpc:bazel:repo_rule", "http_archive"}},
+			Properties: []sbomgen.SbomProperty{{Name: "grpc:bazel:repo_rule", Value: "http_archive"}},
 		},
 
 		// Key             string
@@ -636,7 +799,7 @@ var (
 		// FakeCpe         string
 		// Description     string
 		// Licenses        []string
-		// Urls            []string
+		// ExternalReferences []sbomgen.SbomExternalRef
 		// Purl            string
 		// Type            string
 	}
@@ -645,24 +808,19 @@ var (
 // embedded test fixtures for pip dependencies
 
 var (
-	expectedPipDepKeys = []string{
+	// Direct dependencies of the root, in lock-file order: absl-py, pyyaml and
+	// twisted use the single-line `# via -r ...` form; typing-extensions and
+	// setuptools use the multi-line form with `-r` before a parent package.
+	expectedPipRootDependsOn = []string{
 		"pypi:absl-py@2.1.0",
-		"pypi:attrs@25.1.0",
-		"pypi:automat@24.8.1",
-		"pypi:certifi@2025.1.31",
+		"pypi:pyyaml@6.0.3",
 		"pypi:twisted@24.11.0",
+		"pypi:typing-extensions@4.12.2",
+		"pypi:setuptools@77.0.1",
 	}
 
-	expectedPipPurls = []string{
-		"pkg:pypi/absl-py@2.1.0",
-		"pkg:pypi/attrs@25.1.0",
-		"pkg:pypi/automat@24.8.1",
-		"pkg:pypi/certifi@2025.1.31",
-		"pkg:pypi/twisted@24.11.0",
-	}
-
-	expectedPipThinSboms = []sbomDep{
-		sbomDep{Key: "pypi:absl-py@2.1.0",
+	expectedPipThinSboms = []sbomgen.SbomDep{
+		sbomgen.SbomDep{Key: "pypi:absl-py@2.1.0",
 			Name:    "absl-py",
 			Version: "2.1.0",
 			Hash: []string{
@@ -670,7 +828,7 @@ var (
 				"sha256-7820790efbb316739cde8b4e19357243fc3608a152024288513dd968d7d959ff",
 			},
 		},
-		sbomDep{Key: "pypi:attrs@25.1.0",
+		sbomgen.SbomDep{Key: "pypi:attrs@25.1.0",
 			Name:    "attrs",
 			Version: "25.1.0",
 			Hash: []string{
@@ -678,7 +836,7 @@ var (
 				"sha256-c75a69e28a550a7e93789579c22aa26b0f5b83b75dc4e08fe092980051e1090a",
 			},
 		},
-		sbomDep{Key: "pypi:automat@24.8.1",
+		sbomgen.SbomDep{Key: "pypi:automat@24.8.1",
 			Name:    "automat",
 			Version: "24.8.1",
 			Hash: []string{
@@ -686,7 +844,7 @@ var (
 				"sha256-bf029a7bc3da1e2c24da2343e7598affaa9f10bf0ab63ff808566ce90551e02a",
 			},
 		},
-		sbomDep{Key: "pypi:certifi@2025.1.31",
+		sbomgen.SbomDep{Key: "pypi:certifi@2025.1.31",
 			Name:    "certifi",
 			Version: "2025.1.31",
 			Hash: []string{
@@ -694,27 +852,52 @@ var (
 				"sha256-ca78db4565a652026a4db2bcdf68f2fb589ea80d0be70e03929ed730746b84fe",
 			},
 		},
-		sbomDep{Key: "pypi:pyyaml@6.0.3",
+		sbomgen.SbomDep{Key: "pypi:incremental@24.7.2",
+			Name:      "incremental",
+			Version:   "24.7.2",
+			DependsOn: []string{"pypi:setuptools@77.0.1"},
+			Hash: []string{
+				"sha256-8cb2c3431530bec48ad70513931a760f446ad6c25e8333ca5d95e24b0ed7b8fe",
+				"sha256-fb4f1d47ee60efe87d4f6f0ebb5f70b9760db2b2574c59c8e8912be4ebd464c9",
+			},
+		},
+		sbomgen.SbomDep{Key: "pypi:pyyaml@6.0.3",
 			Name:    "pyyaml",
 			Version: "6.0.3",
 			Hash: []string{
 				"sha256-00c4bdeba853cc34e7dd471f16b4114f4162dc03e6b7afcc2128711f0eca823c",
 				"sha256-0150219816b6a1fa26fb4699fb7daa9caf09eb1999f3b70fb6e786805e80375a",
 			},
-			Properties: []sbomProperty{{"grpc:pip:marker", "python_version < \"3.15\""}}},
-		sbomDep{Key: "pypi:twisted@24.11.0",
+			Properties: []sbomgen.SbomProperty{{Name: "grpc:pip:marker", Value: "python_version < \"3.15\""}}},
+		sbomgen.SbomDep{Key: "pypi:setuptools@77.0.1",
+			Name:    "setuptools",
+			Version: "77.0.1",
+			Hash: []string{
+				"sha256-81a234dff81a82bb52e522c8aef145d0dd4de1fd6de4d3b196d0f77dc2fded26",
+				"sha256-a1246a1b4178c66d7cf50c9fc6d530fac3f89bc284cf803c7fa878c41b1a03b2",
+			},
+		},
+		sbomgen.SbomDep{Key: "pypi:twisted@24.11.0",
 			Name:      "twisted",
 			Version:   "24.11.0",
-			DependsOn: []string{"pypi:attrs@25.1.0", "pypi:automat@24.8.1"},
+			DependsOn: []string{"pypi:attrs@25.1.0", "pypi:automat@24.8.1", "pypi:incremental@24.7.2", "pypi:typing-extensions@4.12.2"},
 			Hash: []string{
 				"sha256-695d0556d5ec579dcc464d2856b634880ed1319f45b10d19043f2b57eb0115b5",
 				"sha256-fe403076c71f04d5d2d789a755b687c5637ec3bcd3b2b8252d76f2ba65f54261",
 			},
 		},
+		sbomgen.SbomDep{Key: "pypi:typing-extensions@4.12.2",
+			Name:    "typing-extensions",
+			Version: "4.12.2",
+			Hash: []string{
+				"sha256-04e5ca0351e0f3f85c6853954072df659d0d13fac324d0072316b67d7794700d",
+				"sha256-1a7ead55c7e559dd4dee8856e3a88b41225abfe1ce8df57b7c13915fe121ffb8",
+			},
+		},
 	}
 
-	expectedPipSboms = []sbomDep{
-		sbomDep{Key: "pypi:absl-py@2.1.0",
+	expectedPipSboms = []sbomgen.SbomDep{
+		sbomgen.SbomDep{Key: "pypi:absl-py@2.1.0",
 			Name:    "absl-py",
 			Version: "2.1.0",
 			Purl:    "pkg:pypi/absl-py@2.1.0",
@@ -725,8 +908,17 @@ var (
 				"sha256-526a04eadab8b4ee719ce68f204172ead1027549089702d99b9059f129ff1308",
 				"sha256-7820790efbb316739cde8b4e19357243fc3608a152024288513dd968d7d959ff",
 			},
+			ExternalReferences: []sbomgen.SbomExternalRef{{
+				Url:     "https://pypi.org/project/absl-py/2.1.0/",
+				Type:    "distribution",
+				Comment: "hashes are the pinned hashes from pip-compile",
+				Hashes: []string{
+					"sha256-526a04eadab8b4ee719ce68f204172ead1027549089702d99b9059f129ff1308",
+					"sha256-7820790efbb316739cde8b4e19357243fc3608a152024288513dd968d7d959ff",
+				},
+			}},
 		},
-		sbomDep{Key: "pypi:attrs@25.1.0",
+		sbomgen.SbomDep{Key: "pypi:attrs@25.1.0",
 			Name:    "attrs",
 			Version: "25.1.0",
 			Purl:    "pkg:pypi/attrs@25.1.0",
@@ -737,8 +929,17 @@ var (
 				"sha256-1c97078a80c814273a76b2a298a932eb681c87415c11dee0a6921de7f1b02c3e",
 				"sha256-c75a69e28a550a7e93789579c22aa26b0f5b83b75dc4e08fe092980051e1090a",
 			},
+			ExternalReferences: []sbomgen.SbomExternalRef{{
+				Url:     "https://pypi.org/project/attrs/25.1.0/",
+				Type:    "distribution",
+				Comment: "hashes are the pinned hashes from pip-compile",
+				Hashes: []string{
+					"sha256-1c97078a80c814273a76b2a298a932eb681c87415c11dee0a6921de7f1b02c3e",
+					"sha256-c75a69e28a550a7e93789579c22aa26b0f5b83b75dc4e08fe092980051e1090a",
+				},
+			}},
 		},
-		sbomDep{Key: "pypi:automat@24.8.1",
+		sbomgen.SbomDep{Key: "pypi:automat@24.8.1",
 			Name:    "automat",
 			Version: "24.8.1",
 			Purl:    "pkg:pypi/automat@24.8.1",
@@ -749,8 +950,17 @@ var (
 				"sha256-b34227cf63f6325b8ad2399ede780675083e439b20c323d376373d8ee6306d88",
 				"sha256-bf029a7bc3da1e2c24da2343e7598affaa9f10bf0ab63ff808566ce90551e02a",
 			},
+			ExternalReferences: []sbomgen.SbomExternalRef{{
+				Url:     "https://pypi.org/project/automat/24.8.1/",
+				Type:    "distribution",
+				Comment: "hashes are the pinned hashes from pip-compile",
+				Hashes: []string{
+					"sha256-b34227cf63f6325b8ad2399ede780675083e439b20c323d376373d8ee6306d88",
+					"sha256-bf029a7bc3da1e2c24da2343e7598affaa9f10bf0ab63ff808566ce90551e02a",
+				},
+			}},
 		},
-		sbomDep{Key: "pypi:certifi@2025.1.31",
+		sbomgen.SbomDep{Key: "pypi:certifi@2025.1.31",
 			Name:    "certifi",
 			Version: "2025.1.31",
 			Purl:    "pkg:pypi/certifi@2025.1.31",
@@ -761,8 +971,39 @@ var (
 				"sha256-3d5da6925056f6f18f119200434a4780a94263f10d1c21d032a6f6b2baa20651",
 				"sha256-ca78db4565a652026a4db2bcdf68f2fb589ea80d0be70e03929ed730746b84fe",
 			},
+			ExternalReferences: []sbomgen.SbomExternalRef{{
+				Url:     "https://pypi.org/project/certifi/2025.1.31/",
+				Type:    "distribution",
+				Comment: "hashes are the pinned hashes from pip-compile",
+				Hashes: []string{
+					"sha256-3d5da6925056f6f18f119200434a4780a94263f10d1c21d032a6f6b2baa20651",
+					"sha256-ca78db4565a652026a4db2bcdf68f2fb589ea80d0be70e03929ed730746b84fe",
+				},
+			}},
 		},
-		sbomDep{Key: "pypi:pyyaml@6.0.3",
+		sbomgen.SbomDep{Key: "pypi:incremental@24.7.2",
+			Name:      "incremental",
+			Version:   "24.7.2",
+			DependsOn: []string{"pypi:setuptools@77.0.1"},
+			Purl:      "pkg:pypi/incremental@24.7.2",
+			BomRef:    "pypi:incremental@24.7.2",
+			FakeCpe:   fmt.Sprintf("cpe:%s:a:twisted:incremental:24.7.2:*:*:*:*:*:*:*", cpeVersion),
+			Type:      "library",
+			Hash: []string{
+				"sha256-8cb2c3431530bec48ad70513931a760f446ad6c25e8333ca5d95e24b0ed7b8fe",
+				"sha256-fb4f1d47ee60efe87d4f6f0ebb5f70b9760db2b2574c59c8e8912be4ebd464c9",
+			},
+			ExternalReferences: []sbomgen.SbomExternalRef{{
+				Url:     "https://pypi.org/project/incremental/24.7.2/",
+				Type:    "distribution",
+				Comment: "hashes are the pinned hashes from pip-compile",
+				Hashes: []string{
+					"sha256-8cb2c3431530bec48ad70513931a760f446ad6c25e8333ca5d95e24b0ed7b8fe",
+					"sha256-fb4f1d47ee60efe87d4f6f0ebb5f70b9760db2b2574c59c8e8912be4ebd464c9",
+				},
+			}},
+		},
+		sbomgen.SbomDep{Key: "pypi:pyyaml@6.0.3",
 			Name:    "pyyaml",
 			Version: "6.0.3",
 			Purl:    "pkg:pypi/pyyaml@6.0.3",
@@ -773,12 +1014,42 @@ var (
 				"sha256-00c4bdeba853cc34e7dd471f16b4114f4162dc03e6b7afcc2128711f0eca823c",
 				"sha256-0150219816b6a1fa26fb4699fb7daa9caf09eb1999f3b70fb6e786805e80375a",
 			},
-			Properties: []sbomProperty{{"grpc:pip:marker", "python_version < \"3.15\""}},
+			ExternalReferences: []sbomgen.SbomExternalRef{{
+				Url:     "https://pypi.org/project/pyyaml/6.0.3/",
+				Type:    "distribution",
+				Comment: "hashes are the pinned hashes from pip-compile",
+				Hashes: []string{
+					"sha256-00c4bdeba853cc34e7dd471f16b4114f4162dc03e6b7afcc2128711f0eca823c",
+					"sha256-0150219816b6a1fa26fb4699fb7daa9caf09eb1999f3b70fb6e786805e80375a",
+				},
+			}},
+			Properties: []sbomgen.SbomProperty{{Name: "grpc:pip:marker", Value: "python_version < \"3.15\""}},
 		},
-		sbomDep{Key: "pypi:twisted@24.11.0",
+		sbomgen.SbomDep{Key: "pypi:setuptools@77.0.1",
+			Name:    "setuptools",
+			Version: "77.0.1",
+			Purl:    "pkg:pypi/setuptools@77.0.1",
+			BomRef:  "pypi:setuptools@77.0.1",
+			Cpe:     fmt.Sprintf("cpe:%s:a:python:setuptools:77.0.1:*:*:*:*:*:*:*", cpeVersion),
+			Type:    "library",
+			Hash: []string{
+				"sha256-81a234dff81a82bb52e522c8aef145d0dd4de1fd6de4d3b196d0f77dc2fded26",
+				"sha256-a1246a1b4178c66d7cf50c9fc6d530fac3f89bc284cf803c7fa878c41b1a03b2",
+			},
+			ExternalReferences: []sbomgen.SbomExternalRef{{
+				Url:     "https://pypi.org/project/setuptools/77.0.1/",
+				Type:    "distribution",
+				Comment: "hashes are the pinned hashes from pip-compile",
+				Hashes: []string{
+					"sha256-81a234dff81a82bb52e522c8aef145d0dd4de1fd6de4d3b196d0f77dc2fded26",
+					"sha256-a1246a1b4178c66d7cf50c9fc6d530fac3f89bc284cf803c7fa878c41b1a03b2",
+				},
+			}},
+		},
+		sbomgen.SbomDep{Key: "pypi:twisted@24.11.0",
 			Name:      "twisted",
 			Version:   "24.11.0",
-			DependsOn: []string{"pypi:attrs@25.1.0", "pypi:automat@24.8.1"},
+			DependsOn: []string{"pypi:attrs@25.1.0", "pypi:automat@24.8.1", "pypi:incremental@24.7.2", "pypi:typing-extensions@4.12.2"},
 			Purl:      "pkg:pypi/twisted@24.11.0",
 			BomRef:    "pypi:twisted@24.11.0",
 			Cpe:       fmt.Sprintf("cpe:%s:a:twisted:twisted:24.11.0:*:*:*:*:*:*:*", cpeVersion),
@@ -787,6 +1058,36 @@ var (
 				"sha256-695d0556d5ec579dcc464d2856b634880ed1319f45b10d19043f2b57eb0115b5",
 				"sha256-fe403076c71f04d5d2d789a755b687c5637ec3bcd3b2b8252d76f2ba65f54261",
 			},
+			ExternalReferences: []sbomgen.SbomExternalRef{{
+				Url:     "https://pypi.org/project/twisted/24.11.0/",
+				Type:    "distribution",
+				Comment: "hashes are the pinned hashes from pip-compile",
+				Hashes: []string{
+					"sha256-695d0556d5ec579dcc464d2856b634880ed1319f45b10d19043f2b57eb0115b5",
+					"sha256-fe403076c71f04d5d2d789a755b687c5637ec3bcd3b2b8252d76f2ba65f54261",
+				},
+			}},
+		},
+		sbomgen.SbomDep{Key: "pypi:typing-extensions@4.12.2",
+			Name:    "typing-extensions",
+			Version: "4.12.2",
+			Purl:    "pkg:pypi/typing-extensions@4.12.2",
+			BomRef:  "pypi:typing-extensions@4.12.2",
+			FakeCpe: fmt.Sprintf("cpe:%s:a:python:typing-extensions:4.12.2:*:*:*:*:*:*:*", cpeVersion),
+			Type:    "library",
+			Hash: []string{
+				"sha256-04e5ca0351e0f3f85c6853954072df659d0d13fac324d0072316b67d7794700d",
+				"sha256-1a7ead55c7e559dd4dee8856e3a88b41225abfe1ce8df57b7c13915fe121ffb8",
+			},
+			ExternalReferences: []sbomgen.SbomExternalRef{{
+				Url:     "https://pypi.org/project/typing-extensions/4.12.2/",
+				Type:    "distribution",
+				Comment: "hashes are the pinned hashes from pip-compile",
+				Hashes: []string{
+					"sha256-04e5ca0351e0f3f85c6853954072df659d0d13fac324d0072316b67d7794700d",
+					"sha256-1a7ead55c7e559dd4dee8856e3a88b41225abfe1ce8df57b7c13915fe121ffb8",
+				},
+			}},
 		},
 	}
 )
