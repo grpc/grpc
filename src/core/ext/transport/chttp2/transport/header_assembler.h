@@ -217,9 +217,11 @@ class HeaderAssembler {
       return status;
     }
 
-    GRPC_DCHECK(!is_ready_);
-    GRPC_DCHECK(buffer_.Length() == 0);
-    GRPC_DCHECK(!header_in_progress_);
+    // A zero-length HEADERS frame sets header_in_progress_ while leaving
+    // buffer_ empty. Clean up assembler state even when there are no buffered
+    // bytes to parse.
+    GRPC_DCHECK_EQ(buffer_.Length(), 0u);
+    Cleanup();
     return Http2Status::Ok();
   }
 

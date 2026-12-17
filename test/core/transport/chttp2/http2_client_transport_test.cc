@@ -1952,6 +1952,94 @@ TEST_F(Http2ClientTransportTest,
   step3->Wait();
 }
 
+TEST_F(Http2ClientTransportTest,
+       TestHttp2ClientTransportZeroLengthContinuationFlood) {
+  // Verifies end-to-end zero-length CONTINUATION flood handling on the client.
+  ExecCtx ctx;
+
+  // Step 1: Initialize the transport and exchange settings.
+  InitTransport(GetChannelArgs().Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
+  SpawnTransportLoopsAndExchangeSettings();
+
+  StrictMock<MockFunction<void()>> on_done;
+  EXPECT_CALL(on_done, Call());
+
+  // Step 2: Client starts stream 1, and server responds with an empty HEADERS
+  // frame followed by kMaxNoopContinuationFrames - 1 empty CONTINUATION frames
+  // without END_HEADERS. No GOAWAY should be written yet.
+  const std::shared_ptr<EventSequenceEndpoint::Step> step1 =
+      endpoint()->NewStep();
+  step1->ThenExpectWrite({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false),
+  });
+  step1->ThenPerformRead([this](SliceBuffer& buffer) {
+    buffer.Append(Slice(helper_
+                            .SerializedHeaderFrame("", /*stream_id=*/1u,
+                                                   /*end_headers=*/false,
+                                                   /*end_stream=*/false)
+                            .TakeCSlice()));
+    for (uint16_t i = 0u; i < kMaxNoopContinuationFrames - 1u; ++i) {
+      buffer.Append(
+          Slice(helper_
+                    .SerializedContinuationFrame("", /*stream_id=*/1u,
+                                                 /*end_headers=*/false)
+                    .TakeCSlice()));
+    }
+  });
+
+  bool trailing_metadata_received = false;
+  CallInitiator initiator = StartCall(TestInitialMetadata());
+  initiator.SpawnInfallible(
+      "test-wait",
+      [initiator, &on_done, &trailing_metadata_received]() mutable {
+        return Seq(
+            initiator.PullServerTrailingMetadata(),
+            [&on_done,
+             &trailing_metadata_received](ServerMetadataHandle metadata) {
+              trailing_metadata_received = true;
+              EXPECT_EQ(metadata->get(GrpcStatusMetadata()),
+                        GRPC_STATUS_RESOURCE_EXHAUSTED);
+              EXPECT_THAT(
+                  metadata->get_pointer(GrpcMessageMetadata()),
+                  ::testing::Pointee(::testing::Property(
+                      &Slice::as_string_view,
+                      GrpcErrors::kTooManyZeroLengthContinuationFrames)));
+              on_done.Call();
+              return Empty{};
+            });
+      });
+
+  step1->Wait();
+  event_engine()->Tick();
+  EXPECT_FALSE(trailing_metadata_received);
+
+  // Step 3: Server sends the kMaxNoopContinuationFrames-th empty CONTINUATION
+  // frame without END_HEADERS. Verify that the client sends
+  // GOAWAY(ENHANCE_YOUR_CALM) and RST_STREAM(ENHANCE_YOUR_CALM) for stream 1.
+  const std::shared_ptr<EventSequenceEndpoint::Step> step2 =
+      endpoint()->NewStep();
+  step2->ThenPerformRead({
+      helper_.SerializedContinuationFrame("", /*stream_id=*/1u,
+                                          /*end_headers=*/false),
+  });
+  step2->ThenExpectWrite({
+      helper_.SerializedGoawayFrame(
+          /*debug_data=*/GrpcErrors::kTooManyZeroLengthContinuationFrames,
+          /*last_stream_id=*/0u,
+          /*error_code=*/
+          static_cast<uint32_t>(Http2ErrorCode::kEnhanceYourCalm)),
+      helper_.SerializedResetStreamFrame(
+          /*stream_id=*/1u,
+          /*error_code=*/
+          static_cast<uint32_t>(Http2ErrorCode::kEnhanceYourCalm)),
+  });
+  step2->Wait();
+  event_engine()->Tick();
+  EXPECT_TRUE(trailing_metadata_received);
+}
+
 // TODO(tjagtap) : [PH2][P4] Write tests similar to
 // TestHeaderDataHeaderFrameOrder for Continuation frame read.
 
