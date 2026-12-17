@@ -26,6 +26,7 @@
 #include <thread>
 
 #include "src/core/lib/slice/slice_internal.h"
+#include "src/core/tsi/ssl_transport_security.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/match.h"
@@ -60,7 +61,8 @@ constexpr absl::string_view kSpiffeBundleMapPath =
     "client_spiffebundle.json";
 
 constexpr absl::string_view kSpiffeBundleMapPath2 =
-    "test/core/credentials/transport/tls/test_data/spiffe/test_bundles/"
+    "test/core/credentials/transport/tls/test_data/spiffe/"
+    "test_bundles/"
     "spiffebundle.json";
 
 SpiffeBundleMap GetRawSpiffeBundleMap() {
@@ -102,8 +104,9 @@ MATCHER_P2(MatchesCredentialInfo, root_matcher, identity_matcher, "") {
 
 MATCHER_P(EqRootCert, cert, "") {
   return ::testing::ExplainMatchResult(
-      ::testing::Pointee(::testing::VariantWith<std::string>(cert)), arg,
-      result_listener);
+      ::testing::Pointee(
+          ::testing::VariantWith<tsi::PemRootCerts>(tsi::PemRootCerts(cert))),
+      arg, result_listener);
 }
 
 MATCHER_P(EqSpiffeBundleMap, map, "") {

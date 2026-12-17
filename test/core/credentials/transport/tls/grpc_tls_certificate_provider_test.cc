@@ -24,6 +24,7 @@
 #include <memory>
 #include <utility>
 
+#include "src/core/tsi/ssl_transport_security.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/match.h"
 #include "test/core/test_util/test_config.h"
@@ -57,7 +58,8 @@ const char* kGoodSpiffeBundleMapPath2 =
     "test_bundles/spiffebundle2.json";
 
 const char* kMalformedSpiffeBundleMapPath =
-    "test/core/credentials/transport/tls/test_data/spiffe/test_bundles/"
+    "test/core/credentials/transport/tls/test_data/spiffe/"
+    "test_bundles/"
     "spiffebundle_malformed.json";
 
 SpiffeBundleMap GetGoodSpiffeBundleMap() {
@@ -91,8 +93,9 @@ MATCHER_P2(MatchesCredentialInfo, root_matcher, identity_matcher, "") {
 
 MATCHER_P(EqRootCert, cert, "") {
   return ::testing::ExplainMatchResult(
-      ::testing::Pointee(::testing::VariantWith<std::string>(cert)), arg,
-      result_listener);
+      ::testing::Pointee(
+          ::testing::VariantWith<tsi::PemRootCerts>(tsi::PemRootCerts(cert))),
+      arg, result_listener);
 }
 
 MATCHER_P(EqSpiffeBundleMap, map, "") {
@@ -688,13 +691,12 @@ TEST_F(GrpcTlsCertificateProviderTest,
   FileWatcherCertificateProvider provider(SERVER_KEY_PATH_2, SERVER_CERT_PATH_2,
                                           CA_CERT_PATH,
                                           kMalformedSpiffeBundleMapPath, 1);
-  EXPECT_EQ(
-      provider.ValidateCredentials(),
-      absl::InvalidArgumentError(
-          "spiffe bundle map file "
-          "test/core/credentials/transport/tls/test_data/spiffe/test_bundles/"
-          "spiffebundle_malformed.json failed to load: INVALID_ARGUMENT: "
-          "errors validating JSON: [field: error:is not an object]"));
+  EXPECT_EQ(provider.ValidateCredentials(),
+            absl::InvalidArgumentError(
+                std::string("spiffe bundle map file ") +
+                kMalformedSpiffeBundleMapPath +
+                " failed to load: INVALID_ARGUMENT: "
+                "errors validating JSON: [field: error:is not an object]"));
 }
 
 // The following tests write credential data to temporary files to test the
