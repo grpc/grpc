@@ -89,6 +89,8 @@ class WorkStealingThreadPool final : public ThreadPool {
     // Returns one closure from another thread, or nullptr if none are
     // available.
     EventEngine::Closure* StealOne() ABSL_LOCKS_EXCLUDED(mu_);
+    // Returns true if any enrolled queue has closures waiting.
+    bool HasWork() ABSL_LOCKS_EXCLUDED(mu_);
 
    private:
     grpc_core::Mutex mu_;
@@ -138,6 +140,9 @@ class WorkStealingThreadPool final : public ThreadPool {
     bool IsForking();
     bool IsQuiesced();
     size_t reserve_threads() { return reserve_threads_; }
+    // Whether closures added to a worker's own local queue skip waking
+    // another worker. See ConfigVars::EventEngineSkipLocalWakeups().
+    bool skip_local_wakeups() const { return skip_local_wakeups_; }
     BusyThreadCount* busy_thread_count() { return &busy_thread_count_; }
     LivingThreadCount* living_thread_count() { return &living_thread_count_; }
     TheftRegistry* theft_registry() { return &theft_registry_; }
@@ -173,6 +178,7 @@ class WorkStealingThreadPool final : public ThreadPool {
     void DumpStacksAndCrash();
 
     const size_t reserve_threads_;
+    const bool skip_local_wakeups_;
     BusyThreadCount busy_thread_count_;
     LivingThreadCount living_thread_count_;
     TheftRegistry theft_registry_;
@@ -219,6 +225,30 @@ class WorkStealingThreadPool final : public ThreadPool {
   };
 
   const std::shared_ptr<WorkStealingThreadPoolImpl> pool_;
+};
+
+// When the event_engine_skip_local_wakeups config var is set, a closure that a
+// pool thread adds to its own local queue does not wake another worker: the
+// thread runs it after the current closure returns. While an instance of this
+// class is alive on a pool thread, such closures wake a worker again. Use it
+// when the current closure may block after scheduling work that must not wait
+// for it:
+// * TimerManager queues ready timer callbacks and its own continuation, which
+//   may block in WaitUntil() before the callbacks run;
+// * a poller that collected several events lets another worker poll while
+//   this thread handles them.
+//
+// Closures left in the local queue of a worker that blocks are picked up by
+// other workers: the lifeguard wakes one when it sees such work.
+class ScopedLocalQueueWakeup final {
+ public:
+  ScopedLocalQueueWakeup();
+  ~ScopedLocalQueueWakeup();
+  ScopedLocalQueueWakeup(const ScopedLocalQueueWakeup&) = delete;
+  ScopedLocalQueueWakeup& operator=(const ScopedLocalQueueWakeup&) = delete;
+
+ private:
+  const bool previous_;
 };
 
 }  // namespace grpc_event_engine::experimental
