@@ -1787,11 +1787,16 @@ TEST_P(Http2ClientHttpAnnotationTest, RecordsHttpAnnotationsBasedOnSampling) {
   }
 
   // Step 5: Tear down the transport cleanly before attempt_tracer goes out of
-  // scope.
+  // scope, ensuring the incoming server HEADERS frame has been processed.
   const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
       endpoint()->NewStep();
   AddTransportCloseExpectations(teardown_step.get());
   teardown_step->Wait();
+
+  // Incoming server response headers also record MetadataSizesAnnotation when
+  // sampled.
+  EXPECT_EQ(attempt_tracer.GetMetadataSizesAnnotationCount(),
+            is_sampled ? 1u : 0u);
 }
 
 INSTANTIATE_TEST_SUITE_P(SamplingModes, Http2ClientHttpAnnotationTest,

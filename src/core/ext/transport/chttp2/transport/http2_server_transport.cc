@@ -720,13 +720,18 @@ Http2Status Http2ServerTransport::ProcessMetadata() {
 
   GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::ProcessMetadata";
   if (assembler.IsReady()) {
+    // Pass nullptr for call_tracer on the server: for client initial metadata,
+    // the stream and arena do not exist yet, and server-side tracing filters
+    // should record MetadataSizesAnnotation once the trace context is
+    // initialized.
     ValueOrHttp2Status<ClientMetadataHandle> read_result =
         assembler.ReadMetadata(read_context_.parser(),
                                !read_context_.HeaderHasEndStream(),
                                /*max_header_list_size_soft_limit=*/
                                read_context_.soft_limit(),
                                /*max_header_list_size_hard_limit=*/
-                               settings_->acked().max_header_list_size());
+                               settings_->acked().max_header_list_size(),
+                               /*call_tracer=*/nullptr);
     if (read_result.IsOk()) {
       ClientMetadataHandle metadata = TakeValue(std::move(read_result));
       // TODO(tjagtap): [PH2][P0] : Might be worth differentiating between

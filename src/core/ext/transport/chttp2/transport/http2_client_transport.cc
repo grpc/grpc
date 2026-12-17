@@ -591,12 +591,12 @@ Http2Status Http2ClientTransport::ProcessMetadata(
   GRPC_HTTP2_CLIENT_DLOG << "Http2ClientTransport::ProcessMetadata";
   if (assembler.IsReady()) {
     ValueOrHttp2Status<ServerMetadataHandle> read_result =
-        assembler.ReadMetadata(read_context_.parser(),
-                               !read_context_.HeaderHasEndStream(),
-                               /*max_header_list_size_soft_limit=*/
-                               read_context_.soft_limit(),
-                               /*max_header_list_size_hard_limit=*/
-                               settings_->acked().max_header_list_size());
+        assembler.ReadMetadata(
+            read_context_.parser(), !read_context_.HeaderHasEndStream(),
+            /*max_header_list_size_soft_limit=*/
+            read_context_.soft_limit(),
+            /*max_header_list_size_hard_limit=*/
+            settings_->acked().max_header_list_size(), stream->GetCallTracer());
     if (read_result.IsOk()) {
       ServerMetadataHandle metadata = TakeValue(std::move(read_result));
       if (read_context_.HeaderHasEndStream()) {

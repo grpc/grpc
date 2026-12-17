@@ -535,11 +535,17 @@ class TestClientCallAttemptTracer final
         CallTracerAnnotationInterface::AnnotationType::kHttpTransport) {
       http_annotations_.push_back(
           dynamic_cast<const HttpAnnotation&>(annotation));
+    } else if (annotation.type() ==
+               CallTracerAnnotationInterface::AnnotationType::kMetadataSizes) {
+      ++metadata_sizes_annotation_count_;
     }
   }
 
   const std::vector<HttpAnnotation>& GetHttpAnnotations() const {
     return http_annotations_;
+  }
+  size_t GetMetadataSizesAnnotationCount() const {
+    return metadata_sizes_annotation_count_;
   }
   size_t GetTotalAnnotationsRecorded() const {
     return total_annotations_recorded_;
@@ -548,6 +554,7 @@ class TestClientCallAttemptTracer final
  private:
   const bool is_sampled_;
   size_t total_annotations_recorded_ = 0u;
+  size_t metadata_sizes_annotation_count_ = 0u;
   std::vector<HttpAnnotation> http_annotations_;
 };
 

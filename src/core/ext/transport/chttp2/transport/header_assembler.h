@@ -35,6 +35,7 @@
 #include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/shared_bit_gen.h"
 #include "src/core/util/status_helper.h"
@@ -142,7 +143,8 @@ class HeaderAssembler {
   ValueOrHttp2Status<Arena::PoolPtr<grpc_metadata_batch>> ReadMetadata(
       HPackParser& parser, bool is_initial_metadata,
       const uint32_t max_header_list_size_soft_limit,
-      const uint32_t max_header_list_size_hard_limit) {
+      const uint32_t max_header_list_size_hard_limit,
+      CallSpan* const call_tracer) {
     ASSEMBLER_LOG << "HeaderAssembler::ReadMetadata " << buffer_.Length()
                   << " Bytes.";
 
@@ -175,6 +177,7 @@ class HeaderAssembler {
             /*max_header_list_size_soft_limit=*/max_header_list_size_soft_limit,
             /*max_header_list_size_hard_limit=*/max_header_list_size_hard_limit,
             /*stream_id=*/stream_id_,
+            /*call_tracer=*/call_tracer,
         });
     Cleanup();
     if (!status.IsOk()) {
@@ -208,6 +211,7 @@ class HeaderAssembler {
               /*max_header_list_size_hard_limit=*/
               max_header_list_size_hard_limit,
               /*stream_id=*/stream_id_,
+              /*call_tracer=*/nullptr,
           });
       Cleanup();
       return status;
@@ -265,6 +269,7 @@ class HeaderAssembler {
     uint32_t max_header_list_size_soft_limit;
     uint32_t max_header_list_size_hard_limit;
     uint32_t stream_id;
+    CallSpan* call_tracer;
 
     std::string DebugString() const {
       return absl::StrCat(
@@ -296,9 +301,9 @@ class HeaderAssembler {
     // allow_true_binary_metadata or not. Will need changes to HPack code.
     absl::Status stream_error = absl::OkStatus();
     for (size_t i = 0; i < buffer.Count(); i++) {
-      absl::Status result = parser.Parse(
-          buffer.c_slice_at(i), i == buffer.Count() - 1, SharedBitGen(),
-          /*call_tracer=*/nullptr);
+      absl::Status result =
+          parser.Parse(buffer.c_slice_at(i), i == buffer.Count() - 1,
+                       SharedBitGen(), args.call_tracer);
       if (GPR_UNLIKELY(!result.ok())) {
         parser.StopBufferingFrame();
         intptr_t unused;

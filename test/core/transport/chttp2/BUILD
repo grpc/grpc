@@ -907,6 +907,7 @@ grpc_cc_test(
     ],
     deps = [
         ":http2_common_test_inputs",
+        "//:call_tracer",
         "//:chttp2_frame",
         "//:grpc",
         "//:grpc_base",

@@ -9721,6 +9721,7 @@ grpc_cc_library(
         "status_helper",
         ":slice",
         ":slice_buffer",
+        "//:call_tracer",
         "//:chttp2_frame",
         "//:gpr_platform",
         "//:hpack_encoder",
