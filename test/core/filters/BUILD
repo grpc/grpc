@@ -449,6 +449,7 @@ grpc_fuzz_test(
         "//src/core:ext_proc_messages",
         "//src/core:filter_args",
         "//src/core:grpc_ext_proc_filter",
+        "//src/core:map",
         "//src/core:message",
         "//src/core:metadata",
         "//src/core:metrics",
