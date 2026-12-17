@@ -65,16 +65,20 @@ var cpeOmitted = map[string]cpeProduct{
 	"github/aspect-build/rules_esbuild":              {Vendor: "aspect-build", Product: "rules_esbuild"},
 	"github/aspect-build/rules_js":                   {Vendor: "aspect-build", Product: "rules_js"},
 	"github/aspect-build/rules_ts":                   {Vendor: "aspect-build", Product: "rules_ts"},
+	"github/aspect-build/tools_telemetry":            {Vendor: "aspect-build", Product: "tools_telemetry"},
 	"github/bazel-contrib/bazel-gazelle":             {Vendor: "bazel-contrib", Product: "bazel-gazelle"},
 	"github/bazel-contrib/bazel-lib":                 {Vendor: "bazel-contrib", Product: "bazel-lib"},
 	"github/bazel-contrib/bazel_features":            {Vendor: "bazel-contrib", Product: "bazel_features"},
 	"github/bazel-contrib/googleapis-rules-registry": {Vendor: "bazel-contrib", Product: "googleapis-rules-registry"},
 	"github/bazel-contrib/jq.bzl":                    {Vendor: "bazel-contrib", Product: "jq.bzl"},
+	"github/bazel-contrib/rules_foreign_cc":          {Vendor: "bazel-contrib", Product: "rules_foreign_cc"},
 	"github/bazel-contrib/rules_go":                  {Vendor: "bazel-contrib", Product: "rules_go"},
 	"github/bazel-contrib/rules_jvm_external":        {Vendor: "bazel-contrib", Product: "rules_jvm_external"},
+	"github/bazel-contrib/rules_kotlin":              {Vendor: "bazel-contrib", Product: "rules_kotlin"},
 	"github/bazel-contrib/rules_nodejs":              {Vendor: "bazel-contrib", Product: "rules_nodejs"},
 	"github/bazel-contrib/rules_perl":                {Vendor: "bazel-contrib", Product: "rules_perl"},
 	"github/bazel-contrib/rules_python":              {Vendor: "bazel-contrib", Product: "rules_python"},
+	"github/bazel-contrib/rules_shell":               {Vendor: "bazel-contrib", Product: "rules_shell"},
 	"github/bazel-contrib/supply-chain":              {Vendor: "bazel-contrib", Product: "supply-chain"},
 	"github/bazel-contrib/tar.bzl":                   {Vendor: "bazel-contrib", Product: "tar.bzl"},
 	"github/bazel-contrib/yq.bzl":                    {Vendor: "bazel-contrib", Product: "yq.bzl"},
@@ -99,6 +103,7 @@ var cpeOmitted = map[string]cpeProduct{
 	"github/fmeum/googleapis-rules-registry":         {Vendor: "fmeum", Product: "googleapis-rules-registry"},     // googleapis-{cc,go,grpc-cc,java,python}
 	"github/grailbio/bazel-compilation-database":     {Vendor: "grailbio", Product: "bazel-compilation-database"}, // NOTE: no longer maintained
 	"github/jvolkman/toml.bzl":                       {Vendor: "jvolkman", Product: "toml.bzl"},
+	"github/lukasoyen/bazel_linux_packages":          {Vendor: "lukasoyen", Product: "bazel_linux_packages"},
 	"github/pybind/pybind11_bazel":                   {Vendor: "pybind", Product: "pybind11_bazel"},
 	"github/robolectric/robolectric-bazel":           {Vendor: "robolectric", Product: "robolectric-bazel"}, // rules_robolectric
 
@@ -124,6 +129,7 @@ var cpeOmitted = map[string]cpeProduct{
 	"github/google/highwayhash":                    {Vendor: "google", Product: "highwayhash"},
 	"github/google/re2":                            {Vendor: "google", Product: "re2"},
 	"github/google/riegeli":                        {Vendor: "google", Product: "riegeli"},
+	"github/google/xctestrunner":                   {Vendor: "google", Product: "xctestrunner"}, // iOS test runner used by rules_apple
 	"github/googleapis/google-cloud-cpp":           {Vendor: "google", Product: "google-cloud-cpp"},
 	"github/googlecloudplatform/autosharding":      {Vendor: "googlecloudplatform", Product: "autosharding"},
 
