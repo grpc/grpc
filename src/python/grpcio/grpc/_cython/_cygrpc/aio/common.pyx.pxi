@@ -160,7 +160,7 @@ async def generator_to_async_generator(object gen, object loop, object thread_po
 
     future = loop.run_in_executor(
         thread_pool,
-        yield_to_queue,
+        _run_with_context(yield_to_queue),
     )
 
     while True:

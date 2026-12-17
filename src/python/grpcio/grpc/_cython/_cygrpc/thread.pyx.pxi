@@ -49,11 +49,11 @@ if _contextvars_supported():
     import contextvars
     def _run_with_context(target):
         ctx = contextvars.copy_context()
-        def _run(*args):
-            ctx.run(target, *args)
+        def _run(*args, **kwargs):
+            return ctx.run(target, *args, **kwargs)
         return _run
 else:
     def _run_with_context(target):
-        def _run(*args):
-            target(*args)
+        def _run(*args, **kwargs):
+            return target(*args, **kwargs)
         return _run
