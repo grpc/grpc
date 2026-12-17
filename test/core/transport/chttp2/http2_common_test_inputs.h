@@ -21,21 +21,32 @@
 
 #include <grpc/grpc.h>
 #include <grpc/support/port_platform.h>
+#include <grpc/support/time.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include "src/core/call/message.h"
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
+#include "src/core/ext/transport/chttp2/transport/transport_common.h"
+#include "src/core/lib/iomgr/error.h"
+#include "src/core/lib/transport/call_final_info.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/telemetry/histogram_view.h"
 #include "src/core/telemetry/stats_data.h"
+#include "src/core/telemetry/tcp_tracer.h"
+#include "src/core/util/ref_counted_string.h"
 #include "test/core/test_util/postmortem.h"
 #include "test/core/transport/chttp2/http2_frame_test_helper.h"
 #include "test/core/transport/util/transport_test.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 
 namespace grpc_core {
@@ -462,6 +473,186 @@ class Http2TransportTest : public util::testing::TransportTest {
            static_cast<uint64_t>(input[7]);
   }
 };
+
+// Test ClientCallTracerInterface::CallAttemptTracer capturing structured
+// HttpAnnotations recorded by Http2ClientTransport during outbound writes.
+class TestClientCallAttemptTracer final
+    : public ClientCallTracerInterface::CallAttemptTracer {
+ public:
+  TestClientCallAttemptTracer() = delete;
+  explicit TestClientCallAttemptTracer(const bool is_sampled)
+      : is_sampled_(is_sampled) {}
+
+  TestClientCallAttemptTracer(const TestClientCallAttemptTracer&) = delete;
+  TestClientCallAttemptTracer& operator=(const TestClientCallAttemptTracer&) =
+      delete;
+  TestClientCallAttemptTracer(TestClientCallAttemptTracer&&) = delete;
+  TestClientCallAttemptTracer& operator=(TestClientCallAttemptTracer&&) =
+      delete;
+
+  ~TestClientCallAttemptTracer() override = default;
+
+  std::string TraceId() override { return "test_trace_id"; }
+  std::string SpanId() override { return "test_span_id"; }
+  bool IsSampled() override { return is_sampled_; }
+
+  void RecordSendInitialMetadata(
+      grpc_metadata_batch* /*send_initial_metadata*/) override {}
+  void MutateSendInitialMetadata(
+      grpc_metadata_batch* /*send_initial_metadata*/) override {}
+  void RecordSendTrailingMetadata(
+      grpc_metadata_batch* /*send_trailing_metadata*/) override {}
+  void MutateSendTrailingMetadata(
+      grpc_metadata_batch* /*send_trailing_metadata*/) override {}
+  void RecordSendMessage(const Message& /*send_message*/) override {}
+  void RecordSendCompressedMessage(
+      const Message& /*send_compressed_message*/) override {}
+  void RecordReceivedInitialMetadata(
+      grpc_metadata_batch* /*recv_initial_metadata*/) override {}
+  void RecordReceivedMessage(const Message& /*recv_message*/) override {}
+  void RecordReceivedDecompressedMessage(
+      const Message& /*recv_decompressed_message*/) override {}
+  void RecordCancel(grpc_error_handle /*cancel_error*/) override {}
+  void RecordReceivedTrailingMetadata(
+      absl::Status /*status*/, grpc_metadata_batch* /*recv_trailing_metadata*/,
+      const grpc_transport_stream_stats* /*transport_stream_stats*/) override {}
+  void RecordEnd() override {}
+  void RecordIncomingBytes(
+      const TransportByteSize& /*transport_byte_size*/) override {}
+  void RecordOutgoingBytes(
+      const TransportByteSize& /*transport_byte_size*/) override {}
+  std::shared_ptr<TcpCallTracer> StartNewTcpTrace() override { return nullptr; }
+  void SetOptionalLabel(OptionalLabelKey /*key*/,
+                        RefCountedStringValue /*value*/) override {}
+
+  void RecordAnnotation(absl::string_view /*annotation*/) override {
+    ++total_annotations_recorded_;
+  }
+
+  void RecordAnnotation(const Annotation& annotation) override {
+    ++total_annotations_recorded_;
+    if (annotation.type() ==
+        CallTracerAnnotationInterface::AnnotationType::kHttpTransport) {
+      http_annotations_.push_back(
+          dynamic_cast<const HttpAnnotation&>(annotation));
+    }
+  }
+
+  const std::vector<HttpAnnotation>& GetHttpAnnotations() const {
+    return http_annotations_;
+  }
+  size_t GetTotalAnnotationsRecorded() const {
+    return total_annotations_recorded_;
+  }
+
+ private:
+  const bool is_sampled_;
+  size_t total_annotations_recorded_ = 0u;
+  std::vector<HttpAnnotation> http_annotations_;
+};
+
+// Test ServerCallTracerInterface capturing structured HttpAnnotations recorded
+// by Http2ServerTransport during outbound writes.
+class TestServerCallTracer final : public ServerCallTracerInterface {
+ public:
+  TestServerCallTracer() = delete;
+  explicit TestServerCallTracer(const bool is_sampled)
+      : is_sampled_(is_sampled) {}
+
+  TestServerCallTracer(const TestServerCallTracer&) = delete;
+  TestServerCallTracer& operator=(const TestServerCallTracer&) = delete;
+  TestServerCallTracer(TestServerCallTracer&&) = delete;
+  TestServerCallTracer& operator=(TestServerCallTracer&&) = delete;
+
+  ~TestServerCallTracer() override = default;
+
+  std::string TraceId() override { return "test_server_trace_id"; }
+  std::string SpanId() override { return "test_server_span_id"; }
+  bool IsSampled() override { return is_sampled_; }
+
+  void RecordSendInitialMetadata(
+      grpc_metadata_batch* /*send_initial_metadata*/) override {}
+  void MutateSendInitialMetadata(
+      grpc_metadata_batch* /*send_initial_metadata*/) override {}
+  void RecordSendTrailingMetadata(
+      grpc_metadata_batch* /*send_trailing_metadata*/) override {}
+  void MutateSendTrailingMetadata(
+      grpc_metadata_batch* /*send_trailing_metadata*/) override {}
+  void RecordSendMessage(const Message& /*send_message*/) override {}
+  void RecordSendCompressedMessage(
+      const Message& /*send_compressed_message*/) override {}
+  void RecordReceivedInitialMetadata(
+      grpc_metadata_batch* /*recv_initial_metadata*/) override {}
+  void RecordReceivedMessage(const Message& /*recv_message*/) override {}
+  void RecordReceivedDecompressedMessage(
+      const Message& /*recv_decompressed_message*/) override {}
+  void RecordCancel(grpc_error_handle /*cancel_error*/) override {}
+  void RecordReceivedTrailingMetadata(
+      grpc_metadata_batch* /*recv_trailing_metadata*/) override {}
+  void RecordEnd(const grpc_call_final_info* /*final_info*/) override {}
+  void RecordIncomingBytes(
+      const TransportByteSize& /*transport_byte_size*/) override {}
+  void RecordOutgoingBytes(
+      const TransportByteSize& /*transport_byte_size*/) override {}
+  std::shared_ptr<TcpCallTracer> StartNewTcpTrace() override { return nullptr; }
+
+  void RecordAnnotation(absl::string_view /*annotation*/) override {
+    ++total_annotations_recorded_;
+  }
+
+  void RecordAnnotation(const Annotation& annotation) override {
+    ++total_annotations_recorded_;
+    if (annotation.type() ==
+        CallTracerAnnotationInterface::AnnotationType::kHttpTransport) {
+      http_annotations_.push_back(
+          dynamic_cast<const HttpAnnotation&>(annotation));
+    }
+  }
+
+  const std::vector<HttpAnnotation>& GetHttpAnnotations() const {
+    return http_annotations_;
+  }
+  size_t GetTotalAnnotationsRecorded() const {
+    return total_annotations_recorded_;
+  }
+
+ private:
+  const bool is_sampled_;
+  size_t total_annotations_recorded_ = 0u;
+  std::vector<HttpAnnotation> http_annotations_;
+};
+
+// Validates the [kStart, kHeadWritten, kEnd] HttpAnnotation sequence,
+// flow-control stats, write_stats, and monotonic timestamps.
+inline void ValidateHttpAnnotations(
+    const std::vector<HttpAnnotation>& annotations) {
+  ASSERT_EQ(annotations.size(), 3u);
+
+  const HttpAnnotation& start_ann = annotations[0u];
+  EXPECT_EQ(start_ann.type(),
+            CallTracerAnnotationInterface::AnnotationType::kHttpTransport);
+  EXPECT_EQ(start_ann.http_type(), HttpAnnotation::Type::kStart);
+  ASSERT_TRUE(start_ann.transport_stats().has_value());
+  ASSERT_TRUE(start_ann.stream_stats().has_value());
+  EXPECT_FALSE(start_ann.write_stats().has_value());
+  EXPECT_EQ(start_ann.transport_stats()->remote_window,
+            RFC9113::kHttp2InitialWindowSize);
+
+  const HttpAnnotation& head_ann = annotations[1u];
+  EXPECT_EQ(head_ann.http_type(), HttpAnnotation::Type::kHeadWritten);
+  ASSERT_TRUE(head_ann.transport_stats().has_value());
+  ASSERT_TRUE(head_ann.stream_stats().has_value());
+  ASSERT_TRUE(head_ann.write_stats().has_value());
+  EXPECT_GT(head_ann.write_stats()->target_write_size, 0u);
+  EXPECT_LE(gpr_time_cmp(start_ann.time(), head_ann.time()), 0);
+
+  const HttpAnnotation& end_ann = annotations[2u];
+  EXPECT_EQ(end_ann.http_type(), HttpAnnotation::Type::kEnd);
+  ASSERT_TRUE(end_ann.transport_stats().has_value());
+  ASSERT_TRUE(end_ann.stream_stats().has_value());
+  EXPECT_FALSE(end_ann.write_stats().has_value());
+  EXPECT_LE(gpr_time_cmp(head_ann.time(), end_ann.time()), 0);
+}
 
 }  // namespace testing
 }  // namespace http2
