@@ -9741,6 +9741,7 @@ grpc_cc_library(
         "absl/strings",
     ],
     deps = [
+        "call_final_info",
         "event_engine_tcp_socket_utils",
         "grpc_check",
         "grpc_promise_endpoint",
@@ -9793,6 +9794,7 @@ grpc_cc_library(
     deps = [
         "activity",
         "arena",
+        "call_final_info",
         "context",
         "grpc_check",
         "header_assembler",
@@ -9825,6 +9827,7 @@ grpc_cc_library(
     ],
     deps = [
         "arena",
+        "call_final_info",
         "call_spine",
         "grpc_check",
         "header_assembler",
@@ -9839,6 +9842,7 @@ grpc_cc_library(
         "write_cycle",
         ":chttp2_flow_control",
         "//:chttp2_frame",
+        "//:gpr",
         "//:gpr_platform",
         "//:hpack_encoder",
         "//:ref_counted_ptr",
@@ -9885,6 +9889,7 @@ grpc_cc_library(
         "absl/base:core_headers",
         "absl/container:flat_hash_map",
         "absl/container:flat_hash_set",
+        "absl/container:inlined_vector",
         "absl/functional:any_invocable",
         "absl/log",
         "absl/meta:type_traits",
@@ -9898,6 +9903,7 @@ grpc_cc_library(
         "1999",
         "activity",
         "arena",
+        "call_final_info",
         "call_spine",
         "channel_args",
         "check_class_size",
@@ -9982,6 +9988,7 @@ grpc_cc_library(
         "absl/base:core_headers",
         "absl/container:flat_hash_map",
         "absl/container:flat_hash_set",
+        "absl/container:inlined_vector",
         "absl/functional:any_invocable",
         "absl/log",
         "absl/meta:type_traits",
@@ -10226,6 +10233,7 @@ grpc_cc_library(
         "1999",
         "activity",
         "arena",
+        "call_final_info",
         "call_spine",
         "channel_args",
         "channelz_property_list",
@@ -11770,6 +11778,7 @@ grpc_cc_library(
     ],
     external_deps = [
         "absl/base:core_headers",
+        "absl/strings:string_view",
     ],
     deps = [
         "sync",

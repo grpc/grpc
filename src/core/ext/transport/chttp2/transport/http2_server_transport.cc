@@ -95,6 +95,7 @@
 #include "src/core/util/sync.h"
 #include "src/core/util/time.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -348,14 +349,22 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
            "AppendNewDataFrame Failed";
     return status;
   }
+  // Accumulate incoming DATA frame header and extracted message byte stats into
+  // a local struct so we acquire the SynchronizedCallFinalInfo mutex only once,
+  // before handing any extracted messages to the call party.
+  grpc_transport_one_way_stats incoming_stats{
+      /*framing_bytes=*/kFrameHeaderSize,
+      /*data_bytes=*/0u,
+      /*header_bytes=*/0u};
+  absl::InlinedVector<MessageHandle, 1> messages;
 
-  // Pass the messages up the stack if it is ready.
   while (true) {
     GRPC_HTTP2_SERVER_DLOG
         << "Http2ServerTransport::ProcessIncomingFrame(DataFrame) "
            "ExtractMessage";
     ValueOrHttp2Status<MessageHandle> result = assembler.ExtractMessage();
     if (!result.IsOk()) {
+      stream->AddIncomingBytes(incoming_stats);
       GRPC_HTTP2_SERVER_DLOG
           << "Http2ServerTransport::ProcessIncomingFrame(DataFrame) "
              "ExtractMessage Failed";
@@ -363,15 +372,23 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
     }
     MessageHandle message = TakeValue(std::move(result));
     if (message != nullptr) {
-      GRPC_HTTP2_SERVER_DLOG
-          << "Http2ServerTransport::ProcessIncomingFrame(DataFrame) "
-             "SpawnPushMessage ";
-      stream->GetCallInitiator().SpawnPushMessage(std::move(message));
+      // Account for the 5-byte gRPC message header and message payload bytes.
+      incoming_stats.framing_bytes += kGrpcHeaderSizeInBytes;
+      incoming_stats.data_bytes += message->payload()->Length();
+      messages.push_back(std::move(message));
       continue;
     }
     GRPC_HTTP2_SERVER_DLOG
         << "Http2ServerTransport::ProcessIncomingFrame(DataFrame) While Break";
     break;
+  }
+
+  stream->AddIncomingBytes(incoming_stats);
+  for (MessageHandle& message : messages) {
+    GRPC_HTTP2_SERVER_DLOG
+        << "Http2ServerTransport::ProcessIncomingFrame(DataFrame) "
+           "SpawnPushMessage ";
+    stream->GetCallInitiator().SpawnPushMessage(std::move(message));
   }
 
   if (frame.end_stream) {
@@ -536,6 +553,9 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(
         << "Http2ServerTransport::ProcessIncomingFrame(ResetStreamFrame) "
            "closing stream_id="
         << frame.stream_id << " is_tarpitted=" << stream->IsTarpitted();
+    stream->AddIncomingBytes({/*framing_bytes=*/kRstStreamFrameSize,
+                              /*data_bytes=*/0u,
+                              /*header_bytes=*/0u});
     HandleStreamStateChange(*stream,
                             stream->OnResetReceived(std::move(status)));
   }
@@ -656,8 +676,14 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(
       << frame.stream_id << ", increment=" << frame.increment << "}";
 
   RefCountedPtr<Stream> stream = nullptr;
-  if (frame.stream_id != 0) {
+  if (frame.stream_id != 0u) {
     stream = LookupStream(frame.stream_id);
+    if (stream != nullptr) {
+      // Account for the 9-byte frame header and 4-byte window increment payload
+      stream->AddIncomingBytes({/*framing_bytes=*/kWindowUpdateFrameSize,
+                                /*data_bytes=*/0u,
+                                /*header_bytes=*/0u});
+    }
   }
 
   const bool should_trigger_write = ProcessIncomingWindowUpdateFrameFlowControl(
@@ -748,6 +774,7 @@ Http2Status Http2ServerTransport::ProcessMetadata() {
         // TODO(akshitpatel) : [PH2][P0] : Verify this.
         RefCountedPtr<Stream> stream =
             LookupStream(read_context_.GetStreamId());
+        stream->AddIncomingBytes(read_context_.GetIncomingMetadataStats());
         HandleStreamStateChange(
             *stream, stream->OnTrailingMetadataReceived(std::move(metadata)));
       } else {
@@ -1569,6 +1596,7 @@ Http2Status Http2ServerTransport::IncomingStream(
         std::string(GrpcErrors::kStreamCreationFailed));
   }
   RefCountedPtr<Stream> stream = std::move(result.value());
+  stream->AddIncomingBytes(read_context_.GetIncomingMetadataStats());
   AddToStreamList(stream);
   UpdateMaxConcurrentStreamsFromStreamQuota();
   stream->SetInitialMetadataReceived();
@@ -1673,6 +1701,7 @@ void Http2ServerTransport::HandleStreamStateChange(
 }
 
 void Http2ServerTransport::CleanupStream(Stream& stream) {
+  stream.MaybeRecordTransportLatency();
   bool should_close = false;
   {
     MutexLock lock(transport_mutex_);
