@@ -190,6 +190,13 @@ NS_ASSUME_NONNULL_BEGIN
 /** Get a copy of the original request options. */
 @property(readonly, copy) GRPCRequestOptions *requestOptions;
 
+/**
+ * Proactively initiate a transport connection to \p host using the channel options in
+ * \p callOptions without starting an RPC stream. If \p callOptions is nil, default call options
+ * are used. This is a best-effort no-op if the configured transport does not support preconnect.
+ */
++ (void)preconnectWithHost:(NSString *)host callOptions:(nullable GRPCCallOptions *)callOptions;
+
 @end
 
 NS_ASSUME_NONNULL_END

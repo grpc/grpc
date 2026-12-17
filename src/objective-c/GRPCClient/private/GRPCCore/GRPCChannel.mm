@@ -278,6 +278,12 @@
   return call;
 }
 
+- (void)connect {
+  if (_unmanagedChannel != NULL) {
+    grpc_channel_check_connectivity_state(_unmanagedChannel, /*try_to_connect=*/1);
+  }
+}
+
 - (void)dealloc {
   @synchronized(self) {
     if (_unmanagedChannel) {
