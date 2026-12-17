@@ -276,6 +276,7 @@ grpc_cc_test(
         "//test/core/credentials/transport/tls/test_data:spiffe/test_bundles/spiffe_test.json",
         "//test/core/credentials/transport/tls/test_data:spiffe/test_bundles/spiffebundle.json",
         "//test/core/credentials/transport/tls/test_data:spiffe/test_bundles/spiffebundle2.json",
+        "//test/core/credentials/transport/tls/test_data:spiffe/test_bundles/spiffebundle_concatenated_certs.json",
         "//test/core/credentials/transport/tls/test_data:spiffe/test_bundles/spiffebundle_corrupted_cert.json",
         "//test/core/credentials/transport/tls/test_data:spiffe/test_bundles/spiffebundle_empty_keys.json",
         "//test/core/credentials/transport/tls/test_data:spiffe/test_bundles/spiffebundle_empty_string_key.json",

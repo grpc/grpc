@@ -247,10 +247,12 @@ void SpiffeBundle::JsonPostLoad(const Json& json, const JsonArgs& args,
   }
 }
 
-SpiffeBundle::~SpiffeBundle() {
-  if (root_stack_ != nullptr) {
-    sk_X509_pop_free(*root_stack_, X509_free);
-  }
+SpiffeBundle::~SpiffeBundle() { ClearRootStack(); }
+
+void SpiffeBundle::ClearRootStack() {
+  if (root_stack_ == nullptr) return;
+  sk_X509_pop_free(*root_stack_, X509_free);
+  root_stack_.reset();
 }
 
 SpiffeBundle::SpiffeBundle(const SpiffeBundle& other) {
@@ -272,6 +274,7 @@ SpiffeBundle::SpiffeBundle(const SpiffeBundle& other) {
 SpiffeBundle& SpiffeBundle::operator=(const SpiffeBundle& other) {
   if (this != &other) {
     roots_ = other.roots_;
+    ClearRootStack();
     if (other.root_stack_ != nullptr) {
       root_stack_ =
           std::make_unique<STACK_OF(X509)*>(sk_X509_dup(*other.root_stack_));
@@ -316,6 +319,9 @@ absl::Status SpiffeBundle::CreateX509Stack() {
       break;
     }
     if (cert->size() != 1) {
+      for (X509* x : *cert) {
+        X509_free(x);
+      }
       status = absl::InvalidArgumentError("Got a malformed root certificate.");
       break;
     }
@@ -323,7 +329,7 @@ absl::Status SpiffeBundle::CreateX509Stack() {
   }
   // If there was an error parsing we don't want a partially filled root stack.
   if (!status.ok()) {
-    sk_X509_pop_free(*root_stack_, X509_free);
+    ClearRootStack();
   }
   return status;
 }
