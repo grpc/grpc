@@ -4089,8 +4089,8 @@ TEST_F(Http2ServerTransportTest,
   // party scheduling).
   bool saw_goaway = false;
   auto check_for_goaway = [&saw_goaway](SliceBuffer& buf) {
-    if (buf.JoinIntoSlice().as_string_view().find(RFC9113::kSettingsTimeout) !=
-        absl::string_view::npos) {
+    if (absl::StrContains(buf.JoinIntoSlice().as_string_view(),
+                          RFC9113::kSettingsTimeout)) {
       saw_goaway = true;
     }
   };
@@ -4148,8 +4148,8 @@ TEST_F(Http2ServerTransportTest,
       endpoint()->NewStep();
   bool saw_goaway = false;
   auto check_for_goaway = [&saw_goaway](SliceBuffer& buf) {
-    if (buf.JoinIntoSlice().as_string_view().find(RFC9113::kSettingsTimeout) !=
-        absl::string_view::npos) {
+    if (absl::StrContains(buf.JoinIntoSlice().as_string_view(),
+                          RFC9113::kSettingsTimeout)) {
       saw_goaway = true;
     }
   };

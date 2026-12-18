@@ -925,7 +925,7 @@ void Http2ServerTransport::SpawnReadLoop() {
           [self = RefAsSubclass<Http2ServerTransport>()](absl::Status status) {
             if (!status.ok()) {
               GRPC_UNUSED const absl::Status error = self->HandleError(
-                  /*stream=*/nullptr, ToHttpOkOrConnError(std::move(status)));
+                  /*stream=*/nullptr, ToHttpOkOrConnError(status));
               return;
             }
             if (self->shutdown_tracker_.IsPartyShutdownInitiated()) {
