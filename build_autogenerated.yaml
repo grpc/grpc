@@ -15510,6 +15510,18 @@ targets:
   - linux
   - posix
   - mac
+- name: handshaker_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/event_engine/mock_event_engine.h
+  src:
+  - test/core/handshake/handshaker_test.cc
+  deps:
+  - gtest
+  - grpc_test_util
+  uses_polling: false
 - name: head_of_line_blocking_bad_client_test
   gtest: true
   build: test
