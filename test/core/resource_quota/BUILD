@@ -64,6 +64,7 @@ grpc_cc_test(
     external_deps = [
         "absl/status",
         "absl/status:statusor",
+        "absl/strings",
         "absl/time",
         "gtest",
     ],
@@ -78,10 +79,13 @@ grpc_cc_test(
         "//:config_vars",
         "//:exec_ctx",
         "//:gpr",
+        "//:ref_counted_ptr",
+        "//src/core:experiments",
         "//src/core:memory_quota",
         "//src/core:resource_quota",
         "//src/core:resource_tracker",
         "//src/core:slice_refcount",
+        "//src/core:sync",
         "//test/core/test_util:grpc_test_util_unsecure",
     ],
 )
