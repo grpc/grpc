@@ -24,6 +24,7 @@
 
 #include <algorithm>
 
+#include "src/core/util/alloc.h"
 #include "src/core/util/grpc_check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -222,7 +223,7 @@ static grpc_error_handle add_header(grpc_http_parser* parser) {
     parser->hdr_capacity =
         std::max(parser->hdr_capacity + 1, parser->hdr_capacity * 3 / 2);
     *hdrs = static_cast<grpc_http_header*>(
-        gpr_realloc(*hdrs, parser->hdr_capacity * sizeof(**hdrs)));
+        gpr_realloc_array(*hdrs, parser->hdr_capacity, sizeof(**hdrs)));
   }
   (*hdrs)[(*hdr_count)++] = hdr;
 
