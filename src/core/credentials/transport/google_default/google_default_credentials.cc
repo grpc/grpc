@@ -259,7 +259,7 @@ static int is_metadata_server_reachable() {
   return detector.success;
 }
 
-static bool HasInvalidRefreshTokenUniverseDomain(const Json& json) {
+static bool HasRejectedRefreshTokenUniverseDomain(const Json& json) {
   auto type_it = json.object().find("type");
   if (type_it == json.object().end() ||
       type_it->second.type() != Json::Type::kString ||
@@ -267,10 +267,14 @@ static bool HasInvalidRefreshTokenUniverseDomain(const Json& json) {
     return false;
   }
   auto ud_it = json.object().find("universe_domain");
-  if (ud_it == json.object().end()) return false;
-  return ud_it->second.type() != Json::Type::kString ||
-         ud_it->second.string().empty() ||
-         absl::StrContains(ud_it->second.string(), '\0');
+  if (ud_it != json.object().end() &&
+      (ud_it->second.type() != Json::Type::kString ||
+       absl::string_view(ud_it->second.string()) != "googleapis.com")) {
+    return true;
+  }
+  std::optional<std::string> env_ud =
+      grpc_core::GetEnv("GOOGLE_CLOUD_UNIVERSE_DOMAIN");
+  return env_ud.has_value() && !env_ud->empty() && *env_ud != "googleapis.com";
 }
 
 // Takes ownership of creds_path if not NULL.
@@ -320,10 +324,11 @@ static grpc_error_handle create_default_creds_from_path(
     }
     return absl::OkStatus();
   }
-  if (HasInvalidRefreshTokenUniverseDomain(*json)) {
+  if (HasRejectedRefreshTokenUniverseDomain(*json)) {
     *fail_closed = true;
     return GRPC_ERROR_CREATE(
-        "Invalid universe_domain property in refresh token JSON.");
+        "Unsupported or invalid universe_domain for refresh token "
+        "credentials.");
   }
   // Use external creds.
   auto external_creds =
