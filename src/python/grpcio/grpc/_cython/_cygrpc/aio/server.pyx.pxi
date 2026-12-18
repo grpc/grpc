@@ -403,8 +403,8 @@ cdef class _SyncServicerContext:
         return context
 
     cdef bint _is_finished_locked(self):
-        # Caller must hold `self._state_lock`. `_take_callbacks()` sets
-        # `self._callbacks` to `None` as the terminal RPC-finished sentinel.
+        # Caller must hold the state lock. The callbacks list is replaced with
+        # `None` once the RPC is finished.
         return self._callbacks is None
 
     cdef _record_setting(self, object setter, tuple args):
