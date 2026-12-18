@@ -3756,6 +3756,56 @@ TEST_F(Http2ServerTransportTest,
   teardown_step->Wait();
 }
 
+TEST_F(Http2ServerTransportTest,
+       TestHttp2ServerTransportZeroLengthContinuationFlood) {
+  // Verifies end-to-end zero-length CONTINUATION flood handling on the server.
+  ExecCtx ctx;
+
+  // Step 1: Initialize the transport and exchange settings.
+  InitTransport(GetChannelArgs().Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
+  SpawnTransportLoopsAndExchangeSettings();
+
+  // Step 2: Start stream 1 with an empty HEADERS frame and
+  // kMaxNoopContinuationFrames - 1 empty CONTINUATION frames without
+  // END_HEADERS. No GOAWAY should be written yet.
+  const std::shared_ptr<EventSequenceEndpoint::Step> step1 =
+      endpoint()->NewStep();
+  step1->ThenPerformRead([this](SliceBuffer& buffer) {
+    buffer.Append(Slice(helper_
+                            .SerializedHeaderFrame("", /*stream_id=*/1u,
+                                                   /*end_headers=*/false,
+                                                   /*end_stream=*/false)
+                            .TakeCSlice()));
+    for (uint16_t i = 0u; i < kMaxNoopContinuationFrames - 1u; ++i) {
+      buffer.Append(
+          Slice(helper_
+                    .SerializedContinuationFrame("", /*stream_id=*/1u,
+                                                 /*end_headers=*/false)
+                    .TakeCSlice()));
+    }
+  });
+  step1->Wait();
+  event_engine()->Tick();
+  EXPECT_EQ(server_transport()->TestOnlyLastIncomingStreamId(), 1u);
+
+  // Step 3: Send the kMaxNoopContinuationFrames-th empty CONTINUATION frame
+  // without END_HEADERS and verify the server sends GOAWAY(ENHANCE_YOUR_CALM).
+  const std::shared_ptr<EventSequenceEndpoint::Step> step2 =
+      endpoint()->NewStep();
+  step2->ThenPerformRead({
+      helper_.SerializedContinuationFrame("", /*stream_id=*/1u,
+                                          /*end_headers=*/false),
+  });
+  step2->ThenExpectWrite({
+      helper_.SerializedGoawayFrame(
+          /*debug_data=*/GrpcErrors::kTooManyZeroLengthContinuationFrames,
+          /*last_stream_id=*/1u,
+          /*error_code=*/
+          static_cast<uint32_t>(Http2ErrorCode::kEnhanceYourCalm)),
+  });
+  step2->Wait();
+}
+
 }  // namespace testing
 }  // namespace http2
 }  // namespace grpc_core

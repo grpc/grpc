@@ -49,6 +49,35 @@ grpc_cc_library(
     ],
 )
 
+grpc_cc_test(
+    name = "handshaker_test",
+    srcs = ["handshaker_test.cc"],
+    external_deps = [
+        "absl/base:core_headers",
+        "absl/functional:any_invocable",
+        "absl/status",
+        "absl/status:statusor",
+        "absl/strings:string_view",
+        "gtest",
+    ],
+    uses_polling = False,
+    deps = [
+        "//:event_engine_base_hdrs",
+        "//:exec_ctx",
+        "//:grpc",
+        "//:handshaker",
+        "//:iomgr",
+        "//:orphanable",
+        "//:ref_counted_ptr",
+        "//src/core:channel_args",
+        "//src/core:experiments",
+        "//src/core:sync",
+        "//src/core:time",
+        "//test/core/event_engine:mock_event_engine",
+        "//test/core/test_util:grpc_test_util",
+    ],
+)
+
 grpc_fuzz_test(
     name = "handshaker_fuzzer",
     srcs = ["handshaker_fuzzer.cc"],

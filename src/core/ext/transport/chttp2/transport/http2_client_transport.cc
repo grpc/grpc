@@ -475,8 +475,9 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(
       << "Received GOAWAY frame with error code: " << frame.error_code;
 
   uint32_t last_stream_id = 0;
-  absl::Status status(ErrorCodeToAbslStatusCode(
-                          FrameErrorCodeToHttp2ErrorCode(frame.error_code)),
+  const Http2ErrorCode error_code =
+      FrameErrorCodeToHttp2ErrorCode(frame.error_code);
+  absl::Status status(ErrorCodeToAbslStatusCode(error_code),
                       frame.debug_data.empty()
                           ? absl::string_view("GOAWAY received")
                           : frame.debug_data.as_string_view());
@@ -490,8 +491,7 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(
 
   StateWatcher::DisconnectInfo disconnect_info;
   disconnect_info.reason = Transport::StateWatcher::kGoaway;
-  disconnect_info.http2_error_code =
-      static_cast<Http2ErrorCode>(frame.error_code);
+  disconnect_info.http2_error_code = error_code;
 
   // Throttle keepalive time if the server sends a GOAWAY with error code
   // ENHANCE_YOUR_CALM and debug data equal to "too_many_pings". This will
