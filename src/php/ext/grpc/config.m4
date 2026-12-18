@@ -53,6 +53,13 @@ if test "$PHP_GRPC" != "no"; then
       PHP_ADD_LIBRARY(stdc++,1,GRPC_SHARED_LIBADD)
       PHP_ADD_LIBRARY(rt,,GRPC_SHARED_LIBADD)
       PHP_ADD_LIBRARY(rt)
+      dnl Prevent dlclose() from unmapping grpc.so while detached EventEngine
+      dnl threads are still shutting down (https://github.com/grpc/grpc/issues/44014).
+      case $host in
+        *linux*|*freebsd*|*netbsd*|*openbsd*|*solaris*)
+          GRPC_SHARED_LIBADD="-Wl,-z,nodelete $GRPC_SHARED_LIBADD"
+          ;;
+      esac
       ;;
   esac
 
