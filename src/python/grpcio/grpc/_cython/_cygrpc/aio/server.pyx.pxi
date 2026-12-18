@@ -328,8 +328,8 @@ cdef class _SyncServicerContext:
     """Sync servicer context for sync handler compatibility.
 
     Created on the loop's owning thread. Its methods run on the handler's
-    threads. The setters only record their call postponing real execution until
-    loop's owning thread takes over.
+    threads. The setters only record their calls, postponing real execution
+    until the loop's owning thread takes over.
     """
 
     def __cinit__(self,
