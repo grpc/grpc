@@ -1544,7 +1544,7 @@ cdef class AioServer:
 
         if self._rpc_tasks:
             # Let cancelled RPC tasks unwind `finally:` and submit/complete
-            # sync callbacks while `_callback_pool` is still alive.
+            # sync callbacks while the callback thread pool is still alive.
             await asyncio.wait(list(self._rpc_tasks), timeout=1.0)
 
         async with self._shutdown_lock:
