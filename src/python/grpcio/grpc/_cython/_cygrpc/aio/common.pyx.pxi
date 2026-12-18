@@ -136,7 +136,7 @@ def _run_coro_threadsafe_and_wait(object coro, object loop):
     is raised.
 
     Must not be called from the loop's owning thread. The `future.result()` call
-    from the loop's owning thread would wait it for itself (a deadlock).
+    from the loop's owning thread would wait for itself (a deadlock).
     """
     try:
         running_loop = asyncio.get_running_loop()
