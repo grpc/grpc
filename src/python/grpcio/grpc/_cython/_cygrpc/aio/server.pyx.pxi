@@ -113,9 +113,15 @@ cdef class RPCState:
     def __dealloc__(self):
         """Cleans the Core objects.
 
-        Call object should be unref'ed first. It executes server call tracer
-        for observability (metrics and traces), which uses call details (e.g.
-        method name).
+        This is the only place where the Core call is unref'ed. The unref
+        completes the server call tracer (per-RPC metrics and the trace
+        span), so the call is released first.
+
+        The release happens when this object is freed, not at a fixed point
+        of the RPC. Normally that is right when the RPC ends. Anything that
+        keeps the servicer context alive longer (an async handler storing it,
+        or a retained traceback of a handler error) delays the unref and the
+        tracer completion with it.
         """
         cdef grpc_call* call = self.call
         self.call = NULL
