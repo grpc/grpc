@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import platform
 import threading
 import time
@@ -83,6 +84,44 @@ class TypeSmokeTest(unittest.TestCase):
         channel.close(cygrpc.StatusCode.cancelled, "Test method anyway!")
         with self.assertRaisesRegex(ValueError, "Test method anyway!"):
             channel.next_call_event()
+
+    def test_aio_channel_stale_registered_handle_after_close(self):
+        """Stale registered-handle _AioCall after AioChannel.close() raises.
+
+        AioChannel.close() destroys the core channel; before the fix it
+        left self.channel dangling, and a direct _AioCall built with a
+        handle minted before close (bypassing AioChannel.call()'s
+        closed() guard) dereferenced the freed channel and segfaulted
+        the process (grpcio 1.86.0 wheel, L978-C1: a67g/a67h/a67d/a67m
+        crash, a67e double-close heap corruption, a67n silent
+        wrong-channel routing). With the fix, close() nulls the
+        pointer, get_registered_call_handle() refuses a closed channel,
+        and _AioCall creation refuses a closed channel, so every
+        stale-handle path raises UsageError instead. A regression here
+        crashes the test runner rather than failing this test.
+        """
+        loop = asyncio.new_event_loop()
+        try:
+            channel = cygrpc.AioChannel(b"127.0.0.1:1", (), None, loop)
+            handle = channel.get_registered_call_handle(b"/t/M")
+            channel.close()
+            # Double close must be a no-op, not a second destroy of the
+            # freed channel (the a67e face).
+            channel.close()
+            with self.assertRaisesRegex(
+                cygrpc.UsageError, "Channel is closed"
+            ):
+                channel.get_registered_call_handle(b"/t/M")
+            with self.assertRaisesRegex(
+                cygrpc.UsageError, "Channel is closed"
+            ):
+                cygrpc._AioCall(channel, None, b"/t/M", None, None, handle)
+            with self.assertRaisesRegex(
+                cygrpc.UsageError, "Channel is closed"
+            ):
+                channel.call(b"/t/M", None, None, None)
+        finally:
+            loop.close()
 
     def test_metadata_plugin_call_credentials_up_down(self):
         cygrpc.MetadataPluginCallCredentials(

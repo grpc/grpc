@@ -113,6 +113,21 @@ cdef class _AioCall(GrpcCallWrapper):
         cdef gpr_timespec c_deadline = _timespec_from_time(deadline)
         cdef grpc_call_error set_credentials_error
 
+        # Refuse to build a call on a closed channel. AioChannel.call()
+        # already raises for closed channels, but _AioCall can be built
+        # directly, bypassing that guard; after close() the core channel
+        # is destroyed (and now NULL), so passing it to
+        # grpc_channel_create_call / grpc_channel_create_registered_call
+        # would dereference freed memory (L978-C1: SIGSEGV in
+        # Channel::FromC(channel)->CreateCall, a virtual call through the
+        # freed channel object). Nulling the pointer alone would only
+        # turn that use-after-free into a NULL dereference, so the guard
+        # must live here too. This also covers handles cached before
+        # close() (the a67h face), which the get_registered_call_handle
+        # guard alone cannot stop.
+        if self._channel.closed():
+            raise UsageError('Channel is closed.')
+
         if registered_call_handle:
             self.call = grpc_channel_create_registered_call(
                 self._channel.channel,
