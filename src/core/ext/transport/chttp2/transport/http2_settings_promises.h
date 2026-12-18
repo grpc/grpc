@@ -119,7 +119,20 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
     state_ = SettingsState::kReady;
     ++num_acks_to_send_;
     WillSendSettings();
+    did_previous_settings_promise_resolve_ = false;
     sent_time_ = settings_sent_time;
+  }
+
+  void SetHandshakeReadBufferPending() {
+    handshake_read_buffer_drained_ = false;
+  }
+
+  bool IsHandshakeReadBufferDrained() const {
+    return handshake_read_buffer_drained_;
+  }
+
+  void NotifyHandshakeReadBufferDrained() {
+    handshake_read_buffer_drained_ = true;
   }
 
   //////////////////////////////////////////////////////////////////////////////
@@ -137,6 +150,10 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
   http2::Http2Status OnSettingsAckReceived() {
     bool is_valid = settings_.AckLastSend();
     if (is_valid) {
+      // If the handshake SETTINGS ACK was already buffered and processed before
+      // the handshake read buffer finished draining, we no longer need to defer
+      // spawning WaitForSettingsTimeout().
+      handshake_read_buffer_drained_ = true;
       RecordReceivedAck();
     } else {
       LOG(ERROR) << "Settings ack received without sending settings.";
@@ -158,7 +175,7 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
 
   // Returns true if we should spawn WaitForSettingsTimeout promise.
   bool ShouldSpawnWaitForSettingsTimeout() const {
-    return should_wait_for_settings_ack_;
+    return should_wait_for_settings_ack_ && handshake_read_buffer_drained_;
   }
 
   // This returns a promise which must be spawned on transports general
@@ -502,6 +519,11 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
     kReady,
   };
   SettingsState state_;
+  // False while draining bytes already buffered during the HTTP/2 settings
+  // handshake so WaitForSettingsTimeout() does not fire before a buffered
+  // SETTINGS ACK is processed. Placed after `state_` to occupy existing
+  // alignment padding.
+  bool handshake_read_buffer_drained_ = true;
 
   // Number of times the peer has increased the initial window size. Currently,
   // PH2 handles this by iterating over all the active streams to potentially

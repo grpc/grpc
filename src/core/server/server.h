@@ -309,7 +309,10 @@ class Server : public ServerInterface,
                            OrphanablePtr<ListenerInterface> l);
 
     void Start();
+    // TODO(roth): Remove this as part of removing the
+    // server_connection_management experiment.
     void Stop();
+    void StopLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(&Server::mu_global_);
 
     ListenerInterface* listener() { return listener_.get(); }
 
@@ -380,6 +383,11 @@ class Server : public ServerInterface,
                                            grpc_pollset* accepting_pollset,
                                            const ChannelArgs& args);
 
+    size_t NumHandshakingConnectionsLocked()
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(&Server::mu_global_) {
+      return handshaking_connections_.size();
+    }
+
     size_t NumOpenConnectionsLocked()
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(&Server::mu_global_) {
       return active_connections_.size();
@@ -417,27 +425,27 @@ class Server : public ServerInterface,
       // Possible transitions from this state:
       // - kStarted: we receive a valid config
       // - kInvalidConfigBeforeStart: we receive an invalid config
-      // - kStopped: Stop() is called
+      // - kStopped: StopLocked() is called
       kAwaitingInitialConfig,
       // Transport listener has been started.
       // If we're using a config fetcher, the config is valid.
       // Possible transitions from this state:
       // - kInvalidConfig: we receive an invalid config
-      // - kStopped: Stop() is called
+      // - kStopped: StopLocked() is called
       kStarted,
       // Config is invalid.  Transport listener has been started.
       // Possible transitions from this state:
       // - kStarted: we receive a valid config
-      // - kStopped: Stop() is called
+      // - kStopped: StopLocked() is called
       kInvalidConfig,
       // Config is invalid and transport listener has NOT been started.
       // Possible transitions from this state:
       // - kStarted: we receive a valid config
-      // - kStopped: Stop() is called
+      // - kStopped: StopLocked() is called
       kInvalidConfigBeforeStart,
       // Transport listener has been stopped.
       // This is a terminal state.  Any subsequent calls to Start() or
-      // Stop() are no-ops.
+      // StopLocked() are no-ops.
       kStopped,
     };
 
@@ -487,6 +495,11 @@ class Server : public ServerInterface,
     void RemoveConnectionLocked(Connection* connection)
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(&Server::mu_global_);
 
+    void ScheduleFinishStopLocked(absl::flat_hash_set<OrphanablePtr<Orphanable>>
+                                      handshaking_connections = {})
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(&Server::mu_global_);
+    void FinishStop();
+
     static void OnDestroyDone(void* arg, grpc_error_handle error);
 
     RefCountedPtr<Server> const server_;
@@ -509,9 +522,15 @@ class Server : public ServerInterface,
     RefCountedPtr<ServerConfigFetcher::ConnectionManager> connection_manager_
         ABSL_GUARDED_BY(&Server::mu_global_);
     State state_ ABSL_GUARDED_BY(&Server::mu_global_) = State::kInit;
+    bool starting_listener_ ABSL_GUARDED_BY(&Server::mu_global_) = false;
     absl::flat_hash_set<OrphanablePtr<Orphanable>> handshaking_connections_
         ABSL_GUARDED_BY(&Server::mu_global_);
     ConnectionSet active_connections_ ABSL_GUARDED_BY(&Server::mu_global_);
+    // Deadline from the most recent DrainConnectionsLocked() call (reset to
+    // InfFuture() in StopLocked()), used for late untracked OnHandshakeDone()
+    // calls.
+    Timestamp last_drain_deadline_ ABSL_GUARDED_BY(&Server::mu_global_) =
+        Timestamp::InfFuture();
 
     // TODO(roth): Remove these fields as part of removing the
     // server_connection_management experiment.
@@ -629,10 +648,12 @@ class Server : public ServerInterface,
   void ShutdownAndNotify(grpc_completion_queue* cq, void* tag)
       ABSL_LOCKS_EXCLUDED(mu_global_, mu_call_);
 
-  void StopListening();
+  void StopListening() ABSL_LOCKS_EXCLUDED(mu_global_);
 
   void CancelAllCalls() ABSL_LOCKS_EXCLUDED(mu_global_);
 
+  // Test-only: drains connections with a Duration::Infinity() grace period;
+  // subsequent xDS config updates do not tighten that deadline.
   void SendGoaways() ABSL_LOCKS_EXCLUDED(mu_global_, mu_call_);
 
   grpc_compression_options compression_options() const override {
@@ -898,12 +919,12 @@ class Server : public ServerInterface,
 
   void StartDrainingConnectionLocked(OwningConnectionPtr connection,
                                      absl::string_view reason,
-                                     Duration grace_period)
+                                     Timestamp deadline)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 
   void StartDrainingConnectionsLocked(ConnectionSet connections,
                                       absl::string_view reason,
-                                      Duration grace_period)
+                                      Timestamp deadline)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 
   void OnDrainGraceTimer();
@@ -915,6 +936,7 @@ class Server : public ServerInterface,
 
   void StartDrainingAllConnectionsLocked()
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
+  void StopListeningLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 
   // Performs the fallible part of setting up call linkage for `transport`
   // without starting call acceptance/reading, installs the owned
@@ -942,6 +964,8 @@ class Server : public ServerInterface,
   grpc_call_error QueueRequestedCall(size_t cq_idx, RequestedCall* rc);
 
   bool HasOpenConnectionsLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
+  size_t NumHandshakingConnectionsLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
   size_t NumActiveConnectionsLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
   size_t NumDrainingConnectionsLocked()
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
@@ -1059,6 +1083,7 @@ class Server : public ServerInterface,
   // called and there are no requests that are accepted but not started).
   std::atomic<int> shutdown_refs_{1};
   bool shutdown_published_ ABSL_GUARDED_BY(mu_global_) = false;
+  bool calls_cancelled_ ABSL_GUARDED_BY(mu_global_) = false;
   std::vector<ShutdownTag> shutdown_tags_ ABSL_GUARDED_BY(mu_global_);
 
   RandomEarlyDetection pending_backlog_protector_ ABSL_GUARDED_BY(mu_call_){
@@ -1098,6 +1123,11 @@ class Server : public ServerInterface,
       drain_grace_timer_handle_ ABSL_GUARDED_BY(mu_global_);
 
   std::list<RefCountedPtr<ListenerState>> listener_states_;
+  // Synthetic ListenerState with no underlying listener, tracking connections
+  // added via LegacyAddConnection().  Populated in Start() before starting
+  // real listeners and moved out in Orphan().
+  RefCountedPtr<ListenerState> legacy_listener_state_
+      ABSL_GUARDED_BY(mu_global_);
   size_t listeners_destroyed_ = 0;
 
   StreamQuotaRefPtr stream_quota_;

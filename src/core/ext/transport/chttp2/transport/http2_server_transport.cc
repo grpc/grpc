@@ -85,6 +85,7 @@
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/promise_endpoint.h"
 #include "src/core/lib/transport/transport.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/telemetry/metrics.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/grpc_check.h"
@@ -719,13 +720,18 @@ Http2Status Http2ServerTransport::ProcessMetadata() {
 
   GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::ProcessMetadata";
   if (assembler.IsReady()) {
+    // Pass nullptr for call_tracer on the server: for client initial metadata,
+    // the stream and arena do not exist yet, and server-side tracing filters
+    // should record MetadataSizesAnnotation once the trace context is
+    // initialized.
     ValueOrHttp2Status<ClientMetadataHandle> read_result =
         assembler.ReadMetadata(read_context_.parser(),
                                !read_context_.HeaderHasEndStream(),
                                /*max_header_list_size_soft_limit=*/
                                read_context_.soft_limit(),
                                /*max_header_list_size_hard_limit=*/
-                               settings_->acked().max_header_list_size());
+                               settings_->acked().max_header_list_size(),
+                               /*call_tracer=*/nullptr);
     if (read_result.IsOk()) {
       ClientMetadataHandle metadata = TakeValue(std::move(read_result));
       // TODO(tjagtap): [PH2][P0] : Might be worth differentiating between
@@ -767,6 +773,48 @@ Http2Status Http2ServerTransport::ProcessMetadata() {
   return Http2Status::Ok();
 }
 
+absl::Status Http2ServerTransport::ProcessFrameHeader(Slice header_bytes) {
+  Http2FrameHeader header = Http2FrameHeader::Parse(header_bytes.begin());
+  // Validate the incoming frame as per the current state of the transport
+  Http2Status status = read_context_.ValidateHeader(
+      /*max_frame_size_setting=*/settings_->acked().max_frame_size(),
+      /*current_frame_header=*/header,
+      /*last_stream_id=*/GetLastStreamId(),
+      /*is_first_settings_processed=*/
+      settings_->IsFirstPeerSettingsApplied());
+
+  if (GPR_UNLIKELY(!status.IsOk())) {
+    GRPC_DCHECK(status.GetType() ==
+                Http2Status::Http2ErrorType::kConnectionError);
+    return HandleError(/*stream=*/nullptr, std::move(status));
+  }
+  read_context_.SetCurrentFrameHeader(header);
+  return absl::OkStatus();
+}
+
+absl::Status Http2ServerTransport::ProcessFramePayload(
+    absl::StatusOr<SliceBuffer>&& payload) {
+  if (GPR_UNLIKELY(!payload.ok())) {
+    return payload.status();
+  }
+  GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::ReadAndProcessOneFrame "
+                            "ParseFramePayload payload length: "
+                         << payload.value().Length();
+  ValueOrHttp2Status<Http2Frame> frame = ParseFramePayload(
+      read_context_.GetCurrentFrameHeader(), TakeValue(std::move(payload)));
+  if (GPR_UNLIKELY(!frame.IsOk())) {
+    return HandleError(
+        read_context_.GetCurrentFrameHeader().stream_id,
+        ValueOrHttp2Status<Http2Frame>::TakeStatus(std::move(frame)));
+  }
+  Http2Status status = ProcessOneIncomingFrame(TakeValue(std::move(frame)));
+  if (GPR_UNLIKELY(!status.IsOk())) {
+    return HandleError(read_context_.GetCurrentFrameHeader().stream_id,
+                       std::move(status));
+  }
+  return absl::OkStatus();
+}
+
 auto Http2ServerTransport::ReadAndProcessOneFrame() {
   GRPC_HTTP2_SERVER_DLOG
       << "Http2ServerTransport::ReadAndProcessOneFrame Factory";
@@ -776,22 +824,7 @@ auto Http2ServerTransport::ReadAndProcessOneFrame() {
       EndpointReadSlice(kFrameHeaderSize),
       // Parse the frame header.
       [this](Slice header_bytes) {
-        Http2FrameHeader header = Http2FrameHeader::Parse(header_bytes.begin());
-        // Validate the incoming frame as per the current state of the transport
-        Http2Status status = read_context_.ValidateHeader(
-            /*max_frame_size_setting=*/settings_->acked().max_frame_size(),
-            /*current_frame_header=*/header,
-            /*last_stream_id=*/GetLastStreamId(),
-            /*is_first_settings_processed=*/
-            settings_->IsFirstPeerSettingsApplied());
-
-        if (GPR_UNLIKELY(!status.IsOk())) {
-          GRPC_DCHECK(status.GetType() ==
-                      Http2Status::Http2ErrorType::kConnectionError);
-          return HandleError(/*stream=*/nullptr, std::move(status));
-        }
-        read_context_.SetCurrentFrameHeader(header);
-        return absl::OkStatus();
+        return ProcessFrameHeader(std::move(header_bytes));
       },
       // Read the payload of the frame.
       [this]() {
@@ -800,30 +833,7 @@ auto Http2ServerTransport::ReadAndProcessOneFrame() {
         return AssertResultType<absl::Status>(
             Map(EndpointRead(read_context_.GetCurrentFrameHeader().length),
                 [this](absl::StatusOr<SliceBuffer>&& payload) {
-                  if (GPR_UNLIKELY(!payload.ok())) {
-                    return payload.status();
-                  }
-                  GRPC_HTTP2_SERVER_DLOG
-                      << "Http2ServerTransport::ReadAndProcessOneFrame "
-                         "ParseFramePayload payload length: "
-                      << payload.value().Length();
-                  ValueOrHttp2Status<Http2Frame> frame =
-                      ParseFramePayload(read_context_.GetCurrentFrameHeader(),
-                                        TakeValue(std::move(payload)));
-                  if (GPR_UNLIKELY(!frame.IsOk())) {
-                    return HandleError(
-                        read_context_.GetCurrentFrameHeader().stream_id,
-                        ValueOrHttp2Status<Http2Frame>::TakeStatus(
-                            std::move(frame)));
-                  }
-                  Http2Status status =
-                      ProcessOneIncomingFrame(TakeValue(std::move(frame)));
-                  if (GPR_UNLIKELY(!status.IsOk())) {
-                    return HandleError(
-                        read_context_.GetCurrentFrameHeader().stream_id,
-                        std::move(status));
-                  }
-                  return absl::OkStatus();
+                  return ProcessFramePayload(std::move(payload));
                 }));
       },
       [this]() -> Poll<absl::Status> {
@@ -835,6 +845,66 @@ auto Http2ServerTransport::ReadAndProcessOneFrame() {
       }));
 }
 
+void Http2ServerTransport::OnHandshakeReadBufferDrained() {
+  settings_->NotifyHandshakeReadBufferDrained();
+  MaybeSpawnWaitForSettingsTimeout();
+}
+
+auto Http2ServerTransport::DrainHandshakeReadBuffer(
+    const size_t initial_buffered_bytes) {
+  // SpawnReadLoop() checks >= kFrameHeaderSize before calling this.
+  GRPC_DCHECK_GE(initial_buffered_bytes, kFrameHeaderSize);
+  return AssertResultType<absl::Status>(
+      Loop([this, remaining = initial_buffered_bytes]() mutable {
+        // Holds on entry and every Continue() (exits when < kFrameHeaderSize).
+        GRPC_DCHECK_GE(remaining, kFrameHeaderSize);
+        remaining -= kFrameHeaderSize;
+        return TrySeq(
+            EndpointReadSlice(kFrameHeaderSize),
+            [this](Slice header_bytes) {
+              return ProcessFrameHeader(std::move(header_bytes));
+            },
+            [this, &remaining]() {
+              const size_t payload_length =
+                  read_context_.GetCurrentFrameHeader().length;
+              if (payload_length > remaining) {
+                // Partial frame payload in the handshake buffer: we are about
+                // to read from the network, so arm the settings timeout before
+                // blocking on EndpointRead().
+                remaining = 0;
+                OnHandshakeReadBufferDrained();
+              } else {
+                remaining -= payload_length;
+              }
+              return AssertResultType<absl::Status>(
+                  Map(EndpointRead(payload_length),
+                      [this](absl::StatusOr<SliceBuffer>&& payload) {
+                        return ProcessFramePayload(std::move(payload));
+                      }));
+            },
+            [this, &remaining]() -> Poll<absl::Status> {
+              if (remaining < kFrameHeaderSize ||
+                  settings_->IsHandshakeReadBufferDrained()) {
+                remaining = 0;
+                OnHandshakeReadBufferDrained();
+              }
+              Poll<absl::Status> poll_result =
+                  read_context_.MaybePauseReadLoop();
+              if (poll_result.pending()) {
+                TriggerWriteCycleOrHandleError();
+              }
+              return poll_result;
+            },
+            [this, &remaining]() -> LoopCtl<absl::Status> {
+              if (remaining < kFrameHeaderSize ||
+                  settings_->IsHandshakeReadBufferDrained()) {
+                return absl::OkStatus();
+              }
+              return Continue();
+            });
+      }));
+}
+
 auto Http2ServerTransport::ReadLoop() {
   return AssertResultType<absl::Status>(Loop([this]() {
     return TrySeq(ReadAndProcessOneFrame(), []() -> LoopCtl<absl::Status> {
@@ -842,6 +912,33 @@ auto Http2ServerTransport::ReadLoop() {
       return Continue();
     });
   }));
+}
+
+void Http2ServerTransport::SpawnReadLoop() {
+  if (settings_->ShouldSpawnWaitForSettingsTimeout()) {
+    const size_t buffered_bytes = endpoint_.BufferedBytes();
+    if (buffered_bytes >= kFrameHeaderSize) {
+      settings_->SetHandshakeReadBufferPending();
+      SpawnWithOnDoneTransportParty(
+          "DrainHandshakeReadBuffer",
+          UntilTransportClosed(DrainHandshakeReadBuffer(buffered_bytes)),
+          [self = RefAsSubclass<Http2ServerTransport>()](absl::Status status) {
+            if (!status.ok()) {
+              GRPC_UNUSED const absl::Status error = self->HandleError(
+                  /*stream=*/nullptr, ToHttpOkOrConnError(status));
+              return;
+            }
+            if (self->shutdown_tracker_.IsPartyShutdownInitiated()) {
+              return;
+            }
+            self->OnHandshakeReadBufferDrained();
+            self->SpawnGuardedTransportParty(
+                "ReadLoop", self->UntilTransportClosed(self->ReadLoop()));
+          });
+      return;
+    }
+  }
+  SpawnGuardedTransportParty("ReadLoop", UntilTransportClosed(ReadLoop()));
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -965,6 +1062,24 @@ absl::Status Http2ServerTransport::DequeueStreamFrames(
       stream->DequeueFrames(tokens, stream_flow_control_tokens,
                             settings_->peer().max_frame_size(), encoder_,
                             frame_sender);
+  // Look up CallTracer only when response metadata (initial or trailing) is
+  // dequeued. Response metadata is pushed on the CallSpine party strictly after
+  // OnClientInitialMetadata finishes installing CallTracer on the arena, and
+  // StreamDataQueue synchronizes that push with this dequeue — avoiding both a
+  // data race on Arena::GetContext<CallTracer>() and orphaned kStart
+  // annotations on RST_STREAM-only writes. Record kStart and kHeadWritten
+  // before consuming outgoing DATA frame flow-control tokens so flow-control
+  // snapshots reflect pre-DATA window state.
+  if (result.IsInitialMetadataDequeued()) {
+    stream->MarkHttpStartRecorded();
+    CallTracer* const call_tracer = stream->GetCallTracer();
+    Http2TransportStats::MaybeRecordHttpAnnotation(
+        call_tracer, HttpAnnotation::Type::kStart, flow_control_,
+        stream->GetStreamFlowControl());
+    Http2TransportStats::MaybeRecordHttpAnnotation(
+        call_tracer, HttpAnnotation::Type::kHeadWritten, flow_control_,
+        stream->GetStreamFlowControl(), write_cycle.GetTargetWriteSize());
+  }
   ProcessOutgoingDataFrameFlowControl(stream->GetStreamFlowControl(),
                                       result.flow_control_tokens_consumed);
   // Only checks for flow control stalls when the stream still has pending DATA
@@ -1004,6 +1119,21 @@ absl::Status Http2ServerTransport::DequeueStreamFrames(
     GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::DequeueStreamFrames "
                               "TrailingMetadataDequeued stream_id = "
                            << stream->GetStreamId();
+    CallTracer* const call_tracer = stream->GetCallTracer();
+    if (!stream->HasRecordedHttpStart()) {
+      // Trailers-Only response (no initial metadata was sent): record kStart
+      // and kHeadWritten before kEnd.
+      stream->MarkHttpStartRecorded();
+      Http2TransportStats::MaybeRecordHttpAnnotation(
+          call_tracer, HttpAnnotation::Type::kStart, flow_control_,
+          stream->GetStreamFlowControl());
+      Http2TransportStats::MaybeRecordHttpAnnotation(
+          call_tracer, HttpAnnotation::Type::kHeadWritten, flow_control_,
+          stream->GetStreamFlowControl(), write_cycle.GetTargetWriteSize());
+    }
+    Http2TransportStats::MaybeRecordHttpAnnotation(
+        call_tracer, HttpAnnotation::Type::kEnd, flow_control_,
+        stream->GetStreamFlowControl());
     // Stream is not marked closed here as TrailingMetadata is always followed
     // by RST_STREAM and we close the stream when we dequeue the RST_STREAM.
   }
@@ -2247,7 +2377,9 @@ Http2ServerTransport::Http2ServerTransport(
   if (handshake_result != nullptr) {
     settings_->InitFromHandshake(handshake_result->settings(),
                                  handshake_result->settings_sent_time());
-    flow_control_.InitFromHandshake(handshake_result->settings().local());
+    flow_control_.InitFromHandshake(
+        handshake_result->settings().local(),
+        handshake_result->initial_window_update_sent());
     EnforceLatestIncomingSettings();
     transport_write_context_.SetFirstWriteCompleted();
   }
@@ -2369,7 +2501,7 @@ void Http2ServerTransport::SpawnTransportLoops() {
   // For Client, write happens before read. So MultiplexerLoop is spawned first.
   // ReadLoop is spawned after the first write.
   // For Server, read happens before write. So ReadLoop is spawned first.
-  SpawnGuardedTransportParty("ReadLoop", UntilTransportClosed(ReadLoop()));
+  SpawnReadLoop();
   MaybeSpawnWaitForSettingsTimeout();
   GRPC_DCHECK(!is_multiplexer_loop_spawned_);
   SpawnGuardedTransportParty("MultiplexerLoop",

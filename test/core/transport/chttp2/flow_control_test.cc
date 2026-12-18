@@ -515,6 +515,21 @@ TEST_F(FlowControlTest, ApplyInitialFlowControlSettingsUsesTestMocker) {
   EXPECT_EQ(local_settings_small.initial_window_size(), 1024u * 1024);
   EXPECT_EQ(local_settings_small.max_frame_size(), 1024u * 1024);
 }
+
+TEST_F(FlowControlTest, InitFromHandshakeWithInitialWindowUpdateSent) {
+  Http2Settings local_settings;
+  constexpr uint32_t kInitialWindow = 4u * 1024 * 1024;
+  constexpr uint32_t kWindowUpdateSent = kInitialWindow - 65535u;
+  local_settings.SetInitialWindowSize(kInitialWindow);
+  local_settings.SetMaxFrameSize(kInitialWindow);
+
+  TransportFlowControl tfc("test", /*enable_bdp_probe=*/true, &memory_owner_);
+  tfc.InitFromHandshake(local_settings, kWindowUpdateSent);
+  EXPECT_EQ(tfc.test_only_target_window(), kInitialWindow);
+  EXPECT_EQ(tfc.test_only_announced_window(), kInitialWindow);
+  EXPECT_EQ(tfc.DesiredAnnounceSize(/*writing_anyway=*/true), 0u);
+  EXPECT_EQ(tfc.MaybeSendUpdate(/*writing_anyway=*/true), 0u);
+}
 }  // namespace chttp2
 }  // namespace grpc_core
 

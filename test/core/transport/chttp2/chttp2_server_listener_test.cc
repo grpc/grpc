@@ -27,6 +27,8 @@
 #include "src/core/credentials/transport/tls/tls_credentials.h"
 #include "src/core/credentials/transport/transport_credentials.h"
 #include "src/core/ext/transport/chttp2/server/chttp2_server.h"
+#include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
+#include "src/core/handshaker/handshaker.h"
 #include "src/core/lib/experiments/experiments.h"
 #include "src/core/mitigation_engine/mitigation_engine.h"
 #include "src/core/server/server.h"
@@ -38,6 +40,7 @@
 #include "test/core/test_util/tls_utils.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/notification.h"
 
 using grpc_event_engine::experimental::EventEngine;
@@ -151,6 +154,43 @@ class HandshakingConnectionTestPeer {
     return connection_->Ref();
   }
 
+  bool HasHandshakeMgr() {
+    bool has_mgr = false;
+    absl::Notification done;
+    connection_->work_serializer_.Run(
+        [&]() {
+          has_mgr = connection_->handshake_mgr_ != nullptr;
+          done.Notify();
+        },
+        DEBUG_LOCATION);
+    done.WaitForNotification();
+    return has_mgr;
+  }
+
+  bool IsShutdown() {
+    bool shutdown = false;
+    absl::Notification done;
+    connection_->work_serializer_.Run(
+        [&]() {
+          shutdown = connection_->shutdown_;
+          done.Notify();
+        },
+        DEBUG_LOCATION);
+    done.WaitForNotification();
+    return shutdown;
+  }
+
+  void InvokeOnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
+    absl::Notification done;
+    connection_->work_serializer_.Run(
+        [&]() {
+          connection_->OnHandshakeDoneLocked(std::move(result));
+          done.Notify();
+        },
+        DEBUG_LOCATION);
+    done.WaitForNotification();
+  }
+
  private:
   NewChttp2ServerListener::HandshakingConnection* connection_;
 };
@@ -162,6 +202,11 @@ class ServerTestPeer {
   const std::list<RefCountedPtr<Server::ListenerState>>& listener_states()
       const {
     return server_->listener_states_;
+  }
+
+  size_t NumDrainingConnections() {
+    MutexLock lock(server_->mu_global_);
+    return server_->NumDrainingConnectionsLocked();
   }
 
  private:
@@ -238,6 +283,7 @@ class Chttp2ServerListenerTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    if (server_ == nullptr) return;
     CqVerifier cqv(cq_);
     grpc_server_shutdown_and_notify(server_->c_ptr(), cq_, CqVerifier::tag(-1));
     // In some cases, the server has a lingering connection with an established
@@ -354,7 +400,15 @@ TEST_F(Chttp2ServerListenerTest, EvaluateIncomingConnectionRejected) {
       0);
 }
 
-using Chttp2ActiveConnectionTest = Chttp2ServerListenerTest;
+class Chttp2ActiveConnectionTest : public Chttp2ServerListenerTest {
+ protected:
+  void SetUp() override {
+    if (IsServerConnectionManagementEnabled()) {
+      GTEST_SKIP()
+          << "Requires server_connection_management experiment to be disabled";
+    }
+  }
+};
 
 TEST_F(Chttp2ActiveConnectionTest, CloseWithoutHandshakeStarting) {
   SetUpServer();
@@ -587,6 +641,150 @@ TEST(HandshakingConnectionTest, OrphanBeforeStartReleasesQuota) {
   cqv.Expect(CqVerifier::tag(-1), true);
   cqv.Verify();
   server.reset();
+  grpc_completion_queue_destroy(cq);
+}
+
+TEST(HandshakingConnectionTest, OrphanBeforeHandshakeDoneDrains) {
+  if (!IsServerConnectionManagementEnabled()) {
+    GTEST_SKIP() << "Requires server_connection_management experiment";
+  }
+  ChannelArgs args = CoreConfiguration::Get()
+                         .channel_args_preconditioning()
+                         .PreconditionChannelArgs(nullptr)
+                         .Set(GRPC_ARG_USE_V3_STACK, false);
+  OrphanablePtr<Server> server = MakeOrphanable<Server>(args);
+  server->AddListener(Chttp2ServerListenerTestPeer::MakeListener(args));
+  grpc_completion_queue* cq =
+      grpc_completion_queue_create_for_next(/*reserved=*/nullptr);
+  server->RegisterCompletionQueue(cq);
+  grpc_server_start(server->c_ptr());
+  Server::ListenerState* listener_state =
+      ServerTestPeer(server.get()).listener_states().front().get();
+  listener_state->connection_quota()->SetMaxIncomingConnections(10);
+
+  ASSERT_TRUE(listener_state->connection_quota()->AllowIncomingConnection(
+      listener_state->memory_quota(), "peer"));
+  auto connection =
+      MakeOrphanable<NewChttp2ServerListener::HandshakingConnection>(
+          listener_state->Ref(), /*tcp_server=*/nullptr,
+          /*accepting_pollset=*/nullptr, /*acceptor=*/nullptr, args);
+  auto connection_ref = HandshakingConnectionTestPeer(connection.get()).Ref();
+  HandshakingConnectionTestPeer peer(connection_ref.get());
+  std::optional<ChannelArgs> new_args =
+      listener_state->AddHandshakingConnection(std::move(connection), args,
+                                               /*endpoint=*/nullptr);
+  ASSERT_TRUE(new_args.has_value());
+
+  // StopListening() extracts the handshaking connection and queues Orphan()
+  // without publishing shutdown.
+  {
+    ExecCtx exec_ctx;
+    server->StopListening();
+  }
+  absl::Time test_deadline =
+      absl::Now() + absl::Seconds(10) * grpc_test_slowdown_factor();
+  while (!peer.IsShutdown()) {
+    ASSERT_LE(absl::Now(), test_deadline);
+    std::this_thread::yield();
+  }
+  // handshake_mgr_ must remain alive until destruction so HandshakerArgs* stays
+  // valid for OnHandshakeDoneLocked().
+  EXPECT_TRUE(peer.HasHandshakeMgr());
+
+  auto mock_endpoint_controller =
+      grpc_event_engine::experimental::MockEndpointController::Create(
+          args.GetObjectRef<EventEngine>());
+  Http2SettingsManager settings;
+  std::ignore = settings.MaybeSendUpdate();
+  HandshakerArgs handshaker_args;
+  handshaker_args.endpoint.reset(mock_endpoint_controller->TakeCEndpoint());
+  handshaker_args.args = new_args->SetObject(
+      MakeRefCounted<Http2SettingsHandshakeResult>(settings, Timestamp::Now()));
+  peer.InvokeOnHandshakeDone(&handshaker_args);
+  EXPECT_EQ(ServerTestPeer(server.get()).NumDrainingConnections(), 1u);
+  EXPECT_EQ(
+      listener_state->connection_quota()->TestOnlyActiveIncomingConnections(),
+      1);
+  {
+    ExecCtx exec_ctx;
+    connection_ref.reset();
+  }
+
+  grpc_server_shutdown_and_notify(server->c_ptr(), cq, CqVerifier::tag(-1));
+  grpc_server_cancel_all_calls(server->c_ptr());
+  CqVerifier cqv(cq);
+  cqv.Expect(CqVerifier::tag(-1), true);
+  cqv.Verify();
+  EXPECT_EQ(
+      listener_state->connection_quota()->TestOnlyActiveIncomingConnections(),
+      0);
+  {
+    ExecCtx exec_ctx;
+    server.reset();
+  }
+  grpc_completion_queue_destroy(cq);
+}
+
+TEST(HandshakingConnectionTest, OrphanBeforeHandshakeDoneErrorReleasesQuota) {
+  if (!IsServerConnectionManagementEnabled()) {
+    GTEST_SKIP() << "Requires server_connection_management experiment";
+  }
+  ChannelArgs args = CoreConfiguration::Get()
+                         .channel_args_preconditioning()
+                         .PreconditionChannelArgs(nullptr);
+  OrphanablePtr<Server> server = MakeOrphanable<Server>(args);
+  server->AddListener(Chttp2ServerListenerTestPeer::MakeListener(args));
+  grpc_completion_queue* cq =
+      grpc_completion_queue_create_for_next(/*reserved=*/nullptr);
+  server->RegisterCompletionQueue(cq);
+  grpc_server_start(server->c_ptr());
+  Server::ListenerState* listener_state =
+      ServerTestPeer(server.get()).listener_states().front().get();
+  listener_state->connection_quota()->SetMaxIncomingConnections(10);
+
+  ASSERT_TRUE(listener_state->connection_quota()->AllowIncomingConnection(
+      listener_state->memory_quota(), "peer"));
+  auto connection =
+      MakeOrphanable<NewChttp2ServerListener::HandshakingConnection>(
+          listener_state->Ref(), /*tcp_server=*/nullptr,
+          /*accepting_pollset=*/nullptr, /*acceptor=*/nullptr, args);
+  auto connection_ref = HandshakingConnectionTestPeer(connection.get()).Ref();
+  HandshakingConnectionTestPeer peer(connection_ref.get());
+  ASSERT_TRUE(listener_state
+                  ->AddHandshakingConnection(std::move(connection), args,
+                                             /*endpoint=*/nullptr)
+                  .has_value());
+
+  {
+    ExecCtx exec_ctx;
+    server->StopListening();
+  }
+  absl::Time test_deadline =
+      absl::Now() + absl::Seconds(10) * grpc_test_slowdown_factor();
+  while (!peer.IsShutdown()) {
+    ASSERT_LE(absl::Now(), test_deadline);
+    std::this_thread::yield();
+  }
+  EXPECT_TRUE(peer.HasHandshakeMgr());
+
+  peer.InvokeOnHandshakeDone(absl::UnavailableError("cancelled"));
+  EXPECT_EQ(ServerTestPeer(server.get()).NumDrainingConnections(), 0u);
+  EXPECT_EQ(
+      listener_state->connection_quota()->TestOnlyActiveIncomingConnections(),
+      0);
+  {
+    ExecCtx exec_ctx;
+    connection_ref.reset();
+  }
+
+  grpc_server_shutdown_and_notify(server->c_ptr(), cq, CqVerifier::tag(-1));
+  CqVerifier cqv(cq);
+  cqv.Expect(CqVerifier::tag(-1), true);
+  cqv.Verify();
+  {
+    ExecCtx exec_ctx;
+    server.reset();
+  }
   grpc_completion_queue_destroy(cq);
 }
 

@@ -256,9 +256,6 @@ void grpc_chttp2_apply_peer_settings_from_handshake(grpc_chttp2_transport* t) {
   t->peer_settings_applied = true;
   t->last_reported_max_concurrent_streams =
       peer_settings.max_concurrent_streams();
-  t->initial_window_update +=
-      static_cast<int64_t>(peer_settings.initial_window_size()) -
-      static_cast<int64_t>(grpc_core::Http2Settings::kDefaultInitialWindowSize);
   ++t->num_pending_induced_frames;
   grpc_slice_buffer_add(&t->qbuf, grpc_chttp2_settings_ack_create());
 }

@@ -2045,6 +2045,7 @@ LIBBORINGSSL_SRC = \
     third_party/boringssl-with-bazel/crypto/cpu_arm_linux.cc \
     third_party/boringssl-with-bazel/crypto/cpu_intel.cc \
     third_party/boringssl-with-bazel/crypto/crypto.cc \
+    third_party/boringssl-with-bazel/crypto/curve25519/cpace.cc \
     third_party/boringssl-with-bazel/crypto/curve25519/curve25519.cc \
     third_party/boringssl-with-bazel/crypto/curve25519/curve25519_64_adx.cc \
     third_party/boringssl-with-bazel/crypto/curve25519/spake25519.cc \
@@ -2052,6 +2053,7 @@ LIBBORINGSSL_SRC = \
     third_party/boringssl-with-bazel/crypto/dh/dh_asn1.cc \
     third_party/boringssl-with-bazel/crypto/dh/params.cc \
     third_party/boringssl-with-bazel/crypto/digest/digest_extra.cc \
+    third_party/boringssl-with-bazel/crypto/digest/p_keccak.cc \
     third_party/boringssl-with-bazel/crypto/dsa/dsa.cc \
     third_party/boringssl-with-bazel/crypto/dsa/dsa_asn1.cc \
     third_party/boringssl-with-bazel/crypto/ec/ec_asn1.cc \
@@ -2074,6 +2076,7 @@ LIBBORINGSSL_SRC = \
     third_party/boringssl-with-bazel/crypto/evp/p_mldsa.cc \
     third_party/boringssl-with-bazel/crypto/evp/p_mlkem.cc \
     third_party/boringssl-with-bazel/crypto/evp/p_rsa.cc \
+    third_party/boringssl-with-bazel/crypto/evp/p_slhdsa.cc \
     third_party/boringssl-with-bazel/crypto/evp/p_x25519.cc \
     third_party/boringssl-with-bazel/crypto/evp/p_xwing.cc \
     third_party/boringssl-with-bazel/crypto/evp/pbkdf.cc \

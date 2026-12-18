@@ -334,9 +334,11 @@ class TransportFlowControl final {
   // Call after you prepare and queue a settings frame to send to the peer.
   void FlushedSettings() { sent_init_window_ = queued_init_window(); }
 
-  // Initializes flow control state when the initial SETTINGS frame was already
+  // Initializes flow control state when the initial SETTINGS frame (and
+  // optionally an initial connection-level WINDOW_UPDATE frame) was already
   // configured and sent during the connection handshake.
-  void InitFromHandshake(const Http2Settings& local_settings_sent) {
+  void InitFromHandshake(const Http2Settings& local_settings_sent,
+                         uint32_t initial_window_update_sent = 0) {
     target_initial_window_size_ = local_settings_sent.initial_window_size();
     sent_init_window_ = target_initial_window_size_;
     target_frame_size_ = local_settings_sent.max_frame_size();
@@ -344,6 +346,7 @@ class TransportFlowControl final {
       target_preferred_rx_crypto_frame_size_ =
           local_settings_sent.preferred_receive_crypto_message_size();
     }
+    announced_window_ += initial_window_update_sent;
   }
 
   // Updates the initial window size that we have acknowledged from the peer.

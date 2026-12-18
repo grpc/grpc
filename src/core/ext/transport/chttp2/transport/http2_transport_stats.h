@@ -20,15 +20,20 @@
 #define GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_HTTP2_TRANSPORT_STATS_H
 
 #include <grpc/credentials.h>
+#include <grpc/support/port_platform.h>
+#include <grpc/support/time.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "src/core/ext/transport/chttp2/transport/flow_control.h"
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_stats_collector.h"
+#include "src/core/ext/transport/chttp2/transport/transport_common.h"
 #include "src/core/lib/channel/channel_args.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/telemetry/stats_data.h"
 #include "src/core/transport/auth_context.h"
 #include "src/core/util/time.h"
@@ -135,6 +140,25 @@ class Http2TransportStats {
         break;
       case chttp2::StallType::kNone:
         break;
+    }
+  }
+
+  // Records an HttpAnnotation for a sampled RPC with transport and stream
+  // flow-control stats, plus optional target_write_size (used for
+  // kHeadWritten).
+  static void MaybeRecordHttpAnnotation(
+      CallTracer* const call_tracer, const HttpAnnotation::Type type,
+      const chttp2::TransportFlowControl& transport_flow_control,
+      const chttp2::StreamFlowControl& stream_flow_control,
+      const std::optional<size_t> target_write_size = std::nullopt) {
+    if (GPR_UNLIKELY(call_tracer != nullptr && call_tracer->IsSampled())) {
+      HttpAnnotation annotation(type, gpr_now(GPR_CLOCK_REALTIME));
+      annotation.Add(transport_flow_control.stats())
+          .Add(stream_flow_control.stats());
+      if (target_write_size.has_value()) {
+        annotation.Add(HttpAnnotation::WriteStats{*target_write_size});
+      }
+      call_tracer->RecordAnnotation(annotation);
     }
   }
 

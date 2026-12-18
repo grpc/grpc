@@ -174,9 +174,12 @@ class NewChttp2ServerListener : public Server::ListenerInterface {
     grpc_pollset_set* const interested_parties_;
     const Timestamp deadline_;
 
-    // If null, that means we're shutting down.
+    // Kept alive until destruction so the raw HandshakerArgs* passed to
+    // OnHandshakeDoneLocked() remains valid even if Orphan() runs first.
+    const RefCountedPtr<HandshakeManager> handshake_mgr_;
+
     // Protected by WorkSerializer.
-    RefCountedPtr<HandshakeManager> handshake_mgr_;
+    bool shutdown_ = false;
   };
 
   static grpc_error_handle Create(

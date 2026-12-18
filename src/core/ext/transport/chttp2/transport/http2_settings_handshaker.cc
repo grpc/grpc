@@ -39,6 +39,7 @@
 #include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
+#include "src/core/filter/filter_args.h"
 #include "src/core/handshaker/handshaker.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/iomgr/closure.h"
@@ -96,6 +97,7 @@ class Http2SettingsHandshaker final : public Handshaker {
 
   Http2SettingsManager settings_ ABSL_GUARDED_BY(mu_);
   Timestamp settings_sent_time_ ABSL_GUARDED_BY(mu_);
+  uint32_t initial_window_update_sent_ ABSL_GUARDED_BY(mu_) = 0;
   SliceBuffer write_buffer_ ABSL_GUARDED_BY(mu_);
   SliceBuffer read_buffer_ ABSL_GUARDED_BY(mu_);
   bool prefix_read_ ABSL_GUARDED_BY(mu_);
@@ -123,8 +125,14 @@ void Http2SettingsHandshaker::DoHandshake(
   InitLocalSettings(settings_.mutable_local(), is_client_);
   ReadSettingsFromChannelArgs(args_->args, settings_.mutable_local(),
                               is_client_);
-  chttp2::ApplyInitialFlowControlSettings(args_->args,
-                                          settings_.mutable_local());
+  // TODO(tjagtap) : [PH2][P0] : Enable initial flow control settings for PH2
+  // once PH2 supports recovering from INITIAL_WINDOW_SIZE == 0 (e.g., via
+  // SetMinProgressSize() / SetPendingSize()). Until then, skip this for v3 to
+  // match non-handshake PH2 behavior (see chttp2_transport.cc).
+  if (!args_->args.GetBool(GRPC_ARG_USE_V3_STACK).value_or(false)) {
+    chttp2::ApplyInitialFlowControlSettings(args_->args,
+                                            settings_.mutable_local());
+  }
   // Prepare outgoing connection preface (client only) and initial SETTINGS
   // frame.
   if (is_client_) {
@@ -134,8 +142,19 @@ void Http2SettingsHandshaker::DoHandshake(
   std::optional<Http2SettingsFrame> settings_frame =
       settings_.MaybeSendUpdate();
   GRPC_CHECK(settings_frame.has_value());
-  Http2Frame frame(std::move(*settings_frame));
-  Serialize(absl::Span<Http2Frame>(&frame, 1), write_buffer_);
+  Http2Frame frames[2] = {std::move(*settings_frame), Http2EmptyFrame{}};
+  size_t num_frames = 1;
+  // Coalesce an initial connection-level WINDOW_UPDATE with SETTINGS when our
+  // target initial window exceeds the RFC 9113 default (65,535 bytes), so peers
+  // do not stall waiting for a post-handshake transport write on the first RPC.
+  const uint32_t local_initial_window = settings_.local().initial_window_size();
+  if (local_initial_window > Http2Settings::kDefaultInitialWindowSize) {
+    initial_window_update_sent_ =
+        local_initial_window - Http2Settings::kDefaultInitialWindowSize;
+    frames[num_frames++] =
+        Http2WindowUpdateFrame{/*stream_id=*/0, initial_window_update_sent_};
+  }
+  Serialize(absl::Span<Http2Frame>(frames, num_frames), write_buffer_);
   // Start write.
   grpc_event_engine::experimental::EventEngine::Endpoint::WriteArgs write_args;
   write_args.set_max_frame_size(INT_MAX);
@@ -312,7 +331,7 @@ void Http2SettingsHandshaker::MaybeFinishLocked() {
     read_buffer_.Swap(&args_->read_buffer);
     args_->args =
         args_->args.SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
-            settings_, settings_sent_time_));
+            settings_, settings_sent_time_, initial_window_update_sent_));
   }
   InvokeOnHandshakeDone(args_, std::move(on_handshake_done_),
                         std::move(status_));

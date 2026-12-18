@@ -128,8 +128,11 @@ class Http2SettingsHandshakeResult final
     : public RefCounted<Http2SettingsHandshakeResult> {
  public:
   Http2SettingsHandshakeResult(Http2SettingsManager settings,
-                               Timestamp settings_sent_time)
-      : settings_(settings), settings_sent_time_(settings_sent_time) {}
+                               Timestamp settings_sent_time,
+                               uint32_t initial_window_update_sent = 0)
+      : settings_(settings),
+        settings_sent_time_(settings_sent_time),
+        initial_window_update_sent_(initial_window_update_sent) {}
 
   static absl::string_view ChannelArgName() {
     return "grpc.internal.http2.settings_handshake_result";
@@ -141,10 +144,14 @@ class Http2SettingsHandshakeResult final
 
   const Http2SettingsManager& settings() const { return settings_; }
   Timestamp settings_sent_time() const { return settings_sent_time_; }
+  uint32_t initial_window_update_sent() const {
+    return initial_window_update_sent_;
+  }
 
  private:
   Http2SettingsManager settings_;
   Timestamp settings_sent_time_;
+  uint32_t initial_window_update_sent_;
 };
 
 void InitLocalSettings(Http2Settings& settings, bool is_client);
