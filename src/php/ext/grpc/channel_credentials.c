@@ -283,7 +283,7 @@ PHP_METHOD(ChannelCredentials, createXds) {
   strcpy(hash_str, "XDS:");
   strcat(hash_str, fallback_creds_hash_str);
   zval* xds_creds_obj = grpc_php_wrap_channel_credentials(
-      xds_creds, hash_str, false /* has_call_creds */ TSRMLS_CC);
+      xds_creds, hash_str, wrapped_fallback_creds->has_call_creds TSRMLS_CC);
   RETURN_DESTROY_ZVAL(xds_creds_obj);
 }
 
