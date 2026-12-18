@@ -417,9 +417,9 @@ cdef class _SyncServicerContext:
             self._setters.append((setter, args))
 
     cdef list _take_callbacks(self):
-        # Runs on the loop owning thread. Marks the RPC finished
-        # (`_is_finished_locked()` becomes True; `add_callback()` returns False
-        # and mutating setters are rejected from now on).
+        # Runs on the loop owning thread. Hands over the registered callbacks
+        # and marks the RPC finished: later callbacks and settings are no
+        # longer accepted.
         with self._state_lock:
             callbacks = self._callbacks
             self._callbacks = None
