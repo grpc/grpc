@@ -524,6 +524,11 @@ class Server : public ServerInterface,
     absl::flat_hash_set<OrphanablePtr<Orphanable>> handshaking_connections_
         ABSL_GUARDED_BY(&Server::mu_global_);
     ConnectionSet active_connections_ ABSL_GUARDED_BY(&Server::mu_global_);
+    // Deadline from the most recent DrainConnectionsLocked() call (reset to
+    // InfFuture() in StopLocked()), used for late untracked OnHandshakeDone()
+    // calls.
+    Timestamp last_drain_deadline_ ABSL_GUARDED_BY(&Server::mu_global_) =
+        Timestamp::InfFuture();
 
     // TODO(roth): Remove these fields as part of removing the
     // server_connection_management experiment.
@@ -902,12 +907,12 @@ class Server : public ServerInterface,
 
   void StartDrainingConnectionLocked(OwningConnectionPtr connection,
                                      absl::string_view reason,
-                                     Duration grace_period)
+                                     Timestamp deadline)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 
   void StartDrainingConnectionsLocked(ConnectionSet connections,
                                       absl::string_view reason,
-                                      Duration grace_period)
+                                      Timestamp deadline)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 
   void OnDrainGraceTimer();
@@ -1065,6 +1070,7 @@ class Server : public ServerInterface,
   // called and there are no requests that are accepted but not started).
   std::atomic<int> shutdown_refs_{1};
   bool shutdown_published_ ABSL_GUARDED_BY(mu_global_) = false;
+  bool calls_cancelled_ ABSL_GUARDED_BY(mu_global_) = false;
   std::vector<ShutdownTag> shutdown_tags_ ABSL_GUARDED_BY(mu_global_);
 
   RandomEarlyDetection pending_backlog_protector_ ABSL_GUARDED_BY(mu_call_){

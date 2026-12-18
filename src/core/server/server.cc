@@ -299,6 +299,9 @@ void Server::ListenerState::StopLocked() {
       << "] StopLocked()";
   if (state_ == State::kStopped) return;
   state_ = State::kStopped;
+  // Reset so a handshake cleared by StopLocked() does not inherit a stale
+  // expired deadline from an earlier config update.
+  last_drain_deadline_ = Timestamp::InfFuture();
   if (listener_ == nullptr) {
     // Synthetic legacy listener has no underlying listener, config watcher,
     // or handshaking connections, and is not counted in listeners_destroyed_.
@@ -604,16 +607,17 @@ bool Server::ListenerState::OnHandshakeDone(Orphanable* handshaking_connection,
       // At this point, the connection has finished handshaking and therefore
       // may start receiving RPCs, so we need to drain it gracefully.
       //
-      // Note that if the server has already committed to shutting down,
-      // then we can't hold on to the connection.  In that case, close and
+      // Note that if the server has already published shutdown or cancelled
+      // all calls, or the last drain deadline has already elapsed, close and
       // discard the connection outside mu_global_ without starting it.
-      if (owned_connection != nullptr && !server_->shutdown_published_) {
+      if (owned_connection != nullptr && !server_->shutdown_published_ &&
+          !server_->calls_cancelled_ &&
+          (last_drain_deadline_ == Timestamp::InfFuture() ||
+           last_drain_deadline_ > Timestamp::Now())) {
         GRPC_TRACE_LOG(server, INFO) << "immediately draining new connection";
-        server_->StartDrainingConnectionLocked(
-            std::move(owned_connection), "server closing connection",
-            // TODO(roth): Tie this in with the normal server shutdown
-            // grace period somehow.
-            Duration::Seconds(10));
+        server_->StartDrainingConnectionLocked(std::move(owned_connection),
+                                               "server closing connection",
+                                               last_drain_deadline_);
         owned_connection = nullptr;  // Eliminate use-after-move warnings below.
       }
     }
@@ -623,8 +627,9 @@ bool Server::ListenerState::OnHandshakeDone(Orphanable* handshaking_connection,
     return false;
   }
   if (owned_connection != nullptr) {
-    // Server had already published shutdown; ~OwningConnectionPtr() runs
-    // Close() outside mu_global_, releasing quota without starting.
+    // Server had already published shutdown, cancelled all calls, or passed
+    // last_drain_deadline_; ~OwningConnectionPtr() runs Close() outside
+    // mu_global_, releasing quota without starting.
     return false;
   }
   // Step 3: Start call linkage and connectivity watch.  If the connection was
@@ -653,17 +658,8 @@ absl::Status Server::ListenerState::LegacyAddActiveConnection(
   OwningConnectionPtr owned_connection(connection);
   {
     MutexLock lock(server_->mu_global_);
-    if (state_ != State::kStarted) {
-      if (!server_->shutdown_published_) {
-        GRPC_TRACE_LOG(server, INFO) << "immediately draining new connection";
-        server_->StartDrainingConnectionLocked(
-            std::move(owned_connection), "server closing connection",
-            // TODO(roth): Tie this in with the normal server shutdown
-            // grace period somehow.
-            Duration::Seconds(10));
-        owned_connection = nullptr;  // Eliminate use-after-move warnings below.
-      }
-    } else {
+    if (state_ == State::kStarted && !server_->shutdown_published_ &&
+        !server_->calls_cancelled_) {
       GRPC_TRACE_LOG(server, INFO) << "tracking new active connection";
       active_connections_.insert(std::move(owned_connection));
       owned_connection = nullptr;  // Eliminate use-after-move warnings below.
@@ -671,9 +667,11 @@ absl::Status Server::ListenerState::LegacyAddActiveConnection(
   }
   if (owned_connection != nullptr) {
     owned_connection.reset();
-    return absl::OkStatus();
+    return absl::UnavailableError("server is not serving");
   }
-  connection->Start(connection, Ref(), std::move(*call_destination));
+  if (!connection->Start(connection, Ref(), std::move(*call_destination))) {
+    return absl::UnavailableError("connection closed before starting");
+  }
   return absl::OkStatus();
 }
 
@@ -696,12 +694,14 @@ void Server::ListenerState::DrainConnectionsLocked(absl::string_view reason,
       << "): " << handshaking_connections_.size()
       << " handshaking connections, " << active_connections_.size()
       << " active connections";
+  const Timestamp deadline = Timestamp::Now() + grace_period;
+  last_drain_deadline_ = deadline;
   // For handshaking connections, orphan them immediately.
   handshaking_connections_.clear();
   // If there are any active connections, start draining them.
   if (active_connections_.empty()) return;
   server_->StartDrainingConnectionsLocked(std::move(active_connections_),
-                                          reason, grace_period);
+                                          reason, deadline);
   active_connections_.clear();
 }
 
@@ -2204,26 +2204,25 @@ void Server::RemoveDrainingConnectionLocked(Connection* connection) {
 
 void Server::StartDrainingConnectionLocked(OwningConnectionPtr connection,
                                            absl::string_view reason,
-                                           Duration grace_period) {
+                                           Timestamp deadline) {
   ConnectionSet connections;
   connections.insert(std::move(connection));
-  StartDrainingConnectionsLocked(std::move(connections), reason, grace_period);
+  StartDrainingConnectionsLocked(std::move(connections), reason, deadline);
 }
 
 void Server::StartDrainingConnectionsLocked(ConnectionSet connections,
                                             absl::string_view reason,
-                                            Duration grace_period) {
+                                            Timestamp deadline) {
   if (connections.empty()) return;
   GRPC_TRACE_LOG(server, INFO)
       << "[server " << this << "] StartDrainingConnectionsLocked("
       << connections.size() << " connections, reason=\"" << reason
-      << "\", grace_period=" << grace_period << ")";
+      << "\", deadline=" << deadline << ")";
   // Send a GOAWAY on each connection.
   for (auto& connection : connections) {
     connection->SendGoaway(reason);
   }
   // Add to the draining map ordered by expiration timestamp.
-  const Timestamp deadline = Timestamp::Now() + grace_period;
   auto [it, inserted] = draining_connections_.try_emplace(deadline);
   if (inserted) {
     it->second = std::move(connections);
@@ -2237,24 +2236,38 @@ void Server::StartDrainingConnectionsLocked(ConnectionSet connections,
 
 void Server::OnDrainGraceTimer() {
   GRPC_TRACE_LOG(server, INFO) << "[server " << this << "] OnDrainGraceTimer()";
-  std::vector<ConnectionSet> connections_to_be_drained;
   MutexLock lock(mu_global_);
   drain_grace_timer_handle_.reset();
   const Timestamp now = Timestamp::Now();
+  ConnectionSet expired_connections;
   while (!draining_connections_.empty() &&
+         draining_connections_.begin()->first != Timestamp::InfFuture() &&
          draining_connections_.begin()->first <= now) {
-    connections_to_be_drained.push_back(
-        std::move(draining_connections_.begin()->second));
+    if (expired_connections.empty()) {
+      expired_connections = std::move(draining_connections_.begin()->second);
+    } else {
+      expired_connections.merge(draining_connections_.begin()->second);
+    }
     draining_connections_.erase(draining_connections_.begin());
   }
-  RescheduleDrainGraceTimerLocked();
-  for (auto& batch : connections_to_be_drained) {
-    for (auto& connection : batch) {
-      connection->DisconnectImmediately(absl::UnavailableError(
-          "Drain grace time expired. Closing connection immediately."));
+  for (auto& connection : expired_connections) {
+    connection->DisconnectImmediately(absl::UnavailableError(
+        "Drain grace time expired. Closing connection immediately."));
+  }
+  // Keep expired connections tracked in the InfFuture() bucket (so
+  // RescheduleDrainGraceTimerLocked() does not busy-loop) until their
+  // ConnectivityWatcher observes GRPC_CHANNEL_SHUTDOWN (or Connection::Start()
+  // cleans up if unstarted).
+  if (!expired_connections.empty()) {
+    auto [it, inserted] =
+        draining_connections_.try_emplace(Timestamp::InfFuture());
+    if (inserted) {
+      it->second = std::move(expired_connections);
+    } else {
+      it->second.merge(expired_connections);
     }
   }
-  MaybeFinishShutdown();
+  RescheduleDrainGraceTimerLocked();
 }
 
 void Server::RescheduleDrainGraceTimerLocked() {
@@ -2580,6 +2593,7 @@ void Server::CancelAllCalls() {
     return;
   }
   MutexLock lock(mu_global_);
+  calls_cancelled_ = true;
   DisconnectAllDrainingConnectionsLocked();
 }
 
