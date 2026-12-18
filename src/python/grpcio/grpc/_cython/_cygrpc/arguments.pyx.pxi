@@ -37,6 +37,19 @@ cdef class _ChannelArg:
     if encoded_key is not key:
       references.append(encoded_key)
     self.c_argument.key = encoded_key
+    if encoded_key == GRPC_ARG_EVENT_ENGINE and not isinstance(
+        value, _GrpcArgWrapper) and not (
+            isinstance(value, tuple) and len(value) == 2 and
+            value[0] == "grpc.python._cygrpc._GrpcArgWrapper"):
+      # The event engine is a ref-counted C++ object: core takes a
+      # reference to it when the channel/server is created (see
+      # ClientChannel's constructor and Server listener setup). Only a
+      # genuine wrapped grpc_arg may supply it: an arbitrary object
+      # with __int__ would be taken as a raw pointer by the branch
+      # below and dereferenced by core (SIGSEGV).
+      raise TypeError(
+          "Expected a _GrpcArgWrapper for 'grpc.experimental.event_engine', "
+          "got {}".format(type(value)))
     if isinstance(value, int):
       self.c_argument.type = GRPC_ARG_INTEGER
       self.c_argument.value.integer = value

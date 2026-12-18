@@ -58,6 +58,24 @@ class ChannelArgsTest(unittest.TestCase):
                 options=invalid_arg,
             )
 
+    def test_event_engine_pointer_rejected(self):
+        # A raw __int__ value for grpc.experimental.event_engine used to
+        # be taken as a C pointer and dereferenced by core, crashing
+        # the process (SIGSEGV) at channel creation. Only a genuine
+        # wrapped grpc_arg may supply the event engine.
+        with self.assertRaises(TypeError):
+            grpc.insecure_channel(
+                "localhost:8080",
+                options=[("grpc.experimental.event_engine", TestPointerWrapper())],
+            )
+
+    def test_event_engine_pointer_rejected_server(self):
+        with self.assertRaises(TypeError):
+            grpc.server(
+                futures.ThreadPoolExecutor(max_workers=1),
+                options=[("grpc.experimental.event_engine", TestPointerWrapper())],
+            )
+
 
 if __name__ == "__main__":
     logging.basicConfig()
