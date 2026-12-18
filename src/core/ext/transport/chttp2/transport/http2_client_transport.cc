@@ -789,7 +789,8 @@ absl::Status Http2ClientTransport::UpdateAllStreamsWritability() {
 
 ///////////////////////////////////////////////////////////////////////////////
 // Write Related Promises and Promise Factories
-auto Http2ClientTransport::EndpointWrite(SliceBuffer&& output_buf) {
+auto Http2ClientTransport::EndpointWrite(
+    SliceBuffer&& output_buf, PromiseEndpoint::WriteArgs write_args) {
   size_t output_buf_length = output_buf.Length();
   GRPC_HTTP2_CLIENT_DLOG << "Http2ClientTransport::EndpointWrite output_buf: "
                          << output_buf_length;
@@ -797,7 +798,7 @@ auto Http2ClientTransport::EndpointWrite(SliceBuffer&& output_buf) {
   transport_write_context_.GetWriteCycle().BeginWrite(output_buf_length);
   return Map(
       endpoint_.Write(std::forward<SliceBuffer>(output_buf),
-                      TransportWriteContext::GetWriteArgs(settings_->peer())),
+                      std::move(write_args)),
       [this](absl::Status status) {
         GRPC_HTTP2_CLIENT_DLOG
             << "Http2ClientTransport::EndpointWrite complete with status = "
@@ -902,7 +903,8 @@ auto Http2ClientTransport::MaybeWriteUrgentFrames() {
             << buffer_length;
         return EndpointWrite(
             write_cycle.SerializeUrgentFrames(WriteCycle::SerializeStats{
-                should_reset_ping_clock_, http2_transport_stats_}));
+                should_reset_ping_clock_, http2_transport_stats_}),
+            TransportWriteContext::GetWriteArgs(settings_->peer()));
       },
       []() { return absl::OkStatus(); }));
 }
@@ -931,7 +933,10 @@ auto Http2ClientTransport::SerializeAndWrite() {
         ztrace_collector_->Append(PromiseEndpointWriteTrace{frame_count});
         return EndpointWrite(
             write_cycle.SerializeRegularFrames(WriteCycle::SerializeStats{
-                should_reset_ping_clock_, http2_transport_stats_}));
+                should_reset_ping_clock_, http2_transport_stats_}),
+            TransportWriteContext::GetWriteArgs(
+                settings_->peer(), endpoint_.GetEventEngineEndpoint().get(),
+                TakeTcpCallTracers(traced_streams_)));
       },
       []() { return absl::OkStatus(); }));
 }
@@ -944,6 +949,7 @@ absl::Status Http2ClientTransport::DequeueStreamFrames(
   // available transport tokens can only range from 0 to 2^31 - 1,
   // we are clamping the write_bytes_remaining_ to that range.
   FrameSender frame_sender = write_cycle.GetFrameSender();
+  const size_t start_frame_index = write_cycle.GetRegularFrameCount();
   const uint32_t tokens = GetMaxPermittedDequeue(
       flow_control_, stream->GetStreamFlowControl(),
       write_cycle.GetWriteBytesRemaining(), settings_->peer());
@@ -1031,6 +1037,8 @@ absl::Status Http2ClientTransport::DequeueStreamFrames(
         << stream->GetStreamId();
     HandleStreamStateChange(*stream, stream->OnResetSent());
   }
+
+  RecordStreamWrite(stream, write_cycle, start_frame_index, traced_streams_);
 
   GRPC_HTTP2_CLIENT_DLOG << "Http2ClientTransport::DequeueStreamFrames "
                             "After dequeue: "
@@ -1215,13 +1223,17 @@ void Http2ClientTransport::MaybeSpawnWaitForSettingsTimeout() {
 
 void Http2ClientTransport::MaybeGetWindowUpdateFrames(
     FrameSender& frame_sender) {
+  const WriteCycle& write_cycle = transport_write_context_.GetWriteCycle();
   frame_sender.ReserveRegularFrames(flow_control_.window_update_list_size() +
                                     1);
   MaybeAddTransportWindowUpdateFrame(flow_control_, frame_sender);
   for (const uint32_t stream_id : flow_control_.DrainWindowUpdateList()) {
     RefCountedPtr<Stream> stream = LookupStream(stream_id);
     if (stream != nullptr) {
+      const size_t start_frame_index = write_cycle.GetRegularFrameCount();
       MaybeAddStreamWindowUpdateFrame(*stream, frame_sender);
+      RecordStreamWrite(stream, write_cycle, start_frame_index,
+                        traced_streams_);
     }
   }
 }
@@ -1260,6 +1272,8 @@ Http2ClientTransport::Http2ClientTransport(
       security_frame_handler_(MakeRefCounted<SecurityFrameHandler>()),
       ztrace_collector_(std::make_shared<PromiseHttp2ZTraceCollector>()) {
   GRPC_HTTP2_CLIENT_DLOG << "Http2ClientTransport::Http2ClientTransport Begin";
+  Http2TransportStats::MaybeEnableTcpTracing(
+      endpoint_.GetEventEngineEndpoint().get(), channel_args);
   // Initialize the transport party and write party.
   RefCountedPtr<Arena> party_arena = SimpleArenaAllocator(0)->MakeArena();
   party_arena->SetContext<EventEngine>(event_engine_.get());

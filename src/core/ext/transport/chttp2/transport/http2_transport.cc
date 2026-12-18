@@ -55,6 +55,8 @@
 #include "src/core/lib/event_engine/tcp_socket_utils.h"
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/telemetry/call_tracer.h"
+#include "src/core/telemetry/tcp_tracer.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/match.h"
 #include "src/core/util/ref_counted_ptr.h"
@@ -415,6 +417,57 @@ void MaybeAddStreamWindowUpdateFrame(Stream& stream,
           Http2WindowUpdateFrame{stream.GetStreamId(), increment});
     }
   }
+}
+
+void RecordStreamWrite(const RefCountedPtr<Stream>& stream,
+                       const WriteCycle& write_cycle,
+                       const size_t start_frame_index,
+                       std::vector<TracedStream>& traced_streams) {
+  if (write_cycle.GetRegularFrameCount() <= start_frame_index) {
+    return;
+  }
+  // Count the bytes of every RPC, even if it is not sampled.
+  // Example, for a client that uploads a big file:
+  // 1. The server sends a WINDOW_UPDATE (13 bytes) while the file is arriving.
+  //    It does not know yet if the RPC is sampled.
+  // 2. The server sends the response (76 bytes). Now it knows that the RPC is
+  //    sampled. The byte offset must be 13 + 76 = 89, not 76.
+  stream->AddWireBytesWritten(
+      write_cycle.GetRegularFramesWireSize(start_frame_index));
+  if (stream->IsTracedInCurrentWrite()) {
+    return;
+  }
+  // On the server, do not ask if the RPC is sampled before the response starts.
+  // Until then, another thread may still be creating the CallTracer.
+  if (stream->is_server() && !stream->HasRecordedHttpStart()) {
+    return;
+  }
+  CallTracer* const call_tracer = stream->GetCallTracer();
+  if (call_tracer == nullptr) {
+    return;
+  }
+  // This is null if the RPC is not sampled.
+  std::shared_ptr<TcpCallTracer> tcp_call_tracer =
+      call_tracer->StartNewTcpTrace();
+  if (GPR_LIKELY(tcp_call_tracer == nullptr)) {
+    return;
+  }
+  stream->SetTracedInCurrentWrite(true);
+  traced_streams.push_back(TracedStream{stream, std::move(tcp_call_tracer)});
+}
+
+std::vector<TcpCallTracerWithOffset> TakeTcpCallTracers(
+    std::vector<TracedStream>& traced_streams) {
+  std::vector<TcpCallTracerWithOffset> tcp_call_tracers;
+  tcp_call_tracers.reserve(traced_streams.size());
+  for (TracedStream& traced_stream : traced_streams) {
+    traced_stream.stream->SetTracedInCurrentWrite(false);
+    tcp_call_tracers.push_back(
+        TcpCallTracerWithOffset{std::move(traced_stream.tcp_call_tracer),
+                                traced_stream.stream->GetByteCounter()});
+  }
+  traced_streams.clear();
+  return tcp_call_tracers;
 }
 
 ///////////////////////////////////////////////////////////////////////////////

@@ -18,15 +18,24 @@
 
 #include "src/core/ext/transport/chttp2/transport/write_cycle.h"
 
+#include <grpc/event_engine/event_engine.h>
 #include <grpc/support/port_platform.h>
 
+#include <climits>
+#include <memory>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/lib/transport/promise_endpoint.h"
+#include "src/core/telemetry/tcp_tracer.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 
 namespace grpc_core {
 namespace http2 {
@@ -79,6 +88,51 @@ PromiseEndpoint::WriteArgs TransportWriteContext::GetWriteArgs(
     max_frame_size = INT_MAX;
   }
   args.set_max_frame_size(max_frame_size);
+  return args;
+}
+
+PromiseEndpoint::WriteArgs TransportWriteContext::GetWriteArgs(
+    const Http2Settings& peer_settings,
+    grpc_event_engine::experimental::EventEngine::Endpoint* const endpoint,
+    std::vector<TcpCallTracerWithOffset> tcp_call_tracers) {
+  using Endpoint = grpc_event_engine::experimental::EventEngine::Endpoint;
+  using WriteEvent = Endpoint::WriteEvent;
+  using WriteMetric = Endpoint::WriteMetric;
+
+  PromiseEndpoint::WriteArgs args = GetWriteArgs(peer_settings);
+  if (GPR_LIKELY(tcp_call_tracers.empty() || endpoint == nullptr)) {
+    return args;
+  }
+  std::shared_ptr<Endpoint::TelemetryInfo> telemetry_info =
+      endpoint->GetTelemetryInfo();
+  if (telemetry_info == nullptr) {
+    return args;
+  }
+  std::shared_ptr<Endpoint::MetricsSet> metrics_set =
+      telemetry_info->GetFullMetricsSet();
+  args.set_metrics_sink(Endpoint::WriteEventSink(
+      std::move(metrics_set),
+      {WriteEvent::kSendMsg, WriteEvent::kScheduled, WriteEvent::kSent,
+       WriteEvent::kAcked, WriteEvent::kClosed},
+      [tcp_call_tracers = std::move(tcp_call_tracers),
+       telemetry_info = std::move(telemetry_info)](
+          const WriteEvent event, const absl::Time timestamp,
+          const std::vector<WriteMetric> metrics) {
+        std::vector<TcpCallTracer::TcpEventMetric> tcp_metrics;
+        tcp_metrics.reserve(metrics.size());
+        for (const WriteMetric& metric : metrics) {
+          const std::optional<absl::string_view> name =
+              telemetry_info->GetMetricName(metric.key);
+          if (name.has_value()) {
+            tcp_metrics.push_back(
+                TcpCallTracer::TcpEventMetric{name.value(), metric.value});
+          }
+        }
+        for (const TcpCallTracerWithOffset& tracer : tcp_call_tracers) {
+          tracer.tcp_call_tracer->RecordEvent(event, timestamp,
+                                              tracer.byte_offset, tcp_metrics);
+        }
+      }));
   return args;
 }
 

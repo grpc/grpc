@@ -19,9 +19,11 @@
 #ifndef GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_WRITE_CYCLE_H
 #define GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_WRITE_CYCLE_H
 
+#include <grpc/event_engine/event_engine.h>
 #include <grpc/support/port_platform.h>
 
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <utility>
 #include <variant>
@@ -33,6 +35,7 @@
 #include "src/core/ext/transport/chttp2/transport/write_size_policy.h"
 #include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/lib/transport/promise_endpoint.h"
+#include "src/core/telemetry/tcp_tracer.h"
 #include "src/core/util/debug_location.h"
 #include "absl/container/inlined_vector.h"
 
@@ -127,6 +130,16 @@ class WriteBufferTracker {
   }
   GPR_ATTRIBUTE_ALWAYS_INLINE_FUNCTION size_t GetRegularFrameCount() const {
     return regular_frames_.size();
+  }
+
+  // Returns the total serialized wire size of regular frames starting from
+  // `start_index` through the end of `regular_frames_`.
+  size_t GetRegularFramesWireSize(const size_t start_index) const {
+    size_t total_bytes = 0u;
+    for (size_t i = start_index; i < regular_frames_.size(); ++i) {
+      total_bytes += GetFrameWireSize(regular_frames_[i]);
+    }
+    return total_bytes;
   }
 
   GPR_ATTRIBUTE_ALWAYS_INLINE_FUNCTION
@@ -241,6 +254,13 @@ class FrameSender {
   WriteQuota& quota_;
 };
 
+// Associates a per-stream TcpCallTracer with the stream's cumulative outgoing
+// wire byte offset for a single write cycle.
+struct TcpCallTracerWithOffset {
+  std::shared_ptr<TcpCallTracer> tcp_call_tracer;
+  size_t byte_offset;
+};
+
 // Per write cycle state.
 class WriteCycle {
  public:
@@ -302,6 +322,10 @@ class WriteCycle {
 
   GPR_ATTRIBUTE_ALWAYS_INLINE_FUNCTION size_t GetRegularFrameCount() const {
     return write_buffer_tracker_.GetRegularFrameCount();
+  }
+
+  size_t GetRegularFramesWireSize(const size_t start_index) const {
+    return write_buffer_tracker_.GetRegularFramesWireSize(start_index);
   }
 
   GPR_ATTRIBUTE_ALWAYS_INLINE_FUNCTION bool CanSerializeRegularFrames() const {
@@ -367,6 +391,13 @@ class TransportWriteContext {
 
   static PromiseEndpoint::WriteArgs GetWriteArgs(
       const Http2Settings& peer_settings);
+
+  // Builds WriteArgs and attaches a WriteEventSink that forwards kernel TCP
+  // write events and metrics to each traced stream's TcpCallTracer.
+  static PromiseEndpoint::WriteArgs GetWriteArgs(
+      const Http2Settings& peer_settings,
+      grpc_event_engine::experimental::EventEngine::Endpoint* endpoint,
+      std::vector<TcpCallTracerWithOffset> tcp_call_tracers);
 
   std::string DebugString() const;
 

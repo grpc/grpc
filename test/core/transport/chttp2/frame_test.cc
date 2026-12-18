@@ -1760,6 +1760,23 @@ TEST(FrameSize, Http2FrameSizeTest) {
   EXPECT_EQ(GetFrameMemoryUsage(Http2EmptyFrame{}), sizeof(Http2EmptyFrame));
 }
 
+// Verifies that GetFrameWireSize() is the number of bytes that are written.
+TEST(FrameSize, WireSizeMatchesSerializedSize) {
+  const auto verify = [](Http2Frame frame) {
+    const size_t wire_size = GetFrameWireSize(frame);
+    EXPECT_EQ(wire_size, Serialize(std::move(frame)).size());
+  };
+  verify(Http2DataFrame{1u, false, SliceBufferFromString("hello")});
+  verify(Http2HeaderFrame{1u, true, false, SliceBufferFromString("hello")});
+  verify(Http2ContinuationFrame{1u, true, SliceBufferFromString("hello")});
+  verify(Http2RstStreamFrame{1u, 0u});
+  verify(Http2SettingsFrame{false, {{1u, 100u}, {2u, 200u}}});
+  verify(Http2PingFrame{false, 1234u});
+  verify(Http2GoawayFrame{1u, 0u, Slice::FromCopiedString("hello")});
+  verify(Http2WindowUpdateFrame{1u, 1024u});
+  verify(Http2SecurityFrame{SliceBufferFromString("hello")});
+}
+
 }  // namespace
 }  // namespace grpc_core
 

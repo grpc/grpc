@@ -47,6 +47,8 @@
 #include "src/core/ext/transport/chttp2/transport/read_context.h"
 #include "src/core/ext/transport/chttp2/transport/stream.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
+#include "src/core/ext/transport/chttp2/transport/write_cycle.h"
+#include "src/core/ext/transport/chttp2/transport/write_size_policy.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/promise/loop.h"
@@ -57,6 +59,7 @@
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/promise/try_seq.h"
 #include "src/core/telemetry/call_tracer.h"
+#include "src/core/telemetry/tcp_tracer.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/notification.h"
 #include "src/core/util/orphanable.h"
@@ -64,6 +67,7 @@
 #include "src/core/util/ref_counted_ptr.h"
 #include "test/core/transport/chttp2/http2_common_test_inputs.h"
 #include "test/core/transport/util/mock_promise_endpoint.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/functional/function_ref.h"
@@ -71,6 +75,7 @@
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 
 namespace grpc_core {
 namespace http2 {
@@ -1840,6 +1845,76 @@ TEST(HttpAnnotationTest, PopulatesStatsAndExportsKeyValues) {
   const HttpAnnotation unknown_annotation(HttpAnnotation::Type::kUnknown, ts);
   verify_annotation(unknown_annotation, HttpAnnotation::Type::kUnknown,
                     std::nullopt, std::nullopt, std::nullopt);
+}
+
+// Verifies that when RPCs share a write, each of them gets the TCP events of
+// that write, with the number of bytes sent for that RPC.
+TEST_P(TestsNeedingStreamObjects, RpcsInOneWriteGetTheirOwnTcpEvents) {
+  using Endpoint = grpc_event_engine::experimental::EventEngine::Endpoint;
+  Chttp2WriteSizePolicy write_size_policy;
+  bool is_first_write = false;
+  WriteCycle write_cycle(&write_size_policy, is_first_write, is_client(),
+                         /*rst_streams=*/{});
+  std::vector<TracedStream> traced_streams;
+  const auto create_stream = [this](const uint32_t stream_id,
+                                    TestClientCallAttemptTracer& call_tracer) {
+    RefCountedPtr<Stream> stream = CreateMinimalTestStream(stream_id);
+    Arena* const arena = is_client() ? stream->GetCallHandler().arena()
+                                     : stream->GetCallInitiator().arena();
+    arena->SetContext<CallTracer>(WrapCallAttemptTracer(&call_tracer, arena));
+    return stream;
+  };
+  const auto add_13_byte_frame = [&write_cycle, &traced_streams](
+                                     const RefCountedPtr<Stream>& stream) {
+    const size_t start_frame_index = write_cycle.GetRegularFrameCount();
+    write_cycle.GetFrameSender().AddRegularFrame(
+        Http2WindowUpdateFrame{stream->GetStreamId(), /*increment=*/1u});
+    RecordStreamWrite(stream, write_cycle, start_frame_index, traced_streams);
+  };
+  TestClientCallAttemptTracer call_tracer1(/*is_sampled=*/true);
+  TestClientCallAttemptTracer call_tracer3(/*is_sampled=*/true);
+  const RefCountedPtr<Stream> stream1 = create_stream(1u, call_tracer1);
+  const RefCountedPtr<Stream> stream3 = create_stream(3u, call_tracer3);
+
+  // Step 1: RPC 1 adds a frame. On the server, it is not traced until its
+  // response starts.
+  add_13_byte_frame(stream1);
+  EXPECT_EQ(call_tracer1.GetTcpCallTracers().size(), is_client() ? 1u : 0u);
+
+  // Step 2: Both responses start, and both RPCs add a frame.
+  stream1->MarkHttpStartRecorded();
+  stream3->MarkHttpStartRecorded();
+  add_13_byte_frame(stream3);
+  add_13_byte_frame(stream1);
+  ASSERT_EQ(call_tracer1.GetTcpCallTracers().size(), 1u);
+  ASSERT_EQ(call_tracer3.GetTcpCallTracers().size(), 1u);
+
+  // Step 3: The endpoint reports that the write was acked. RPC 1 sent 26 bytes
+  // and RPC 3 sent 13 bytes.
+  const std::shared_ptr<util::testing::MockTelemetryInfo> telemetry_info =
+      std::make_shared<util::testing::MockTelemetryInfo>();
+  EXPECT_CALL(*telemetry_info, GetMetricName(1u))
+      .WillOnce(::testing::Return("srtt"));
+  const util::testing::MockPromiseEndpoint mock_endpoint(
+      /*port=*/1000, /*local_port=*/6148, telemetry_info);
+  Endpoint::WriteArgs args = TransportWriteContext::GetWriteArgs(
+      Http2Settings(), mock_endpoint.endpoint,
+      TakeTcpCallTracers(traced_streams));
+  std::optional<Endpoint::WriteEventSink> sink = args.TakeMetricsSink();
+  ASSERT_TRUE(sink.has_value());
+  const absl::Time ack_time = absl::FromUnixSeconds(1234);
+  const ::testing::Matcher<const std::vector<TcpCallTracer::TcpEventMetric>&>
+      has_srtt = ::testing::ElementsAre(::testing::AllOf(
+          ::testing::Field(&TcpCallTracer::TcpEventMetric::key, "srtt"),
+          ::testing::Field(&TcpCallTracer::TcpEventMetric::value, 100)));
+  EXPECT_CALL(
+      *call_tracer1.GetTcpCallTracers()[0u],
+      RecordEvent(Endpoint::WriteEvent::kAcked, ack_time, 26u, has_srtt));
+  EXPECT_CALL(
+      *call_tracer3.GetTcpCallTracers()[0u],
+      RecordEvent(Endpoint::WriteEvent::kAcked, ack_time, 13u, has_srtt));
+  sink->TakeEventCallback()(Endpoint::WriteEvent::kAcked, ack_time,
+                            {Endpoint::WriteMetric{/*key=*/1u, /*value=*/100}});
 }
 
 }  // namespace testing
