@@ -246,6 +246,7 @@ grpc_cc_test(
     external_deps = [
         "absl/log:check",
         "absl/log:log",
+        "absl/status",
         "absl/strings",
         "absl/time",
         "gtest",
@@ -262,6 +263,7 @@ grpc_cc_test(
         "//:grpc_security_base",
         "//:parse_address",
         "//:server",
+        "//:transport_auth_context",
         "//:uri",
         "//src/core:channel_args",
         "//src/core:chaotic_good",
