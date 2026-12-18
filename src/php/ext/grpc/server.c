@@ -45,8 +45,7 @@ PHP_GRPC_FREE_WRAPPED_FUNC_START(wrapped_grpc_server)
   if (p->wrapped != NULL) {
     grpc_server_shutdown_and_notify(p->wrapped, completion_queue, NULL);
     grpc_server_cancel_all_calls(p->wrapped);
-    grpc_completion_queue_pluck(completion_queue, NULL,
-                                gpr_inf_future(GPR_CLOCK_REALTIME), NULL);
+    grpc_php_completion_queue_pluck(NULL);
     grpc_server_destroy(p->wrapped);
   }
 PHP_GRPC_FREE_WRAPPED_FUNC_END()
@@ -119,9 +118,7 @@ PHP_METHOD(Server, requestCall) {
                          (long)error_code TSRMLS_CC);
     goto cleanup;
   }
-  event = grpc_completion_queue_pluck(completion_queue, NULL,
-                                      gpr_inf_future(GPR_CLOCK_REALTIME),
-                                      NULL);
+  event = grpc_php_completion_queue_pluck(NULL);
   if (!event.success) {
     zend_throw_exception(spl_ce_LogicException,
                          "Failed to request a call for some reason",

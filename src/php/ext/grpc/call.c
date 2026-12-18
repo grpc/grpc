@@ -472,8 +472,7 @@ PHP_METHOD(Call, startBatch) {
                          (long)error TSRMLS_CC);
     goto cleanup;
   }
-  grpc_completion_queue_pluck(completion_queue, wrapped,
-                              gpr_inf_future(GPR_CLOCK_REALTIME), NULL);
+  grpc_php_completion_queue_pluck(wrapped);
   zval *recv_md;
   for (int i = 0; i < op_num; i++) {
     switch(ops[i].op) {
