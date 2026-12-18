@@ -192,7 +192,7 @@ def async_generator_to_generator(object agen, object loop):
 def _yield_to_queue(
     object gen, object loop, object queue, object consumer_gone
 ):
-    """Iterates `gen` in the thread poll and forwards its items to `queue`."""
+    """Iterates `gen` in the thread pool and forwards its items to `queue`."""
     iterator = None
     exhausted = False
     try:
