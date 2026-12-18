@@ -1023,6 +1023,10 @@ auto ExtProcFilter::ExtProcCall::HandleClientMessageFromSidestream(
     // Handle EOS.
     if (response.mutation.end_of_stream) {
       ext_proc_closed_c2s_ = true;
+      // A client message may be waiting for window in
+      // HandleMessageFromClient(). Wake it up so that it fails instead of
+      // waiting for window that the ext_proc server will no longer grant.
+      downstream_to_sidestream_waker_.Wakeup();
       // TODO(rishesh): Remove this check when we stop using the
       // v3-to-v1 adaptor layer.
       if (outstanding_c2s_messages_ > 0 ||
@@ -1668,8 +1672,9 @@ auto ExtProcFilter::ExtProcCall::HandleMessageFromClient(
   // If the message is going to be sent to the side-stream, first wait until it
   // can be sent right away: the downstream_to_sidestream window is positive
   // and no other send is in flight. Also stop waiting if the message will not
-  // be sent on the side-stream because the side-stream has failed or a body
-  // drain has started in this direction. Waiting for both conditions before
+  // be sent on the side-stream because the side-stream has failed, the ext_proc
+  // server has half-closed the request stream, or a body drain has started in
+  // this direction. Waiting for both conditions before
   // deciding whether to send the message on the side-stream means that once
   // ProcessMessageFromClient() decides to send it, the send starts
   // immediately, so it cannot be overtaken by a drain_complete message.
@@ -1688,6 +1693,7 @@ auto ExtProcFilter::ExtProcCall::HandleMessageFromClient(
           [self = WeakRef()]() {
             return [self]() -> Poll<Empty> {
               if (self->side_stream_closed_latch_.is_set() ||
+                  self->ext_proc_closed_c2s_ ||
                   self->ext_proc_send_state_ ==
                       SideStreamSendState::kSendFailed ||
                   self->request_body_drain_state_ !=

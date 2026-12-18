@@ -14,7 +14,6 @@
 // limitations under the License.
 //
 
-#include <google/protobuf/wrappers.pb.h>
 #include <grpc/support/string_util.h>
 
 #include <map>

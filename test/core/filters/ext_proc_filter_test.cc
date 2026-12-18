@@ -3360,6 +3360,44 @@ FILTER_TEST(ExtProcFilterTest,
   WaitForAllPendingWork();
 }
 
+// If the ext_proc server half-closes the request stream while a client message
+// is held by flow control, the held message is not left waiting for window
+// that the ext_proc server will never grant; the call fails, just as it does
+// for a client message that arrives after the half-close.
+FILTER_TEST(ExtProcFilterTest,
+            FlowControlExtProcHalfCloseWhileClientMessageHeld) {
+  Init(ConfigBuilder()
+           .SetRequestHeaderMode(false)
+           .SetResponseHeaderMode(false)
+           .SetRequestBodyMode(true));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  // Exhaust the downstream_to_sidestream window.
+  const std::string large_message(kExtProcInitialWindowSize + 1000, 'x');
+  PushClientMessage(client, NewMessage(large_message));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesRequestBody(large_message, !kEndOfStream)));
+  // The window is now negative, so the next message is held.
+  PushClientMessage(client, NewMessage(kMessage2));
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  // The ext_proc server half-closes the request stream along with the echoed
+  // message, without granting any window. The held message can't be
+  // delivered, so the call fails.
+  side_stream->SendMessageToClient(
+      MakeRequestBodyMutationResponse(large_message, kEndOfStream)
+          .SerializeAsString());
+  EXPECT_EQ(PullServerTrailingStatus(client),
+            absl::InternalError(
+                "Client tried to send a message but external processor "
+                "server has already force sent half close to the "
+                "server"));
+  WaitForAllPendingWork();
+}
+
 // Same as above, but for server messages and the upstream_to_sidestream
 // window.
 FILTER_TEST(ExtProcFilterTest,
