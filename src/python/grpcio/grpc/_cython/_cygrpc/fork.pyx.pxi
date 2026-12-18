@@ -89,10 +89,22 @@ cdef void __postfork_child() noexcept nogil:
                 state_to_reset.reset_postfork_child()
             _fork_state.postfork_states_to_reset = []
             _fork_state.fork_epoch += 1
-            for channel in tuple(_fork_state.channels):
+            # Another thread may have held these process-wide locks at fork()
+            # time. Replace them once, before the channel cleanup below can
+            # take them.
+            for rpc_state in tuple(_fork_state.rpc_states):
+                rpc_state.reset_postfork_child()
+            _observability.reset_postfork_child()
+            channels = tuple(_fork_state.channels)
+            for channel in channels:
                 channel._postfork_child()
             with _fork_state.fork_in_progress_condition:
                 _fork_state.fork_in_progress = False
+            # Start background threads only after every channel is cleaned up,
+            # so that they (and the callbacks they run) never see a channel or
+            # lock mid-cleanup, or wait on a fork that is still in progress.
+            for channel in channels:
+                channel._postfork_child_start_threads()
         except:
             _LOGGER.error('Exiting child due to raised exception')
             _LOGGER.error(sys.exc_info()[0])
@@ -173,14 +185,24 @@ def _core_enable_fork_support():
     return ConfigVars.Get().EnableForkSupport()
 
 
-def fork_register_channel(channel):
+# Tracks an open channel so that a fork child can clean it up: the child calls
+# _postfork_child() on every tracked channel, and then
+# _postfork_child_start_threads() on each once all of them are cleaned up.
+def fork_register_channel(channel_state):
     if _GRPC_ENABLE_FORK_SUPPORT:
-        _fork_state.channels.add(channel)
+        _fork_state.channels.add(channel_state)
 
 
-def fork_unregister_channel(channel):
+def fork_unregister_channel(channel_state):
     if _GRPC_ENABLE_FORK_SUPPORT:
-        _fork_state.channels.discard(channel)
+        _fork_state.channels.discard(channel_state)
+
+
+# Tracks an RPC so that a fork child calls its reset_postfork_child() before
+# cleaning up any channel.
+def fork_register_rpc_state(rpc_state):
+    if _GRPC_ENABLE_FORK_SUPPORT:
+        _fork_state.rpc_states.add(rpc_state)
 
 
 class _ActiveThreadCount:
@@ -224,8 +246,10 @@ class _ForkState:
         self.fork_handler_registered = False
         self.active_thread_count = _ActiveThreadCount()
         self.fork_epoch = 0
-        # Weak, so that unclosed channels can still be garbage collected.
+        # Weak, so that tracking doesn't keep anything alive: an unclosed
+        # channel must still be closed when garbage collected.
         self.channels = weakref.WeakSet()
+        self.rpc_states = weakref.WeakSet()
 
 
 _fork_state = _ForkState()

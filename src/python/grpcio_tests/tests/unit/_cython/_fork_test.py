@@ -20,6 +20,12 @@ import unittest
 
 from grpc._cython import cygrpc
 
+# Hermetic test environments may have no interpreter (sys.executable is None or
+# empty) to run the subprocesses that some of these tests need.
+_skip_without_interpreter = unittest.skipIf(
+    not sys.executable, "No interpreter to run a subprocess with"
+)
+
 
 def _get_number_active_threads():
     return cygrpc._fork_state.active_thread_count._num_active_threads
@@ -68,14 +74,17 @@ class ForkPosixTester(unittest.TestCase):
         thread.join()
         self.assertEqual(0, _get_number_active_threads())
 
+    @_skip_without_interpreter
     def testDefaultMatchesCore(self):
         py_enabled, core_enabled = _run_fork_support_probe(None)
         self.assertEqual(py_enabled, core_enabled)
 
+    @_skip_without_interpreter
     def testEnvOverride(self):
         self.assertFalse(_run_fork_support_probe("0")[0])
         self.assertTrue(_run_fork_support_probe("1")[0])
 
+    @_skip_without_interpreter
     def testImportDoesNotCacheConfigVars(self):
         env = os.environ.copy()
         env.pop("GRPC_ENABLE_FORK_SUPPORT", None)
@@ -102,6 +111,7 @@ class ForkWindowsTester(unittest.TestCase):
         thread.start()
         thread.join()
 
+    @_skip_without_interpreter
     def testForkSupportDisabledOnWindows(self):
         self.assertFalse(_run_fork_support_probe(None)[0])
         self.assertFalse(_run_fork_support_probe("1")[0])

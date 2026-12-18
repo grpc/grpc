@@ -15,6 +15,7 @@
 
 import collections
 import enum
+import gc
 import json
 import logging
 import multiprocessing
@@ -26,8 +27,10 @@ import tempfile
 import threading
 import time
 import traceback
+import weakref
 
 import grpc
+from grpc._cython import cygrpc
 import grpc.experimental
 
 from src.proto.grpc.testing import empty_pb2
@@ -905,6 +908,119 @@ def _in_progress_single_threaded_stream_continue_call(args):
     single_threaded_channel.close()
 
 
+def _in_progress_stream_stub_outlives_channel(args):
+    """Forks during a call on a channel that only a stub still references.
+
+    Applications may drop a Channel once they have created stubs from it. The
+    child must still end the call it inherited, and the stub must keep working.
+    """
+    channel = _channel(args)
+    channel_ref = weakref.ref(channel)
+    stub = test_pb2_grpc.TestServiceStub(channel)
+    del channel
+    gc.collect()
+    if channel_ref() is not None:
+        raise ValueError("Expected the Channel to be garbage collected")
+    responses = stub.StreamingOutputCall(
+        _streaming_output_request(_CHILD_RPC_SIZES, _STREAM_INTERVAL_US),
+        timeout=_RPC_TIMEOUT_S,
+    )
+    _validate_payload_type_and_length(
+        next(responses), messages_pb2.COMPRESSABLE, _CHILD_RPC_SIZES[0]
+    )
+
+    def child_target():
+        try:
+            inherited_error = responses.exception(timeout=_RPC_TIMEOUT_S)
+        except grpc.FutureTimeoutError:
+            raise ValueError("The inherited call did not end") from None
+        if inherited_error is None or inherited_error.code() not in (
+            grpc.StatusCode.CANCELLED,
+            grpc.StatusCode.UNAVAILABLE,
+        ):
+            raise ValueError(
+                "The inherited call did not end with an error: %s"
+                % inherited_error
+            )
+        try:
+            _all_rpc_types(stub)
+        except grpc.RpcError as rpc_error:
+            if rpc_error.code() not in (
+                grpc.StatusCode.UNAVAILABLE,
+                grpc.StatusCode.CANCELLED,
+            ):
+                raise ValueError("Unexpected status code") from rpc_error
+            _all_rpc_types(stub)
+
+    child_process = _ChildProcess(child_target)
+    child_process.start()
+    _validate_streamed_sizes(responses, _CHILD_RPC_SIZES[1:])
+    child_process.finish()
+
+
+class _PostforkRecorder:
+    """Records a fork child calling the hooks of an object gRPC tracks."""
+
+    def __init__(self, name, events):
+        self._name = name
+        self._events = events
+
+    def _record(self, hook):
+        in_progress = cygrpc._fork_state.fork_in_progress
+        self._events.append((hook, self._name, in_progress))
+
+    def reset_postfork_child(self):
+        self._record("reset")
+
+    def _postfork_child(self):
+        self._record("cleanup")
+
+    def _postfork_child_start_threads(self):
+        self._record("start_threads")
+
+
+def _postfork_child_order():
+    """Checks the order of the cleanup steps that a fork child runs.
+
+    The child must reset RPC state once, before it cleans up any channel, and
+    start background threads only after it has cleaned up every channel and
+    the fork is no longer in progress.
+    """
+    events = []
+    rpc_state = _PostforkRecorder("rpc", events)
+    channel_states = (
+        _PostforkRecorder("channel_a", events),
+        _PostforkRecorder("channel_b", events),
+    )
+    cygrpc.fork_register_rpc_state(rpc_state)
+    for channel_state in channel_states:
+        cygrpc.fork_register_channel(channel_state)
+
+    def child_target():
+        steps = [(hook, in_progress) for hook, _, in_progress in events]
+        expected_steps = [
+            ("reset", True),
+            ("cleanup", True),
+            ("cleanup", True),
+            ("start_threads", False),
+            ("start_threads", False),
+        ]
+        if steps != expected_steps:
+            raise ValueError("Unexpected postfork steps: %s" % events)
+        for hook in ("cleanup", "start_threads"):
+            names = {name for step, name, _ in events if step == hook}
+            if names != {"channel_a", "channel_b"}:
+                raise ValueError("Unexpected postfork steps: %s" % events)
+
+    child_process = _ChildProcess(child_target)
+    child_process.start()
+    child_process.finish()
+    for channel_state in channel_states:
+        cygrpc.fork_unregister_channel(channel_state)
+    if events:
+        raise ValueError("The parent ran postfork steps: %s" % events)
+
+
 @enum.unique
 class TestCase(enum.Enum):
     CONNECTIVITY_WATCH = "connectivity_watch"
@@ -935,6 +1051,10 @@ class TestCase(enum.Enum):
     IN_PROGRESS_SINGLE_THREADED_STREAM_CONTINUE_CALL = (
         "in_progress_single_threaded_stream_continue_call"
     )
+    IN_PROGRESS_STREAM_STUB_OUTLIVES_CHANNEL = (
+        "in_progress_stream_stub_outlives_channel"
+    )
+    POSTFORK_CHILD_ORDER = "postfork_child_order"
 
     def run_test(self, args):
         _LOGGER.info("Running %s", self)
@@ -967,6 +1087,10 @@ class TestCase(enum.Enum):
             _in_progress_all_rpc_types_new_channel(channel, args)
         elif self is TestCase.IN_PROGRESS_SINGLE_THREADED_STREAM_CONTINUE_CALL:
             _in_progress_single_threaded_stream_continue_call(args)
+        elif self is TestCase.IN_PROGRESS_STREAM_STUB_OUTLIVES_CHANNEL:
+            _in_progress_stream_stub_outlives_channel(args)
+        elif self is TestCase.POSTFORK_CHILD_ORDER:
+            _postfork_child_order()
         else:
             raise NotImplementedError(
                 'Test case "%s" not implemented!' % self.name

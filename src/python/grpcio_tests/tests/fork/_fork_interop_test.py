@@ -189,6 +189,14 @@ class ForkInteropTest(unittest.TestCase):
             methods.TestCase.IN_PROGRESS_SINGLE_THREADED_STREAM_CONTINUE_CALL
         )
 
+    def testInProgressStreamStubOutlivesChannel(self):
+        self._verifyTestCase(
+            methods.TestCase.IN_PROGRESS_STREAM_STUB_OUTLIVES_CHANNEL
+        )
+
+    def testPostforkChildOrder(self):
+        self._verifyTestCase(methods.TestCase.POSTFORK_CHILD_ORDER)
+
     def tearDown(self):
         self._server_process.kill()
         for stream in self._streams:
