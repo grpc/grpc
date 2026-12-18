@@ -31,6 +31,22 @@ namespace grpc_core {
 namespace http2 {
 namespace testing {
 
+// Error codes in GOAWAY/RST_STREAM frames come straight from the peer, so
+// DebugGetCode() must handle every value without crashing.
+TEST(Http2StatusTest, DebugGetCodeHandlesAllCodes) {
+  EXPECT_EQ(Http2Status::DebugGetCode(Http2ErrorCode::kNoError), "NO_ERROR");
+  EXPECT_EQ(Http2Status::DebugGetCode(Http2ErrorCode::kInadequateSecurity),
+            "INADEQUATE_SECURITY");
+  EXPECT_EQ(Http2Status::DebugGetCode(Http2ErrorCode::kHTTP11Required),
+            "HTTP_1_1_REQUIRED");
+  EXPECT_EQ(Http2Status::DebugGetCode(Http2ErrorCode::kDoNotUse), "UNKNOWN");
+  for (int code = 0; code <= 0xff; ++code) {
+    EXPECT_FALSE(
+        Http2Status::DebugGetCode(static_cast<Http2ErrorCode>(code)).empty())
+        << code;
+  }
+}
+
 TEST(Http2StatusTest, MoveTest) {
   Http2Status old_status = Http2Status::Http2ConnectionError(
       Http2ErrorCode::kProtocolError, "Message1");
