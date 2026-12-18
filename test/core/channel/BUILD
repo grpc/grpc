@@ -204,3 +204,30 @@ grpc_fuzz_test(
     ],
     deps = ["//src/core:channel_args"],
 )
+
+grpc_cc_test(
+    name = "client_filter_status_test",
+    srcs = ["client_filter_status_test.cc"],
+    external_deps = [
+        "absl/status",
+        "absl/status:statusor",
+        "absl/strings",
+        "absl/time",
+        "gtest",
+    ],
+    deps = [
+        "//:config",
+        "//:gpr",
+        "//:grpc",
+        "//:grpc_base",
+        "//src/core:channel_args",
+        "//src/core:channel_fwd",
+        "//src/core:channel_init",
+        "//src/core:channel_stack_type",
+        "//src/core:channelz_property_list",
+        "//src/core:grpc_transport_inproc",
+        "//src/core:metadata_batch",
+        "//src/core:notification",
+        "//test/core/test_util:grpc_test_util",
+    ],
+)
