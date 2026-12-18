@@ -33,6 +33,7 @@
 #include "src/core/config/core_configuration.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/experiments/config.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/closure.h"
 #include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
@@ -634,6 +635,9 @@ class FakeServerTransport final : public ServerTransport {
 class ServerConnectionManagementTest : public ::testing::Test {
  protected:
   void SetUp() override {
+    if (!IsServerConnectionManagementEnabled()) {
+      GTEST_SKIP() << "Requires server_connection_management experiment";
+    }
     time_source_ = std::make_unique<FakeTimeSource>(
         Timestamp::FromMillisecondsAfterProcessEpoch(100000));
     event_engine_ = std::make_shared<::testing::NiceMock<FakeEventEngine>>();
@@ -654,6 +658,7 @@ class ServerConnectionManagementTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    if (server_ == nullptr) return;
     {
       ExecCtx exec_ctx;
       server_->ShutdownAndNotify(cq_, reinterpret_cast<void*>(1));
@@ -2098,7 +2103,9 @@ TEST_F(ServerConnectionManagementTest,
 }  // namespace grpc_core
 
 int main(int argc, char** argv) {
+#ifndef GRPC_EXPERIMENTS_ARE_FINAL
   grpc_core::ForceEnableExperiment("server_connection_management", true);
+#endif
   grpc::testing::TestEnvironment env(&argc, argv);
   ::testing::InitGoogleTest(&argc, argv);
   grpc_init();

@@ -283,6 +283,7 @@ class Chttp2ServerListenerTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    if (server_ == nullptr) return;
     CqVerifier cqv(cq_);
     grpc_server_shutdown_and_notify(server_->c_ptr(), cq_, CqVerifier::tag(-1));
     // In some cases, the server has a lingering connection with an established
@@ -399,7 +400,15 @@ TEST_F(Chttp2ServerListenerTest, EvaluateIncomingConnectionRejected) {
       0);
 }
 
-using Chttp2ActiveConnectionTest = Chttp2ServerListenerTest;
+class Chttp2ActiveConnectionTest : public Chttp2ServerListenerTest {
+ protected:
+  void SetUp() override {
+    if (IsServerConnectionManagementEnabled()) {
+      GTEST_SKIP()
+          << "Requires server_connection_management experiment to be disabled";
+    }
+  }
+};
 
 TEST_F(Chttp2ActiveConnectionTest, CloseWithoutHandshakeStarting) {
   SetUpServer();

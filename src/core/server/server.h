@@ -650,6 +650,8 @@ class Server : public ServerInterface,
 
   void CancelAllCalls() ABSL_LOCKS_EXCLUDED(mu_global_);
 
+  // Test-only: drains connections with a Duration::Infinity() grace period;
+  // subsequent xDS config updates do not tighten that deadline.
   void SendGoaways() ABSL_LOCKS_EXCLUDED(mu_global_, mu_call_);
 
   grpc_compression_options compression_options() const override {
