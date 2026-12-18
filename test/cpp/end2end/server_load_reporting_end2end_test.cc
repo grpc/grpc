@@ -198,6 +198,51 @@ TEST_F(ServerLoadReportingEnd2endTest, BasicReport) {
   EXPECT_EQ(stream->Finish().error_code(), StatusCode::CANCELLED);
 }
 
+// Regression test: cancelling the ReportLoad call after the initial
+// request but before the first load report is written must not crash the
+// server. Shutdown() used to dereference the alarm that is only created
+// once the first report has been sent, so it was still null in this
+// window. The crash is racy, so repeat the attempt many times and then
+// verify the server is still responsive.
+TEST_F(ServerLoadReportingEnd2endTest, CancelBeforeFirstReport) {
+  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
+  ChannelArguments args;
+  ApplyCommonChannelArguments(args);
+  auto channel = grpc::CreateCustomChannel(server_address_,
+                                           InsecureChannelCredentials(), args);
+  auto stub = grpc::lb::v1::LoadReporter::NewStub(channel);
+  auto make_initial_request = [this]() {
+    grpc::lb::v1::LoadReportRequest request;
+    request.mutable_initial_request()->set_load_balanced_hostname(
+        server_address_);
+    request.mutable_initial_request()->set_load_key("LOAD_KEY");
+    request.mutable_initial_request()
+        ->mutable_load_report_interval()
+        ->set_seconds(10);
+    return request;
+  };
+  for (int i = 0; i < 200; ++i) {
+    ClientContext ctx;
+    auto stream = stub->ReportLoad(&ctx);
+    stream->Write(make_initial_request());
+    ctx.TryCancel();
+    // The call ends as CANCELLED; UNAVAILABLE would mean the server died.
+    Status status = stream->Finish();
+    EXPECT_NE(status.error_code(), StatusCode::UNAVAILABLE)
+        << "iteration " << i << ": " << status.error_message();
+  }
+  // The server is still responsive: a fresh stream gets its initial
+  // response.
+  ClientContext ctx;
+  auto stream = stub->ReportLoad(&ctx);
+  ASSERT_TRUE(stream->Write(make_initial_request()));
+  grpc::lb::v1::LoadReportResponse response;
+  ASSERT_TRUE(stream->Read(&response));
+  EXPECT_FALSE(response.initial_response().load_balancer_id().empty());
+  ctx.TryCancel();
+  stream->Finish();
+}
+
 // TODO(juanlishen): Add more tests.
 
 }  // namespace
