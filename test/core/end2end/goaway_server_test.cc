@@ -85,7 +85,7 @@ class TestDNSResolver : public EventEngine::DNSResolver {
       struct sockaddr_in in;
       memset(&in, 0, sizeof(struct sockaddr_in));
       in.sin_family = GRPC_AF_INET;
-      in.sin_addr.s_addr = 0x100007f;
+      in.sin_addr.s_addr = grpc_htonl(INADDR_LOOPBACK);
       in.sin_port = grpc_htons(static_cast<uint16_t>(g_resolve_port));
       addrs.emplace_back(reinterpret_cast<const sockaddr*>(&in),
                          sizeof(struct sockaddr_in));
