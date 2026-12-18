@@ -440,7 +440,8 @@ class SslCertSelectorTsiTestFixture {
     client_options.root_cert_info =
         std::make_shared<tsi::RootCertInfo>(ca_cert_);
     if (client_key_cert_pair_.has_value()) {
-      client_options.pem_key_cert_pair = &*client_key_cert_pair_;
+      client_options.pem_key_cert_pairs =
+          PemKeyCertPairList{*client_key_cert_pair_};
     }
     client_options.signature_algorithms = client_signature_algorithms_;
     client_options.min_tls_version = tls_version_;
@@ -452,6 +453,7 @@ class SslCertSelectorTsiTestFixture {
     // Create server handshaker factory.
     tsi_ssl_server_handshaker_options server_options;
     server_options.client_certificate_request = client_certificate_request_;
+    server_options.send_client_ca_list = false;
     if (!server_root_ca_.empty()) {
       server_options.root_cert_info =
           std::make_shared<tsi::RootCertInfo>(server_root_ca_);
