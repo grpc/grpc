@@ -37,6 +37,50 @@ cdef class _ChannelArg:
     if encoded_key is not key:
       references.append(encoded_key)
     self.c_argument.key = encoded_key
+    # POINTER-typed channel args: only a genuine pointer-supplying
+    # value may reach the __int__ branch below. An arbitrary object
+    # with __int__ would be taken as a raw C pointer and dereferenced
+    # by core (SIGSEGV). Keys with no Python-side __int__ producer
+    # accept only a wrapped grpc_arg; server_call_tracer_factory and
+    # ssl_session_cache additionally accept their documented wrapper
+    # classes (imported lazily to avoid a circular import:
+    # grpc._observability imports _cygrpc).
+    if encoded_key in (b"grpc.experimental.stats_plugins",
+                       b"grpc.socket_mutator",
+                       b"grpc.mitigation_engine_provider",
+                       b"grpc.authorization_policy_provider",
+                       b"grpc.xds_client_channel_args",
+                       b"grpc.fake_resolver.response_generator",
+                       b"grpc.resource_quota",
+                       b"grpc.experimental.grpclb_channel_args",
+                       b"grpc.child_channel.args") and not isinstance(
+        value, _GrpcArgWrapper) and not (
+            isinstance(value, tuple) and len(value) == 2 and
+            value[0] == "grpc.python._cygrpc._GrpcArgWrapper"):
+      raise TypeError(
+          "Expected a _GrpcArgWrapper for {!r}, got {}".format(
+              encoded_key, type(value)))
+    if encoded_key.startswith(b"external:") and not isinstance(
+        value, _GrpcArgWrapper) and not (
+            isinstance(value, tuple) and len(value) == 2 and
+            value[0] == "grpc.python._cygrpc._GrpcArgWrapper"):
+      raise TypeError(
+          "Expected a _GrpcArgWrapper for {!r}, got {}".format(
+              encoded_key, type(value)))
+    if encoded_key in (b"grpc.experimental.server_call_tracer_factory",
+                       b"grpc.ssl_session_cache"):
+      from grpc._observability import ServerCallTracerFactory
+      from grpc.experimental.session_cache import SSLSessionCache
+      if not isinstance(value, _GrpcArgWrapper) and not (
+              isinstance(value, tuple) and len(value) == 2 and
+              value[0] == "grpc.python._cygrpc._GrpcArgWrapper") and not (
+              encoded_key == b"grpc.experimental.server_call_tracer_factory"
+              and isinstance(value, ServerCallTracerFactory)) and not (
+              encoded_key == b"grpc.ssl_session_cache"
+              and isinstance(value, SSLSessionCache)):
+        raise TypeError(
+            "Expected a _GrpcArgWrapper or the documented wrapper class "
+            "for {!r}, got {}".format(encoded_key, type(value)))
     if isinstance(value, int):
       self.c_argument.type = GRPC_ARG_INTEGER
       self.c_argument.value.integer = value
