@@ -1028,7 +1028,8 @@ async def _handle_exceptions(RPCState rpc_state,
                 method_name))
             return
     except Exception as e:
-        if rpc_state.client_closed and isinstance(e, UsageError):
+        if (rpc_state.client_closed and not rpc_state.status_sent
+                and isinstance(e, UsageError)):
             # The handler used its context after the client was gone
             _LOGGER.debug('RPC cancelled for servicer method [%s]', method_name)
             return
