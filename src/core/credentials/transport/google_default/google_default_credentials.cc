@@ -259,10 +259,25 @@ static int is_metadata_server_reachable() {
   return detector.success;
 }
 
+static bool HasInvalidRefreshTokenUniverseDomain(const Json& json) {
+  auto type_it = json.object().find("type");
+  if (type_it == json.object().end() ||
+      type_it->second.type() != Json::Type::kString ||
+      strcmp(type_it->second.string().c_str(), "authorized_user") != 0) {
+    return false;
+  }
+  auto ud_it = json.object().find("universe_domain");
+  if (ud_it == json.object().end()) return false;
+  return ud_it->second.type() != Json::Type::kString ||
+         ud_it->second.string().empty() ||
+         absl::StrContains(ud_it->second.string(), '\0');
+}
+
 // Takes ownership of creds_path if not NULL.
 static grpc_error_handle create_default_creds_from_path(
     const std::string& creds_path,
-    grpc_core::RefCountedPtr<grpc_call_credentials>* creds) {
+    grpc_core::RefCountedPtr<grpc_call_credentials>* creds, bool* fail_closed) {
+  *fail_closed = false;
   if (creds_path.empty()) {
     return GRPC_ERROR_CREATE("creds_path unset");
   }
@@ -298,11 +313,17 @@ static grpc_error_handle create_default_creds_from_path(
     *creds =
         grpc_refresh_token_credentials_create_from_auth_refresh_token(token);
     if (*creds == nullptr) {
+      *fail_closed = true;
       return GRPC_ERROR_CREATE(
           "grpc_refresh_token_credentials_create_from_auth_refresh_token "
           "failed");
     }
     return absl::OkStatus();
+  }
+  if (HasInvalidRefreshTokenUniverseDomain(*json)) {
+    *fail_closed = true;
+    return GRPC_ERROR_CREATE(
+        "Invalid universe_domain property in refresh token JSON.");
   }
   // Use external creds.
   auto external_creds =
@@ -408,28 +429,33 @@ CreateGoogleDefaultCallCredentials() {
   grpc_core::RefCountedPtr<grpc_call_credentials> call_creds;
   grpc_error_handle return_status;
   grpc_error_handle child_error;
+  bool fail_closed = false;
 
   // First, try the environment variable.
   auto path_from_env = grpc_core::GetEnv(GRPC_GOOGLE_CREDENTIALS_ENV_VAR);
   if (path_from_env.has_value()) {
-    child_error = create_default_creds_from_path(*path_from_env, &call_creds);
+    child_error = create_default_creds_from_path(*path_from_env, &call_creds,
+                                                 &fail_closed);
     if (child_error.ok()) {
       default_credentials_type =
           DefaultCallCredentialsCreationMethod::kFromEnviromentPathValue;
       return std::pair(call_creds, default_credentials_type);
     }
     return_status = grpc_error_add_child(return_status, child_error);
+    if (fail_closed) return return_status;
   }
 
   // Then the well-known file.
   child_error = create_default_creds_from_path(
-      grpc_get_well_known_google_credentials_file_path(), &call_creds);
+      grpc_get_well_known_google_credentials_file_path(), &call_creds,
+      &fail_closed);
   if (child_error.ok()) {
     default_credentials_type =
         DefaultCallCredentialsCreationMethod::kFromWellKnownFile;
     return std::pair(call_creds, default_credentials_type);
   }
   return_status = grpc_error_add_child(return_status, child_error);
+  if (fail_closed) return return_status;
 
   update_tenancy();
 
@@ -473,10 +499,10 @@ grpc_channel_credentials* grpc_google_default_credentials_create(
       LOG(ERROR) << "Could not create google default credentials: "
                  << grpc_core::StatusToString(
                         create_default_creds_status.status());
-    } else {
-      call_creds = create_default_creds_status->first;
-      default_credentials_type = create_default_creds_status->second;
+      return nullptr;
     }
+    call_creds = create_default_creds_status->first;
+    default_credentials_type = create_default_creds_status->second;
   }
 
   if (call_creds != nullptr) {
