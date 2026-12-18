@@ -453,6 +453,7 @@ class ServerCallLifetimeTest(AioTestBase):
     async def test_sync_unary_handler_outliving_client_cancel(self):
         handler_started = threading.Event()
         release = threading.Event()
+        rpc_terminated = threading.Event()
         outcome = {}
         probe_ref = None
 
@@ -460,6 +461,7 @@ class ServerCallLifetimeTest(AioTestBase):
         def unary_unary_handler(unused_request, context):
             nonlocal probe_ref
             probe_ref = _park_probe(context)
+            context.add_callback(rpc_terminated.set)
             handler_started.set()
             release.wait(test_constants.TIME_ALLOWANCE)
             _use_context(context, outcome)
@@ -478,7 +480,11 @@ class ServerCallLifetimeTest(AioTestBase):
         )
 
         call.cancel()
-        await asyncio.sleep(_SETTLE_S)
+        self.assertTrue(
+            await self._in_thread(
+                rpc_terminated.wait, test_constants.TIME_ALLOWANCE
+            )
+        )
         self._assert_rpc_state_alive(probe_ref)
 
         release.set()
