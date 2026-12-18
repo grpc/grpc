@@ -135,6 +135,7 @@
             "third_party/bloaty",
           ] + bazelExcludes,
           sources: [
+            "src/core/client_channel/virtual_channel.cc",
             "src/cpp/",
           ],
           resources: [

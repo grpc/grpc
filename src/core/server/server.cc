@@ -1239,9 +1239,15 @@ auto Server::MatchAndPublishCall(CallHandler call_handler,
           auto md = std::move(std::get<2>(r));
           auto* rc = mr.TakeCall();
           rc->Complete(std::move(std::get<0>(r)), *md);
-          grpc_call* call =
-              MakeServerCall(call_handler, std::move(md), this,
-                             rc->cq_bound_to_call, rc->initial_metadata);
+          RefCountedPtr<Arena> parent_arena = nullptr;
+          Arena* raw_arena = channel_args_.GetPointer<Arena>(
+              GRPC_ARG_SERVER_INTERNAL_PARENT_CALL_ARENA);
+          if (raw_arena != nullptr) {
+            parent_arena = raw_arena->Ref();
+          }
+          grpc_call* call = MakeServerCall(
+              call_handler, std::move(md), this, rc->cq_bound_to_call,
+              rc->initial_metadata, std::move(parent_arena));
           *rc->call = call;
           return Map(WaitForCqEndOp(false, rc->tag, absl::OkStatus(), mr.cq()),
                      [rc = std::unique_ptr<RequestedCall>(rc)](Empty) {
@@ -1252,14 +1258,16 @@ auto Server::MatchAndPublishCall(CallHandler call_handler,
 }
 
 absl::StatusOr<RefCountedPtr<UnstartedCallDestination>>
-Server::MakeCallDestination(const ChannelArgs& args, const size_t cq_idx) {
+Server::MakeCallDestination(const ChannelArgs& args,
+                            grpc_channel_stack_type channel_stack_type,
+                            const size_t cq_idx) {
   InterceptionChainBuilder builder(args);
   // TODO(ctiller): find a way to avoid adding a server ref per call
   builder.AddOnClientInitialMetadata([self = Ref()](ClientMetadata& md) {
     self->SetRegisteredMethodOnMetadata(md);
   });
   CoreConfiguration::Get().channel_init().AddToInterceptionChainBuilder(
-      GRPC_SERVER_CHANNEL, builder);
+      channel_stack_type, builder);
   return builder.Build(MakeCallDestinationFromHandlerFunction(
       [this, cq_idx](CallHandler handler) {
         return MatchAndPublishCall(std::move(handler), cq_idx);
@@ -1386,6 +1394,13 @@ void Server::Start() {
   starting_cv_.Signal();
 }
 
+grpc_error_handle Server::SetupTransport(Transport* transport,
+                                         grpc_pollset* accepting_pollset,
+                                         const ChannelArgs& args) {
+  return SetupTransport(transport, accepting_pollset, args,
+                        GRPC_SERVER_CHANNEL);
+}
+
 size_t Server::PickCqIndexForTransport(grpc_pollset* accepting_pollset) const {
   size_t cq_idx;
   for (cq_idx = 0; cq_idx < cqs_.size(); cq_idx++) {
@@ -1398,18 +1413,19 @@ size_t Server::PickCqIndexForTransport(grpc_pollset* accepting_pollset) const {
   return cq_idx;
 }
 
-grpc_error_handle Server::SetupTransport(Transport* transport,
-                                         grpc_pollset* accepting_pollset,
-                                         const ChannelArgs& args) {
+grpc_error_handle Server::SetupTransport(
+    Transport* transport, grpc_pollset* accepting_pollset,
+    const ChannelArgs& args, grpc_channel_stack_type channel_stack_type) {
   GRPC_TRACE_LOG(server, INFO)
       << "[server " << this << "] SetupTransport(transport=" << transport
       << ")";
   GRPC_LATENT_SEE_SCOPE("Server::SetupTransport");
   if (!IsServerConnectionManagementEnabled()) {
-    return LegacySetupTransport(transport, accepting_pollset, args);
+    return LegacySetupTransport(transport, accepting_pollset, args,
+                                channel_stack_type);
   }
-  auto owned_transport =
-      SetupCallLinkageForTransport(transport, accepting_pollset, args);
+  auto owned_transport = SetupCallLinkageForTransport(
+      transport, accepting_pollset, args, channel_stack_type);
   if (!owned_transport.ok()) return owned_transport.status();
   auto transport_ref = (*owned_transport)->RefAsSubclass<ServerTransport>();
   {
@@ -1431,9 +1447,9 @@ grpc_error_handle Server::SetupTransport(Transport* transport,
 }
 
 absl::StatusOr<OrphanablePtr<ServerTransport>>
-Server::SetupCallLinkageForTransport(Transport* transport,
-                                     grpc_pollset* accepting_pollset,
-                                     const ChannelArgs& args) {
+Server::SetupCallLinkageForTransport(
+    Transport* transport, grpc_pollset* accepting_pollset,
+    const ChannelArgs& args, grpc_channel_stack_type channel_stack_type) {
   global_stats().IncrementServerChannelsCreated();
   OrphanablePtr<ServerTransport> owned_transport;
   if (transport->server_transport() != nullptr) {
@@ -1442,7 +1458,7 @@ Server::SetupCallLinkageForTransport(Transport* transport,
     auto destination = MakeCallDestination(
         args.SetObject(transport).SetObject<channelz::BaseNode>(
             transport->GetSocketNode()),
-        PickCqIndexForTransport(accepting_pollset));
+        channel_stack_type, PickCqIndexForTransport(accepting_pollset));
     if (!destination.ok()) return destination.status();
     owned_transport->SetCallDestination(std::move(*destination));
   } else {
@@ -1451,7 +1467,7 @@ Server::SetupCallLinkageForTransport(Transport* transport,
         "",
         args.SetObject(transport).SetObject<channelz::BaseNode>(
             transport->GetSocketNode()),
-        GRPC_SERVER_CHANNEL);
+        channel_stack_type);
     if (!channel.ok()) return channel.status();
     GRPC_CHECK(*channel != nullptr);
     auto* channel_stack = (*channel)->channel_stack();
@@ -1466,6 +1482,11 @@ Server::SetupCallLinkageForTransport(Transport* transport,
     // Set up call linkage.
     chand->InitTransport(Ref(), std::move(*channel),
                          PickCqIndexForTransport(accepting_pollset), transport);
+    auto* parent_arena =
+        args.GetPointer<Arena>(GRPC_ARG_SERVER_INTERNAL_PARENT_CALL_ARENA);
+    if (parent_arena != nullptr) {
+      chand->set_parent_arena(parent_arena->Ref());
+    }
   }
   stream_quota_->IncrementOpenChannels();
   // Setup channelz node.
@@ -1475,9 +1496,9 @@ Server::SetupCallLinkageForTransport(Transport* transport,
   return owned_transport;
 }
 
-grpc_error_handle Server::LegacySetupTransport(Transport* transport,
-                                               grpc_pollset* accepting_pollset,
-                                               const ChannelArgs& args) {
+grpc_error_handle Server::LegacySetupTransport(
+    Transport* transport, grpc_pollset* accepting_pollset,
+    const ChannelArgs& args, grpc_channel_stack_type channel_stack_type) {
   // Create channel.
   global_stats().IncrementServerChannelsCreated();
   // Set up channelz node.
@@ -1489,7 +1510,7 @@ grpc_error_handle Server::LegacySetupTransport(Transport* transport,
     auto destination = MakeCallDestination(
         args.SetObject(transport).SetObject<channelz::BaseNode>(
             transport->GetSocketNode()),
-        PickCqIndexForTransport(accepting_pollset));
+        channel_stack_type, PickCqIndexForTransport(accepting_pollset));
     if (!destination.ok()) return destination.status();
     t->SetCallDestination(std::move(*destination));
     MutexLock lock(mu_global_);
@@ -1510,7 +1531,7 @@ grpc_error_handle Server::LegacySetupTransport(Transport* transport,
         "",
         args.SetObject(transport).SetObject<channelz::BaseNode>(
             transport->GetSocketNode()),
-        GRPC_SERVER_CHANNEL);
+        channel_stack_type);
     if (!channel.ok()) return channel.status();
     GRPC_CHECK(*channel != nullptr);
     auto* channel_stack = (*channel)->channel_stack();
@@ -1527,6 +1548,12 @@ grpc_error_handle Server::LegacySetupTransport(Transport* transport,
 
     chand->InitTransport(Ref(), std::move(*channel),
                          PickCqIndexForTransport(accepting_pollset), transport);
+
+    auto* parent_arena =
+        args.GetPointer<Arena>(GRPC_ARG_SERVER_INTERNAL_PARENT_CALL_ARENA);
+    if (parent_arena != nullptr) {
+      chand->set_parent_arena(parent_arena->Ref());
+    }
 
     stream_quota_->IncrementOpenChannels();
   }
@@ -2040,6 +2067,13 @@ void Server::ChannelData::AcceptStream(void* arg, Transport* /*transport*/,
   args.send_deadline = Timestamp::InfFuture();
   grpc_call* call;
   grpc_error_handle error = grpc_call_create(&args, &call);
+
+  if (chand->parent_arena() != nullptr && call != nullptr) {
+    auto* call_arena = grpc_call_get_arena(call);
+    auto* parent_link = call_arena->New<ParentCallContext>();
+    parent_link->arena = chand->parent_arena()->Ref();
+    call_arena->SetContext<ParentCallContext>(parent_link);
+  }
   grpc_call_stack* call_stack = grpc_call_get_call_stack(call);
   GRPC_CHECK_NE(call_stack, nullptr);
   grpc_call_element* elem = grpc_call_stack_element(call_stack, 0);

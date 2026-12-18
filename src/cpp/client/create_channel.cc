@@ -20,6 +20,7 @@
 #include <grpc/status.h>
 #include <grpcpp/channel.h>
 #include <grpcpp/create_channel.h>
+#include <grpcpp/impl/call.h>
 #include <grpcpp/impl/grpc_library.h>
 #include <grpcpp/security/credentials.h>
 #include <grpcpp/support/channel_arguments.h>
@@ -31,7 +32,10 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/client_channel/virtual_channel.h"
+#include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/cpp/client/create_channel_internal.h"
+#include "absl/functional/any_invocable.h"
 
 namespace grpc {
 std::shared_ptr<grpc::Channel> CreateChannel(
@@ -56,6 +60,25 @@ std::shared_ptr<grpc::Channel> CreateCustomChannel(
                          grpc::experimental::
                              ClientInterceptorFactoryInterface>>());
 }
+
+namespace internal {
+std::shared_ptr<grpc::Channel> CreateVirtualChannel(
+    Call call, const grpc::ChannelArguments& args,
+    absl::AnyInvocable<void()> goaway_callback) {
+  grpc_core::ExecCtx exec_ctx;
+  grpc_core::ChannelArgs core_args =
+      grpc_core::ChannelArgs::FromC(args.c_channel_args());
+
+  auto core_channel = grpc_core::VirtualChannel::Create(
+      call.call(), core_args, std::move(goaway_callback));
+  GRPC_CHECK(core_channel.ok());
+
+  return grpc::CreateChannelInternal(
+      "", core_channel->release()->c_ptr(),
+      std::vector<std::unique_ptr<
+          grpc::experimental::ClientInterceptorFactoryInterface>>());
+}
+}  // namespace internal
 
 namespace experimental {
 

@@ -133,7 +133,7 @@ message ClientConfig {
   // Protocol.
   Protocol protocol = 22;
 
-  // Deprecated/unsupported in C++ QPS; retained for legacy benchmark scripts.
+  // Whether to run over a virtual channel session.
   bool use_session = 24;
 }
 
@@ -192,7 +192,7 @@ message ServerConfig {
   // Protocol.
   Protocol protocol = 22;
 
-  // Deprecated/unsupported in C++ QPS; retained for legacy benchmark scripts.
+  // Whether to run over a virtual channel session.
   bool use_session = 24;
 }
 
