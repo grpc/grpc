@@ -61,14 +61,16 @@ cdef class _SyncServicerContext:
     cdef object _loop  # asyncio.AbstractEventLoop
 
     cdef _ServicerContext _attached(self)
-    cdef _run_callbacks(self)
+    cdef bint _is_finished_locked(self)
+    cdef list _take_callbacks(self)
     cdef _record_setting(self, object setter, tuple args)
     cdef list _take_settings(self)
     cdef _apply_settings(self, list batch=*)
 
 
 cdef class _SyncResponsesWithSettings:
-    cdef object _responses
+    cdef object _handler
+    cdef object _request
     cdef object _iterator
     cdef _SyncServicerContext _sync_servicer_context
     cdef _ServicerContext _context
@@ -117,6 +119,8 @@ cdef class AioServer:
     cdef object _crash_exception  # Exception
     cdef tuple _interceptors
     cdef object _thread_pool  # concurrent.futures.ThreadPoolExecutor
+    cdef set _rpc_tasks
+    cdef object _callback_pool  # Optional[concurrent.futures.ThreadPoolExecutor]
     cdef _ConcurrentRpcLimiter _limiter
 
     cdef thread_pool(self)

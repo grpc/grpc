@@ -286,6 +286,7 @@ class TestGeneratorToAsyncGenerator(_GeneratorTestBase):
                     yield b"item"
             finally:
                 closed.set()
+                raise RuntimeError("cleanup boom")
 
         agen = cygrpc.generator_to_async_generator(
             failing_cleanup(), self.loop, executor

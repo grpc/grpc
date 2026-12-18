@@ -162,6 +162,7 @@ def _run_coro_threadsafe_and_wait(object coro, object loop):
                 # itself, or with a valid result. Fetch that outcome below.
                 break
             if loop.is_closed():
+                future.cancel()
                 try:
                     coro.close()
                 except (RuntimeError, ValueError):
