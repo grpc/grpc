@@ -377,16 +377,20 @@ class CredentialsTest : public ::testing::Test {
   void SetUp() override {
     saved_universe_domain_ = GetEnv("GOOGLE_CLOUD_UNIVERSE_DOMAIN");
     UnsetEnv("GOOGLE_CLOUD_UNIVERSE_DOMAIN");
+    saved_google_credentials_ = GetEnv(GRPC_GOOGLE_CREDENTIALS_ENV_VAR);
+    UnsetEnv(GRPC_GOOGLE_CREDENTIALS_ENV_VAR);
     grpc_init();
   }
 
   void TearDown() override {
     grpc_shutdown_blocking();
+    SetOrUnsetEnv(GRPC_GOOGLE_CREDENTIALS_ENV_VAR, saved_google_credentials_);
     SetOrUnsetEnv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", saved_universe_domain_);
   }
 
  private:
   std::optional<std::string> saved_universe_domain_;
+  std::optional<std::string> saved_google_credentials_;
 };
 
 TEST_F(CredentialsTest, TestOauth2TokenFetcherCredsParsingOk) {
@@ -2434,7 +2438,6 @@ TEST_F(
       "  \"universe_domain\": \"example.com\","
       "  \"type\": \"authorized_user\"}";
   grpc_flush_cached_google_default_credentials();
-  testing::ScopedEnvVar creds_env(GRPC_GOOGLE_CREDENTIALS_ENV_VAR, "");
   ScopedWellKnownCredsFile well_known_file(
       "well_known_refresh_token_non_default_universe", refresh_token_str);
   set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
@@ -2478,7 +2481,6 @@ TEST_F(CredentialsTest,
       "  \"universe_domain\": \"googleapis.com\\u0000.example.com\","
       "  \"type\": \"authorized_user\"}",
   };
-  testing::ScopedEnvVar creds_env(GRPC_GOOGLE_CREDENTIALS_ENV_VAR, "");
   set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
   g_test_is_on_gce = true;
   HttpRequest::SetOverride(httpcli_get_should_not_be_called,
@@ -2508,7 +2510,6 @@ TEST_F(CredentialsTest,
   testing::ScopedEnvVar universe_env("GOOGLE_CLOUD_UNIVERSE_DOMAIN",
                                      "example.com");
   grpc_flush_cached_google_default_credentials();
-  testing::ScopedEnvVar creds_env(GRPC_GOOGLE_CREDENTIALS_ENV_VAR, "");
   ScopedWellKnownCredsFile well_known_file(
       "well_known_refresh_token_env_universe", test_refresh_token_str);
   set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
@@ -2573,12 +2574,22 @@ TEST_F(CredentialsTest,
   set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
   g_test_gce_tenancy_checker_called = false;
   g_test_is_on_gce = true;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
   grpc_channel_credentials* raw_creds =
       grpc_google_default_credentials_create(nullptr, nullptr);
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
   grpc_override_well_known_credentials_path_getter(nullptr);
   ASSERT_NE(raw_creds, nullptr);
   EXPECT_TRUE(g_test_gce_tenancy_checker_called);
-  raw_creds->Unref();
+  grpc_composite_channel_credentials* creds =
+      reinterpret_cast<grpc_composite_channel_credentials*>(raw_creds);
+  EXPECT_NE(creds->call_creds(), nullptr);
+  if (creds->call_creds() != nullptr) {
+    EXPECT_EQ(creds->call_creds()->type().name(), "ComputeEngine");
+  }
+  creds->Unref();
 }
 
 TEST_F(CredentialsTest,

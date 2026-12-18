@@ -259,24 +259,6 @@ static int is_metadata_server_reachable() {
   return detector.success;
 }
 
-static bool HasRejectedRefreshTokenUniverseDomain(const Json& json) {
-  auto type_it = json.object().find("type");
-  if (type_it == json.object().end() ||
-      type_it->second.type() != Json::Type::kString ||
-      strcmp(type_it->second.string().c_str(), "authorized_user") != 0) {
-    return false;
-  }
-  auto ud_it = json.object().find("universe_domain");
-  if (ud_it != json.object().end() &&
-      (ud_it->second.type() != Json::Type::kString ||
-       absl::string_view(ud_it->second.string()) != "googleapis.com")) {
-    return true;
-  }
-  std::optional<std::string> env_ud =
-      grpc_core::GetEnv("GOOGLE_CLOUD_UNIVERSE_DOMAIN");
-  return env_ud.has_value() && !env_ud->empty() && *env_ud != "googleapis.com";
-}
-
 // Takes ownership of creds_path if not NULL.
 static grpc_error_handle create_default_creds_from_path(
     const std::string& creds_path,
@@ -324,7 +306,7 @@ static grpc_error_handle create_default_creds_from_path(
     }
     return absl::OkStatus();
   }
-  if (HasRejectedRefreshTokenUniverseDomain(*json)) {
+  if (grpc_core::HasRejectedRefreshTokenUniverseDomain(*json)) {
     *fail_closed = true;
     return GRPC_ERROR_CREATE(
         "Unsupported or invalid universe_domain for refresh token "
