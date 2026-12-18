@@ -777,7 +777,7 @@ async def _finish_handler_with_stream_responses(RPCState rpc_state,
     else:
         # Case 3: Sync handler - normal generator
         # NOTE(lidiz) Streaming handler in sync stack is either a generator
-        # function or a function returns a generator. Either way a worker
+        # function or a function that returns a generator. Either way a worker
         # thread calls it, iterates its responses and closes them.
         sync_servicer_context = _SyncServicerContext(servicer_context)
         try:
