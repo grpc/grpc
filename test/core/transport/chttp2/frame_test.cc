@@ -1704,6 +1704,86 @@ TEST_P(ValidateFrameHeaderTest, Http2FrameCountTrackerLimits) {
   }
 }
 
+TEST_P(ValidateFrameHeaderTest, ValidateInitialSettingsFrameHeader) {
+  const bool is_client = GetParam();
+  constexpr uint32_t kMaxFrameSize = 100u;
+
+  // Valid empty SETTINGS frame.
+  EXPECT_TRUE(
+      ValidateInitialSettingsFrameHeader(
+          Http2FrameHeader{/*length=*/0u, /*type=kSettings*/ 4u, /*flags=*/0u,
+                           /*stream_id=*/0u},
+          kMaxFrameSize, is_client)
+          .IsOk());
+
+  // Valid SETTINGS frame with multiple-of-6 payload and undefined flags (which
+  // RFC 9113 requires ignoring).
+  EXPECT_TRUE(ValidateInitialSettingsFrameHeader(
+                  Http2FrameHeader{/*length=*/12u, /*type=kSettings*/ 4u,
+                                   /*flags=*/0xfeu, /*stream_id=*/0u},
+                  kMaxFrameSize, is_client)
+                  .IsOk());
+
+  // Non-SETTINGS frame type rejected.
+  EXPECT_THAT(ValidateInitialSettingsFrameHeader(
+                  Http2FrameHeader{/*length=*/0u, /*type=kData*/ 0u,
+                                   /*flags=*/0u, /*stream_id=*/0u},
+                  kMaxFrameSize, is_client),
+              Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
+                            Http2ErrorCode::kProtocolError,
+                            is_client ? RFC9113::kFirstSettingsFrameClient
+                                      : RFC9113::kFirstSettingsFrameServer));
+
+  // SETTINGS ACK (with or without undefined flags) rejected as initial frame.
+  EXPECT_THAT(ValidateInitialSettingsFrameHeader(
+                  Http2FrameHeader{/*length=*/0u, /*type=kSettings*/ 4u,
+                                   /*flags=*/0x01u, /*stream_id=*/0u},
+                  kMaxFrameSize, is_client),
+              Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
+                            Http2ErrorCode::kProtocolError,
+                            is_client ? RFC9113::kFirstSettingsFrameClient
+                                      : RFC9113::kFirstSettingsFrameServer));
+  EXPECT_THAT(ValidateInitialSettingsFrameHeader(
+                  Http2FrameHeader{/*length=*/0u, /*type=kSettings*/ 4u,
+                                   /*flags=*/0x11u, /*stream_id=*/0u},
+                  kMaxFrameSize, is_client),
+              Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
+                            Http2ErrorCode::kProtocolError,
+                            is_client ? RFC9113::kFirstSettingsFrameClient
+                                      : RFC9113::kFirstSettingsFrameServer));
+
+  // Oversized SETTINGS frame rejected.
+  EXPECT_THAT(ValidateInitialSettingsFrameHeader(
+                  Http2FrameHeader{/*length=*/102u, /*type=kSettings*/ 4u,
+                                   /*flags=*/0u, /*stream_id=*/0u},
+                  kMaxFrameSize, is_client),
+              Http2StatusIs(
+                  Http2Status::Http2ErrorType::kConnectionError,
+                  Http2ErrorCode::kFrameSizeError,
+                  absl::StrCat(RFC9113::kFrameSizeLargerThanMaxFrameSizeSetting,
+                               ", Current Size = 102, Max Size = 100")));
+
+  // Non-zero stream_id rejected.
+  Http2FrameHeader nonzero_stream{/*length=*/0u, /*type=kSettings*/ 4u,
+                                  /*flags=*/0u, /*stream_id=*/1u};
+  EXPECT_THAT(ValidateInitialSettingsFrameHeader(nonzero_stream, kMaxFrameSize,
+                                                 is_client),
+              Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
+                            Http2ErrorCode::kProtocolError,
+                            absl::StrCat(RFC9113::kSettingsStreamIdMustBeZero,
+                                         nonzero_stream.ToString())));
+
+  // Length not a multiple of 6 rejected.
+  Http2FrameHeader bad_length{/*length=*/7u, /*type=kSettings*/ 4u,
+                              /*flags=*/0u, /*stream_id=*/0u};
+  EXPECT_THAT(
+      ValidateInitialSettingsFrameHeader(bad_length, kMaxFrameSize, is_client),
+      Http2StatusIs(
+          Http2Status::Http2ErrorType::kConnectionError,
+          Http2ErrorCode::kFrameSizeError,
+          absl::StrCat(RFC9113::kSettingsLength6x, bad_length.ToString())));
+}
+
 INSTANTIATE_TEST_SUITE_P(ValidateFrameHeader, ValidateFrameHeaderTest,
                          ::testing::Bool(),
                          [](const ::testing::TestParamInfo<bool>& info) {
