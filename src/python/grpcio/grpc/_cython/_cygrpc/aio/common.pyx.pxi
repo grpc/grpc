@@ -162,7 +162,8 @@ def _run_coro_threadsafe_and_wait(object coro, object loop):
                 # itself, or with a valid result. Fetch that outcome below.
                 break
             if loop.is_closed():
-                future.cancel()
+                # A closed loop can't deliver a cancellation to the task;
+                # trying would only make asyncio log "Event loop is closed".
                 try:
                     coro.close()
                 except (RuntimeError, ValueError):
