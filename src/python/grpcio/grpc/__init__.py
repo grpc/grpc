@@ -841,7 +841,13 @@ class StreamUnaryMultiCallable(abc.ABC):
 
         Args:
           request_iterator: An iterator that yields request values for
-            the RPC.
+            the RPC. If its ``next()`` may block indefinitely, the
+            application must make it return once the RPC has terminated;
+            since this method returns only after that, a ``finally`` clause
+            around the call is a convenient place to do so. Requests obtained
+            after termination are discarded; do not share a request iterator
+            or queue between RPCs. See
+            :py:meth:`StreamStreamMultiCallable.__call__` for details.
           timeout: An optional duration of time in seconds to allow for
             the RPC. If None, the timeout is considered infinite.
           metadata: Optional :term:`metadata` to be transmitted to the
@@ -876,7 +882,13 @@ class StreamUnaryMultiCallable(abc.ABC):
 
         Args:
           request_iterator: An iterator that yields request values for
-            the RPC.
+            the RPC. If its ``next()`` may block indefinitely, the
+            application must make it return once the RPC has terminated;
+            since this method returns only after that, a ``finally`` clause
+            around the call is a convenient place to do so. Requests obtained
+            after termination are discarded; do not share a request iterator
+            or queue between RPCs. See
+            :py:meth:`StreamStreamMultiCallable.__call__` for details.
           timeout: An optional duration of time in seconds to allow for
             the RPC. If None, the timeout is considered infinite.
           metadata: Optional :term:`metadata` to be transmitted to the
@@ -911,6 +923,12 @@ class StreamUnaryMultiCallable(abc.ABC):
 
         Args:
           request_iterator: An iterator that yields request values for the RPC.
+            If its ``next()`` may block indefinitely, the application must
+            make it return once the RPC has terminated, e.g. from a callback
+            registered with ``add_done_callback`` on the returned object.
+            Requests obtained after termination are discarded; do not share
+            a request iterator or queue between RPCs. See
+            :py:meth:`StreamStreamMultiCallable.__call__` for details.
           timeout: An optional duration of time in seconds to allow for
             the RPC. If None, the timeout is considered infinite.
           metadata: Optional :term:`metadata` to be transmitted to the
@@ -948,6 +966,32 @@ class StreamStreamMultiCallable(abc.ABC):
 
         Args:
           request_iterator: An iterator that yields request values for the RPC.
+            It is consumed on a separate thread created by gRPC for this RPC.
+            gRPC stops pulling requests once it observes that the RPC has
+            terminated, but it cannot interrupt a ``next()`` call that is
+            already in progress; a request obtained after the RPC has
+            terminated is discarded.
+            If ``next()`` may block indefinitely (e.g. an iterator built with
+            ``iter(queue.get, None)``), the application must make it return
+            or raise ``StopIteration`` once the RPC has terminated, whatever
+            the reason: the server ending the RPC (with any status) before
+            the iterator is exhausted, deadline expiry, cancellation, or
+            channel closure. Otherwise that thread stays blocked, keeping the
+            iterator and the RPC's state alive, until ``next()`` returns,
+            possibly never. Do not share a request iterator or queue between
+            RPCs: a thread left blocked by an earlier RPC would take, and
+            discard, a later request. For example, with a new unbounded queue
+            for every RPC (done callbacks must not block)::
+
+                requests = queue.SimpleQueue()
+                call = stub.Method(iter(requests.get, None))
+                call.add_done_callback(lambda _, q=requests: q.put(None))
+
+            If the application stops iterating responses before the RPC has
+            terminated, it must call ``call.cancel()``: the registered
+            callback keeps the call object alive, so the RPC is not
+            cancelled when the call object is garbage-collected.
+
           timeout: An optional duration of time in seconds to allow for
             the RPC. If not specified, the timeout is considered infinite.
           metadata: Optional :term:`metadata` to be transmitted to the
