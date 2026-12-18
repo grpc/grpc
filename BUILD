@@ -3043,7 +3043,9 @@ grpc_cc_library(
         "src/cpp/server/channelz/channelz_service.h",
     ],
     external_deps = [
+        "absl/base:core_headers",
         "absl/log",
+        "absl/status:statusor",
         "absl/strings",
         "protobuf_headers",
     ],
@@ -3058,10 +3060,15 @@ grpc_cc_library(
         "grpc",
         "grpc++",
         "grpc++_config_proto",
-        ":channelz_cc_grpc",
+        "grpc_public_hdrs",
+        "ref_counted_ptr",
         "//src/core:channelz_v2tov1_convert",
+        "//src/core:default_event_engine",
+        # Kept for channelz_service.github.cc.
         "//src/core:notification",
+        "//src/core:ref_counted",
         "//src/proto/grpc/channelz/v2:service_cc_grpc",
+        ":channelz_cc_grpc",
     ],
     alwayslink = 1,
 )
