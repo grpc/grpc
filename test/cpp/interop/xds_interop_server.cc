@@ -21,6 +21,8 @@
 #include <grpcpp/health_check_service_interface.h>
 
 #include <iostream>
+#include <optional>
+#include <string>
 
 #include "opentelemetry/exporters/prometheus/exporter_factory.h"
 #include "opentelemetry/exporters/prometheus/exporter_options.h"
@@ -65,8 +67,8 @@ grpc::CsmObservability EnableCsmObservability() {
 int main(int argc, char** argv) {
   grpc::testing::TestEnvironment env(&argc, argv);
   grpc::testing::InitTest(&argc, &argv, true);
-  char* hostname = grpc_gethostname();
-  if (hostname == nullptr) {
+  std::optional<std::string> hostname = grpc_core::GetHostname();
+  if (!hostname.has_value()) {
     std::cout << "Failed to get hostname, terminating" << std::endl;
     return 1;
   }
@@ -87,7 +89,7 @@ int main(int argc, char** argv) {
     observability = EnableCsmObservability();
   }
   grpc::testing::RunServer(
-      absl::GetFlag(FLAGS_secure_mode), port, maintenance_port, hostname,
+      absl::GetFlag(FLAGS_secure_mode), port, maintenance_port, *hostname,
       absl::GetFlag(FLAGS_server_id), [](grpc::Server* /* unused */) {});
 
   return 0;

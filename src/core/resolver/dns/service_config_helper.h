@@ -17,6 +17,7 @@
 
 #include <grpc/support/port_platform.h>
 
+#include <optional>
 #include <string>
 
 #include "absl/status/statusor.h"
@@ -26,6 +27,12 @@ namespace grpc_core {
 
 absl::StatusOr<std::string> ChooseServiceConfig(
     absl::string_view service_config_json);
+
+// Overload accepting a custom hostname provider for testing.
+// `get_hostname` returns the local hostname, or std::nullopt if unavailable.
+absl::StatusOr<std::string> ChooseServiceConfig(
+    absl::string_view service_config_json,
+    std::optional<std::string> (*get_hostname)());
 
 }  // namespace grpc_core
 
