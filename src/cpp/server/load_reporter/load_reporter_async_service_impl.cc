@@ -346,7 +346,9 @@ void LoadReporterAsyncServiceImpl::ReportLoadHandler::Shutdown(
     shutdown_ = true;
     if (call_status_ >= INITIAL_REQUEST_RECEIVED) {
       load_reporter_->ReportStreamClosed(load_balanced_hostname_, lb_id_);
-      next_report_alarm_->Cancel();
+      if (next_report_alarm_ != nullptr) {
+        next_report_alarm_->Cancel();
+      }
     }
   }
   // OnRequestDelivered() may be called after OnDoneNotified(), so we need to
