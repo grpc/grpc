@@ -37,6 +37,19 @@ cdef class _ChannelArg:
     if encoded_key is not key:
       references.append(encoded_key)
     self.c_argument.key = encoded_key
+    # POINTER-typed channel args: only a genuine pointer-supplying
+    # value may reach the __int__ branch below. An arbitrary object
+    # with __int__ would be taken as a raw C pointer and dereferenced
+    # by core (SIGSEGV). This key is the xDS-server-side companion of
+    # the guard added by #44115; when that PR lands, fold this key
+    # into its shared tuple instead of keeping a separate block.
+    if encoded_key in (b"grpc.xds_resource_name_generator",) and not isinstance(
+        value, _GrpcArgWrapper) and not (
+            isinstance(value, tuple) and len(value) == 2 and
+            value[0] == "grpc.python._cygrpc._GrpcArgWrapper"):
+      raise TypeError(
+          "Expected a _GrpcArgWrapper for {!r}, got {}".format(
+              encoded_key, type(value)))
     if isinstance(value, int):
       self.c_argument.type = GRPC_ARG_INTEGER
       self.c_argument.value.integer = value
