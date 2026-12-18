@@ -531,11 +531,8 @@ NewChttp2ServerListener::HandshakingConnection::~HandshakingConnection() {
 void NewChttp2ServerListener::HandshakingConnection::Orphan() {
   work_serializer_.Run(
       [this]() {
-        if (handshake_mgr_ != nullptr) {
-          handshake_mgr_->Shutdown(
-              absl::UnavailableError("Handshake cancelled"));
-          handshake_mgr_.reset();
-        }
+        shutdown_ = true;
+        handshake_mgr_->Shutdown(absl::UnavailableError("Handshake cancelled"));
         Unref();
       },
       DEBUG_LOCATION);
@@ -552,7 +549,7 @@ void NewChttp2ServerListener::HandshakingConnection::Start(
 
 void NewChttp2ServerListener::HandshakingConnection::StartLocked(
     OrphanablePtr<grpc_endpoint> endpoint, const ChannelArgs& args) {
-  if (handshake_mgr_ == nullptr) {
+  if (shutdown_) {
     listener_state_->OnHandshakeDone(this, /*transport=*/nullptr,
                                      accepting_pollset_, args);
     return;
@@ -574,18 +571,24 @@ void NewChttp2ServerListener::HandshakingConnection::StartLocked(
 
 void NewChttp2ServerListener::HandshakingConnection::OnHandshakeDoneLocked(
     absl::StatusOr<HandshakerArgs*> result) {
+  // Even if Orphan() raced ahead of this callback and set shutdown_ = true,
+  // if the handshake succeeded (so server SETTINGS was already sent), still
+  // pass the transport to ListenerState::OnHandshakeDone() so it can be
+  // drained gracefully (or discarded if shutdown was already published, calls
+  // were cancelled, or the drain deadline has already elapsed).
+  //
   // If the handshaking succeeded but there is no endpoint, then the
   // handshaker may have handed off the connection to some external
   // code, so we can just clean up here without creating a transport.
   bool transport_passed_to_server = false;
   ChannelArgs args;
-  if (handshake_mgr_ != nullptr && result.ok()) {
+  if (result.ok()) {
     args = std::move((*result)->args);
   }
   const auto* settings_handshake_result =
       args.GetObject<Http2SettingsHandshakeResult>();
-  if (handshake_mgr_ != nullptr && result.ok() &&
-      (*result)->endpoint != nullptr && settings_handshake_result != nullptr) {
+  if (result.ok() && (*result)->endpoint != nullptr &&
+      settings_handshake_result != nullptr) {
     const bool is_callv3 = args.GetBool(GRPC_ARG_USE_V3_STACK).value_or(false);
     if (!is_callv3) {
       // v1 stack
@@ -626,9 +629,6 @@ void NewChttp2ServerListener::HandshakingConnection::OnHandshakeDoneLocked(
         transport_passed_to_server = true;
       }
     }
-    // Since the handshake is done, we no longer need to shutdown the
-    // handshake when we get orphaned.
-    handshake_mgr_.reset();
   }
   // Clean up if we didn't create a transport.
   if (!transport_passed_to_server) {
