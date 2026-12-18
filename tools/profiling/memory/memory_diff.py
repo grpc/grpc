@@ -122,10 +122,9 @@ def _run():
             "build",
             "-c",
             "opt",
-            # TODO(weizheyuan): Upgrade to abseil >= 20260817.0
-            # or replace this flag with
-            # --bazelrc=tools/remote_build/include/absl_copts.bazelrc
-            # once the file is available on master branch.
+            # TODO(weizheyuan): Remove once -Wno-invalid-partial-specialization
+            # is on master's tools/bazel.rc (memory_diff.py checks out diff_base
+            # and re-runs _run() using this script).
             #
             # Needed for compiling with abseil on Clang < 16 (https://github.com/abseil/abseil-cpp/issues/2073)
             "--cxxopt=-Wno-invalid-partial-specialization",
