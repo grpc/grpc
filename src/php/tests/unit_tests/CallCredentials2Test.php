@@ -187,6 +187,52 @@ class CallCredentials2Test extends \PHPUnit\Framework\TestCase
         unset($call, $event);
     }
 
+    public function testPluginReleasesClosureCapture()
+    {
+        $destroyed = false;
+        $capture = new class($destroyed) {
+            private $destroyed;
+
+            public function __construct(&$destroyed)
+            {
+                $this->destroyed = &$destroyed;
+            }
+
+            public function __destruct()
+            {
+                $this->destroyed = true;
+            }
+        };
+        $credentials = Grpc\CallCredentials::createFromPlugin(function ($context) use ($capture) {
+            return ['capture' => ['retained']];
+        });
+        unset($capture);
+        $call = new Grpc\Call($this->channel, '/abc/phony_method',
+                              Grpc\Timeval::infFuture(), $this->host_override);
+        $call->setCredentials($credentials);
+        $call->startBatch([Grpc\OP_SEND_INITIAL_METADATA => [],
+                           Grpc\OP_SEND_CLOSE_FROM_CLIENT => true]);
+        $event = $this->server->requestCall();
+        $this->assertSame(['retained'], $event->metadata['capture']);
+        $this->assertFalse($destroyed);
+        $server_call = $event->call;
+        $server_call->startBatch([
+            Grpc\OP_SEND_INITIAL_METADATA => [],
+            Grpc\OP_SEND_STATUS_FROM_SERVER => [
+                'metadata' => [], 'code' => Grpc\STATUS_OK, 'details' => '',
+            ],
+            Grpc\OP_RECV_CLOSE_ON_SERVER => true,
+        ]);
+        $event = $call->startBatch([Grpc\OP_RECV_STATUS_ON_CLIENT => true]);
+        $this->assertSame(Grpc\STATUS_OK, $event->status->code);
+        unset($credentials, $call, $event, $server_call);
+        $deadline = Grpc\Timeval::now()->add(new Grpc\Timeval(100000));
+        $this->channel->watchConnectivityState(
+            $this->channel->getConnectivityState(false), $deadline);
+        gc_collect_cycles();
+        $this->assertTrue($destroyed);
+    }
+
     public function testThrowingPluginExceptionReachesCaller()
     {
         $credentials = Grpc\CallCredentials::createFromPlugin(function ($context) {

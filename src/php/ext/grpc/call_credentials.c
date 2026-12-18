@@ -34,15 +34,16 @@
 
 static int plugin_run_metadata(void *ptr, grpc_auth_metadata_context context,
                                grpc_metadata *creds_md, size_t *num_creds_md,
-                               grpc_status_code *status, const char **error_details);
+                               grpc_status_code *status,
+                               const char **error_details);
 
 #ifdef PHP_GRPC_ZTS_PLUGIN
-#include <stdatomic.h>
 #include <grpc/support/sync.h>
 
 typedef struct plugin_request {
   struct plugin_request *next;
   plugin_state *state;
+  /* A null callback marks a deferred owner-thread release. */
   grpc_credentials_plugin_metadata_cb cb;
   void *user_data;
   char *service_url;
@@ -54,10 +55,13 @@ typedef struct plugin_owner {
   uint64_t generation;
 } plugin_owner;
 
+/* Core may retain credentials across requests on the same PHP thread, so
+ * generations distinguish the original owner from a later request. */
+/* Never run PHP or core callbacks while holding plugin_mu. */
 static gpr_mu plugin_mu;
 static plugin_request *plugin_queue;
 static plugin_owner *plugin_owners;
-static _Atomic uint64_t plugin_generation;
+static uint64_t plugin_generation;
 static bool plugin_stopped;
 static ZEND_EXT_TLS uint64_t owner_generation;
 static ZEND_EXT_TLS unsigned int plugin_count;
@@ -115,6 +119,7 @@ static void plugin_finish_requests(plugin_request *request) {
       free(request->service_url);
       free(request->method_name);
     } else {
+      /* The owner's request heap may already be gone. */
       plugin_free_state(request->state, false);
     }
     free(request);
@@ -141,6 +146,7 @@ static plugin_request *plugin_detach(uint64_t generation, bool all,
 }
 
 void grpc_php_plugin_init(void) {
+  /* Core credential destructors can run after shutdown, so never destroy it. */
   gpr_mu_init(&plugin_mu);
   plugin_stopped = false;
 }
@@ -153,6 +159,7 @@ void grpc_php_plugin_wait_begin(void) { ++plugin_wait_depth; }
 
 void grpc_php_plugin_wait_end(void) {
   --plugin_wait_depth;
+  /* Batch pointers live on the caller's stack until the event arrives. */
   if (pending_bailout) {
     pending_bailout = false;
     pending_exception = NULL;
@@ -166,11 +173,18 @@ void grpc_php_plugin_wait_end(void) {
 }
 
 void grpc_php_plugin_request_shutdown(void) {
+  plugin_count = 0;
+  pending_bailout = false;
+  pending_exception = NULL;
+  plugin_wait_depth = 0;
+  plugin_service_depth = 0;
+  if (!owner_generation) return;
   gpr_mu_lock(&plugin_mu);
   uint64_t generation = owner_generation;
   owner_generation = 0;
   plugin_owner **cursor = &plugin_owners;
-  while (*cursor && (*cursor)->generation != generation) cursor = &(*cursor)->next;
+  while (*cursor && (*cursor)->generation != generation)
+    cursor = &(*cursor)->next;
   if (*cursor) {
     plugin_owner *owner = *cursor;
     *cursor = owner->next;
@@ -179,11 +193,6 @@ void grpc_php_plugin_request_shutdown(void) {
   plugin_request *requests = plugin_detach(generation, false, false);
   gpr_mu_unlock(&plugin_mu);
   plugin_finish_requests(requests);
-  plugin_count = 0;
-  pending_bailout = false;
-  pending_exception = NULL;
-  plugin_wait_depth = 0;
-  plugin_service_depth = 0;
 }
 
 void grpc_php_plugin_shutdown(void) {
@@ -205,7 +214,8 @@ static void plugin_service(bool releases_only) {
   ++plugin_service_depth;
   for (;;) {
     gpr_mu_lock(&plugin_mu);
-    plugin_request *requests = plugin_detach(owner_generation, false, releases_only);
+    plugin_request *requests =
+        plugin_detach(owner_generation, false, releases_only);
     gpr_mu_unlock(&plugin_mu);
     if (!requests) break;
     plugin_request *releases = NULL;
@@ -251,6 +261,7 @@ static void plugin_service(bool releases_only) {
       free(request->method_name);
       free(request);
     }
+    /* The callable belongs to the owner thread's PHP request heap. */
     while (releases) {
       plugin_request *request = releases;
       releases = request->next;
@@ -379,12 +390,14 @@ PHP_METHOD(CallCredentials, createFromPlugin) {
   state->fci_cache = fci_cache;
 
 #ifdef PHP_GRPC_ZTS_PLUGIN
+  /* Core may outlive the PHP credentials object that supplied the callable. */
   Z_TRY_ADDREF(fci->function_name);
   if (fci_cache->object) GC_ADDREF(fci_cache->object);
   gpr_mu_lock(&plugin_mu);
   if (!owner_generation) {
-    plugin_owner *owner = gpr_malloc(sizeof(*owner));
-    owner_generation = atomic_fetch_add(&plugin_generation, 1) + 1;
+    plugin_owner *owner = malloc(sizeof(*owner));
+    if (!owner) abort();
+    owner_generation = ++plugin_generation;
     owner->generation = owner_generation;
     owner->next = plugin_owners;
     plugin_owners = owner;
@@ -422,8 +435,10 @@ int plugin_get_metadata(
       request->state = state;
       request->cb = cb;
       request->user_data = user_data;
-      request->service_url = strdup(context.service_url ? context.service_url : "");
-      request->method_name = strdup(context.method_name ? context.method_name : "");
+      request->service_url =
+          strdup(context.service_url ? context.service_url : "");
+      request->method_name =
+          strdup(context.method_name ? context.method_name : "");
       if (!request->service_url || !request->method_name) {
         free(request->service_url);
         free(request->method_name);
@@ -456,7 +471,8 @@ int plugin_get_metadata(
 
 static int plugin_run_metadata(void *ptr, grpc_auth_metadata_context context,
                                grpc_metadata *creds_md, size_t *num_creds_md,
-                               grpc_status_code *status, const char **error_details) {
+                               grpc_status_code *status,
+                               const char **error_details) {
   plugin_state *state = (plugin_state *)ptr;
   TSRMLS_FETCH();
 
@@ -564,6 +580,7 @@ void plugin_destroy_state(void *ptr) {
     plugin_queue = request;
   }
   gpr_mu_unlock(&plugin_mu);
+  /* The request heap may already be gone, so abandon its callable. */
   if (!open) plugin_free_state(state, false);
 #else
   free(state->fci);

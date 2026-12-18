@@ -51,8 +51,9 @@ grpc_event grpc_php_completion_queue_pluck(void *tag) {
       gpr_sleep_until(deadline);
     }
   }
-  grpc_event event = grpc_completion_queue_pluck(completion_queue, tag,
-                                      gpr_inf_future(GPR_CLOCK_REALTIME), NULL);
+  grpc_event event = grpc_completion_queue_pluck(
+      completion_queue, tag, gpr_inf_future(GPR_CLOCK_REALTIME), NULL);
+  /* Pending exceptions are delivered after the awaited event. */
   grpc_php_plugin_wait_end();
   return event;
 #else

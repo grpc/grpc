@@ -24,6 +24,7 @@
 #include <grpc/credentials.h>
 #include <grpc/grpc_security.h>
 
+/* Only the PHP 8 owner-thread path has been validated; PHP 7 stays legacy. */
 #if defined(ZTS) && PHP_MAJOR_VERSION >= 8
 #define PHP_GRPC_ZTS_PLUGIN 1
 #include <stdint.h>
