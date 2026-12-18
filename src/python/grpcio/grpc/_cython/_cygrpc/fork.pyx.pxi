@@ -29,10 +29,17 @@ _TRUE_VALUES = ['yes',  'Yes',  'YES', 'true', 'True', 'TRUE', '1']
 # Python-spawned threads into user code (e.g., callbacks for asynchronous RPCs)
 # must  not block and should execute quickly.
 #
+# Defaults to C-core's compile-time fork support setting (matching
+# GRPC_ENABLE_FORK_SUPPORT_DEFAULT in src/core/config/config_vars.cc) without
+# calling ConfigVars::Get() at import time, so ConfigVars is not cached before
+# user code sets environment variables or parses flags.
+#
 # This flag is not supported on Windows.
 # This flag is also not supported for non-native IO manager.
+_DEFAULT_ENABLE_FORK_SUPPORT = (
+    '1' if _grpc_enable_fork_support_default() else '0')
 _GRPC_ENABLE_FORK_SUPPORT = (
-    os.environ.get('GRPC_ENABLE_FORK_SUPPORT', '1')
+    os.environ.get('GRPC_ENABLE_FORK_SUPPORT', _DEFAULT_ENABLE_FORK_SUPPORT)
         .lower() in _TRUE_VALUES)
 
 if sys.platform == "win32":
@@ -159,6 +166,11 @@ def get_fork_epoch():
 
 def is_fork_support_enabled():
     return _GRPC_ENABLE_FORK_SUPPORT
+
+
+# Exposed for tests verifying Python's default matches C-core's ConfigVars.
+def _core_enable_fork_support():
+    return ConfigVars.Get().EnableForkSupport()
 
 
 def fork_register_channel(channel):

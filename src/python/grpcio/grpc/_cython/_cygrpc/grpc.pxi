@@ -841,4 +841,7 @@ cdef extern from "grpc/grpc_security_constants.h":
 cdef extern from "src/core/config/config_vars.h" namespace "grpc_core":
   cdef cppclass ConfigVars:
     @staticmethod
+    const ConfigVars& Get()
+    @staticmethod
     void Reset()
+    bint EnableForkSupport() const
