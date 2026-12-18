@@ -58,6 +58,37 @@ class ChannelArgsTest(unittest.TestCase):
                 options=invalid_arg,
             )
 
+    def test_memory_allocator_factory_pointer_rejected(self):
+        # A raw __int__ value for
+        # grpc.event_engine_use_memory_allocator_factory used to be
+        # taken as a C pointer and dereferenced by core on the TLS path
+        # (secure-endpoint FrameProtector calls the virtual
+        # CreateMemoryAllocator once a handshake completes), crashing
+        # the process (SIGSEGV) at channel creation.
+        with self.assertRaises(TypeError):
+            grpc.secure_channel(
+                "localhost:8080",
+                grpc.ssl_channel_credentials(),
+                options=[
+                    (
+                        "grpc.event_engine_use_memory_allocator_factory",
+                        TestPointerWrapper(),
+                    )
+                ],
+            )
+
+    def test_memory_allocator_factory_pointer_rejected_server(self):
+        with self.assertRaises(TypeError):
+            grpc.server(
+                futures.ThreadPoolExecutor(max_workers=1),
+                options=[
+                    (
+                        "grpc.event_engine_use_memory_allocator_factory",
+                        TestPointerWrapper(),
+                    )
+                ],
+            )
+
 
 if __name__ == "__main__":
     logging.basicConfig()
