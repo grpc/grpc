@@ -1425,22 +1425,6 @@ grpc_cc_library(
 )
 
 grpc_cc_library(
-    name = "generic_stub_session_hdrs",
-    hdrs = ["include/grpcpp/impl/generic_stub_session.h"],
-    tags = [
-        "nofixdeps",
-    ],
-    visibility = [
-        "//bazel:virtual_rpcs",
-        "//test/core/transport/chttp2:__pkg__",
-    ],
-    deps = [
-        "grpc++_public_hdrs",
-        "//:grpc_public_hdrs",
-    ],
-)
-
-grpc_cc_library(
     name = "channelz",
     srcs = [
         "//src/core:channelz/channel_trace.cc",
@@ -2023,7 +2007,6 @@ grpc_cc_library(
         "//src/core:resolved_address",
         "//src/core:seq",
         "//src/core:server_interface",
-        "//src/core:session_endpoint",
         "//src/core:shared_bit_gen",
         "//src/core:slice",
         "//src/core:slice_buffer",
@@ -2696,7 +2679,6 @@ grpc_cc_library(
         "src/cpp/server/secure_server_credentials.h",
     ],
     external_deps = [
-        "absl/base",
         "absl/base:core_headers",
         "absl/functional:any_invocable",
         "absl/log:log",
@@ -2745,15 +2727,12 @@ grpc_cc_library(
         "resource_quota_api",
         "server",
         "transport_auth_context",
-        ":grpc_transport_chttp2",
         "//src/core:arena",
         "//src/core:channel_args",
         "//src/core:channel_fwd",
         "//src/core:channel_init",
-        "//src/core:channel_stack_type",
         "//src/core:closure",
         "//src/core:default_event_engine",
-        "//src/core:down_cast",
         "//src/core:env",
         "//src/core:error",
         "//src/core:experiments",
@@ -2774,7 +2753,6 @@ grpc_cc_library(
         "//src/core:no_destruct",
         "//src/core:ref_counted",
         "//src/core:resource_quota",
-        "//src/core:session_endpoint",
         "//src/core:slice",
         "//src/core:slice_buffer",
         "//src/core:slice_refcount",
@@ -2785,7 +2763,6 @@ grpc_cc_library(
         "//src/core:thread_quota",
         "//src/core:time",
         "//src/core:useful",
-        "//src/core:virtual_channel",
         "@com_google_protobuf//:any_cc_proto",
         "@com_google_protobuf//upb/base",
         "@com_google_protobuf//upb/mem",
@@ -2837,7 +2814,6 @@ grpc_cc_library(
         "grpc_security_base",
         "grpc_service_config_impl",
         "grpc_trace",
-        "grpc_transport_chttp2",
         "grpc_unsecure",
         "grpcpp_backend_metric_recorder",
         "grpcpp_call_metric_recorder",
@@ -2851,10 +2827,8 @@ grpc_cc_library(
         "//src/core:arena",
         "//src/core:channel_args",
         "//src/core:channel_init",
-        "//src/core:channel_stack_type",
         "//src/core:closure",
         "//src/core:default_event_engine",
-        "//src/core:down_cast",
         "//src/core:error",
         "//src/core:experiments",
         "//src/core:gpr_atm",
@@ -2868,7 +2842,6 @@ grpc_cc_library(
         "//src/core:no_destruct",
         "//src/core:ref_counted",
         "//src/core:resource_quota",
-        "//src/core:session_endpoint",
         "//src/core:slice",
         "//src/core:socket_mutator",
         "//src/core:sync",
@@ -2876,7 +2849,6 @@ grpc_cc_library(
         "//src/core:thread_quota",
         "//src/core:time",
         "//src/core:useful",
-        "//src/core:virtual_channel",
         "@com_google_protobuf//:any_cc_proto",
         "@com_google_protobuf//upb/base",
         "@com_google_protobuf//upb/mem",

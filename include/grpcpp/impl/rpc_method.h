@@ -32,8 +32,7 @@ class RpcMethod {
     NORMAL_RPC = 0,
     CLIENT_STREAMING,  // request streaming
     SERVER_STREAMING,  // response streaming
-    BIDI_STREAMING,
-    SESSION_RPC  // Experimental session RPC
+    BIDI_STREAMING
   };
 
   RpcMethod(const char* name, RpcType type)
