@@ -375,8 +375,9 @@ cdef class _SyncServicerContext:
         return self._attached().invocation_metadata()
 
     def set_code(self, object code):
-        # Validate synchronously on the worker thread so invalid status code
-        # objects fail closed instead of being swallowed.
+        # Convert on the worker thread so that an error raised while reading
+        # `code.value` surfaces in the handler. Unknown codes do not raise:
+        # `get_status_code()` maps them to `StatusCode.unknown`.
         get_status_code(code)
         self._record_setting(_ServicerContext.set_code, (code,))
 
