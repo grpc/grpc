@@ -600,6 +600,65 @@ class TestSyncHandlerInvokedOffLoop(unittest.TestCase):
         )
 
 
+class TestBoundedMigrationThreadPool(AioTestBase):
+    """Sync handlers on a bounded `migration_thread_pool`.
+
+    `DaemonThreadExecutor` starts a thread per task, so it never runs out of
+    workers. On a pool with a single worker, an RPC that kept the worker
+    would starve every later sync handler.
+    """
+
+    async def setUp(self):
+        self._thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self._async_server = aio.server(
+            options=(("grpc.so_reuseport", 0),),
+            migration_thread_pool=self._thread_pool,
+        )
+        self._adhoc_handlers = _common.AdhocGenericHandler()
+        self._async_server.add_generic_rpc_handlers((self._adhoc_handlers,))
+        port = self._async_server.add_insecure_port("[::]:0")
+        await self._async_server.start()
+        self._async_channel = aio.insecure_channel(
+            "localhost:%d" % port, options=_unique_options()
+        )
+
+    async def tearDown(self):
+        await self._async_channel.close()
+        await self._async_server.stop(None)
+        # Does not wait for the worker: a worker that was never released is
+        # what a failing test looks like here.
+        self._thread_pool.shutdown(wait=False)
+
+    async def test_cancelled_sync_stream_releases_worker(self):
+        @grpc.unary_stream_rpc_method_handler
+        def endless_unary_stream(request: bytes, unused_context):
+            while True:
+                yield request
+
+        self._adhoc_handlers.set_adhoc_handler(endless_unary_stream)
+        call = self._async_channel.unary_stream(_common.ADHOC_METHOD)(_REQUEST)
+        self.assertEqual(_REQUEST, await call.read())
+        call.cancel()
+        self.assertEqual(grpc.StatusCode.CANCELLED, await call.code())
+
+        @grpc.unary_unary_rpc_method_handler
+        def echo_unary_unary(request: bytes, unused_context):
+            return request
+
+        # The second RPC needs the only worker, so it completes only if the
+        # cancelled RPC gave the worker back.
+        self._adhoc_handlers.set_adhoc_handler(echo_unary_unary)
+        call = self._async_channel.unary_unary(_common.ADHOC_METHOD)(
+            _REQUEST, timeout=test_constants.TIME_ALLOWANCE
+        )
+        self.assertEqual(
+            grpc.StatusCode.OK,
+            await call.code(),
+            "the only worker was not released by the cancelled RPC",
+        )
+        self.assertEqual(_REQUEST, await call)
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.DEBUG)
     unittest.main(verbosity=2)

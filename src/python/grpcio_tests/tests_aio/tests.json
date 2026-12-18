@@ -32,6 +32,7 @@
   "tests_aio.unit.client_unary_unary_interceptor_test.TestUnaryUnaryClientInterceptor",
   "tests_aio.unit.client_unary_unary_interceptor_test.TestInterceptedUnaryUnaryCallWithRegisteredMethods",
   "tests_aio.unit.close_channel_test.TestCloseChannel",
+  "tests_aio.unit.compatibility_test.TestBoundedMigrationThreadPool",
   "tests_aio.unit.compatibility_test.TestCompatibility",
   "tests_aio.unit.compatibility_test.TestSyncHandlerInvokedOffLoop",
   "tests_aio.unit.compression_test.TestCompression",
