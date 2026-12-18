@@ -318,6 +318,10 @@ cdef class _ServicerContext:
             return max(_time_from_timespec(self._rpc_state.details.deadline) - time.time(), 0)
 
     def add_done_callback(self, callback):
+        if self._rpc_state.callbacks is None:
+            # The RPC already finished and its callbacks have run. Keeping
+            # this one would tie `RPCState` and the context into a cycle.
+            return
         cb = functools.partial(callback, self)
         self._rpc_state.callbacks.append(cb)
 
@@ -1072,7 +1076,7 @@ cdef _add_callback_handler(object rpc_task,
         except:
             _LOGGER.exception('Error in callback for method [%s]', method_name)
         finally:
-            rpc_state.callbacks = []
+            rpc_state.callbacks = None
 
     rpc_task.add_done_callback(handle_callbacks)
 
