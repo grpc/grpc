@@ -25,6 +25,9 @@ cdef str _SERVER_STOPPED_DETAILS = 'Server already stopped.'
 cdef str _COMPRESSION_TOO_LATE_DETAILS = 'Compression setting must be specified before sending initial metadata'
 cdef str _METADATA_ALREADY_SENT_DETAILS = 'Send initial metadata failed: already sent'
 cdef int _SYNC_CALLBACK_POOL_MAX_WORKERS = 10
+# How long server shutdown waits for cancelled RPC tasks to unwind (their
+# `finally:` blocks and sync callbacks) after Core has shut down.
+_RPC_TASKS_UNWIND_TIMEOUT_S = 1.0
 
 cdef _augment_metadata(tuple metadata, object compression):
     if compression is None:
@@ -1547,7 +1550,9 @@ cdef class AioServer:
         if self._rpc_tasks:
             # Let cancelled RPC tasks unwind `finally:` and submit/complete
             # sync callbacks while the callback thread pool is still alive.
-            await asyncio.wait(list(self._rpc_tasks), timeout=1.0)
+            await asyncio.wait(
+                list(self._rpc_tasks), timeout=_RPC_TASKS_UNWIND_TIMEOUT_S
+            )
 
         async with self._shutdown_lock:
             if self._status == AIO_SERVER_STATUS_STOPPING:
