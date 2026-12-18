@@ -24,6 +24,7 @@ cdef str _RPC_FINISHED_DETAILS = 'RPC already finished.'
 cdef str _SERVER_STOPPED_DETAILS = 'Server already stopped.'
 cdef str _COMPRESSION_TOO_LATE_DETAILS = 'Compression setting must be specified before sending initial metadata'
 cdef str _METADATA_ALREADY_SENT_DETAILS = 'Send initial metadata failed: already sent'
+cdef int _SYNC_CALLBACK_POOL_MAX_WORKERS = 10
 
 cdef _augment_metadata(tuple metadata, object compression):
     if compression is None:
@@ -1615,15 +1616,8 @@ cdef class AioServer:
             if self._status == AIO_SERVER_STATUS_STOPPED:
                 _LOGGER.warning('Sync-stack callbacks were not called')
                 return
-            max_workers = getattr(self._thread_pool, '_max_workers', None)
-            if (not isinstance(max_workers, int)
-                    or isinstance(max_workers, bool)
-                    or max_workers <= 0):
-                max_workers = None
-            # The callbacks of sync handlers get as many threads as the
-            # handlers. A thread starts when a callback needs it.
             self._callback_pool = concurrent.futures.ThreadPoolExecutor(
-                max_workers=max_workers,
+                max_workers=_SYNC_CALLBACK_POOL_MAX_WORKERS,
                 thread_name_prefix='grpc-aio-sync-callback',
             )
         try:
