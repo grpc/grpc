@@ -221,6 +221,12 @@ def _yield_to_queue(
                 _run_coro_threadsafe_and_wait(queue.put(EOF), loop)
 
 
+def _log_producer_error(future):
+    if not future.cancelled() and future.exception() is not None:
+        _LOGGER.debug('Sync handler raised in the thread pool',
+                      exc_info=future.exception())
+
+
 async def generator_to_async_generator(object gen, object loop, object thread_pool):
     """Converts a generator into async generator.
 
@@ -261,7 +267,7 @@ async def generator_to_async_generator(object gen, object loop, object thread_po
         # Releases a queue.put(...) call on a thread pool
         while not queue.empty():
             queue.get_nowait()
-        future.add_done_callback(lambda f: f.cancelled() or f.exception())
+        future.add_done_callback(_log_producer_error)
 
     # Port the exception if there is any
     await future
