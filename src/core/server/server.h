@@ -381,6 +381,11 @@ class Server : public ServerInterface,
                                            grpc_pollset* accepting_pollset,
                                            const ChannelArgs& args);
 
+    size_t NumHandshakingConnectionsLocked()
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(&Server::mu_global_) {
+      return handshaking_connections_.size();
+    }
+
     size_t NumOpenConnectionsLocked()
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(&Server::mu_global_) {
       return active_connections_.size();
@@ -942,6 +947,8 @@ class Server : public ServerInterface,
   grpc_call_error QueueRequestedCall(size_t cq_idx, RequestedCall* rc);
 
   bool HasOpenConnectionsLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
+  size_t NumHandshakingConnectionsLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
   size_t NumActiveConnectionsLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
   size_t NumDrainingConnectionsLocked()
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
@@ -1097,6 +1104,11 @@ class Server : public ServerInterface,
       drain_grace_timer_handle_ ABSL_GUARDED_BY(mu_global_);
 
   std::list<RefCountedPtr<ListenerState>> listener_states_;
+  // Synthetic ListenerState with no underlying listener, tracking connections
+  // added via LegacyAddConnection().  Populated in Start() before starting
+  // real listeners and moved out in Orphan().
+  RefCountedPtr<ListenerState> legacy_listener_state_
+      ABSL_GUARDED_BY(mu_global_);
   size_t listeners_destroyed_ = 0;
 
   StreamQuotaRefPtr stream_quota_;

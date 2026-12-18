@@ -74,6 +74,7 @@ grpc_cc_test(
         "//src/core:connectivity_state",
         "//src/core:experiments",
         "//src/core:grpc_server_config_selector",
+        "//src/core:json",
         "//src/core:sync",
         "//src/core:time",
         "//test/core/event_engine:mock_event_engine",

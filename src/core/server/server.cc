@@ -176,6 +176,7 @@ void Server::ListenerState::ConfigFetcherWatcher::UpdateConnectionManager(
     MutexLock lock(listener_state_->server_->mu_global_);
     if (listener_state_->state_ == State::kStopped) return;
     GRPC_DCHECK(!listener_state_->server_->ShutdownCalled());
+    GRPC_DCHECK(listener_state_->state_ != State::kInit);
     connection_manager_to_destroy = listener_state_->connection_manager_;
     listener_state_->connection_manager_ = std::move(connection_manager);
     listener_state_->DrainConnectionsOnConfigUpdateLocked();
@@ -211,6 +212,7 @@ void Server::ListenerState::ConfigFetcherWatcher::StopServing() {
   MutexLock lock(listener_state_->server_->mu_global_);
   if (listener_state_->state_ == State::kStopped) return;
   GRPC_DCHECK(!listener_state_->server_->ShutdownCalled());
+  GRPC_DCHECK(listener_state_->state_ != State::kInit);
   if (listener_state_->state_ == State::kStarted) {
     listener_state_->state_ = State::kInvalidConfig;
   } else if (listener_state_->state_ == State::kAwaitingInitialConfig) {
@@ -245,13 +247,16 @@ void Server::ListenerState::Start() {
   GRPC_TRACE_LOG(server, INFO) << "[server " << server_.get()
                                << " listener_state " << this << "] Start()";
   if (listener_ != nullptr && server_->config_fetcher() != nullptr) {
+    if (IsServerConnectionManagementEnabled()) {
+      MutexLock lock(server_->mu_global_);
+      GRPC_DCHECK(state_ == State::kInit);
+      state_ = State::kAwaitingInitialConfig;
+    }
     auto watcher = std::make_unique<ConfigFetcherWatcher>(this);
     config_fetcher_watcher_ = watcher.get();
     server_->config_fetcher()->StartWatch(
         grpc_sockaddr_to_string(listener_->resolved_address(), false).value(),
         std::move(watcher));
-    MutexLock lock(server_->mu_global_);
-    state_ = State::kAwaitingInitialConfig;
   } else {
     if (IsServerConnectionManagementEnabled()) {
       MutexLock lock(server_->mu_global_);
@@ -294,6 +299,14 @@ void Server::ListenerState::StopLocked() {
       << "] StopLocked()";
   if (state_ == State::kStopped) return;
   state_ = State::kStopped;
+  if (listener_ == nullptr) {
+    // Synthetic legacy listener has no underlying listener, config watcher,
+    // or handshaking connections, and is not counted in listeners_destroyed_.
+    GRPC_DCHECK(config_fetcher_watcher_ == nullptr);
+    GRPC_DCHECK(handshaking_connections_.empty());
+    GRPC_DCHECK(!starting_listener_);
+    return;
+  }
   auto handshaking_connections = std::move(handshaking_connections_);
   handshaking_connections_.clear();
   if (starting_listener_) {
@@ -336,10 +349,7 @@ void Server::ListenerState::FinishStop() {
     server_->config_fetcher()->CancelWatch(config_fetcher_watcher_);
   }
   GRPC_CLOSURE_INIT(&destroy_done_, OnDestroyDone, this, nullptr);
-  if (listener_ == nullptr) {
-    ExecCtx::Run(DEBUG_LOCATION, &destroy_done_, absl::OkStatus());
-    return;
-  }
+  GRPC_DCHECK_NE(listener_, nullptr);
   channelz::ListenSocketNode* channelz_listen_socket_node =
       listener_->channelz_listen_socket_node();
   if (server_->channelz_node_ != nullptr &&
@@ -1859,39 +1869,46 @@ Server::~Server() {
 
 void Server::AddData(channelz::DataSink sink) {
   MutexLock global_lock(mu_global_);
-  sink.AddData(
-      "server",
-      channelz::PropertyList()
-          // TODO(ctiller): config_fetcher?
-          // TODO(ctiller): server_call_tracer_factory?
-          // TODO(ctiller): compression_options?
-          // TODO(ctiller): unregistered_request_matcher?
-          // TODO(ctiller): connection_manager?
-          .Set("registered_cqs", cqs_.size())
-          .Set("pollsets", pollsets_.size())
-          .Set("started", started_)
-          .Set("starting", starting_)
-          .Set("registered_methods",
-               [this]() {
-                 channelz::PropertyGrid grid;
-                 for (auto& [host_method, rm] : registered_methods_) {
-                   grid.Set("host", host_method.second, host_method.first)
-                       .Set("payload_handling", host_method.second,
-                            rm->payload_handling ==
-                                    GRPC_SRM_PAYLOAD_READ_INITIAL_BYTE_BUFFER
-                                ? "READ_INITIAL_BYTE_BUFFER"
-                                : "PAYLOAD_NONE");
-                 }
-                 return grid;
-               }())
-          .Set("shutdown_refs", shutdown_refs_.load(std::memory_order_relaxed))
-          .Set("shutdown_published", shutdown_published_)
-          .Set("num_shutdown_tags", shutdown_tags_.size())
-          .Set("max_time_in_pending_queue", max_time_in_pending_queue_)
-          .Set("num_channels", channels_.size())
-          .Set("num_connections", connections_.size())
-          .Set("num_listener_states", listener_states_.size())
-          .Set("listeners_destroyed", listeners_destroyed_));
+  channelz::PropertyList properties;
+  properties
+      // TODO(ctiller): config_fetcher?
+      // TODO(ctiller): server_call_tracer_factory?
+      // TODO(ctiller): compression_options?
+      // TODO(ctiller): unregistered_request_matcher?
+      // TODO(ctiller): connection_manager?
+      .Set("registered_cqs", cqs_.size())
+      .Set("pollsets", pollsets_.size())
+      .Set("started", started_)
+      .Set("starting", starting_)
+      .Set("registered_methods",
+           [this]() {
+             channelz::PropertyGrid grid;
+             for (auto& [host_method, rm] : registered_methods_) {
+               grid.Set("host", host_method.second, host_method.first)
+                   .Set("payload_handling", host_method.second,
+                        rm->payload_handling ==
+                                GRPC_SRM_PAYLOAD_READ_INITIAL_BYTE_BUFFER
+                            ? "READ_INITIAL_BYTE_BUFFER"
+                            : "PAYLOAD_NONE");
+             }
+             return grid;
+           }())
+      .Set("shutdown_refs", shutdown_refs_.load(std::memory_order_relaxed))
+      .Set("shutdown_published", shutdown_published_)
+      .Set("num_shutdown_tags", shutdown_tags_.size())
+      .Set("max_time_in_pending_queue", max_time_in_pending_queue_);
+  if (IsServerConnectionManagementEnabled()) {
+    properties
+        .Set("num_handshaking_connections", NumHandshakingConnectionsLocked())
+        .Set("num_active_connections", NumActiveConnectionsLocked())
+        .Set("num_draining_connections", NumDrainingConnectionsLocked());
+  } else {
+    properties.Set("num_channels", channels_.size())
+        .Set("num_connections", connections_.size());
+  }
+  properties.Set("num_listener_states", listener_states_.size())
+      .Set("listeners_destroyed", listeners_destroyed_);
+  sink.AddData("server", std::move(properties));
 }
 
 void Server::AddListener(OrphanablePtr<ListenerInterface> listener) {
@@ -1907,12 +1924,6 @@ void Server::AddListener(OrphanablePtr<ListenerInterface> listener) {
 }
 
 void Server::Start() {
-  if (IsServerConnectionManagementEnabled()) {
-    // Add an extra ListenerState with no underlying listener, to track
-    // connections added using the legacy code-path in SetupTransport().
-    listener_states_.emplace_back(
-        MakeRefCounted<ListenerState>(Ref(), nullptr));
-  }
   started_ = true;
   for (grpc_completion_queue* cq : cqs_) {
     if (grpc_cq_can_listen(cq)) {
@@ -1927,8 +1938,16 @@ void Server::Start() {
       rm.second->matcher = std::make_unique<RealRequestMatcher>(this);
     }
   }
+  RefCountedPtr<ListenerState> legacy_listener_state;
+  if (IsServerConnectionManagementEnabled()) {
+    // Create and start the synthetic ListenerState before starting any real
+    // listeners so legacy connections added mid-Start() see kStarted.
+    legacy_listener_state = MakeRefCounted<ListenerState>(Ref(), nullptr);
+    legacy_listener_state->Start();
+  }
   {
     MutexLock lock(mu_global_);
+    legacy_listener_state_ = std::move(legacy_listener_state);
     starting_ = true;
   }
   // Register the interested parties from the config fetcher to the cq pollsets
@@ -1968,7 +1987,15 @@ absl::Status Server::LegacyAddConnection(OrphanablePtr<Transport> transport,
   GRPC_TRACE_LOG(server, INFO)
       << "[server " << this
       << "] LegacyAddConnection(transport=" << transport.get() << ")";
-  return listener_states_.back()->LegacyAddActiveConnection(
+  RefCountedPtr<ListenerState> legacy_listener_state;
+  {
+    MutexLock lock(mu_global_);
+    legacy_listener_state = legacy_listener_state_;
+  }
+  if (legacy_listener_state == nullptr) {
+    return absl::UnavailableError("server is not serving");
+  }
+  return legacy_listener_state->LegacyAddActiveConnection(
       std::move(transport), accepting_pollset, args);
 }
 
@@ -2110,14 +2137,34 @@ bool Server::HasOpenConnectionsLocked() {
   if (!IsServerConnectionManagementEnabled()) {
     return !channels_.empty() || !connections_.empty();
   }
+  if (legacy_listener_state_ != nullptr &&
+      legacy_listener_state_->NumOpenConnectionsLocked() > 0) {
+    return true;
+  }
   for (const auto& listener_state : listener_states_) {
     if (listener_state->NumOpenConnectionsLocked() > 0) return true;
   }
   return !draining_connections_.empty();
 }
 
+size_t Server::NumHandshakingConnectionsLocked() {
+  size_t num_handshaking_connections = 0;
+  for (const auto& listener_state : listener_states_) {
+    num_handshaking_connections +=
+        listener_state->NumHandshakingConnectionsLocked();
+  }
+  if (legacy_listener_state_ != nullptr) {
+    GRPC_DCHECK_EQ(legacy_listener_state_->NumHandshakingConnectionsLocked(),
+                   0u);
+  }
+  return num_handshaking_connections;
+}
+
 size_t Server::NumActiveConnectionsLocked() {
-  size_t num_open_connections = 0;
+  size_t num_open_connections =
+      legacy_listener_state_ != nullptr
+          ? legacy_listener_state_->NumOpenConnectionsLocked()
+          : 0;
   for (const auto& listener_state : listener_states_) {
     num_open_connections += listener_state->NumOpenConnectionsLocked();
   }
@@ -2247,6 +2294,10 @@ void Server::DisconnectAllDrainingConnectionsLocked() {
 }
 
 void Server::StartDrainingAllConnectionsLocked() {
+  if (legacy_listener_state_ != nullptr) {
+    legacy_listener_state_->DrainConnectionsLocked("Server shutdown",
+                                                   Duration::Infinity());
+  }
   for (const auto& listener_state : listener_states_) {
     listener_state->DrainConnectionsLocked("Server shutdown",
                                            Duration::Infinity());
@@ -2502,6 +2553,9 @@ void Server::StopListening() {
 }
 
 void Server::StopListeningLocked() {
+  if (legacy_listener_state_ != nullptr) {
+    legacy_listener_state_->StopLocked();
+  }
   for (auto& listener_state : listener_states_) {
     listener_state->StopLocked();
   }
@@ -2550,12 +2604,18 @@ void Server::SendGoaways() {
 
 void Server::Orphan() {
   GRPC_TRACE_LOG(server, INFO) << "[server " << this << "] Orphan()";
+  std::list<RefCountedPtr<ListenerState>> listener_states;
+  RefCountedPtr<ListenerState> legacy_listener_state;
   {
     MutexLock lock(mu_global_);
-    GRPC_CHECK(ShutdownCalled() || listener_states_.empty());
+    GRPC_CHECK(ShutdownCalled() ||
+               (listener_states_.empty() && legacy_listener_state_ == nullptr));
     GRPC_CHECK_EQ(listeners_destroyed_, listener_states_.size());
+    listener_states = std::move(listener_states_);
+    legacy_listener_state = std::move(legacy_listener_state_);
   }
-  listener_states_.clear();
+  listener_states.clear();
+  legacy_listener_state.reset();
   Unref();
 }
 
