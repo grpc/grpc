@@ -2021,9 +2021,12 @@ Server::PrepareCallLinkageForTransport(Connection* connection,
     call_destination = std::move(*destination);
   } else {
     GRPC_CHECK(transport->filter_stack_transport() != nullptr);
+    // LegacyChannel::Create() takes ownership of the transport and orphans it
+    // even if channel stack initialization fails (matching subchannel.cc).
+    Transport* raw_transport = transport.release();
     absl::StatusOr<RefCountedPtr<Channel>> channel =
         LegacyChannel::Create("",
-                              args.SetObject(transport.get())
+                              args.SetObject(raw_transport)
                                   .SetObject<channelz::BaseNode>(socket_node),
                               GRPC_SERVER_CHANNEL);
     if (!channel.ok()) return channel.status();
@@ -2048,8 +2051,7 @@ Server::PrepareCallLinkageForTransport(Connection* connection,
     // cannot deliver RPCs before the connection is registered.
     chand->InitTransport(Ref(), std::move(*channel),
                          PickCqIndexForTransport(accepting_pollset),
-                         transport.get());
-    (void)transport.release();  // Channel has taken ownership.
+                         raw_transport);
   }
   // Setup channelz node.
   if (socket_node != nullptr) socket_node->AddParent(channelz_node_.get());

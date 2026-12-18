@@ -485,6 +485,46 @@ class FakeHandshakingConnection final : public Orphanable {
   bool* orphaned_ = nullptr;
 };
 
+class FakeFilterStackTransport final : public FilterStackTransport {
+ public:
+  explicit FakeFilterStackTransport(int* orphan_count)
+      : orphan_count_(orphan_count) {}
+
+  void Orphan() override {
+    ++(*orphan_count_);
+    Unref();
+  }
+
+  FilterStackTransport* filter_stack_transport() override { return this; }
+  ClientTransport* client_transport() override { return nullptr; }
+  ServerTransport* server_transport() override { return nullptr; }
+  absl::string_view GetTransportName() const override {
+    return "FakeFilterStackTransport";
+  }
+  RefCountedPtr<channelz::SocketNode> GetSocketNode() const override {
+    return nullptr;
+  }
+  void SetPollset(grpc_stream*, grpc_pollset*) override {}
+  void SetPollsetSet(grpc_stream*, grpc_pollset_set*) override {}
+  void PerformOp(grpc_transport_op* op) override {
+    ExecCtx::Run(DEBUG_LOCATION, op->on_consumed, absl::OkStatus());
+  }
+  void StartWatch(RefCountedPtr<StateWatcher>) override {}
+  void StopWatch(RefCountedPtr<StateWatcher>) override {}
+  size_t SizeOfStream() const override { return 0; }
+  void InitStream(grpc_stream*, grpc_stream_refcount*, const void*,
+                  Arena*) override {}
+  bool HackyDisableStreamOpBatchCoalescingInConnectedChannel() const override {
+    return false;
+  }
+  void PerformStreamOp(grpc_stream*, grpc_transport_stream_op_batch*) override {
+  }
+  void DestroyStream(grpc_stream*, grpc_closure*) override {}
+
+ private:
+  int* orphan_count_;
+};
+
 class FakeServerTransport final : public ServerTransport {
  public:
   FilterStackTransport* filter_stack_transport() override { return nullptr; }
@@ -2015,6 +2055,42 @@ TEST_F(ServerConnectionManagementTest,
   EXPECT_EQ(transport_ref->goaway_count(), 0);
   EXPECT_EQ(transport_ref->disconnect_count(), 1);
   EXPECT_TRUE(transport_ref->orphaned());
+}
+
+TEST_F(ServerConnectionManagementTest,
+       FilterInitFailureOrphansV1TransportOnce) {
+  ChannelArgs bad_args =
+      args_.Set(ServerConfigSelectorProvider::ChannelArgName(), 0);
+  // Via OnHandshakeDone().
+  ASSERT_TRUE(listener_state_->connection_quota()->AllowIncomingConnection(
+      listener_state_->memory_quota(), "peer"));
+  auto hs = MakeOrphanable<FakeHandshakingConnection>();
+  auto* hs_ptr = hs.get();
+  ASSERT_TRUE(
+      listener_state_->AddHandshakingConnection(std::move(hs), args_, nullptr)
+          .has_value());
+  int orphan_count = 0;
+  {
+    ExecCtx exec_ctx;
+    EXPECT_FALSE(listener_state_->OnHandshakeDone(
+        hs_ptr, MakeOrphanable<FakeFilterStackTransport>(&orphan_count),
+        nullptr, bad_args));
+  }
+  EXPECT_EQ(orphan_count, 1);
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      0);
+
+  // Via LegacyAddConnection().
+  int legacy_orphan_count = 0;
+  {
+    ExecCtx exec_ctx;
+    absl::Status status = server_->LegacyAddConnection(
+        MakeOrphanable<FakeFilterStackTransport>(&legacy_orphan_count), nullptr,
+        bad_args);
+    EXPECT_FALSE(status.ok());
+  }
+  EXPECT_EQ(legacy_orphan_count, 1);
 }
 
 }  // namespace
