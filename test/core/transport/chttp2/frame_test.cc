@@ -1760,6 +1760,31 @@ TEST(FrameSize, Http2FrameSizeTest) {
   EXPECT_EQ(GetFrameMemoryUsage(Http2EmptyFrame{}), sizeof(Http2EmptyFrame));
 }
 
+TEST(FrameSize, WireSizeMatchesSerializedSize) {
+  const auto verify = [](Http2Frame frame) {
+    const size_t wire_size = GetFrameWireSize(frame);
+    EXPECT_EQ(wire_size, Serialize(std::move(frame)).size());
+  };
+  verify(Http2DataFrame{/*stream_id=*/1u, /*end_stream=*/false,
+                        /*payload=*/SliceBufferFromString("hello")});
+  verify(Http2HeaderFrame{/*stream_id=*/1u, /*end_headers=*/true,
+                          /*end_stream=*/false,
+                          /*payload=*/SliceBufferFromString("hello")});
+  verify(Http2ContinuationFrame{/*stream_id=*/1u, /*end_headers=*/true,
+                                /*payload=*/SliceBufferFromString("hello")});
+  verify(Http2RstStreamFrame{/*stream_id=*/1u, /*error_code=*/0u});
+  verify(Http2SettingsFrame{
+      /*ack=*/false,
+      /*settings=*/{{/*id=*/1u, /*value=*/100u}, {/*id=*/2u, /*value=*/200u}}});
+  verify(Http2PingFrame{/*ack=*/false, /*opaque=*/1234u});
+  verify(Http2GoawayFrame{/*last_stream_id=*/1u, /*error_code=*/0u,
+                          /*debug_data=*/Slice::FromCopiedString("hello")});
+  verify(Http2WindowUpdateFrame{/*stream_id=*/1u, /*increment=*/1024u});
+  verify(Http2SecurityFrame{/*payload=*/SliceBufferFromString("hello")});
+  EXPECT_EQ(GetFrameWireSize(Http2UnknownFrame{}), 0u);
+  EXPECT_EQ(GetFrameWireSize(Http2EmptyFrame{}), 0u);
+}
+
 }  // namespace
 }  // namespace grpc_core
 

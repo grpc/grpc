@@ -20,6 +20,8 @@
 #define GRPC_SRC_CORE_EXT_TRANSPORT_CHTTP2_TRANSPORT_HTTP2_TRANSPORT_STATS_H
 
 #include <grpc/credentials.h>
+#include <grpc/event_engine/event_engine.h>
+#include <grpc/impl/channel_arg_names.h>
 #include <grpc/support/port_platform.h>
 #include <grpc/support/time.h>
 
@@ -27,13 +29,18 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 
 #include "src/core/ext/transport/chttp2/transport/flow_control.h"
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_stats_collector.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
 #include "src/core/lib/channel/channel_args.h"
+#include "src/core/lib/event_engine/extensions/tcp_trace.h"
+#include "src/core/lib/event_engine/query_extensions.h"
 #include "src/core/telemetry/call_tracer.h"
+#include "src/core/telemetry/default_tcp_tracer.h"
+#include "src/core/telemetry/metrics.h"
 #include "src/core/telemetry/stats_data.h"
 #include "src/core/transport/auth_context.h"
 #include "src/core/util/time.h"
@@ -159,6 +166,36 @@ class Http2TransportStats {
         annotation.Add(HttpAnnotation::WriteStats{*target_write_size});
       }
       call_tracer->RecordAnnotation(annotation);
+    }
+  }
+
+  // Enables TCP telemetry and attaches a DefaultTcpTracer on the endpoint when
+  // GRPC_ARG_TCP_TRACING_ENABLED is set and both TcpTraceExtension and
+  // StatsPluginGroup are available.
+  static void MaybeEnableTcpTracing(
+      grpc_event_engine::experimental::EventEngine::Endpoint* const endpoint,
+      const ChannelArgs& channel_args) {
+    if (endpoint == nullptr ||
+        !channel_args.GetBool(GRPC_ARG_TCP_TRACING_ENABLED).value_or(false)) {
+      return;
+    }
+    grpc_event_engine::experimental::TcpTraceExtension* const
+        tcp_trace_extension = grpc_event_engine::experimental::QueryExtension<
+            grpc_event_engine::experimental::TcpTraceExtension>(endpoint);
+    if (tcp_trace_extension == nullptr) {
+      return;
+    }
+    std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
+        stats_plugin_group =
+            channel_args
+                .GetObjectRef<GlobalStatsPluginRegistry::StatsPluginGroup>();
+    if (stats_plugin_group != nullptr) {
+      tcp_trace_extension->EnableTcpTelemetry(
+          stats_plugin_group->GetCollectionScope(),
+          /*is_control_endpoint=*/false,
+          /*trace_full_buffer=*/false);
+      tcp_trace_extension->SetTcpTracer(
+          std::make_shared<DefaultTcpTracer>(std::move(stats_plugin_group)));
     }
   }
 

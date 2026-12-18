@@ -251,7 +251,8 @@ int64_t Http2ServerTransport::TestOnlyGetStreamFlowControlWindow(
 //////////////////////////////////////////////////////////////////////////////
 // Endpoint Helpers
 
-auto Http2ServerTransport::EndpointWrite(SliceBuffer&& output_buf) {
+auto Http2ServerTransport::EndpointWrite(
+    SliceBuffer&& output_buf, PromiseEndpoint::WriteArgs write_args) {
   const size_t output_buf_length = output_buf.Length();
   GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::EndpointWrite output_buf: "
                          << output_buf_length;
@@ -259,7 +260,7 @@ auto Http2ServerTransport::EndpointWrite(SliceBuffer&& output_buf) {
   transport_write_context_.GetWriteCycle().BeginWrite(output_buf_length);
   return Map(
       endpoint_.Write(std::forward<SliceBuffer>(output_buf),
-                      TransportWriteContext::GetWriteArgs(settings_->peer())),
+                      std::move(write_args)),
       [this](absl::Status status) {
         GRPC_HTTP2_SERVER_DLOG
             << "Http2ServerTransport::EndpointWrite complete with status = "
@@ -281,7 +282,10 @@ auto Http2ServerTransport::SerializeAndWrite() {
         ztrace_collector_->Append(PromiseEndpointWriteTrace{frame_count});
         return EndpointWrite(
             write_cycle.SerializeRegularFrames(WriteCycle::SerializeStats{
-                should_reset_ping_clock_, http2_transport_stats_}));
+                should_reset_ping_clock_, http2_transport_stats_}),
+            TransportWriteContext::GetWriteArgs(
+                settings_->peer(), endpoint_.GetEventEngineEndpoint().get(),
+                TakeTcpCallTracers(traced_streams_)));
       },
       []() { return absl::OkStatus(); }));
 }
@@ -943,7 +947,8 @@ auto Http2ServerTransport::MaybeWriteUrgentFrames() {
             << buffer_length;
         return EndpointWrite(
             write_cycle.SerializeUrgentFrames(WriteCycle::SerializeStats{
-                should_reset_ping_clock_, http2_transport_stats_}));
+                should_reset_ping_clock_, http2_transport_stats_}),
+            TransportWriteContext::GetWriteArgs(settings_->peer()));
       },
       []() { return absl::OkStatus(); }));
 }
@@ -968,6 +973,7 @@ absl::Status Http2ServerTransport::DequeueStreamFrames(
   // available transport tokens can only range from 0 to 2^31 - 1,
   // we are clamping the write_bytes_remaining_ to that range.
   FrameSender frame_sender = write_cycle.GetFrameSender();
+  const size_t start_frame_index = write_cycle.GetRegularFrameCount();
   const uint32_t tokens = GetMaxPermittedDequeue(
       flow_control_, stream->GetStreamFlowControl(),
       write_cycle.GetWriteBytesRemaining(), settings_->peer());
@@ -1053,6 +1059,9 @@ absl::Status Http2ServerTransport::DequeueStreamFrames(
     // Stream is not marked closed here as TrailingMetadata is always followed
     // by RST_STREAM and we close the stream when we dequeue the RST_STREAM.
   }
+
+  // Record before OnResetSent() can close and remove the stream.
+  RecordStreamWrite(stream, write_cycle, start_frame_index, traced_streams_);
 
   if (result.IsResetStreamDequeued()) {
     GRPC_HTTP2_SERVER_DLOG
@@ -1239,13 +1248,17 @@ void Http2ServerTransport::ActOnFlowControlAction(
 
 void Http2ServerTransport::MaybeGetWindowUpdateFrames(
     FrameSender& frame_sender) {
+  const WriteCycle& write_cycle = transport_write_context_.GetWriteCycle();
   frame_sender.ReserveRegularFrames(flow_control_.window_update_list_size() +
                                     1);
   MaybeAddTransportWindowUpdateFrame(flow_control_, frame_sender);
   for (const uint32_t stream_id : flow_control_.DrainWindowUpdateList()) {
     RefCountedPtr<Stream> stream = LookupStream(stream_id);
     if (stream != nullptr) {
+      const size_t start_frame_index = write_cycle.GetRegularFrameCount();
       MaybeAddStreamWindowUpdateFrame(*stream, frame_sender);
+      RecordStreamWrite(stream, write_cycle, start_frame_index,
+                        traced_streams_);
     }
   }
 }
@@ -2110,6 +2123,7 @@ void Http2ServerTransport::CloseTransport() {
         });
   }
 
+  traced_streams_.clear();
   transport_party_.reset();
 }
 
@@ -2280,6 +2294,8 @@ Http2ServerTransport::Http2ServerTransport(
           channel_args
               .GetObjectRef<GlobalStatsPluginRegistry::StatsPluginGroup>()) {
   GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport Constructor Begin";
+  Http2TransportStats::MaybeEnableTcpTracing(
+      endpoint_.GetEventEngineEndpoint().get(), channel_args);
 
   // Initialize the general party and write party.
   RefCountedPtr<Arena> party_arena = SimpleArenaAllocator(0)->MakeArena();
