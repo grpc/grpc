@@ -19,8 +19,8 @@ load(
     "grpc_cc_test",
     "grpc_internal_proto_library",
     "grpc_package",
+    "upb_reflection_libs",
 )
-load("//bazel:protobuf.bzl", "upb_reflection_libs")
 load("//test/core/test_util:grpc_fuzzer.bzl", "grpc_fuzz_test")
 load("//test/cpp/microbenchmarks:grpc_benchmark_config.bzl", "HISTORY", "grpc_cc_benchmark")
 

@@ -29,8 +29,8 @@ load(
     "grpc_upb_proto_library",
     "grpc_upb_proto_reflection_library",
     "python_config_settings",
+    "upb_reflection_libs",
 )
-load("//bazel:protobuf.bzl", "upb_reflection_libs")
 
 licenses(["reciprocal"])
 
