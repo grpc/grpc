@@ -178,6 +178,11 @@ grpc_oauth2_token_fetcher_credentials_parse_server_response(
     grpc_core::Duration* token_lifetime);
 
 namespace grpc_core {
+// Returns true if `json` is an authorized_user refresh token JSON whose
+// universe_domain property or GOOGLE_CLOUD_UNIVERSE_DOMAIN environment variable
+// is rejected.
+bool HasRejectedRefreshTokenUniverseDomain(const Json& json);
+
 // Exposed for testing only. This function validates the options, ensuring that
 // the required fields are set, and outputs the parsed URL of the STS token
 // exchanged service.

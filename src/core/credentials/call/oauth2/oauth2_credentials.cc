@@ -34,6 +34,8 @@
 #include <atomic>
 #include <map>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "src/core/call/metadata_batch.h"
@@ -450,6 +452,30 @@ grpc_refresh_token_credentials_create_from_auth_refresh_token(
   return grpc_core::MakeRefCounted<grpc_google_refresh_token_credentials>(
       refresh_token);
 }
+
+namespace grpc_core {
+
+bool HasRejectedRefreshTokenUniverseDomain(const Json& json) {
+  if (json.type() != Json::Type::kObject) return false;
+  auto type_it = json.object().find("type");
+  if (type_it == json.object().end() ||
+      type_it->second.type() != Json::Type::kString ||
+      strcmp(type_it->second.string().c_str(),
+             GRPC_AUTH_JSON_TYPE_AUTHORIZED_USER) != 0) {
+    return false;
+  }
+  auto ud_it = json.object().find("universe_domain");
+  if (ud_it != json.object().end() &&
+      (ud_it->second.type() != Json::Type::kString ||
+       absl::string_view(ud_it->second.string()) != kDefaultUniverseDomain)) {
+    return true;
+  }
+  std::optional<std::string> env_ud = GetEnv(kUniverseDomainEnvVar);
+  return env_ud.has_value() && !env_ud->empty() &&
+         *env_ud != kDefaultUniverseDomain;
+}
+
+}  // namespace grpc_core
 
 std::string grpc_google_refresh_token_credentials::debug_string() {
   return absl::StrFormat(
