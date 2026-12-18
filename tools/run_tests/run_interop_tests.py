@@ -21,13 +21,75 @@ import json
 import multiprocessing
 import os
 import re
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
+_collector_port = None
+_collector_spans_file = None
+
+_OTEL_TRACING_TEST_CASE = "test_unary_rpc_tracing_export"
+# Languages whose interop client and server can take part in
+# _OTEL_TRACING_TEST_CASE. Populated by _otel_tracing_languages() once the
+# command line has been parsed.
+_OTEL_TRACING_LANGUAGES = frozenset()
+
+
+def get_free_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def wait_for_port(port, host="localhost", timeout=5.0):
+    start_time = time.time()
+    while time.time() - start_time < timeout:
+        try:
+            with socket.create_connection((host, port), timeout=0.2):
+                return True
+        except (ConnectionRefusedError, OSError):
+            time.sleep(0.05)
+    return False
+
+
+def wait_for_server_ready(port, host="localhost", timeout=60.0):
+    """Waits until a server behind a docker port mapping is accepting RPCs.
+
+    A plain TCP connect is not sufficient: docker-proxy accepts the connection
+    even when nothing is listening inside the container yet, and then closes
+    it immediately. That shows up on the client as
+    "Handshake read failed (Socket closed)". A gRPC server (TLS or plaintext)
+    waits for the client to send the first bytes, so if the connection stays
+    open for a short while we know the real server is behind it.
+    """
+    start_time = time.time()
+    while time.time() - start_time < timeout:
+        try:
+            with socket.create_connection((host, port), timeout=1.0) as sock:
+                sock.settimeout(0.5)
+                try:
+                    if sock.recv(1) == b"":
+                        # Peer closed immediately: docker-proxy with no
+                        # backend yet.
+                        raise ConnectionResetError()
+                    return True
+                except socket.timeout:
+                    # Server is holding the connection open waiting for us.
+                    return True
+        except (ConnectionRefusedError, ConnectionResetError, OSError):
+            pass
+        time.sleep(0.1)
+    return False
+
+
 import python_utils.dockerjob as dockerjob
 import python_utils.jobset as jobset
+from python_utils.otel_tracing_verifier import verify_tracing_spans
 import python_utils.report_utils as report_utils
 
 # It's ok to not import because this is only necessary to upload results to BQ.
@@ -41,6 +103,37 @@ atexit.register(lambda: subprocess.call(["stty", "echo"]))
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(sys.argv[0]), "../.."))
 os.chdir(ROOT)
+
+
+def _go_otel_interop_available():
+    """Whether the grpc-go checkout provides the OpenTelemetry interop binaries.
+
+    The Go OpenTelemetry interop client and server live in their own Go module
+    (grpc-go/interop/otel) which was added after the classic interop binaries.
+    The grpc-go checkout is the one that
+    tools/run_tests/dockerize/build_interop_image.sh mounts into the docker
+    image: $GRPC_GO_ROOT, defaulting to $GRPC_ROOT/../grpc-go.
+    """
+    grpc_root = os.environ.get("GRPC_ROOT") or ROOT
+    grpc_go_root = os.environ.get("GRPC_GO_ROOT") or os.path.join(
+        grpc_root, "..", "grpc-go"
+    )
+    return os.path.isdir(os.path.join(grpc_go_root, "interop", "otel"))
+
+
+def _otel_tracing_languages(go_requested):
+    """Returns the languages that can run _OTEL_TRACING_TEST_CASE."""
+    tracing_languages = {"c++", "java"}
+    if _go_otel_interop_available():
+        tracing_languages.add("go")
+    elif go_requested:
+        print(
+            "WARNING: grpc-go checkout has no interop/otel module; Go will run"
+            " the classic interop binaries and will be skipped for %s."
+            % _OTEL_TRACING_TEST_CASE
+        )
+    return frozenset(tracing_languages)
+
 
 _DEFAULT_SERVER_PORT = 8080
 
@@ -258,9 +351,22 @@ class GoLanguage:
         self.client_cwd = "/go/src/google.golang.org/grpc/interop/client"
         self.server_cwd = "/go/src/google.golang.org/grpc/interop/server"
         self.http2_cwd = "/go/src/google.golang.org/grpc/interop/http2"
+        # The OpenTelemetry-enabled interop client and server live in a
+        # separate Go module (interop/otel) so that the OTLP exporter's
+        # dependencies stay out of the root grpc-go module. They are only used
+        # when OpenTelemetry is requested; `go -C` switches into that module
+        # before running.
+        self.otel_client_dir = "../otel/client"
+        self.otel_server_dir = "../otel/server"
         self.safename = str(self)
 
+    @staticmethod
+    def _otel_requested(args):
+        return "--enable_opentelemetry=true" in args
+
     def client_cmd(self, args):
+        if self._otel_requested(args):
+            return ["go", "-C", self.otel_client_dir, "run", "client.go"] + args
         return ["go", "run", "client.go"] + args
 
     def client_cmd_http2interop(self, args):
@@ -270,6 +376,8 @@ class GoLanguage:
         return {}
 
     def server_cmd(self, args):
+        if self._otel_requested(args):
+            return ["go", "-C", self.otel_server_dir, "run", "server.go"] + args
         return ["go", "run", "server.go"] + args
 
     def global_env(self):
@@ -772,6 +880,7 @@ _TEST_CASES = [
     "special_status_message",
     "orca_per_rpc",
     "orca_oob",
+    "test_unary_rpc_tracing_export",
 ]
 
 _AUTH_TEST_CASES = [
@@ -986,13 +1095,22 @@ def cloud_to_prod_jobspec(
         transport_security_options = ["--use_tls=true"]
     elif transport_security == "google_default_credentials" and str(
         language
-    ) in ["c++", "go", "java", "javaokhttp"]:
+    ) in [
+        "c++",
+        "go",
+        "java",
+        "javaokhttp",
+    ]:
         transport_security_options = [
             "--custom_credentials_type=google_default_credentials"
         ]
     elif transport_security == "compute_engine_channel_creds" and str(
         language
-    ) in ["go", "java", "javaokhttp"]:
+    ) in [
+        "go",
+        "java",
+        "javaokhttp",
+    ]:
         transport_security_options = [
             "--custom_credentials_type=compute_engine_channel_creds"
         ]
@@ -1090,6 +1208,24 @@ def cloud_to_cloud_jobspec(
         sys.exit(1)
 
     client_test_case = test_case
+    if test_case == "test_unary_rpc_tracing_export":
+        client_test_case = "empty_unary"
+        interop_only_options += ["--enable_opentelemetry=true"]
+        if _collector_port:
+            interop_only_options += [
+                f"--otel_collector_address=localhost:{_collector_port}"
+            ]
+        add_env = add_env.copy()
+        add_env["GRPC_EXPERIMENTAL_ENABLE_OTEL_TRACING"] = "true"
+        add_env["OTEL_TRACES_EXPORTER"] = "otlp"
+        add_env["OTEL_EXPORTER_OTLP_PROTOCOL"] = "grpc"
+        add_env["OTEL_METRICS_EXPORTER"] = "none"
+        add_env["OTEL_LOGS_EXPORTER"] = "none"
+        if _collector_port:
+            # Client containers use --net=host, so localhost connects directly to host.
+            add_env["OTEL_EXPORTER_OTLP_ENDPOINT"] = (
+                f"http://localhost:{_collector_port}"
+            )
     if test_case in _HTTP2_SERVER_TEST_CASES_THAT_USE_GRPC_CLIENTS:
         client_test_case = _GRPC_CLIENT_TEST_CASES_FOR_HTTP2_SERVER_TEST_CASES[
             test_case
@@ -1183,6 +1319,22 @@ def server_jobspec(
         "interop_server_%s" % language.safename
     )
     server_cmd = ["--port=%s" % _DEFAULT_SERVER_PORT]
+    environ = language.global_env()
+    if _collector_port and str(language) in _OTEL_TRACING_LANGUAGES:
+        server_cmd += ["--enable_opentelemetry=true"]
+        collector_host = "host.docker.internal" if docker_image else "localhost"
+        server_cmd += [
+            f"--otel_collector_address={collector_host}:{_collector_port}"
+        ]
+        environ = environ.copy()
+        environ["GRPC_EXPERIMENTAL_ENABLE_OTEL_TRACING"] = "true"
+        environ["OTEL_TRACES_EXPORTER"] = "otlp"
+        environ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "grpc"
+        environ["OTEL_METRICS_EXPORTER"] = "none"
+        environ["OTEL_LOGS_EXPORTER"] = "none"
+        environ["OTEL_EXPORTER_OTLP_ENDPOINT"] = (
+            f"http://{collector_host}:{_collector_port}"
+        )
     if transport_security == "tls":
         server_cmd += ["--use_tls=true"]
     elif transport_security == "alts":
@@ -1200,7 +1352,6 @@ def server_jobspec(
             "--max_concurrent_streams_limit=%d" % max_concurrent_streams_limit
         ]
     cmdline = bash_cmdline(language.server_cmd(server_cmd))
-    environ = language.global_env()
     docker_args = ["--name=%s" % container_name]
     if language.safename == "http2":
         # we are running the http2 interop server. Open next N ports beginning
@@ -1231,6 +1382,11 @@ def server_jobspec(
 
     else:
         docker_args += ["-p", str(_DEFAULT_SERVER_PORT)]
+
+    if docker_image:
+        docker_args = docker_args + [
+            "--add-host=host.docker.internal:host-gateway"
+        ]
 
     docker_cmdline = docker_run_cmdline(
         cmdline,
@@ -1478,6 +1634,11 @@ argp.add_argument(
     nargs="?",
     help="Upload test results to a specified BQ table.",
 )
+argp.add_argument(
+    "--test_case",
+    type=str,
+    help="Run a specific test case. If not specified, all test cases will be run.",
+)
 args = argp.parse_args()
 
 servers = set(
@@ -1529,6 +1690,10 @@ if args.transport_security == "alts":
     alts_languages = set(_LANGUAGES[l] for l in _LANGUAGES_FOR_ALTS_TEST_CASES)
     languages = languages.intersection(alts_languages)
 
+_OTEL_TRACING_LANGUAGES = _otel_tracing_languages(
+    go_requested="go" in [str(l) for l in languages] or "go" in servers
+)
+
 languages_http2_clients_for_http2_server_interop = set()
 if args.http2_server_interop:
     languages_http2_clients_for_http2_server_interop = set(
@@ -1539,6 +1704,24 @@ if args.http2_server_interop:
 
 http2Interop = Http2Client() if args.http2_interop else None
 http2InteropServer = Http2Server() if args.http2_server_interop else None
+
+has_tracing = False
+if not args.manual_run:
+    tracing_test_enabled = (not args.test_case) or (
+        args.test_case == _OTEL_TRACING_TEST_CASE
+    )
+    has_tracing_client = bool(
+        _OTEL_TRACING_LANGUAGES.intersection(args.language)
+        or "all" in args.language
+    )
+    has_tracing_server = bool(
+        _OTEL_TRACING_LANGUAGES.intersection(servers)
+        or "all" in servers
+        or bool(args.override_server)
+    )
+    has_tracing = (
+        tracing_test_enabled and has_tracing_client and has_tracing_server
+    )
 
 docker_images = {}
 if args.use_docker:
@@ -1556,6 +1739,9 @@ if args.use_docker:
 
     if args.http2_server_interop:
         languages_to_build.add(http2InteropServer)
+
+    if has_tracing:
+        languages_to_build.add(_LANGUAGES["c++"])
 
     build_jobs = []
     for l in languages_to_build:
@@ -1603,7 +1789,70 @@ client_manual_cmd_log = [] if args.manual_run else None
 # Start interop servers.
 server_jobs = {}
 server_addresses = {}
+collector_proc = None
+collector_container_name = None
 try:
+    if not args.manual_run:
+        if has_tracing:
+            _collector_port = get_free_port()
+            pid = os.getpid()
+            timestamp = int(time.time() * 1000)
+            _collector_spans_file = os.path.join(
+                tempfile.gettempdir(), f"captured_spans_{pid}_{timestamp}.json"
+            )
+            if os.path.exists(_collector_spans_file):
+                os.remove(_collector_spans_file)
+            if args.use_docker:
+                collector_container_name = f"otlp_collector_{pid}_{timestamp}"
+                collector_cmd = [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--name",
+                    collector_container_name,
+                    "--net=host",
+                    "-v",
+                    f"{tempfile.gettempdir()}:{tempfile.gettempdir()}",
+                    docker_images.get("c++"),
+                    "/var/local/git/grpc/bazel-bin/test/cpp/interop/otlp_collector",
+                    f"--port={_collector_port}",
+                    f"--file={_collector_spans_file}",
+                ]
+            else:
+                collector_bin = os.path.abspath(
+                    os.path.join(
+                        os.path.dirname(__file__),
+                        "../../bazel-bin/test/cpp/interop/otlp_collector",
+                    )
+                )
+                if not os.path.exists(collector_bin):
+                    grpc_root = os.path.abspath(
+                        os.path.join(os.path.dirname(__file__), "../..")
+                    )
+                    print(f"Building OTLP collector binary...")
+                    subprocess.check_call(
+                        [
+                            "tools/bazel",
+                            "build",
+                            "//test/cpp/interop:otlp_collector",
+                        ],
+                        cwd=grpc_root,
+                    )
+                collector_cmd = [
+                    collector_bin,
+                    f"--port={_collector_port}",
+                    f"--file={_collector_spans_file}",
+                ]
+            print(f"Starting OTLP collector on port {_collector_port}...")
+            collector_proc = subprocess.Popen(
+                collector_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if not wait_for_port(_collector_port, timeout=10.0):
+                print(
+                    f"Warning: OTLP collector on port {_collector_port} did not respond within timeout."
+                )
     for s in servers:
         lang = str(s)
         spec = server_jobspec(
@@ -1622,6 +1871,17 @@ try:
         else:
             # don't run the server, set server port to a placeholder value
             server_addresses[lang] = ("localhost", "${SERVER_PORT}")
+
+    if not args.manual_run:
+        # Servers (notably Java and Go) take some time to come up, especially
+        # when they also initialize an OpenTelemetry exporter. Wait until each
+        # one is actually accepting connections before launching clients.
+        for lang, (host, port) in server_addresses.items():
+            if not wait_for_server_ready(port, host=host):
+                print(
+                    'Warning: server "%s" on %s:%s did not become ready in '
+                    "time; tests may fail." % (lang, host, port)
+                )
 
     http2_server_job = None
     if args.http2_server_interop:
@@ -1646,6 +1906,10 @@ try:
         for server_host_nickname in args.prod_servers:
             for language in languages:
                 for test_case in _TEST_CASES:
+                    if (
+                        args.test_case and test_case != args.test_case
+                    ) or test_case == "test_unary_rpc_tracing_export":
+                        continue
                     if not test_case in language.unimplemented_test_cases():
                         if (
                             not test_case
@@ -1690,6 +1954,8 @@ try:
                                 jobs.append(test_job)
             if args.http2_interop:
                 for test_case in _HTTP2_TEST_CASES:
+                    if args.test_case and test_case != args.test_case:
+                        continue
                     test_job = cloud_to_prod_jobspec(
                         http2Interop,
                         test_case,
@@ -1710,6 +1976,8 @@ try:
         for server_host_nickname in args.prod_servers:
             for language in languages:
                 for test_case in _AUTH_TEST_CASES:
+                    if args.test_case and test_case != args.test_case:
+                        continue
                     if (
                         not args.skip_compute_engine_creds
                         or not compute_engine_creds_required(
@@ -1762,6 +2030,14 @@ try:
             skip_server = server_language.unimplemented_test_cases_server()
         for language in languages:
             for test_case in _TEST_CASES:
+                if args.test_case and test_case != args.test_case:
+                    continue
+                if test_case == _OTEL_TRACING_TEST_CASE:
+                    if (
+                        str(language) not in _OTEL_TRACING_LANGUAGES
+                        or server_name not in _OTEL_TRACING_LANGUAGES
+                    ):
+                        continue
                 if not test_case in language.unimplemented_test_cases():
                     if not test_case in skip_server:
                         test_job = cloud_to_cloud_jobspec(
@@ -1778,6 +2054,8 @@ try:
 
         if args.http2_interop:
             for test_case in _HTTP2_TEST_CASES:
+                if args.test_case and test_case != args.test_case:
+                    continue
                 if server_name == "go":
                     # TODO(carl-mastrangelo): Reenable after https://github.com/grpc/grpc-go/issues/434
                     continue
@@ -1800,6 +2078,8 @@ try:
             for test_case in set(_HTTP2_SERVER_TEST_CASES) - set(
                 _HTTP2_SERVER_TEST_CASES_THAT_USE_GRPC_CLIENTS
             ):
+                if args.test_case and test_case != args.test_case:
+                    continue
                 offset = sorted(_HTTP2_SERVER_TEST_CASES).index(test_case)
                 server_port = _DEFAULT_SERVER_PORT + offset
                 if not args.manual_run:
@@ -1846,7 +2126,10 @@ try:
                     )
                     jobs.append(test_job)
 
-    if "java" in servers:
+    if "java" in servers and (
+        not args.test_case
+        or args.test_case == "max_concurrent_streams_connection_scaling"
+    ):
         languages_for_mcs_cs = set(
             _LANGUAGES[l]
             for l in _LANGUAGES_FOR_MCS_TEST_CASE
@@ -1899,6 +2182,18 @@ try:
         maxjobs=args.jobs,
         skip_jobs=args.manual_run,
     )
+    if not num_failures and not args.manual_run:
+        tracing_jobs = [
+            job
+            for job in jobs
+            if job.shortname.find("test_unary_rpc_tracing_export") != -1
+        ]
+        if tracing_jobs and _collector_spans_file:
+            if not verify_tracing_spans(
+                _collector_spans_file,
+                expected_runs_count=len(tracing_jobs),
+            ):
+                num_failures = 1
     if args.bq_result_table and resultset:
         upload_interop_results_to_bq(resultset, args.bq_result_table)
     if num_failures:
@@ -1924,6 +2219,32 @@ try:
     else:
         sys.exit(0)
 finally:
+    if collector_container_name:
+        try:
+            subprocess.run(
+                ["docker", "kill", collector_container_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+    if collector_proc:
+        print("Terminating OTLP collector...")
+        try:
+            collector_proc.terminate()
+            collector_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                collector_proc.kill()
+            except Exception:
+                pass
+        except Exception as e:
+            print(f"Error terminating OTLP collector: {e}")
+    if _collector_spans_file and os.path.exists(_collector_spans_file):
+        try:
+            os.remove(_collector_spans_file)
+        except OSError:
+            pass
     # Check if servers are still running.
     for server, job in list(server_jobs.items()):
         if not job.is_running():

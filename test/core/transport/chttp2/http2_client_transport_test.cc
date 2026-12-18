@@ -51,11 +51,13 @@
 #include "src/core/lib/promise/map.h"
 #include "src/core/lib/promise/poll.h"
 #include "src/core/lib/promise/seq.h"
+#include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/promise/try_seq.h"
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/lib/transport/transport_framing_endpoint_extension.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted_ptr.h"
@@ -1708,6 +1710,282 @@ TEST_F(Http2ClientTransportTest, TestHttp2ClientTransportRecordsStats) {
       endpoint()->NewStep();
   AddTransportCloseExpectations(teardown_step.get());
   teardown_step->Wait();
+}
+
+class Http2ClientHttpAnnotationTest
+    : public Http2ClientTransportTest,
+      public ::testing::WithParamInterface<bool> {};
+
+// Verifies that a client RPC records [kStart, kHeadWritten, kEnd]
+// HttpAnnotations with flow-control stats when sampled, and records zero
+// annotations when unsampled.
+TEST_P(Http2ClientHttpAnnotationTest, RecordsHttpAnnotationsBasedOnSampling) {
+  ExecCtx ctx;
+  const bool is_sampled = GetParam();
+  TestClientCallAttemptTracer attempt_tracer(is_sampled);
+  const std::string data_payload(kString1);
+
+  // Step 1: Initialize the transport and exchange settings.
+  InitTransport(GetChannelArgs());
+  SpawnTransportLoopsAndExchangeSettings();
+
+  // Step 2: Expect client HEADERS + DATA(end_stream=true) and reply with
+  // server Trailers-only.
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+  step->ThenExpectWrite({
+      helper_.SerializedHeaderFrame(std::string(kPathDemoServiceStep.begin(),
+                                                kPathDemoServiceStep.end())),
+  });
+  step->ThenExpectWrite({helper_.SerializedDataFrame(data_payload,
+                                                     /*stream_id=*/1u,
+                                                     /*end_stream=*/true)});
+  step->ThenPerformRead({helper_.SerializedHeaderFrame(
+      std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+      /*stream_id=*/1u,
+      /*end_headers=*/true, /*end_stream=*/true)});
+
+  // Step 3: Attach the CallAttemptTracer to the call Arena and start the RPC.
+  CallInitiatorAndHandler call = MakeCall(TestInitialMetadata());
+  Arena* const call_arena = call.handler.arena();
+  call_arena->SetContext<CallTracer>(
+      WrapCallAttemptTracer(&attempt_tracer, call_arena));
+  client_transport_->StartCall(call.handler.StartCall());
+  CallInitiator initiator = call.initiator;
+
+  StrictMock<MockFunction<void()>> on_done;
+  EXPECT_CALL(on_done, Call());
+
+  initiator.SpawnGuarded("test-send", [initiator]() mutable {
+    return Seq(
+        initiator.PushMessage(Arena::MakePooled<Message>(
+            SliceBuffer(Slice::FromExternalString(kString1)), 0u)),
+        [initiator = initiator]() mutable { return initiator.FinishSends(); },
+        []() { return absl::OkStatus(); });
+  });
+  initiator.SpawnInfallible("test-wait", [initiator, &on_done]() mutable {
+    return Seq(initiator.PullServerTrailingMetadata(),
+               [&on_done](ServerMetadataHandle metadata) mutable {
+                 on_done.Call();
+                 return Empty{};
+               });
+  });
+
+  step->Wait();
+
+  // Step 4: Verify annotations match the sampling configuration.
+  if (is_sampled) {
+    ValidateHttpAnnotations(attempt_tracer.GetHttpAnnotations());
+    // kEnd is recorded after DATA frame flow-control accounting, so
+    // remote_window reflects the sent message payload.
+    EXPECT_LT(attempt_tracer.GetHttpAnnotations()[2u]
+                  .transport_stats()
+                  ->remote_window,
+              attempt_tracer.GetHttpAnnotations()[1u]
+                  .transport_stats()
+                  ->remote_window);
+    EXPECT_LT(attempt_tracer.GetHttpAnnotations()[2u]
+                  .stream_stats()
+                  ->remote_window_delta,
+              attempt_tracer.GetHttpAnnotations()[1u]
+                  .stream_stats()
+                  ->remote_window_delta);
+  } else {
+    EXPECT_EQ(attempt_tracer.GetTotalAnnotationsRecorded(), 0u);
+    EXPECT_TRUE(attempt_tracer.GetHttpAnnotations().empty());
+  }
+
+  // Step 5: Tear down the transport cleanly before attempt_tracer goes out of
+  // scope, ensuring the incoming server HEADERS frame has been processed.
+  const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get());
+  teardown_step->Wait();
+
+  // Incoming server response headers also record MetadataSizesAnnotation when
+  // sampled.
+  EXPECT_EQ(attempt_tracer.GetMetadataSizesAnnotationCount(),
+            is_sampled ? 1u : 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(SamplingModes, Http2ClientHttpAnnotationTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Sampled" : "Unsampled";
+                         });
+
+// Verifies that on a multi-step client call, kStart and kHeadWritten are
+// recorded when initial metadata and the first message are written, while kEnd
+// is deferred until HalfClose (END_STREAM) is written.
+TEST_F(Http2ClientTransportTest,
+       SampledStreamingCallRecordsEndOnlyOnHalfClose) {
+  ExecCtx ctx;
+  TestClientCallAttemptTracer attempt_tracer(/*is_sampled=*/true);
+  const std::string data_payload(kString1);
+
+  // Step 1: Initialize the transport and exchange settings.
+  InitTransport(GetChannelArgs());
+  SpawnTransportLoopsAndExchangeSettings();
+
+  // Step 2: Start a sampled call and send Initial Metadata + first message
+  // WITHOUT finishing sends yet.
+  std::shared_ptr<EventSequenceEndpoint::Step> first_write_step =
+      endpoint()->NewStep();
+  first_write_step->ThenExpectWrite({
+      helper_.SerializedHeaderFrame(std::string(kPathDemoServiceStep.begin(),
+                                                kPathDemoServiceStep.end())),
+  });
+  first_write_step->ThenExpectWrite({helper_.SerializedDataFrame(
+      data_payload, /*stream_id=*/1u, /*end_stream=*/false)});
+
+  CallInitiatorAndHandler call = MakeCall(TestInitialMetadata());
+  Arena* const call_arena = call.handler.arena();
+  call_arena->SetContext<CallTracer>(
+      WrapCallAttemptTracer(&attempt_tracer, call_arena));
+  client_transport_->StartCall(call.handler.StartCall());
+  CallInitiator initiator = call.initiator;
+
+  StrictMock<MockFunction<void()>> on_done;
+  EXPECT_CALL(on_done, Call());
+
+  initiator.SpawnGuarded("test-send-msg1", [initiator]() mutable {
+    return Map(initiator.PushMessage(Arena::MakePooled<Message>(
+                   SliceBuffer(Slice::FromExternalString(kString1)), 0u)),
+               [](StatusFlag status) {
+                 return status.ok() ? absl::OkStatus()
+                                    : absl::InternalError("PushMessage failed");
+               });
+  });
+  initiator.SpawnInfallible("test-wait", [initiator, &on_done]() mutable {
+    return Seq(initiator.PullServerTrailingMetadata(),
+               [&on_done](ServerMetadataHandle metadata) mutable {
+                 on_done.Call();
+                 return Empty{};
+               });
+  });
+
+  first_write_step->Wait();
+
+  // Step 3: Verify only kStart and kHeadWritten have been recorded so far.
+  ASSERT_EQ(attempt_tracer.GetHttpAnnotations().size(), 2u);
+  EXPECT_EQ(attempt_tracer.GetHttpAnnotations()[0u].http_type(),
+            HttpAnnotation::Type::kStart);
+  EXPECT_EQ(attempt_tracer.GetHttpAnnotations()[1u].http_type(),
+            HttpAnnotation::Type::kHeadWritten);
+
+  // Step 4: Finish sends (HalfClose -> empty DATA frame with end_stream=true)
+  // and receive server Trailers-only.
+  std::shared_ptr<EventSequenceEndpoint::Step> half_close_step =
+      endpoint()->NewStep();
+  half_close_step->ThenExpectWrite({helper_.SerializedEmptyDataFrame(
+      /*stream_id=*/1u, /*end_stream=*/true)});
+  half_close_step->ThenPerformRead({helper_.SerializedHeaderFrame(
+      std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+      /*stream_id=*/1u,
+      /*end_headers=*/true, /*end_stream=*/true)});
+
+  initiator.SpawnGuarded("test-finish-sends", [initiator]() mutable {
+    return Seq([initiator]() mutable { return initiator.FinishSends(); },
+               []() { return absl::OkStatus(); });
+  });
+
+  half_close_step->Wait();
+
+  // Step 5: Verify kEnd is now recorded as the 3rd annotation.
+  ValidateHttpAnnotations(attempt_tracer.GetHttpAnnotations());
+
+  // Step 6: Tear down the transport cleanly.
+  const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get());
+  teardown_step->Wait();
+}
+
+TEST_F(Http2ClientTransportTest,
+       TestHttp2ClientTransportZeroLengthContinuationFlood) {
+  // Verifies end-to-end zero-length CONTINUATION flood handling on the client.
+  ExecCtx ctx;
+
+  // Step 1: Initialize the transport and exchange settings.
+  InitTransport(GetChannelArgs().Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
+  SpawnTransportLoopsAndExchangeSettings();
+
+  StrictMock<MockFunction<void()>> on_done;
+  EXPECT_CALL(on_done, Call());
+
+  // Step 2: Client starts stream 1, and server responds with an empty HEADERS
+  // frame followed by kMaxNoopContinuationFrames - 1 empty CONTINUATION frames
+  // without END_HEADERS. No GOAWAY should be written yet.
+  const std::shared_ptr<EventSequenceEndpoint::Step> step1 =
+      endpoint()->NewStep();
+  step1->ThenExpectWrite({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false),
+  });
+  step1->ThenPerformRead([this](SliceBuffer& buffer) {
+    buffer.Append(Slice(helper_
+                            .SerializedHeaderFrame("", /*stream_id=*/1u,
+                                                   /*end_headers=*/false,
+                                                   /*end_stream=*/false)
+                            .TakeCSlice()));
+    for (uint16_t i = 0u; i < kMaxNoopContinuationFrames - 1u; ++i) {
+      buffer.Append(
+          Slice(helper_
+                    .SerializedContinuationFrame("", /*stream_id=*/1u,
+                                                 /*end_headers=*/false)
+                    .TakeCSlice()));
+    }
+  });
+
+  bool trailing_metadata_received = false;
+  CallInitiator initiator = StartCall(TestInitialMetadata());
+  initiator.SpawnInfallible(
+      "test-wait",
+      [initiator, &on_done, &trailing_metadata_received]() mutable {
+        return Seq(
+            initiator.PullServerTrailingMetadata(),
+            [&on_done,
+             &trailing_metadata_received](ServerMetadataHandle metadata) {
+              trailing_metadata_received = true;
+              EXPECT_EQ(metadata->get(GrpcStatusMetadata()),
+                        GRPC_STATUS_RESOURCE_EXHAUSTED);
+              EXPECT_THAT(
+                  metadata->get_pointer(GrpcMessageMetadata()),
+                  ::testing::Pointee(::testing::Property(
+                      &Slice::as_string_view,
+                      GrpcErrors::kTooManyZeroLengthContinuationFrames)));
+              on_done.Call();
+              return Empty{};
+            });
+      });
+
+  step1->Wait();
+  event_engine()->Tick();
+  EXPECT_FALSE(trailing_metadata_received);
+
+  // Step 3: Server sends the kMaxNoopContinuationFrames-th empty CONTINUATION
+  // frame without END_HEADERS. Verify that the client sends
+  // GOAWAY(ENHANCE_YOUR_CALM) and RST_STREAM(ENHANCE_YOUR_CALM) for stream 1.
+  const std::shared_ptr<EventSequenceEndpoint::Step> step2 =
+      endpoint()->NewStep();
+  step2->ThenPerformRead({
+      helper_.SerializedContinuationFrame("", /*stream_id=*/1u,
+                                          /*end_headers=*/false),
+  });
+  step2->ThenExpectWrite({
+      helper_.SerializedGoawayFrame(
+          /*debug_data=*/GrpcErrors::kTooManyZeroLengthContinuationFrames,
+          /*last_stream_id=*/0u,
+          /*error_code=*/
+          static_cast<uint32_t>(Http2ErrorCode::kEnhanceYourCalm)),
+      helper_.SerializedResetStreamFrame(
+          /*stream_id=*/1u,
+          /*error_code=*/
+          static_cast<uint32_t>(Http2ErrorCode::kEnhanceYourCalm)),
+  });
+  step2->Wait();
+  event_engine()->Tick();
+  EXPECT_TRUE(trailing_metadata_received);
 }
 
 TEST_F(Http2ClientTransportTest,

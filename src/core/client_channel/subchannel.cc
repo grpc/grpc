@@ -1017,6 +1017,33 @@ BackOff::Options ParseArgsForBackoffValues(const ChannelArgs& args,
       .set_max_backoff(max_backoff);
 }
 
+ChannelArgs ApplyProxyMapper(ChannelArgs args, const SubchannelKey& key,
+                             grpc_resolved_address* address_for_connect) {
+  // Check proxy mapper to determine address to connect to and channel
+  // args to use.
+  *address_for_connect = CoreConfiguration::Get()
+                             .proxy_mapper_registry()
+                             .MapAddress(key.address(), &args)
+                             .value_or(key.address());
+  return args;
+}
+
+ChannelArgs MaybeAddChannelzNode(ChannelArgs args, const SubchannelKey& key) {
+  const bool channelz_enabled = args.GetBool(GRPC_ARG_ENABLE_CHANNELZ)
+                                    .value_or(GRPC_ENABLE_CHANNELZ_DEFAULT);
+  if (!channelz_enabled) return args;
+  const size_t channel_tracer_max_memory =
+      Clamp(args.GetInt(GRPC_ARG_MAX_CHANNEL_TRACE_EVENT_MEMORY_PER_NODE)
+                .value_or(GRPC_MAX_CHANNEL_TRACE_EVENT_MEMORY_PER_NODE_DEFAULT),
+            0, INT_MAX);
+  auto channelz_node = MakeRefCounted<channelz::SubchannelNode>(
+      grpc_sockaddr_to_uri(&key.address()).value_or("<unknown address type>"),
+      channel_tracer_max_memory);
+  GRPC_CHANNELZ_LOG(channelz_node) << "subchannel created";
+  channelz_node->SetChannelArgs(args);
+  return args.SetObject<channelz::BaseNode>(std::move(channelz_node));
+}
+
 }  // namespace
 
 Subchannel::Subchannel(SubchannelKey key,
@@ -1027,8 +1054,11 @@ Subchannel::Subchannel(SubchannelKey key,
                                      : nullptr),
       key_(std::move(key)),
       created_from_endpoint_(args.Contains(GRPC_ARG_SUBCHANNEL_ENDPOINT)),
-      args_(args),
+      args_(MaybeAddChannelzNode(
+          ApplyProxyMapper(args, key_, &address_for_connect_), key_)),
       pollset_set_(grpc_pollset_set_create()),
+      channelz_node_(args_.GetObjectRef<channelz::BaseNode>()
+                         .TakeAsSubclass<channelz::SubchannelNode>()),
       connector_(std::move(connector)),
       watcher_list_(this),
       work_serializer_(args_.GetObjectRef<EventEngine>()),
@@ -1058,28 +1088,6 @@ Subchannel::Subchannel(SubchannelKey key,
   global_stats().IncrementClientSubchannelsCreated();
   GRPC_CLOSURE_INIT(&on_connecting_finished_, OnConnectingFinished, this,
                     grpc_schedule_on_exec_ctx);
-  // Check proxy mapper to determine address to connect to and channel
-  // args to use.
-  address_for_connect_ = CoreConfiguration::Get()
-                             .proxy_mapper_registry()
-                             .MapAddress(key_.address(), &args_)
-                             .value_or(key_.address());
-  // Initialize channelz.
-  const bool channelz_enabled = args_.GetBool(GRPC_ARG_ENABLE_CHANNELZ)
-                                    .value_or(GRPC_ENABLE_CHANNELZ_DEFAULT);
-  if (channelz_enabled) {
-    const size_t channel_tracer_max_memory = Clamp(
-        args_.GetInt(GRPC_ARG_MAX_CHANNEL_TRACE_EVENT_MEMORY_PER_NODE)
-            .value_or(GRPC_MAX_CHANNEL_TRACE_EVENT_MEMORY_PER_NODE_DEFAULT),
-        0, INT_MAX);
-    channelz_node_ = MakeRefCounted<channelz::SubchannelNode>(
-        grpc_sockaddr_to_uri(&key_.address())
-            .value_or("<unknown address type>"),
-        channel_tracer_max_memory);
-    GRPC_CHANNELZ_LOG(channelz_node_) << "subchannel created";
-    channelz_node_->SetChannelArgs(args_);
-    args_ = args_.SetObject<channelz::BaseNode>(channelz_node_);
-  }
 }
 
 Subchannel::~Subchannel() {
@@ -1137,7 +1145,6 @@ void Subchannel::ThrottleKeepaliveTimeLocked(Duration new_keepalive_time) {
     GRPC_TRACE_LOG(subchannel, INFO)
         << "subchannel " << this << " " << key_.ToString()
         << ": throttling keepalive time to " << new_keepalive_time;
-    args_ = args_.Set(GRPC_ARG_KEEPALIVE_TIME_MS, new_keepalive_time.millis());
   }
 }
 
@@ -1346,6 +1353,11 @@ void Subchannel::StartConnectingLocked() {
   args.deadline = std::max(next_attempt_time_, min_deadline);
   args.channel_args =
       args_.Set(GRPC_ARG_MAX_CONCURRENT_STREAMS_REJECT_ON_CLIENT, true);
+  // Apply the throttled keepalive time, if any, to the new connection.
+  if (keepalive_time_ > Duration::Zero()) {
+    args.channel_args = args.channel_args.Set(GRPC_ARG_KEEPALIVE_TIME_MS,
+                                              keepalive_time_.millis());
+  }
   WeakRef(DEBUG_LOCATION, "Connect").release();  // Ref held by callback.
   connector_->Connect(args, &connecting_result_, &on_connecting_finished_);
 }
