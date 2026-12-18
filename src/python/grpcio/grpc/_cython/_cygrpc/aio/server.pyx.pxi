@@ -409,8 +409,8 @@ cdef class _SyncServicerContext:
 
     cdef _record_setting(self, object setter, tuple args):
         # Runs on a worker thread. `setter` is a function of `_ServicerContext`,
-        # not a method bound to the `self.context` of this RPC. This prevents on
-        # a free-threading builds keeping `RPCState` alive.
+        # not a method bound to the context of this RPC. This prevents keeping
+        # `RPCState` alive on free-threading builds.
         with self._state_lock:
             if self._is_finished_locked():
                 return
