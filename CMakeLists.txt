@@ -22463,6 +22463,7 @@ add_executable(http2_transport_stats_test
   test/core/event_engine/event_engine_test_utils.cc
   test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.cc
   test/core/transport/chttp2/http2_transport_stats_test.cc
+  test/core/transport/util/mock_promise_endpoint.cc
 )
 if(WIN32 AND MSVC)
   if(BUILD_SHARED_LIBS)
