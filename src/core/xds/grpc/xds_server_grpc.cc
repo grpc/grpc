@@ -143,9 +143,12 @@ std::vector<RefCountedPtr<const CallCredsConfig>> ParseXdsBootstrapCallCreds(
       if (CoreConfiguration::Get().call_creds_registry().IsSupported(
               creds.type)) {
         ValidationErrors::ScopedField field(errors, ".config");
-        call_creds_configs.push_back(
+        auto call_creds_config =
             CoreConfiguration::Get().call_creds_registry().ParseConfig(
-                creds.type, Json::FromObject(creds.config), args, errors));
+                creds.type, Json::FromObject(creds.config), args, errors);
+        if (call_creds_config != nullptr) {
+          call_creds_configs.push_back(std::move(call_creds_config));
+        }
       }
     }
   }
@@ -223,6 +226,10 @@ std::string GrpcXdsServerTarget::Key() const {
     StrAppend(result, "}");
   }
   for (const auto& call_creds_config : call_creds_configs_) {
+    if (call_creds_config == nullptr) {
+      StrAppend(result, ", call_creds=null");
+      continue;
+    }
     StrAppend(result, ", call_creds={type=");
     StrAppend(result, call_creds_config->type());
     StrAppend(result, ", config=");
@@ -252,16 +259,22 @@ std::string GrpcXdsServerTarget::Key() const {
 bool GrpcXdsServerTarget::Equals(const XdsServerTarget& other) const {
   const auto& o = DownCast<const GrpcXdsServerTarget&>(other);
   if (server_uri_ != o.server_uri_) return false;
-  if (channel_creds_config_->type() != o.channel_creds_config_->type() ||
-      !channel_creds_config_->Equals(*o.channel_creds_config_)) {
+  if (channel_creds_config_ == nullptr || o.channel_creds_config_ == nullptr) {
+    if (channel_creds_config_ != o.channel_creds_config_) return false;
+  } else if (channel_creds_config_->type() != o.channel_creds_config_->type() ||
+             !channel_creds_config_->Equals(*o.channel_creds_config_)) {
     return false;
   }
   if (call_creds_configs_.size() != o.call_creds_configs_.size()) {
     return false;
   }
   for (size_t i = 0; i < call_creds_configs_.size(); ++i) {
-    if (call_creds_configs_[i]->type() != o.call_creds_configs_[i]->type() ||
-        !call_creds_configs_[i]->Equals(*o.call_creds_configs_[i])) {
+    if (call_creds_configs_[i] == nullptr ||
+        o.call_creds_configs_[i] == nullptr) {
+      if (call_creds_configs_[i] != o.call_creds_configs_[i]) return false;
+    } else if (call_creds_configs_[i]->type() !=
+                   o.call_creds_configs_[i]->type() ||
+               !call_creds_configs_[i]->Equals(*o.call_creds_configs_[i])) {
       return false;
     }
   }

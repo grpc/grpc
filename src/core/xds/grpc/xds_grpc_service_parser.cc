@@ -151,8 +151,11 @@ GrpcXdsServerTarget ParseXdsGrpcService(
           errors->AddError("can't decode config");
           continue;
         }
-        call_creds_configs.push_back(
-            registry.ParseProto(extension->type, *serialized_config, errors));
+        auto call_creds_config =
+            registry.ParseProto(extension->type, *serialized_config, errors);
+        if (call_creds_config != nullptr) {
+          call_creds_configs.push_back(std::move(call_creds_config));
+        }
       }
     }
   } else {

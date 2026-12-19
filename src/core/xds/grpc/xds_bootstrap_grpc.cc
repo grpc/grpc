@@ -182,6 +182,11 @@ std::string GrpcXdsBootstrap::AllowedGrpcService::ToString() const {
     is_first = false;
   }
   for (const auto& call_creds_config : call_creds_configs) {
+    if (call_creds_config == nullptr) {
+      StrAppend(result, is_first ? "call_creds=null" : ", call_creds=null");
+      is_first = false;
+      continue;
+    }
     StrAppend(result, is_first ? "call_creds={type=" : ", call_creds={type=");
     StrAppend(result, call_creds_config->type());
     StrAppend(result, ", config=");

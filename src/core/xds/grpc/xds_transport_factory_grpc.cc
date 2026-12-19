@@ -94,6 +94,7 @@ RefCountedPtr<grpc_call_credentials> GetCallCredsForTransport(
     RefCountedPtr<grpc_call_credentials> creds =
         CoreConfiguration::Get().call_creds_registry().CreateCallCreds(
             call_creds_config);
+    if (creds == nullptr) continue;
     if (call_creds == nullptr) {
       call_creds = std::move(creds);
     } else {
