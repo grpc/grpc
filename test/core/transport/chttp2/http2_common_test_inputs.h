@@ -48,6 +48,7 @@
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 
 namespace grpc_core {
 namespace http2 {
@@ -200,7 +201,7 @@ inline std::vector<Http2Frame> ParseFrames(SliceBuffer& buffer) {
       break;
     }
     uint8_t header_bytes[kFrameHeaderSize];
-    buffer.MoveFirstNBytesIntoBuffer(kFrameHeaderSize, header_bytes);
+    buffer.MoveFirstNBytesIntoBuffer(absl::MakeSpan(header_bytes));
     const Http2FrameHeader header = Http2FrameHeader::Parse(header_bytes);
     if (buffer.Length() < header.length) {
       ADD_FAILURE() << "Truncated HTTP/2 frame payload for "
@@ -430,20 +431,20 @@ class Http2TransportTest : public util::testing::TransportTest {
 
   uint64_t VerifyPingFrameAndReturnOpaqueId(SliceBuffer& buffer,
                                             const bool is_ack) const {
-    char out_buffer[kFrameHeaderSize + 1] = {};
+    uint8_t out_buffer[kFrameHeaderSize];
     // Extract the header (first 9 bytes)
-    buffer.CopyFirstNBytesIntoBuffer(kFrameHeaderSize, out_buffer);
+    buffer.CopyFirstNBytesIntoBuffer(absl::MakeSpan(out_buffer));
 
     // Verify it looks like a PING frame.
     // Construct a PING frame with opaque=0 and compare the frame header.
     transport::testing::EventEngineSlice expect_slice =
         helper_.SerializedPingFrame(/*ack=*/is_ack, /*opaque=*/0);
-    char expect_buffer[kFrameHeaderSize + 1] = {};
+    uint8_t expect_buffer[kFrameHeaderSize];
     SliceBuffer sb;
     sb.Append(Slice(grpc_slice_copy(expect_slice.c_slice())));
-    sb.CopyFirstNBytesIntoBuffer(kFrameHeaderSize, expect_buffer);
-    EXPECT_EQ(absl::string_view(out_buffer, kFrameHeaderSize),
-              absl::string_view(expect_buffer, kFrameHeaderSize));
+    sb.CopyFirstNBytesIntoBuffer(absl::MakeSpan(expect_buffer));
+    EXPECT_EQ(absl::MakeConstSpan(out_buffer),
+              absl::MakeConstSpan(expect_buffer));
 
     // Extract Opaque ID from payload
     MutableSlice mutable_slice = buffer.JoinIntoSlice().TakeMutable();

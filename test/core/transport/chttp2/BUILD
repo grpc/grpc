@@ -823,6 +823,7 @@ grpc_cc_library(
         "absl/log:log",
         "absl/status",
         "absl/strings",
+        "absl/types:span",
         "gtest",
     ],
     deps = [
@@ -1164,6 +1165,7 @@ grpc_cc_test(
         "absl/log:log",
         "absl/status",
         "absl/time",
+        "absl/types:span",
         "gtest",
     ],
     uses_polling = False,

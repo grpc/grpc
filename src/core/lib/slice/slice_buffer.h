@@ -108,21 +108,9 @@ class SliceBuffer {
     grpc_slice_buffer_trim_end_no_inline(&slice_buffer_, n, nullptr);
   }
 
-  /// Move the first n bytes of the SliceBuffer into a memory pointed to by
-  /// dst.
-  void MoveFirstNBytesIntoBuffer(size_t n, void* dst) {
-    grpc_slice_buffer_move_first_into_buffer(&slice_buffer_, n, dst);
-  }
-
   /// Copy and consume the prefix that fills dst.
   void MoveFirstNBytesIntoBuffer(absl::Span<uint8_t> dst) {
     MoveSliceBufferPrefix(slice_buffer_, dst);
-  }
-
-  /// Copy the first n bytes of the SliceBuffer into a memory pointed to by
-  /// dst. The original SliceBuffer remains unchanged.
-  void CopyFirstNBytesIntoBuffer(size_t n, void* dst) {
-    grpc_slice_buffer_copy_first_into_buffer(&slice_buffer_, n, dst);
   }
 
   /// Copy the prefix that fills dst.

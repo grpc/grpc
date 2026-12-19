@@ -212,22 +212,23 @@ void Http2SettingsHandshaker::OnReadDoneLocked(absl::Status error) {
   read_buffer_.TakeAndAppend(args_->read_buffer);
   // On the server, validate and consume the 24-byte client connection preface.
   if (!prefix_read_) {
-    const size_t len =
-        std::min(read_buffer_.Length(), GRPC_CHTTP2_CLIENT_CONNECT_STRLEN);
     uint8_t buf[GRPC_CHTTP2_CLIENT_CONNECT_STRLEN];
-    read_buffer_.CopyFirstNBytesIntoBuffer(len, buf);
-    if (memcmp(buf, GRPC_CHTTP2_CLIENT_CONNECT_STRING, len) != 0) {
+    const auto preface = absl::MakeSpan(buf);
+    const auto available =
+        preface.first(std::min(read_buffer_.Length(), preface.size()));
+    read_buffer_.CopyFirstNBytesIntoBuffer(available);
+    if (memcmp(available.data(), GRPC_CHTTP2_CLIENT_CONNECT_STRING,
+               available.size()) != 0) {
       read_done_ = true;
       HandshakeFailedLocked(
           GRPC_ERROR_CREATE("Connect string mismatch in HTTP/2 preface"));
       return;
     }
-    if (len < GRPC_CHTTP2_CLIENT_CONNECT_STRLEN) {
+    if (available.size() < preface.size()) {
       StartReadLocked();
       return;
     }
-    read_buffer_.MoveFirstNBytesIntoBuffer(GRPC_CHTTP2_CLIENT_CONNECT_STRLEN,
-                                           buf);
+    read_buffer_.MoveFirstNBytesIntoBuffer(preface);
     prefix_read_ = true;
   }
   // Read and validate the 9-byte SETTINGS frame header.
@@ -237,7 +238,8 @@ void Http2SettingsHandshaker::OnReadDoneLocked(absl::Status error) {
       return;
     }
     uint8_t buf[kFrameHeaderSize];
-    read_buffer_.CopyFirstNBytesIntoBuffer(kFrameHeaderSize, buf);
+    const auto header_bytes = absl::MakeSpan(buf);
+    read_buffer_.CopyFirstNBytesIntoBuffer(header_bytes);
     Http2FrameHeader hdr = Http2FrameHeader::Parse(buf);
     if (hdr.type != GRPC_CHTTP2_FRAME_SETTINGS || hdr.flags != 0) {
       read_done_ = true;
@@ -266,7 +268,7 @@ void Http2SettingsHandshaker::OnReadDoneLocked(absl::Status error) {
                           hdr.length, settings_.acked().max_frame_size())));
       return;
     }
-    read_buffer_.MoveFirstNBytesIntoBuffer(kFrameHeaderSize, buf);
+    read_buffer_.MoveFirstNBytesIntoBuffer(header_bytes);
     frame_header_ = hdr;
   }
   // Wait for the full SETTINGS frame payload, then parse and apply it.
