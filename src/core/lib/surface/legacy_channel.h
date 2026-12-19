@@ -45,6 +45,8 @@ namespace grpc_core {
 
 class LegacyChannel final : public Channel {
  public:
+  // If args contains a Transport, takes ownership of it and orphans it even if
+  // channel stack initialization fails.
   static absl::StatusOr<RefCountedPtr<Channel>> Create(
       std::string target, ChannelArgs args,
       grpc_channel_stack_type channel_stack_type);

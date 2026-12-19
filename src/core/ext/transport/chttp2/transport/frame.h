@@ -295,6 +295,12 @@ struct Http2FrameCountTracker {
 http2::Http2Status ValidateSettingsValues(
     std::vector<Http2SettingsFrame::Setting>& list);
 
+// Validates the 9-byte header of an initial SETTINGS frame before its payload
+// is read.
+http2::Http2Status ValidateInitialSettingsFrameHeader(
+    const Http2FrameHeader& hdr, uint32_t max_frame_size_setting,
+    bool is_client);
+
 // The checks in this function MUST be done before the frame payload is read.
 http2::Http2Status ValidateFrameHeader(
     const uint32_t max_frame_size_setting,
