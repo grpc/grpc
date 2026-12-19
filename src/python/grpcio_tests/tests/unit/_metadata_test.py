@@ -171,6 +171,23 @@ def get_method_handlers(test):
     }
 
 
+class _OverReportedLengthMetadata:
+    """Metadata sequence whose len() over-reports what it yields.
+
+    len() claims 1000 entries but the iterator yields only the two real
+    invocation-metadata pairs. Before the fix, _store_c_metadata sized
+    its gpr_malloc from len() and left 998 entries uninitialized for
+    core to read (groomed crash: SIGBUS); after the fix the sequence is
+    materialized once and the call proceeds with the two real pairs.
+    """
+
+    def __len__(self):
+        return 1000
+
+    def __iter__(self):
+        return iter(_INVOCATION_METADATA)
+
+
 class MetadataTest(unittest.TestCase):
     def setUp(self):
         self._server = test_common.test_server()
@@ -194,6 +211,31 @@ class MetadataTest(unittest.TestCase):
         )
         unused_response, call = multi_callable.with_call(
             _REQUEST, metadata=_INVOCATION_METADATA
+        )
+        self.assertTrue(
+            test_common.metadata_transmitted(
+                _EXPECTED_INITIAL_METADATA, call.initial_metadata()
+            )
+        )
+        self.assertTrue(
+            test_common.metadata_transmitted(
+                _EXPECTED_TRAILING_METADATA, call.trailing_metadata()
+            )
+        )
+
+    def testUnaryUnaryWithOverReportedLengthMetadata(self):
+        # Regression test for L947-C9: a metadata sequence whose len()
+        # over-reports (1000) what its iterator yields (2 pairs) must
+        # not crash the process; the call completes with the two real
+        # pairs transmitted. (On a plain run the unfixed code usually
+        # survives too -- the crash needs heap grooming -- so this is a
+        # correctness assertion, not a deterministic crash reproducer.)
+        multi_callable = self._channel.unary_unary(
+            grpc._common.fully_qualified_method(_SERVICE_NAME, _UNARY_UNARY),
+            _registered_method=True,
+        )
+        unused_response, call = multi_callable.with_call(
+            _REQUEST, metadata=_OverReportedLengthMetadata()
         )
         self.assertTrue(
             test_common.metadata_transmitted(

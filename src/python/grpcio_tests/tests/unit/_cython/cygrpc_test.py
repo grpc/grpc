@@ -42,6 +42,37 @@ def _metadata_plugin(context, callback):
     )
 
 
+_SERVER_LYING_METADATA = (
+    (b"a", b"1"),
+    (b"b", b"2"),
+    (b"c", b"3"),
+    (b"d", b"4"),
+    (b"e", b"5"),
+)
+_EXPECTED_SERVER_METADATA = (
+    ("a", "1"),
+    ("b", "2"),
+    ("c", "3"),
+    ("d", "4"),
+    ("e", "5"),
+)
+
+
+class _UnderReportedLengthMetadata:
+    """Metadata sequence whose len() under-reports what it yields.
+
+    len() claims 1 entry but the iterator yields 5 pairs. Before the
+    fix, _store_c_metadata sized its gpr_malloc for 1 entry and wrote
+    5, corrupting the heap (malloc(): corrupted top size, SIGABRT).
+    """
+
+    def __len__(self):
+        return 1
+
+    def __iter__(self):
+        return iter(_SERVER_LYING_METADATA)
+
+
 class TypeSmokeTest(unittest.TestCase):
     def testCompletionQueueUpDown(self):
         completion_queue = cygrpc.CompletionQueue()
@@ -435,6 +466,165 @@ class ServerClientMixin:
 
         del client_call
         del server_call
+
+    def _echo_with_server_metadata(
+        self,
+        server_initial_metadata,
+        expected_initial_metadata,
+        server_trailing_metadata,
+        expected_trailing_metadata,
+    ):
+        """Echo RPC asserting the server metadata reaches the client.
+
+        Mirrors test_echo, but the server's initial/trailing metadata are
+        caller-supplied so a lying sequence can be passed for either
+        side. The expected_* arguments are the pairs the client must
+        receive (for a lying sequence, the pairs its iterator yields).
+        Returns nothing; asserts the client receives the message and
+        the expected metadata on both sides.
+        """
+        DEADLINE = time.time() + 5
+        REQUEST = b"in death a member of project mayhem has a name"
+        RESPONSE = b"his name is robert paulson"
+        METHOD = b"twinkies"
+
+        server_request_tag = object()
+        request_call_result = self.server.request_call(
+            self.server_completion_queue,
+            self.server_completion_queue,
+            server_request_tag,
+        )
+        self.assertEqual(cygrpc.CallError.ok, request_call_result)
+
+        client_call_tag = object()
+        client_call = self.client_channel.integrated_call(
+            0,
+            METHOD,
+            self.host_argument,
+            DEADLINE,
+            (),
+            None,
+            [
+                (
+                    [
+                        cygrpc.SendInitialMetadataOperation(
+                            (), _EMPTY_FLAGS
+                        ),
+                        cygrpc.SendMessageOperation(REQUEST, _EMPTY_FLAGS),
+                        cygrpc.SendCloseFromClientOperation(_EMPTY_FLAGS),
+                        cygrpc.ReceiveInitialMetadataOperation(_EMPTY_FLAGS),
+                        cygrpc.ReceiveMessageOperation(_EMPTY_FLAGS),
+                        cygrpc.ReceiveStatusOnClientOperation(_EMPTY_FLAGS),
+                    ],
+                    client_call_tag,
+                ),
+            ],
+        )
+        client_event_future = test_utilities.SimpleFuture(
+            self.client_channel.next_call_event
+        )
+
+        request_event = self.server_completion_queue.poll(deadline=DEADLINE)
+        self.assertEqual(
+            cygrpc.CompletionType.operation_complete,
+            request_event.completion_type,
+        )
+        self.assertIsInstance(request_event.call, cygrpc.Call)
+        self.assertIs(server_request_tag, request_event.tag)
+
+        server_call_tag = object()
+        server_call = request_event.call
+        server_start_batch_result = server_call.start_server_batch(
+            [
+                cygrpc.ReceiveMessageOperation(_EMPTY_FLAGS),
+            ],
+            server_call_tag,
+        )
+        self.assertEqual(cygrpc.CallError.ok, server_start_batch_result)
+
+        server_message_event = self.server_completion_queue.poll(
+            deadline=DEADLINE
+        )
+        self.assertEqual(
+            cygrpc.CompletionType.operation_complete,
+            server_message_event.completion_type,
+        )
+
+        server_call_tag = object()
+        server_start_batch_result = server_call.start_server_batch(
+            [
+                cygrpc.SendInitialMetadataOperation(
+                    server_initial_metadata, _EMPTY_FLAGS
+                ),
+                cygrpc.SendMessageOperation(RESPONSE, _EMPTY_FLAGS),
+                cygrpc.ReceiveCloseOnServerOperation(_EMPTY_FLAGS),
+                cygrpc.SendStatusFromServerOperation(
+                    server_trailing_metadata,
+                    cygrpc.StatusCode.ok,
+                    b"",
+                    _EMPTY_FLAGS,
+                ),
+            ],
+            server_call_tag,
+        )
+        self.assertEqual(cygrpc.CallError.ok, server_start_batch_result)
+
+        server_event = self.server_completion_queue.poll(deadline=DEADLINE)
+        client_event = client_event_future.result()
+
+        self.assertEqual(
+            cygrpc.CompletionType.operation_complete,
+            server_event.completion_type,
+        )
+        self.assertTrue(client_event.success)
+        for client_result in client_event.batch_operations:
+            if (
+                client_result.type()
+                == cygrpc.OperationType.receive_initial_metadata
+            ):
+                self.assertTrue(
+                    test_common.metadata_transmitted(
+                        expected_initial_metadata,
+                        client_result.initial_metadata(),
+                    )
+                )
+            elif client_result.type() == cygrpc.OperationType.receive_message:
+                self.assertEqual(RESPONSE, client_result.message())
+            elif (
+                client_result.type()
+                == cygrpc.OperationType.receive_status_on_client
+            ):
+                self.assertTrue(
+                    test_common.metadata_transmitted(
+                        expected_trailing_metadata,
+                        client_result.trailing_metadata(),
+                    )
+                )
+                self.assertEqual(
+                    cygrpc.StatusCode.ok, client_result.code()
+                )
+
+        del client_call
+        del server_call
+
+    def test_server_initial_metadata_length_mismatch(self):
+        # Regression test for L959-C4: a server-side initial-metadata
+        # sequence whose len() under-reports (1) what its iterator
+        # yields (5 pairs) must not abort the process; the call
+        # completes and the client receives exactly the 5 pairs.
+        self._echo_with_server_metadata(
+            _UnderReportedLengthMetadata(), _EXPECTED_SERVER_METADATA, (), ()
+        )
+
+    def test_server_trailing_metadata_length_mismatch(self):
+        # Regression test for L959-C3: a server-side trailing-metadata
+        # sequence whose len() under-reports (1) what its iterator
+        # yields (5 pairs) must not abort the process; the call
+        # completes and the client receives exactly the 5 pairs as
+        # trailing metadata.
+        self._echo_with_server_metadata(
+            (), (), _UnderReportedLengthMetadata(), _EXPECTED_SERVER_METADATA
+        )
 
     def test_6522(self):
         DEADLINE = time.time() + 5
