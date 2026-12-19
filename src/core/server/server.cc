@@ -1394,6 +1394,18 @@ void Server::Start() {
   starting_cv_.Signal();
 }
 
+absl::Status Server::LegacyAddConnection(OrphanablePtr<Transport> transport,
+                                         grpc_pollset* accepting_pollset,
+                                         const ChannelArgs& args) {
+  GRPC_LATENT_SEE_SCOPE("Server::LegacyAddConnection");
+  GRPC_TRACE_LOG(server, INFO)
+      << "[server " << this
+      << "] LegacyAddConnection(transport=" << transport.get() << ")";
+  GRPC_DCHECK(IsServerConnectionManagementEnabled());
+  if (transport == nullptr) return absl::UnavailableError("handshake failed");
+  return SetupTransport(transport.release(), accepting_pollset, args);
+}
+
 grpc_error_handle Server::SetupTransport(Transport* transport,
                                          grpc_pollset* accepting_pollset,
                                          const ChannelArgs& args) {
