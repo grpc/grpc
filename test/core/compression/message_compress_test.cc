@@ -171,6 +171,107 @@ TEST(MessageCompressTest, MaxOutputSizeExceeded) {
                                        "Decompressed message larger than max"));
 }
 
+TEST(MessageCompressTest, MaxOutputSizeExactBoundary) {
+  grpc_core::ExecCtx exec_ctx;
+  const grpc_compression_algorithm kAlgos[] = {GRPC_COMPRESS_DEFLATE,
+                                               GRPC_COMPRESS_GZIP};
+
+  auto compress_repeated = [](grpc_compression_algorithm algo, size_t len) {
+    grpc_core::SliceBuffer input;
+    input.Append(grpc_core::Slice(repeated('a', len)));
+    auto compressed = grpc_core::MessageCompress(algo, input);
+    EXPECT_TRUE(compressed.has_value());
+    return std::move(*compressed);
+  };
+
+  for (auto algo : kAlgos) {
+    // Payloads exceeding max_output_size by 1 byte or up to OUTPUT_BLOCK_SIZE-1
+    // bytes must be rejected (no off-by-one-block bypass).
+    struct ExceedCase {
+      size_t payload_len;
+      uint32_t max_output_size;
+    };
+    const ExceedCase kExceedCases[] = {
+        {513, 512}, {1023, 512}, {1025, 1024}, {2047, 1024}, {5119, 4096},
+    };
+    for (const auto& tc : kExceedCases) {
+      auto compressed = compress_repeated(algo, tc.payload_len);
+      auto res =
+          grpc_core::MessageDecompress(algo, compressed, tc.max_output_size);
+      EXPECT_EQ(res.status(), absl::ResourceExhaustedError(
+                                  "Decompressed message larger than max"))
+          << "algo=" << algo << " payload_len=" << tc.payload_len
+          << " max_output_size=" << tc.max_output_size;
+    }
+
+    // Payloads equal to max_output_size must succeed, including exact multiples
+    // of OUTPUT_BLOCK_SIZE (1024) and 1-byte-fragmented input.
+    const size_t kExactSizes[] = {512, 1024, 2048};
+    for (size_t exact_len : kExactSizes) {
+      auto compressed = compress_repeated(algo, exact_len);
+      auto res = grpc_core::MessageDecompress(algo, compressed, exact_len);
+      ASSERT_TRUE(res.ok())
+          << res.status() << " algo=" << algo << " exact_len=" << exact_len;
+      EXPECT_EQ(res->Length(), exact_len);
+
+      // Split compressed input into 1-byte slices to exercise streaming flush.
+      grpc_slice_buffer split_raw;
+      grpc_slice_buffer_init(&split_raw);
+      grpc_split_slice_buffer(GRPC_SLICE_SPLIT_ONE_BYTE,
+                              compressed.c_slice_buffer(), &split_raw);
+      grpc_core::SliceBuffer split_sb;
+      grpc_slice_buffer_swap(&split_raw, split_sb.c_slice_buffer());
+      grpc_slice_buffer_destroy(&split_raw);
+      auto split_res = grpc_core::MessageDecompress(algo, split_sb, exact_len);
+      ASSERT_TRUE(split_res.ok()) << split_res.status() << " algo=" << algo
+                                  << " exact_len=" << exact_len;
+      EXPECT_EQ(split_res->Length(), exact_len);
+    }
+  }
+
+  // Valid compressed 0-byte payloads must succeed with max_output_size == 0.
+  {
+    // Standard empty zlib (deflate) stream and empty gzip stream.
+    grpc_core::SliceBuffer empty_deflate;
+    empty_deflate.Append(grpc_core::Slice::FromCopiedBuffer(
+        "\x78\x9c\x03\x00\x00\x00\x00\x01", 8));
+    auto deflate_res =
+        grpc_core::MessageDecompress(GRPC_COMPRESS_DEFLATE, empty_deflate, 0);
+    ASSERT_TRUE(deflate_res.ok()) << deflate_res.status();
+    EXPECT_EQ(deflate_res->Length(), 0u);
+
+    grpc_core::SliceBuffer empty_gzip;
+    empty_gzip.Append(grpc_core::Slice::FromCopiedBuffer(
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x03\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00",
+        20));
+    auto gzip_res =
+        grpc_core::MessageDecompress(GRPC_COMPRESS_GZIP, empty_gzip, 0);
+    ASSERT_TRUE(gzip_res.ok()) << gzip_res.status();
+    EXPECT_EQ(gzip_res->Length(), 0u);
+  }
+
+  // Non-empty compressed payload must be rejected when max_output_size == 0.
+  {
+    auto compressed = compress_repeated(GRPC_COMPRESS_GZIP, 1024);
+    auto res = grpc_core::MessageDecompress(GRPC_COMPRESS_GZIP, compressed, 0);
+    EXPECT_EQ(res.status(), absl::ResourceExhaustedError(
+                                "Decompressed message larger than max"));
+  }
+
+  // Uncompressed GRPC_COMPRESS_NONE must also enforce max_output_size.
+  {
+    grpc_core::SliceBuffer input;
+    input.Append(grpc_core::Slice::FromCopiedString("hello"));
+    auto fail_res = grpc_core::MessageDecompress(GRPC_COMPRESS_NONE, input, 4);
+    EXPECT_EQ(fail_res.status(), absl::ResourceExhaustedError(
+                                     "Decompressed message larger than max"));
+    auto ok_res = grpc_core::MessageDecompress(GRPC_COMPRESS_NONE, input, 5);
+    ASSERT_TRUE(ok_res.ok()) << ok_res.status();
+    EXPECT_EQ(ok_res->JoinIntoString(), "hello");
+  }
+}
+
 TEST(MessageCompressTest, BadDecompressionDataCrc) {
   grpc_core::SliceBuffer input;
   size_t idx;

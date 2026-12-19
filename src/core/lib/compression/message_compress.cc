@@ -26,7 +26,9 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 #include "src/core/lib/slice/slice.h"
@@ -45,19 +47,28 @@ namespace {
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<SliceBuffer> ZlibBody(
     z_stream* zs, const SliceBuffer& input,
     int (*flate)(z_stream* zs, int flush),
-    std::optional<uint32_t> max_output_size) {
+    std::optional<size_t> max_output_size) {
   int r = Z_STREAM_END;  // Do not fail on an empty input.
   int flush;
   size_t i;
-  uint32_t remaining_output_size = max_output_size.value_or(UINT32_MAX);
+  size_t remaining_output_size = max_output_size.value_or(0);
   SliceBuffer output_sb;
   const uInt uint_max = ~uInt{0};
-  auto outbuf = MutableSlice::CreateUninitialized(
-      std::min<uint32_t>(remaining_output_size, OUTPUT_BLOCK_SIZE));
-
-  GRPC_CHECK(outbuf.length() <= uint_max);
-  zs->avail_out = static_cast<uInt>(outbuf.length());
-  zs->next_out = const_cast<uint8_t*>(outbuf.begin());
+  MutableSlice outbuf;
+  auto allocate_outbuf = [&]() {
+    // Allocate up to remaining + 1 bytes (capped at OUTPUT_BLOCK_SIZE) when
+    // bounded so zlib always has at least 1 byte of output space to finish
+    // stream trailers and detect output exceeding max_output_size.
+    const size_t chunk_size =
+        max_output_size.has_value()
+            ? std::min<size_t>(remaining_output_size, OUTPUT_BLOCK_SIZE - 1) + 1
+            : OUTPUT_BLOCK_SIZE;
+    outbuf = MutableSlice::CreateUninitialized(chunk_size);
+    GRPC_CHECK(outbuf.length() <= uint_max);
+    zs->avail_out = static_cast<uInt>(outbuf.length());
+    zs->next_out = const_cast<uint8_t*>(outbuf.begin());
+  };
+  allocate_outbuf();
   flush = Z_NO_FLUSH;
   for (i = 0; i < input.Count(); i++) {
     if (i == input.Count() - 1) {
@@ -66,31 +77,30 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<SliceBuffer> ZlibBody(
     GRPC_CHECK(input[i].length() <= uint_max);
     zs->avail_in = static_cast<uInt>(input[i].length());
     zs->next_in = const_cast<uint8_t*>(input[i].begin());
-    do {
-      if (zs->avail_out == 0) {
-        if (max_output_size.has_value() && remaining_output_size == 0) {
-          VLOG(2) << "zlib: max provided output size exceeded";
-          return absl::ResourceExhaustedError(
-              "Decompressed message larger than max");
-        }
-        output_sb.AppendIndexed(Slice(std::move(outbuf)));
-        outbuf = MutableSlice::CreateUninitialized(
-            std::min<uint32_t>(remaining_output_size, OUTPUT_BLOCK_SIZE));
-        // Update remaining output size to reflect the size of the slice we just
-        // filled with compressed / decompressed data.
-        if (max_output_size.has_value()) {
-          remaining_output_size -= outbuf.length();
-        }
-        GRPC_CHECK(outbuf.length() <= uint_max);
-        zs->avail_out = static_cast<uInt>(outbuf.length());
-        zs->next_out = const_cast<uint8_t*>(outbuf.begin());
-      }
+    for (;;) {
       r = flate(zs, flush);
       if (r < 0 && r != Z_BUF_ERROR /* not fatal */) {
         VLOG(2) << "zlib error (" << r << ")";
         return absl::InternalError("Decompression failed due to zlib error");
       }
-    } while (zs->avail_out == 0);
+      const size_t written = outbuf.length() - zs->avail_out;
+      if (max_output_size.has_value() && written > remaining_output_size) {
+        VLOG(2) << "zlib: max provided output size exceeded";
+        return absl::ResourceExhaustedError(
+            "Decompressed message larger than max");
+      }
+      if (zs->avail_out > 0) {
+        break;
+      }
+      if (max_output_size.has_value()) {
+        remaining_output_size -= outbuf.length();
+      }
+      output_sb.AppendIndexed(Slice(std::move(outbuf)));
+      allocate_outbuf();
+      if (r == Z_STREAM_END) {
+        break;
+      }
+    }
     if (zs->avail_in) {
       VLOG(2) << "zlib: not all input consumed";
       return absl::InternalError(
@@ -116,7 +126,12 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<SliceBuffer> ZlibBody(
 }
 
 void* ZallocGpr(void* /*opaque*/, unsigned int items, unsigned int size) {
-  return gpr_malloc(items * size);
+  if (size != 0 &&
+      static_cast<size_t>(items) >
+          std::numeric_limits<size_t>::max() / static_cast<size_t>(size)) {
+    return Z_NULL;
+  }
+  return gpr_malloc(static_cast<size_t>(items) * static_cast<size_t>(size));
 }
 
 void ZFreeGpr(void* /*opaque*/, void* address) { gpr_free(address); }
@@ -179,6 +194,10 @@ absl::StatusOr<SliceBuffer> MessageDecompress(
     std::optional<uint32_t> max_output_size) {
   switch (algorithm) {
     case GRPC_COMPRESS_NONE: {
+      if (max_output_size.has_value() && input.Length() > *max_output_size) {
+        return absl::ResourceExhaustedError(
+            "Decompressed message larger than max");
+      }
       SliceBuffer output;
       output.Append(input);
       return output;
