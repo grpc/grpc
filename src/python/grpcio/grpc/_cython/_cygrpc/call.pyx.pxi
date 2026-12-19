@@ -67,6 +67,8 @@ cdef class Call:
       return result
 
   def set_credentials(self, CallCredentials call_credentials not None):
+    if not self.is_valid:
+      raise ValueError("invalid call object cannot be used from Python")
     cdef grpc_call_credentials *c_call_credentials = call_credentials.c()
     cdef grpc_call_error call_error = grpc_call_set_credentials(
         self.c_call, c_call_credentials)
