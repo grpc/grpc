@@ -344,6 +344,7 @@ void Chttp2Connector::Connect(const Args& args, Result* result,
     args_ = args;
     result_ = result;
     notify_ = notify;
+    bound_endpoint_to_pollset_ = false;
   }
   // Check if there is an endpoint in channel args.
   OrphanablePtr<grpc_endpoint> endpoint;
@@ -369,6 +370,7 @@ void Chttp2Connector::Connect(const Args& args, Result* result,
         channel_args
             .Set(GRPC_ARG_TCP_HANDSHAKER_RESOLVED_ADDRESS, address.value())
             .Set(GRPC_ARG_TCP_HANDSHAKER_BIND_ENDPOINT_TO_POLLSET, 1);
+    bound_endpoint_to_pollset_ = (args_.interested_parties != nullptr);
   }
   handshake_mgr_ = MakeRefCounted<HandshakeManager>();
   CoreConfiguration::Get().handshaker_registry().AddHandshakers(
@@ -394,6 +396,16 @@ void Chttp2Connector::Shutdown(grpc_error_handle error) {
 
 void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
   MutexLock lock(mu_);
+  const bool bound_endpoint_to_pollset =
+      std::exchange(bound_endpoint_to_pollset_, false);
+  if (bound_endpoint_to_pollset && result.ok() &&
+      (*result)->endpoint != nullptr) {
+    // Undo the pollset_set binding added by TCPConnectHandshaker for the
+    // handshake. For v1 transports, Subchannel::PublishTransportLocked() will
+    // re-bind via StartWatch() (and unbind on disconnect/StopWatch()).
+    grpc_endpoint_delete_from_pollset_set((*result)->endpoint.get(),
+                                          args_.interested_parties);
+  }
   if (!result.ok() || shutdown_) {
     if (result.ok()) {
       result = GRPC_ERROR_CREATE("connector shutdown");
@@ -406,8 +418,7 @@ void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
         (*result)->args.GetObject<Http2SettingsHandshakeResult>();
     GRPC_CHECK_NE(settings_handshake_result, nullptr);
     result_->max_concurrent_streams =
-        settings_handshake_result->peer_initial_settings()
-            .max_concurrent_streams();
+        settings_handshake_result->settings().peer().max_concurrent_streams();
     const bool is_callv1 =
         !((*result)->args.GetBool(GRPC_ARG_USE_V3_STACK).value_or(false));
     if (is_callv1) {

@@ -9405,14 +9405,17 @@ grpc_cc_library(
     ],
     deps = [
         "bdp_estimator",
+        "channel_args",
         "channelz_property_list",
         "experiments",
         "grpc_check",
         "http2_settings",
         "http2_settings_manager",
         "memory_quota",
+        "resource_quota",
         "time",
         "useful",
+        "//:channel_arg_names",
         "//:gpr",
         "//:grpc_trace",
     ],
@@ -9606,8 +9609,10 @@ grpc_cc_library(
     ],
     deps = [
         "channel_args",
+        "chttp2_flow_control",
         "closure",
         "error",
+        "filter_args",
         "grpc_check",
         "http2_settings",
         "http2_settings_manager",
@@ -9618,7 +9623,6 @@ grpc_cc_library(
         "time",
         "transport_common",
         "//:chttp2_frame",
-        "//:chttp2_legacy_frame",
         "//:debug_location",
         "//:event_engine_base_hdrs",
         "//:exec_ctx",
@@ -11905,6 +11909,18 @@ grpc_cc_library(
         "ref_counted",
         "//:gpr_platform",
         "//:grpc_trace",
+    ],
+)
+
+grpc_cc_library(
+    name = "call_connection_context",
+    hdrs = [
+        "call/call_connection_context.h",
+    ],
+    deps = [
+        "arena",
+        "//:connection_hdrs",
+        "//:gpr_platform",
     ],
 )
 

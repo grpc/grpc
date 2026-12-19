@@ -541,28 +541,53 @@ ValueOrHttp2Status<Http2Frame> ParseRstStreamFrame(const Http2FrameHeader& hdr,
       Http2RstStreamFrame{hdr.stream_id, Read4b(buffer)});
 }
 
-ValueOrHttp2Status<Http2Frame> ParseSettingsFrame(const Http2FrameHeader& hdr,
-                                                  SliceBuffer& payload) {
+Http2Status ValidateSettingsFrameHeaderFields(const Http2FrameHeader& hdr) {
   if (GPR_UNLIKELY(hdr.stream_id != 0)) {
     return Http2Status::Http2ConnectionError(
         Http2ErrorCode::kProtocolError,
         absl::StrCat(RFC9113::kSettingsStreamIdMustBeZero, hdr.ToString()));
   }
 
-  if (hdr.flags & kFlagAck) {
-    if (GPR_UNLIKELY(payload.Length() != 0)) {
+  if (ExtractFlag(hdr.flags, kFlagAck)) {
+    if (GPR_UNLIKELY(hdr.length != 0)) {
       return Http2Status::Http2ConnectionError(
           Http2ErrorCode::kFrameSizeError,
           absl::StrCat(RFC9113::kSettingsLength0, hdr.ToString()));
     }
-    return ValueOrHttp2Status<Http2Frame>(
-        Http2SettingsFrame{/*ack=*/true, /*settings=*/{}});
+    return Http2Status::Ok();
   }
 
-  if (GPR_UNLIKELY(payload.Length() % 6 != 0)) {
+  if (GPR_UNLIKELY(hdr.length % 6 != 0)) {
     return Http2Status::Http2ConnectionError(
         Http2ErrorCode::kFrameSizeError,
         absl::StrCat(RFC9113::kSettingsLength6x, hdr.ToString()));
+  }
+
+  return Http2Status::Ok();
+}
+
+Http2Status ValidateMaxFrameSize(const Http2FrameHeader& hdr,
+                                 const uint32_t max_frame_size_setting) {
+  if (GPR_UNLIKELY(hdr.length > max_frame_size_setting)) {
+    return Http2Status::Http2ConnectionError(
+        Http2ErrorCode::kFrameSizeError,
+        absl::StrCat(RFC9113::kFrameSizeLargerThanMaxFrameSizeSetting,
+                     ", Current Size = ", hdr.length,
+                     ", Max Size = ", max_frame_size_setting));
+  }
+  return Http2Status::Ok();
+}
+
+ValueOrHttp2Status<Http2Frame> ParseSettingsFrame(const Http2FrameHeader& hdr,
+                                                  SliceBuffer& payload) {
+  Http2Status status = ValidateSettingsFrameHeaderFields(hdr);
+  if (GPR_UNLIKELY(!status.IsOk())) {
+    return status;
+  }
+
+  if (ExtractFlag(hdr.flags, kFlagAck)) {
+    return ValueOrHttp2Status<Http2Frame>(
+        Http2SettingsFrame{/*ack=*/true, /*settings=*/{}});
   }
 
   Http2SettingsFrame frame{/*ack=*/false, /*settings=*/{}};
@@ -833,6 +858,25 @@ void AppendGrpcHeaderToSliceBuffer(SliceBuffer& payload, const uint32_t flags,
   Write4b(length, frame_hdr + 1);
 }
 
+Http2Status ValidateInitialSettingsFrameHeader(
+    const Http2FrameHeader& hdr, const uint32_t max_frame_size_setting,
+    const bool is_client) {
+  const bool is_settings_frame =
+      (hdr.type == static_cast<uint8_t>(FrameType::kSettings) &&
+       !ExtractFlag(hdr.flags, kFlagAck));
+  if (GPR_UNLIKELY(!is_settings_frame)) {
+    return Http2Status::Http2ConnectionError(
+        Http2ErrorCode::kProtocolError,
+        std::string(is_client ? RFC9113::kFirstSettingsFrameClient
+                              : RFC9113::kFirstSettingsFrameServer));
+  }
+  Http2Status status = ValidateMaxFrameSize(hdr, max_frame_size_setting);
+  if (GPR_UNLIKELY(!status.IsOk())) {
+    return status;
+  }
+  return ValidateSettingsFrameHeaderFields(hdr);
+}
+
 Http2Status ValidateFrameHeader(const uint32_t max_frame_size_setting,
                                 const bool incoming_header_in_progress,
                                 const uint32_t incoming_header_stream_id,
@@ -851,24 +895,17 @@ Http2Status ValidateFrameHeader(const uint32_t max_frame_size_setting,
   if (GPR_UNLIKELY(!is_first_settings_processed)) {
     // This check works only because we pause the read loop after reading the
     // first SETTINGS frame.
-    const bool is_settings_frame =
-        (current_frame_header.type ==
-             static_cast<uint8_t>(FrameType::kSettings) &&
-         !ExtractFlag(current_frame_header.flags, kFlagAck));
-    if (GPR_UNLIKELY(!is_settings_frame)) {
-      return Http2Status::Http2ConnectionError(
-          Http2ErrorCode::kProtocolError,
-          std::string(is_client ? RFC9113::kFirstSettingsFrameClient
-                                : RFC9113::kFirstSettingsFrameServer));
+    Http2Status status = ValidateInitialSettingsFrameHeader(
+        current_frame_header, max_frame_size_setting, is_client);
+    if (GPR_UNLIKELY(!status.IsOk())) {
+      return status;
     }
-  }
-
-  if (GPR_UNLIKELY(current_frame_header.length > max_frame_size_setting)) {
-    return Http2Status::Http2ConnectionError(
-        Http2ErrorCode::kFrameSizeError,
-        absl::StrCat(RFC9113::kFrameSizeLargerThanMaxFrameSizeSetting,
-                     ", Current Size = ", current_frame_header.length,
-                     ", Max Size = ", max_frame_size_setting));
+  } else {
+    Http2Status status =
+        ValidateMaxFrameSize(current_frame_header, max_frame_size_setting);
+    if (GPR_UNLIKELY(!status.IsOk())) {
+      return status;
+    }
   }
 
   if (GPR_UNLIKELY(current_frame_header.type ==
