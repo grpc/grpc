@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<!--
+  Copyright 2026 The gRPC Authors
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<Project DefaultTargets="VerifyDesktopToolSelection">
+  <!-- Run with Visual Studio MSBuild.exe and point GrpcToolsBuildDir to the unpacked package's build directory. -->
+  <PropertyGroup>
+    <Language>C#</Language>
+    <ExpectedToolsCpu Condition="'$(ExpectedToolsCpu)' == ''">arm64</ExpectedToolsCpu>
+  </PropertyGroup>
+  <Import Project="$(GrpcToolsBuildDir)\Grpc.Tools.props" />
+  <Import Project="$(GrpcToolsBuildDir)\Grpc.Tools.targets" />
+
+  <Target Name="VerifyDesktopToolSelection" DependsOnTargets="Protobuf_ResolvePlatform;gRPC_ResolvePluginFullPath">
+    <Error Condition="'$(MSBuildRuntimeType)' != 'Full'" Text="Run this test with Visual Studio MSBuild.exe, not dotnet msbuild." />
+    <Error Condition="'$(_Protobuf_ToolsOs)' != 'windows' or '$(_Protobuf_ToolsCpu)' != '$(ExpectedToolsCpu)'"
+           Text="Expected Windows $(ExpectedToolsCpu), detected $(_Protobuf_ToolsOs) $(_Protobuf_ToolsCpu)." />
+    <Error Condition="'$(Protobuf_ProtocFullPath)' != '$(Protobuf_PackagedToolsPath)\windows_$(ExpectedToolsCpu)\protoc.exe'"
+           Text="Unexpected protoc path: $(Protobuf_ProtocFullPath)." />
+    <Error Condition="'$(gRPC_PluginFullPath)' != '$(Protobuf_PackagedToolsPath)\windows_$(ExpectedToolsCpu)\grpc_csharp_plugin.exe'"
+           Text="Unexpected C# plugin path: $(gRPC_PluginFullPath)." />
+  </Target>
+</Project>

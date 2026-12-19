@@ -57,6 +57,10 @@ then
     mkdir -p protoc_windows_x64
     touch protoc_windows_x64/protoc.exe
     touch protoc_windows_x64/grpc_csharp_plugin.exe
+
+    mkdir -p protoc_windows_arm64
+    touch protoc_windows_arm64/protoc.exe
+    touch protoc_windows_arm64/grpc_csharp_plugin.exe
 fi
 
 popd
