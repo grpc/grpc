@@ -57,7 +57,22 @@ cdef class _BatchOperationTag:
 
   cdef void prepare(self) except *:
     cdef Operation operation
-    self.c_nops = 0 if self._operations is None else len(self._operations)
+    if self._operations is None:
+      self.c_nops = 0
+    else:
+      # Materialize the sequence exactly once before taking its length:
+      # a hostile sequence may report a len() that disagrees with what its
+      # iterator yields. Sizing the gpr_malloc below from len() while
+      # filling the array from the iterator overflows the buffer when len()
+      # under-reports (heap overflow, e.g. len()==1 but 500 operations are
+      # yielded) and leaves uninitialized entries for core to read when
+      # len() over-reports. Taking len() of the materialized tuple makes
+      # the allocation and the iteration agree by construction. The
+      # materialized tuple is stored back into self._operations (rather
+      # than a local) so that event() below un_c()s exactly the operations
+      # that were c()d here instead of re-iterating the original sequence.
+      self._operations = tuple(self._operations)
+      self.c_nops = len(self._operations)
     if 0 < self.c_nops:
       self.c_ops = <grpc_op *>gpr_malloc(sizeof(grpc_op) * self.c_nops)
       for index, operation in enumerate(self._operations):
