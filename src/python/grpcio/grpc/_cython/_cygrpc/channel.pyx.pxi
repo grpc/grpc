@@ -382,16 +382,41 @@ cdef class SegregatedCall:
     _cancel(self._channel_state, self._call_state, code, details)
 
   def next_event(self):
+    cdef grpc_completion_queue *c_completion_queue
+
     def on_success(tag):
-      _process_segregated_call_tag(
-        self._channel_state, self._call_state, self._c_completion_queue, tag)
+      # _latent_event() returns None as the tag for timeout/shutdown
+      # events; there is no batch tag to process for those.
+      if tag is not None:
+        if _process_segregated_call_tag(
+            self._channel_state, self._call_state,
+            self._c_completion_queue, tag):
+          # The call is drained: _process_segregated_call_tag()
+          # destroyed the completion queue. Clear the pointer so a
+          # later next_event() fails instead of polling freed memory.
+          self._c_completion_queue = NULL
+
     def on_failure():
       self._call_state.due.clear()
       self._call_state.delete_call()
       self._channel_state.segregated_call_states.remove(self._call_state)
       _destroy_c_completion_queue(self._c_completion_queue)
+      self._c_completion_queue = NULL
+
+    # Check the queue pointer rather than the call state: once the call
+    # is drained, _process_segregated_call_tag() destroys the queue and
+    # the pointer above is NULL. Polling the old pointer would pass a
+    # freed grpc_completion_queue to grpc_completion_queue_next()
+    # (use-after-free). This mirrors the NULL check in
+    # Channel.next_call_event(). A concurrent drain on another thread
+    # can still destroy the queue after this check; segregated calls
+    # are polled from a single thread, as in the existing callers.
+    c_completion_queue = self._c_completion_queue
+    if c_completion_queue == NULL:
+      raise ValueError(
+          'Cannot get next event: the segregated call is complete')
     return _next_call_event(
-        self._channel_state, self._c_completion_queue, on_success, on_failure, None)
+        self._channel_state, c_completion_queue, on_success, on_failure, None)
 
 
 cdef SegregatedCall _segregated_call(
