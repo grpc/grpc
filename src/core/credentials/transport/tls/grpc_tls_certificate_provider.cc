@@ -36,6 +36,7 @@
 #include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/slice/slice.h"
+#include "src/core/tsi/ssl_transport_security.h"
 #include "src/core/tsi/ssl_transport_security_utils.h"
 #include "src/core/util/down_cast.h"
 #include "src/core/util/grpc_check.h"
@@ -53,10 +54,10 @@ absl::Status ValidateRootCertificates(const tsi::RootCertInfo* root_cert_info) {
   if (root_cert_info == nullptr) return absl::OkStatus();
   return Match(
       *root_cert_info,
-      [&](const std::string& root_certificates) {
+      [&](const tsi::PemRootCerts& root_certificates) {
         if (root_certificates.empty()) return absl::OkStatus();
         absl::StatusOr<std::vector<X509*>> parsed_roots =
-            tsi::ParsePemCertificateChain(root_certificates);
+            tsi::ParsePemCertificateChain(root_certificates.pem());
         if (!parsed_roots.ok()) {
           return absl::Status(
               parsed_roots.status().code(),

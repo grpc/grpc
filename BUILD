@@ -4664,6 +4664,7 @@ grpc_cc_library(
         "//src/core:channel_args",
         "//src/core:default_event_engine",
         "//src/core:error",
+        "//src/core:experiments",
         "//src/core:grpc_check",
         "//src/core:grpc_crl_provider",
         "//src/core:grpc_tls_certificate_selector",

@@ -72,10 +72,6 @@
 // tsi::X509Principal()).  Set on the server side only.
 #define TSI_X509_LOCAL_PRINCIPAL_PEER_PROPERTY "x509_local_principal"
 
-namespace tsi {
-using RootCertInfo = std::variant<std::string, grpc_core::SpiffeBundleMap>;
-}  // namespace tsi
-
 // --- tsi_ssl_root_certs_store object ---
 
 // This object stores SSL root certificates. It can be shared by multiple SSL
@@ -89,6 +85,47 @@ tsi_ssl_root_certs_store* tsi_ssl_root_certs_store_create(
 
 // Destroys the tsi_ssl_root_certs_store object.
 void tsi_ssl_root_certs_store_destroy(tsi_ssl_root_certs_store* self);
+
+namespace tsi {
+
+// Holds PEM-encoded root certificates along with a lazily-parsed, thread-safe
+// cached tsi_ssl_root_certs_store so multiple SSL_CTXs sharing the same
+// RootCertInfo reuse a single X509_STORE instead of re-parsing the PEM bundle
+// per channel.
+class PemRootCerts {
+ public:
+  PemRootCerts() = default;
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  PemRootCerts(std::string pem);
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  PemRootCerts(const char* pem);
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  PemRootCerts(absl::string_view pem);
+
+  const std::string& pem() const { return pem_; }
+  bool empty() const { return pem_.empty(); }
+
+  // Lazily parses and caches a shared tsi_ssl_root_certs_store for this PEM
+  // bundle. Thread-safe; returns nullptr if empty or parsing fails.
+  const tsi_ssl_root_certs_store* GetOrCreateRootStore() const;
+
+  bool operator==(const PemRootCerts& other) const {
+    return pem_ == other.pem_;
+  }
+  bool operator!=(const PemRootCerts& other) const {
+    return pem_ != other.pem_;
+  }
+
+ private:
+  struct CachedRootStore;
+
+  std::string pem_;
+  std::shared_ptr<CachedRootStore> cached_store_;
+};
+
+using RootCertInfo = std::variant<PemRootCerts, grpc_core::SpiffeBundleMap>;
+
+}  // namespace tsi
 
 // --- tsi_ssl_session_cache object ---
 

@@ -68,6 +68,7 @@
 #include "src/core/credentials/transport/tls/spiffe_utils.h"
 #include "src/core/credentials/transport/tls/ssl_utils.h"
 #include "src/core/lib/debug/trace_impl.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/surface/init.h"
 #include "src/core/tsi/ssl/key_logging/ssl_key_logging.h"
@@ -2253,8 +2254,8 @@ static tsi_result tsi_set_min_and_max_tls_versions(
 
 // --- tsi_ssl_root_certs_store methods implementation. ---
 
-tsi_ssl_root_certs_store* tsi_ssl_root_certs_store_create(
-    absl::string_view pem_roots) {
+static tsi_ssl_root_certs_store* CreateRootCertsStore(
+    absl::string_view pem_roots, bool set_partial_chain_flags) {
   if (pem_roots.empty()) {
     LOG(ERROR) << "The root certificates are empty.";
     return nullptr;
@@ -2270,6 +2271,10 @@ tsi_ssl_root_certs_store* tsi_ssl_root_certs_store_create(
     LOG(ERROR) << "Could not allocate buffer for X509_STORE.";
     gpr_free(root_store);
     return nullptr;
+  }
+  if (set_partial_chain_flags) {
+    X509_STORE_set_flags(root_store->store,
+                         X509_V_FLAG_PARTIAL_CHAIN | X509_V_FLAG_TRUSTED_FIRST);
   }
   tsi_result result = x509_store_load_certs(root_store->store, pem_roots.data(),
                                             pem_roots.size(), nullptr);
@@ -2288,11 +2293,49 @@ tsi_ssl_root_certs_store* tsi_ssl_root_certs_store_create(
   return root_store;
 }
 
+tsi_ssl_root_certs_store* tsi_ssl_root_certs_store_create(
+    absl::string_view pem_roots) {
+  return CreateRootCertsStore(pem_roots, /*set_partial_chain_flags=*/false);
+}
+
 void tsi_ssl_root_certs_store_destroy(tsi_ssl_root_certs_store* self) {
   if (self == nullptr) return;
   X509_STORE_free(self->store);
   gpr_free(self);
 }
+
+namespace tsi {
+
+struct PemRootCerts::CachedRootStore {
+  grpc_core::Mutex mu;
+  bool initialized ABSL_GUARDED_BY(mu) = false;
+  tsi_ssl_root_certs_store* store ABSL_GUARDED_BY(mu) = nullptr;
+
+  ~CachedRootStore() { tsi_ssl_root_certs_store_destroy(store); }
+};
+
+PemRootCerts::PemRootCerts(std::string pem)
+    : pem_(std::move(pem)),
+      cached_store_(std::make_shared<CachedRootStore>()) {}
+
+PemRootCerts::PemRootCerts(const char* pem)
+    : PemRootCerts(std::string(pem != nullptr ? pem : "")) {}
+
+PemRootCerts::PemRootCerts(absl::string_view pem)
+    : PemRootCerts(std::string(pem)) {}
+
+const tsi_ssl_root_certs_store* PemRootCerts::GetOrCreateRootStore() const {
+  if (pem_.empty() || cached_store_ == nullptr) return nullptr;
+  grpc_core::MutexLock lock(cached_store_->mu);
+  if (!cached_store_->initialized) {
+    cached_store_->store =
+        CreateRootCertsStore(pem_, /*set_partial_chain_flags=*/true);
+    cached_store_->initialized = true;
+  }
+  return cached_store_->store;
+}
+
+}  // namespace tsi
 
 // --- tsi_ssl_session_cache methods implementation. ---
 
@@ -3665,12 +3708,31 @@ tsi_result tsi_create_ssl_client_handshaker_factory_with_options(
     if (options->root_cert_info != nullptr &&
         (OPENSSL_VERSION_NUMBER < 0x10100000 ||
          options->root_store == nullptr)) {
+      // crl_directory mutates SSL_CTX_get_cert_store() in place, so only share
+      // the cached X509_STORE when crl_directory is not used.
+      const bool uses_crl_directory = options->crl_provider == nullptr &&
+                                      options->crl_directory != nullptr &&
+                                      options->crl_directory[0] != '\0';
+      bool used_shared_root_store = false;
       Match(
           *options->root_cert_info,
-          [&](const std::string& pem_root_certs) {
+          [&](const tsi::PemRootCerts& pem_root_certs) {
+#if OPENSSL_VERSION_NUMBER >= 0x10100000
+            if (grpc_core::IsTsiShareRootCertStoreEnabled() &&
+                !uses_crl_directory) {
+              if (const tsi_ssl_root_certs_store* root_store =
+                      pem_root_certs.GetOrCreateRootStore();
+                  root_store != nullptr) {
+                X509_STORE_up_ref(root_store->store);
+                SSL_CTX_set_cert_store(ssl_context, root_store->store);
+                used_shared_root_store = true;
+                return;
+              }
+            }
+#endif
             result = ssl_ctx_load_verification_certs(
-                ssl_context, pem_root_certs.c_str(), pem_root_certs.size(),
-                nullptr);
+                ssl_context, pem_root_certs.pem().c_str(),
+                pem_root_certs.pem().size(), nullptr);
           },
           [&](const grpc_core::SpiffeBundleMap& spiffe_bundle_map) {
             X509_STORE* cert_store = SSL_CTX_get_cert_store(ssl_context);
@@ -3683,15 +3745,15 @@ tsi_result tsi_create_ssl_client_handshaker_factory_with_options(
                     const_cast<grpc_core::SpiffeBundleMap*>(
                         &spiffe_bundle_map));
           });
-      X509_STORE* cert_store = SSL_CTX_get_cert_store(ssl_context);
+      if (!used_shared_root_store) {
+        X509_STORE* cert_store = SSL_CTX_get_cert_store(ssl_context);
 #if OPENSSL_VERSION_NUMBER >= 0x10100000
-      X509_VERIFY_PARAM* param = X509_STORE_get0_param(cert_store);
-
+        X509_VERIFY_PARAM* param = X509_STORE_get0_param(cert_store);
 #else
-      X509_VERIFY_PARAM* param = cert_store->param;
+        X509_VERIFY_PARAM* param = cert_store->param;
 #endif
-
-      X509_VERIFY_PARAM_set_depth(param, kMaxChainLength);
+        X509_VERIFY_PARAM_set_depth(param, kMaxChainLength);
+      }
       if (result != TSI_OK) {
         LOG(ERROR) << "Cannot load server root certificates.";
         break;
@@ -3852,15 +3914,35 @@ tsi_result tsi_configure_server_ssl_context(
   }
   SslCtxExData ctx_ex_data;
   if (options->root_cert_info != nullptr) {
+    // crl_directory mutates SSL_CTX_get_cert_store() in place, so only share
+    // the cached X509_STORE when crl_directory is not used.
+    const bool uses_crl_directory = options->crl_provider == nullptr &&
+                                    options->crl_directory != nullptr &&
+                                    options->crl_directory[0] != '\0';
     grpc_core::Match(
         *options->root_cert_info,
-        [&](const std::string& pem_root_certs) {
+        [&](const tsi::PemRootCerts& pem_root_certs) {
           STACK_OF(X509_NAME)* root_names = nullptr;
-          result = ssl_ctx_load_verification_certs(
-              ssl_context.ssl_ctx, pem_root_certs.c_str(),
-              pem_root_certs.size(), nullptr);
-          if (result != TSI_OK) {
-            LOG(ERROR) << "Invalid verification certs.";
+          bool used_shared_root_store = false;
+#if OPENSSL_VERSION_NUMBER >= 0x10100000
+          if (grpc_core::IsTsiShareRootCertStoreEnabled() &&
+              !uses_crl_directory) {
+            if (const tsi_ssl_root_certs_store* root_store =
+                    pem_root_certs.GetOrCreateRootStore();
+                root_store != nullptr) {
+              X509_STORE_up_ref(root_store->store);
+              SSL_CTX_set_cert_store(ssl_context.ssl_ctx, root_store->store);
+              used_shared_root_store = true;
+            }
+          }
+#endif
+          if (!used_shared_root_store) {
+            result = ssl_ctx_load_verification_certs(
+                ssl_context.ssl_ctx, pem_root_certs.pem().c_str(),
+                pem_root_certs.pem().size(), nullptr);
+            if (result != TSI_OK) {
+              LOG(ERROR) << "Invalid verification certs.";
+            }
           }
           if (options->send_client_ca_list) {
             SSL_CTX_set_client_CA_list(ssl_context.ssl_ctx, root_names);
@@ -4087,7 +4169,9 @@ bool IsRootCertInfoEmpty(const tsi::RootCertInfo* root_cert_info) {
   if (root_cert_info == nullptr) return true;
   return grpc_core::Match(
       *root_cert_info,
-      [&](const std::string& pem_root_certs) { return pem_root_certs.empty(); },
+      [&](const tsi::PemRootCerts& pem_root_certs) {
+        return pem_root_certs.empty();
+      },
       [&](const grpc_core::SpiffeBundleMap& spiffe_bundle_map) {
         return spiffe_bundle_map.size() == 0;
       });
