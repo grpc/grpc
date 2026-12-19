@@ -106,6 +106,53 @@ class TypeSmokeTest(unittest.TestCase):
         server.start()
         del server
 
+    def test_xds_channel_credentials_none_fallback(self):
+        """XDSChannelCredentials(None) raises instead of segfaulting.
+
+        Without the None check in XDSChannelCredentials.__cinit__(),
+        the None fallback is stored as a NULL ChannelCredentials
+        pointer and Channel.__cinit__ segfaults calling
+        credentials.c() through it (SIGSEGV, rip_off 0x7b118f on
+        the 1.86.0 wheel). A regression here crashes the test runner
+        rather than failing this test.
+        """
+        with self.assertRaisesRegex(
+            ValueError, "Fallback credentials may not be None"
+        ):
+            cygrpc.Channel(
+                b"127.0.0.1:1", (), cygrpc.XDSChannelCredentials(None)
+            )
+
+    def test_composite_channel_credentials_none(self):
+        """CompositeChannelCredentials(None, ...) raises instead of segfaulting.
+
+        Without the None checks in
+        CompositeChannelCredentials.__cinit__(), a None channel
+        credential is stored as a NULL pointer and Channel.__cinit__
+        segfaults calling credentials.c() through it (SIGSEGV,
+        rip_off 0x7b0ad0 on the 1.86.0 wheel). The call-credentials
+        half is guarded too: it previously raised TypeError at .c()
+        time (iter(None)) and now raises ValueError at construction.
+        A regression here crashes the test runner rather than
+        failing this test.
+        """
+        with self.assertRaisesRegex(
+            ValueError, "Call credentials may not be None"
+        ):
+            cygrpc.Channel(
+                b"127.0.0.1:1",
+                (),
+                cygrpc.CompositeChannelCredentials(None, None),
+            )
+        with self.assertRaisesRegex(
+            ValueError, "Channel credentials may not be None"
+        ):
+            cygrpc.Channel(
+                b"127.0.0.1:1",
+                (),
+                cygrpc.CompositeChannelCredentials((), None),
+            )
+
     def testServerStartShutdown(self):
         completion_queue = cygrpc.CompletionQueue()
         server = cygrpc.Server(
