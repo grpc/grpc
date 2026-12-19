@@ -53,10 +53,12 @@
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/telemetry/call_tracer.h"
+#include "src/core/telemetry/metrics.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/orphanable.h"
 #include "test/core/transport/chttp2/http2_common_test_inputs.h"
 #include "test/core/transport/chttp2/http2_frame_test_helper.h"
+#include "test/core/transport/util/mock_promise_endpoint.h"
 #include "test/core/transport/util/transport_test.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -2040,6 +2042,57 @@ TEST_F(Http2ClientTransportTest,
   EXPECT_TRUE(trailing_metadata_received);
 }
 
+// Inherits directly from TransportTest so MockPromiseEndpoint can be used
+// without creating an unused EventSequenceEndpoint.
+class Http2ClientTransportTcpTracingTest : public util::testing::TransportTest {
+ protected:
+  void TearDown() override {
+    event_engine()->TickUntilIdle();
+    event_engine()->UnsetGlobalHooks();
+  }
+};
+
+TEST_F(Http2ClientTransportTcpTracingTest, TcpTracingOnTransportConstruction) {
+  ExecCtx ctx;
+  const std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
+      stats_plugin_group =
+          GlobalStatsPluginRegistry::GetStatsPluginsForServer(ChannelArgs());
+
+  // Step 1: Enabled via channel arg -> enables telemetry and sets tracer.
+  {
+    util::testing::MockPromiseEndpoint mock_endpoint(/*port=*/1000);
+    StrictMock<MockTcpTraceExtension>* const tcp_trace_extension =
+        mock_endpoint.endpoint
+            ->AddExtension<StrictMock<MockTcpTraceExtension>>();
+    EXPECT_CALL(*tcp_trace_extension,
+                EnableTcpTelemetry(stats_plugin_group->GetCollectionScope(),
+                                   /*is_control_endpoint=*/false,
+                                   /*trace_full_buffer=*/false))
+        .Times(1);
+    EXPECT_CALL(*tcp_trace_extension, SetTcpTracer(::testing::NotNull()))
+        .Times(1);
+
+    const OrphanablePtr<Http2ClientTransport> transport =
+        MakeOrphanable<Http2ClientTransport>(
+            std::move(mock_endpoint.promise_endpoint),
+            GetChannelArgs()
+                .Set(GRPC_ARG_TCP_TRACING_ENABLED, true)
+                .SetObject(stats_plugin_group),
+            event_engine(), /*on_receive_settings=*/nullptr);
+  }
+
+  // Step 2: Disabled (default) -> StrictMock verifies no TCP tracing calls.
+  {
+    util::testing::MockPromiseEndpoint mock_endpoint(/*port=*/1001);
+    mock_endpoint.endpoint->AddExtension<StrictMock<MockTcpTraceExtension>>();
+
+    const OrphanablePtr<Http2ClientTransport> transport =
+        MakeOrphanable<Http2ClientTransport>(
+            std::move(mock_endpoint.promise_endpoint),
+            GetChannelArgs().SetObject(stats_plugin_group), event_engine(),
+            /*on_receive_settings=*/nullptr);
+  }
+}
 // TODO(tjagtap) : [PH2][P4] Write tests similar to
 // TestHeaderDataHeaderFrameOrder for Continuation frame read.
 
