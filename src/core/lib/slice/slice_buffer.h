@@ -97,12 +97,6 @@ class SliceBuffer {
   /// Returns the number of slices held by the SliceBuffer.
   size_t Count() const { return slice_buffer_.count; }
 
-  /// Copy the entire contents to a memory buffer.
-  void CopyToBuffer(uint8_t* dst) {
-    grpc_slice_buffer_copy_first_into_buffer(&slice_buffer_,
-                                             slice_buffer_.length, dst);
-  }
-
   /// Removes/deletes the last n bytes in the SliceBuffer.
   void RemoveLastNBytes(size_t n) {
     grpc_slice_buffer_trim_end(&slice_buffer_, n, nullptr);
