@@ -14,6 +14,9 @@
 
 import atexit
 
+from libc.string cimport memcpy
+
+
 def _spawn_callback_in_thread(cb_func, args):
   t = ForkManagedThread(target=cb_func, args=args)
   t.setDaemon(True)
@@ -45,6 +48,7 @@ cdef int _get_metadata(void *state,
                        const char **error_details) except -1 with gil:
   cdef size_t metadata_count
   cdef grpc_metadata *c_metadata
+  cdef char* c_error_details
   def callback(metadata, grpc_status_code status, bytes error_details):
     cdef char* c_error_details = NULL
     if error_details is not None:
@@ -59,10 +63,29 @@ cdef int _get_metadata(void *state,
         cb(user_data, NULL, 0, status, c_error_details)
   args = context.service_url, context.method_name, callback,
   plugin = <object>state
-  if plugin._stored_ctx is not None:
-    plugin._stored_ctx.copy().run(_spawn_callback_async, plugin, args)
-  else:
-    _spawn_callback_async(<object>state, args)
+  try:
+    if plugin._stored_ctx is not None:
+      plugin._stored_ctx.copy().run(_spawn_callback_async, plugin, args)
+    else:
+      _spawn_callback_async(<object>state, args)
+  except Exception as error:
+    # The spawner failed before the plugin callback could run. Report the
+    # failure synchronously through the out-params: letting the `except -1`
+    # default run would return -1, which C core reads as a successful
+    # synchronous result (any non-zero return means sync) — the call would
+    # proceed with no auth metadata while the pending exception surfaced
+    # to the caller as a raw error, a phantom execution. The message is
+    # copied with gpr_malloc because C core takes ownership of
+    # error_details and frees it after the synchronous return.
+    error_message = str(error).encode('utf-8')
+    c_error_details = <char*>gpr_malloc(len(error_message) + 1)
+    if c_error_details != NULL:
+      memcpy(c_error_details, <char*>error_message, len(error_message))
+      c_error_details[len(error_message)] = 0
+    num_creds_md[0] = 0
+    status[0] = GRPC_STATUS_UNAVAILABLE
+    error_details[0] = c_error_details
+    return 1
   return 0  # Asynchronous return
 
 
