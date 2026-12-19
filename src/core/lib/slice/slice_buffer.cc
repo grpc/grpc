@@ -24,10 +24,12 @@
 #include <grpc/support/port_platform.h>
 #include <string.h>
 
+#include <algorithm>
 #include <utility>
 
 #include "src/core/lib/slice/slice_internal.h"
 #include "absl/log/check.h"
+#include "absl/types/span.h"
 
 namespace grpc_core {
 
@@ -72,14 +74,8 @@ Slice SliceBuffer::JoinIntoSlice() const {
   if (slice_buffer_.count == 0) return Slice();
   if (slice_buffer_.count == 1) return RefSlice(0);
   grpc_slice slice = GRPC_SLICE_MALLOC(slice_buffer_.length);
-  size_t ofs = 0;
-  for (size_t i = 0; i < slice_buffer_.count; i++) {
-    memcpy(GRPC_SLICE_START_PTR(slice) + ofs,
-           GRPC_SLICE_START_PTR(slice_buffer_.slices[i]),
-           GRPC_SLICE_LENGTH(slice_buffer_.slices[i]));
-    ofs += GRPC_SLICE_LENGTH(slice_buffer_.slices[i]);
-  }
-  CHECK(ofs == slice_buffer_.length);
+  CopyFirstNBytesIntoBuffer(
+      absl::MakeSpan(GRPC_SLICE_START_PTR(slice), GRPC_SLICE_LENGTH(slice)));
   return Slice(slice);
 }
 
@@ -395,49 +391,60 @@ void grpc_slice_buffer_move_first_no_ref(grpc_slice_buffer* src, size_t n,
   slice_buffer_move_first_maybe_ref<false, true>(src, n, dst);
 }
 
-void grpc_slice_buffer_move_first_into_buffer(grpc_slice_buffer* src, size_t n,
-                                              void* dst) {
-  char* dstp = static_cast<char*>(dst);
-  CHECK(src->length >= n);
+namespace grpc_core {
 
-  while (n > 0) {
-    grpc_slice slice = grpc_slice_buffer_take_first(src);
-    size_t slice_len = GRPC_SLICE_LENGTH(slice);
-    if (slice_len > n) {
-      memcpy(dstp, GRPC_SLICE_START_PTR(slice), n);
+namespace {
+
+size_t CopySlicePrefix(const grpc_slice& slice, absl::Span<uint8_t>& dst) {
+  const auto bytes = StringViewFromSlice(slice);
+  const size_t copied = std::min(bytes.size(), dst.size());
+  if (copied != 0) {
+    memcpy(dst.data(), bytes.data(), copied);
+    dst.remove_prefix(copied);
+  }
+  return copied;
+}
+
+}  // namespace
+
+void MoveSliceBufferPrefix(grpc_slice_buffer& src, absl::Span<uint8_t> dst) {
+  CHECK_GE(src.length, dst.size());
+  while (!dst.empty()) {
+    grpc_slice slice = grpc_slice_buffer_take_first(&src);
+    const size_t slice_len = GRPC_SLICE_LENGTH(slice);
+    const size_t copied = CopySlicePrefix(slice, dst);
+    if (copied < slice_len) {
       grpc_slice_buffer_undo_take_first(
-          src, grpc_slice_sub_no_ref(slice, n, slice_len));
-      n = 0;
-    } else if (slice_len == n) {
-      memcpy(dstp, GRPC_SLICE_START_PTR(slice), n);
-      grpc_core::CSliceUnref(slice);
-      n = 0;
+          &src, grpc_slice_sub_no_ref(slice, copied, slice_len));
     } else {
-      memcpy(dstp, GRPC_SLICE_START_PTR(slice), slice_len);
-      dstp += slice_len;
-      n -= slice_len;
-      grpc_core::CSliceUnref(slice);
+      CSliceUnref(slice);
     }
   }
+}
+
+void CopySliceBufferPrefix(const grpc_slice_buffer& src,
+                           absl::Span<uint8_t> dst) {
+  CHECK_GE(src.length, dst.size());
+  for (size_t i = 0; i < src.count && !dst.empty(); ++i) {
+    CopySlicePrefix(src.slices[i], dst);
+  }
+  CHECK(dst.empty());
+}
+
+}  // namespace grpc_core
+
+void grpc_slice_buffer_move_first_into_buffer(grpc_slice_buffer* src, size_t n,
+                                              void* dst) {
+  grpc_core::MoveSliceBufferPrefix(
+      *src, absl::MakeSpan(static_cast<uint8_t*>(dst), n));
 }
 
 void grpc_slice_buffer_copy_first_into_buffer(const grpc_slice_buffer* src,
                                               size_t n, void* dst) {
-  uint8_t* dstp = static_cast<uint8_t*>(dst);
-  CHECK(src->length >= n);
-
-  for (size_t i = 0; i < src->count; i++) {
-    grpc_slice slice = src->slices[i];
-    size_t slice_len = GRPC_SLICE_LENGTH(slice);
-    if (slice_len >= n) {
-      memcpy(dstp, GRPC_SLICE_START_PTR(slice), n);
-      return;
-    }
-    memcpy(dstp, GRPC_SLICE_START_PTR(slice), slice_len);
-    dstp += slice_len;
-    n -= slice_len;
-  }
+  grpc_core::CopySliceBufferPrefix(
+      *src, absl::MakeSpan(static_cast<uint8_t*>(dst), n));
 }
+
 template <bool allow_inline>
 void grpc_slice_buffer_trim_end_impl(grpc_slice_buffer* sb, size_t n,
                                      grpc_slice_buffer* garbage) {

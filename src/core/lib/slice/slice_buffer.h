@@ -25,6 +25,7 @@
 #include <string>
 
 #include "src/core/lib/slice/slice.h"
+#include "absl/types/span.h"
 
 // Copy the first n bytes of src into memory pointed to by dst.
 void grpc_slice_buffer_copy_first_into_buffer(const grpc_slice_buffer* src,
@@ -37,6 +38,13 @@ void grpc_slice_buffer_trim_end_no_inline(grpc_slice_buffer* sb, size_t n,
                                           grpc_slice_buffer* garbage);
 
 namespace grpc_core {
+
+// Copy the first dst.size() bytes of src.
+void CopySliceBufferPrefix(const grpc_slice_buffer& src,
+                           absl::Span<uint8_t> dst);
+
+// Copy and consume the first dst.size() bytes of src.
+void MoveSliceBufferPrefix(grpc_slice_buffer& src, absl::Span<uint8_t> dst);
 
 /// A slice buffer holds the memory for a collection of slices.
 /// The SliceBuffer object itself is meant to only hide the C-style API,
@@ -112,10 +120,20 @@ class SliceBuffer {
     grpc_slice_buffer_move_first_into_buffer(&slice_buffer_, n, dst);
   }
 
+  /// Copy and consume the prefix that fills dst.
+  void MoveFirstNBytesIntoBuffer(absl::Span<uint8_t> dst) {
+    MoveSliceBufferPrefix(slice_buffer_, dst);
+  }
+
   /// Copy the first n bytes of the SliceBuffer into a memory pointed to by
   /// dst. The original SliceBuffer remains unchanged.
   void CopyFirstNBytesIntoBuffer(size_t n, void* dst) {
     grpc_slice_buffer_copy_first_into_buffer(&slice_buffer_, n, dst);
+  }
+
+  /// Copy the prefix that fills dst.
+  void CopyFirstNBytesIntoBuffer(absl::Span<uint8_t> dst) const {
+    CopySliceBufferPrefix(slice_buffer_, dst);
   }
 
   /// Removes/deletes the last n bytes in the SliceBuffer and add it to the
