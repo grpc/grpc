@@ -502,6 +502,23 @@ TEST_P(FlowTest,
   EXPECT_THAT(unprotected_output_bytes, ContainerEq(unprotected_bytes));
 }
 
+TEST_P(FlowTest, EmptyFlushReportsZeroBytes) {
+  std::vector<uint8_t> protected_output_frames(
+      GetParam().expected_encrypted_bytes_size);
+  std::size_t protected_output_frames_size = protected_output_frames.size();
+
+  std::size_t still_pending_size = 64;
+
+  auto return_status = SslProtectorProtectFlush(
+      server_buffer_offset, server_buffer.data(), server_ssl, server_bio,
+      protected_output_frames.data(), &protected_output_frames_size,
+      &still_pending_size);
+
+  ASSERT_EQ(return_status, tsi_result::TSI_OK);
+  EXPECT_EQ(still_pending_size, 0);
+  EXPECT_EQ(protected_output_frames_size, 0);
+}
+
 INSTANTIATE_TEST_SUITE_P(FrameProtectorUtil, FlowTest,
                          ValuesIn(GenerateTestData()));
 
