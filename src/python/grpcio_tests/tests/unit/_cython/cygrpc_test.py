@@ -89,6 +89,39 @@ class TypeSmokeTest(unittest.TestCase):
             _metadata_plugin, b"test plugin name!"
         )
 
+    def test_sync_servicer_context_none_context(self):
+        """_SyncServicerContext(None) raises instead of segfaulting.
+
+        Without the None check in _SyncServicerContext.__cinit__(),
+        context._loop is read through a NULL _ServicerContext pointer
+        and the process segfaults (SIGSEGV, rip_off 0x83c27a on the
+        1.86.0 wheel). A regression here crashes the test runner
+        rather than failing this test.
+        """
+        with self.assertRaisesRegex(
+            ValueError, "ServicerContext may not be None"
+        ):
+            cygrpc._SyncServicerContext.__new__(
+                cygrpc._SyncServicerContext, None
+            )
+
+    def test_servicer_context_none_rpc_state(self):
+        """_ServicerContext(None, ...) raises instead of segfaulting.
+
+        Without the None check in _ServicerContext.__cinit__(), the
+        None rpc_state is stored as a NULL RPCState pointer and
+        read() segfaults calling raise_for_termination() through it
+        (SIGSEGV, si_addr 0x10, rip_off 0x821601 on the 1.86.0
+        wheel). The __cinit__ guard also protects the other methods
+        that dereference _rpc_state (write, abort, time_remaining).
+        A regression here crashes the test runner rather than
+        failing this test.
+        """
+        with self.assertRaisesRegex(ValueError, "RPCState may not be None"):
+            cygrpc._ServicerContext.__new__(
+                cygrpc._ServicerContext, None, None, None, None
+            )
+
     def testServerStartNoExplicitShutdown(self):
         server = cygrpc.Server(
             [
