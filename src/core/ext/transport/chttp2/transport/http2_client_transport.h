@@ -255,7 +255,12 @@ class Http2ClientTransport final : public ClientTransport,
   template <typename T>
   Http2Status ProcessIncomingMetadata(T&& frame);
 
+  absl::Status ProcessFrameHeader(Slice header_bytes);
+  absl::Status ProcessFramePayload(absl::StatusOr<SliceBuffer>&& payload);
   auto ReadAndProcessOneFrame();
+  void OnHandshakeReadBufferDrained();
+  auto DrainHandshakeReadBuffer(size_t initial_buffered_bytes);
+  void SpawnReadLoop();
 
   // Returns a promise to keep reading in a Loop till a fail/close is received.
   auto ReadLoop();

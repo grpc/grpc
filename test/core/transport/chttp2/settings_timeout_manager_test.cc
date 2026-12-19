@@ -800,6 +800,105 @@ TEST_P(SettingsPromiseManagerTest,
   second_notification.WaitForNotification();
 }
 
+TEST_P(SettingsPromiseManagerTest,
+       InitFromHandshakeDefersTimeoutWhileHandshakeBufferPending) {
+  auto party = MakeParty();
+  auto manager = MakeRefCountedManager();
+  ExecCtx exec_ctx;
+  manager->SetSettingsTimeout(Duration::Milliseconds(100));
+  manager->InitFromHandshake(Http2Settings(), Http2Settings(),
+                             Timestamp::Now() - Duration::Seconds(5));
+  manager->SetHandshakeReadBufferPending();
+  EXPECT_FALSE(manager->IsHandshakeReadBufferDrained());
+  EXPECT_FALSE(manager->ShouldSpawnWaitForSettingsTimeout());
+
+  // Even while deferred, our SETTINGS ACK for the peer's initial SETTINGS is
+  // emitted, and no second local SETTINGS frame is sent.
+  chttp2::TransportFlowControl tfc("TestFlowControl", false, nullptr);
+  manager->mutable_local().SetInitialWindowSize(123456);
+  {
+    http2::FrameSender frame_sender = GetWriteCycle().GetFrameSender();
+    manager->MaybeGetSettingsAndSettingsAckFrames(tfc, frame_sender);
+    EXPECT_EQ(GetWriteCycle().GetRegularFrameCount(), 1u);
+    bool should_reset = false;
+    SliceBuffer serialized = GetWriteCycle().SerializeRegularFrames(
+        {should_reset, http2_transport_stats_});
+    // Single 9-byte SETTINGS ACK frame.
+    EXPECT_EQ(serialized.Length(), 9u);
+  }
+  EXPECT_FALSE(manager->ShouldSpawnWaitForSettingsTimeout());
+
+  // Once the handshake buffer drains without an ACK, timeout is armed and
+  // expires immediately using the handshake sent time.
+  manager->NotifyHandshakeReadBufferDrained();
+  EXPECT_TRUE(manager->IsHandshakeReadBufferDrained());
+  EXPECT_TRUE(manager->ShouldSpawnWaitForSettingsTimeout());
+  Notification notification;
+  party->Spawn("InitFromHandshakeDeferredExpiredTimeout",
+               manager->WaitForSettingsTimeout(),
+               [&notification](absl::Status status) {
+                 EXPECT_EQ(status.code(), absl::StatusCode::kCancelled);
+                 notification.Notify();
+               });
+  notification.WaitForNotification();
+}
+
+TEST_P(SettingsPromiseManagerTest,
+       InitFromHandshakeBufferedAckUnblocksBeforeDrain) {
+  auto party = MakeParty();
+  auto manager = MakeRefCountedManager();
+  ExecCtx exec_ctx;
+  manager->SetSettingsTimeout(Duration::Milliseconds(100));
+  manager->InitFromHandshake(Http2Settings(), Http2Settings(),
+                             Timestamp::Now() - Duration::Seconds(5));
+  manager->SetHandshakeReadBufferPending();
+  EXPECT_FALSE(manager->IsHandshakeReadBufferDrained());
+  EXPECT_FALSE(manager->ShouldSpawnWaitForSettingsTimeout());
+
+  // Receiving the handshake SETTINGS ACK before WaitForSettingsTimeout spawns
+  // unblocks spawning without allowing a second local SETTINGS frame to race
+  // ahead of WaitForSettingsTimeout().
+  EXPECT_TRUE(manager->OnSettingsAckReceived().IsOk());
+  EXPECT_TRUE(manager->IsHandshakeReadBufferDrained());
+  EXPECT_TRUE(manager->ShouldSpawnWaitForSettingsTimeout());
+
+  chttp2::TransportFlowControl tfc("TestFlowControl", false, nullptr);
+  manager->mutable_local().SetInitialWindowSize(123456);
+  {
+    http2::FrameSender frame_sender = GetWriteCycle().GetFrameSender();
+    manager->MaybeGetSettingsAndSettingsAckFrames(tfc, frame_sender);
+    // Only the peer SETTINGS ACK (9 bytes) is emitted; local SETTINGS waits
+    // until WaitForSettingsTimeout() resolves.
+    EXPECT_EQ(GetWriteCycle().GetRegularFrameCount(), 1u);
+    bool should_reset = false;
+    SliceBuffer serialized = GetWriteCycle().SerializeRegularFrames(
+        {should_reset, http2_transport_stats_});
+    EXPECT_EQ(serialized.Length(), 9u);
+  }
+
+  Notification notification;
+  party->Spawn("InitFromHandshakeBufferedAck",
+               manager->WaitForSettingsTimeout(),
+               [&notification](absl::Status status) {
+                 EXPECT_TRUE(status.ok()) << status;
+                 notification.Notify();
+               });
+  notification.WaitForNotification();
+  EXPECT_FALSE(manager->ShouldSpawnWaitForSettingsTimeout());
+
+  // After WaitForSettingsTimeout() resolves, pending local SETTINGS can send.
+  {
+    http2::FrameSender frame_sender = GetWriteCycle().GetFrameSender();
+    manager->MaybeGetSettingsAndSettingsAckFrames(tfc, frame_sender);
+    EXPECT_EQ(GetWriteCycle().GetRegularFrameCount(), 1u);
+    bool should_reset = false;
+    SliceBuffer serialized = GetWriteCycle().SerializeRegularFrames(
+        {should_reset, http2_transport_stats_});
+    EXPECT_GT(serialized.Length(), 9u);
+  }
+  EXPECT_TRUE(manager->ShouldSpawnWaitForSettingsTimeout());
+}
+
 INSTANTIATE_TEST_SUITE_P(IsClient, SettingsPromiseManagerTest,
                          ::testing::Bool());
 
