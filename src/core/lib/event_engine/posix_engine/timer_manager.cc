@@ -58,7 +58,9 @@ bool TimerManager::WaitUntil(grpc_core::Timestamp next) {
     ++wakeups_;
   }
   kicked_ = false;
-  return true;
+  // Suspension or shutdown may have woken us. Don't reschedule the main loop
+  // when it is no longer running.
+  return state_ == TimerManager::State::kRunning;
 }
 
 void TimerManager::MainLoop() {
