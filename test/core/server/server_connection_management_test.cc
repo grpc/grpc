@@ -16,11 +16,14 @@
 #include <grpc/grpc.h>
 #include <grpc/support/time.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -46,6 +49,7 @@
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/status_helper.h"
 #include "src/core/util/sync.h"
+#include "src/core/util/time.h"
 #include "test/core/event_engine/mock_event_engine.h"
 #include "test/core/test_util/test_config.h"
 #include "gmock/gmock.h"
@@ -60,6 +64,7 @@ namespace grpc_core {
 namespace testing {
 
 using grpc_event_engine::experimental::EventEngine;
+using TaskHandle = EventEngine::TaskHandle;
 
 class ListenerStateTestPeer {
  public:
@@ -161,11 +166,91 @@ class ServerTestPeer {
     return result;
   }
 
+  size_t DrainingBucketCount() {
+    MutexLock lock(server_->mu_global_);
+    return server_->draining_connections_.size();
+  }
+
+  size_t NumDrainingConnections() {
+    MutexLock lock(server_->mu_global_);
+    return server_->NumDrainingConnectionsLocked();
+  }
+
+  std::optional<TaskHandle> DrainGraceTimerHandle() {
+    MutexLock lock(server_->mu_global_);
+    return server_->drain_grace_timer_handle_;
+  }
+
+  void StartDrainingEmpty(absl::string_view reason, Duration grace_period) {
+    MutexLock lock(server_->mu_global_);
+    Server::ConnectionSet empty;
+    server_->StartDrainingConnectionsLocked(std::move(empty), reason,
+                                            Timestamp::Now() + grace_period);
+  }
+
+  void StartDrainingConnection(Server::ListenerState* listener_state,
+                               Connection* connection, absl::string_view reason,
+                               Duration grace_period) {
+    MutexLock lock(server_->mu_global_);
+    auto owned = ListenerStateTestPeer(listener_state)
+                     .ExtractActiveConnectionLocked(connection);
+    ASSERT_NE(owned, nullptr);
+    server_->StartDrainingConnectionLocked(std::move(owned), reason,
+                                           Timestamp::Now() + grace_period);
+  }
+
+  void RemoveDrainingConnection(Connection* connection) {
+    MutexLock lock(server_->mu_global_);
+    server_->RemoveDrainingConnectionLocked(connection);
+  }
+
+  void DisconnectAllDrainingConnections() {
+    MutexLock lock(server_->mu_global_);
+    server_->DisconnectAllDrainingConnectionsLocked();
+  }
+
+  bool RunDisconnectBetweenDrainingRegisterAndStart(
+      Server::ListenerState* listener_state, OrphanablePtr<Transport> transport,
+      const ChannelArgs& args, bool hold_connection_quota) {
+    auto connection = std::make_shared<Server::Connection>(
+        listener_state->Ref(), hold_connection_quota);
+    auto call_destination = server_->PrepareCallLinkageForTransport(
+        connection.get(), std::move(transport), nullptr, args);
+    EXPECT_TRUE(call_destination.ok()) << call_destination.status();
+    if (!call_destination.ok()) return false;
+    {
+      MutexLock lock(server_->mu_global_);
+      server_->StartDrainingConnectionLocked(
+          Server::OwningConnectionPtr(connection), "Server shutdown",
+          Timestamp::InfFuture());
+      server_->DisconnectAllDrainingConnectionsLocked();
+    }
+    return connection->Start(connection, listener_state->Ref(),
+                             std::move(*call_destination));
+  }
+
  private:
   Server* server_;
 };
 
 namespace {
+
+using HandleKey = std::pair<intptr_t, intptr_t>;
+
+HandleKey ToKey(TaskHandle handle) { return {handle.keys[0], handle.keys[1]}; }
+
+class FakeTimeSource final : public Timestamp::ScopedSource {
+ public:
+  explicit FakeTimeSource(Timestamp initial) : now_(initial) {}
+
+  Timestamp Now() override { return now_; }
+  void InvalidateCache() override {}
+
+  void Advance(Duration d) { now_ = now_ + d; }
+
+ private:
+  Timestamp now_;
+};
 
 class FakeEventEngine
     : public grpc_event_engine::experimental::MockEventEngine {
@@ -177,6 +262,47 @@ class FakeEventEngine
   void Run(absl::AnyInvocable<void()> closure) override {
     MutexLock lock(mu_);
     run_queue_.push_back(std::move(closure));
+  }
+
+  TaskHandle RunAfter(Duration when, Closure* closure) override {
+    return RunAfter(when, [closure]() { closure->Run(); });
+  }
+
+  TaskHandle RunAfter(Duration when,
+                      absl::AnyInvocable<void()> closure) override {
+    MutexLock lock(mu_);
+    run_after_durations_.push_back(when);
+    if (when <= Duration::zero()) {
+      run_queue_.push_back(std::move(closure));
+      return TaskHandle::kInvalid;
+    }
+    TaskHandle handle{next_id_++, 1};
+    timers_.emplace(ToKey(handle), std::move(closure));
+    last_handle_ = handle;
+    return handle;
+  }
+
+  bool Cancel(TaskHandle handle) override {
+    MutexLock lock(mu_);
+    EXPECT_NE(handle, TaskHandle::kInvalid);
+    EXPECT_TRUE(cancel_attempted_.insert(ToKey(handle)).second)
+        << "Cancel() called twice on the same TaskHandle";
+    ++cancel_count_;
+    auto it = timers_.find(ToKey(handle));
+    if (it == timers_.end()) return false;
+    if (fail_next_cancel_) {
+      fail_next_cancel_ = false;
+      in_flight_timers_.emplace(it->first, std::move(it->second));
+      timers_.erase(it);
+      return false;
+    }
+    timers_.erase(it);
+    return true;
+  }
+
+  void FailNextCancel() {
+    MutexLock lock(mu_);
+    fail_next_cancel_ = true;
   }
 
   void DrainRunQueue() {
@@ -192,9 +318,59 @@ class FakeEventEngine
     }
   }
 
+  void FireTimer(TaskHandle handle) {
+    absl::AnyInvocable<void()> cb;
+    {
+      MutexLock lock(mu_);
+      if (auto it = timers_.find(ToKey(handle)); it != timers_.end()) {
+        cb = std::move(it->second);
+        timers_.erase(it);
+      } else if (auto it2 = in_flight_timers_.find(ToKey(handle));
+                 it2 != in_flight_timers_.end()) {
+        cb = std::move(it2->second);
+        in_flight_timers_.erase(it2);
+      }
+    }
+    ASSERT_NE(cb, nullptr);
+    cb();
+  }
+
+  size_t ActiveTimerCount() {
+    MutexLock lock(mu_);
+    return timers_.size();
+  }
+
+  size_t RunAfterCount() {
+    MutexLock lock(mu_);
+    return run_after_durations_.size();
+  }
+
+  Duration LastRunAfterDuration() {
+    MutexLock lock(mu_);
+    return run_after_durations_.back();
+  }
+
+  TaskHandle LastTimerHandle() {
+    MutexLock lock(mu_);
+    return last_handle_;
+  }
+
+  size_t CancelCount() {
+    MutexLock lock(mu_);
+    return cancel_count_;
+  }
+
  private:
   Mutex mu_;
+  intptr_t next_id_ = 1;
+  bool fail_next_cancel_ = false;
+  size_t cancel_count_ = 0;
+  TaskHandle last_handle_ = TaskHandle::kInvalid;
+  std::vector<Duration> run_after_durations_;
   std::deque<absl::AnyInvocable<void()>> run_queue_;
+  std::map<HandleKey, absl::AnyInvocable<void()>> timers_;
+  std::map<HandleKey, absl::AnyInvocable<void()>> in_flight_timers_;
+  std::set<HandleKey> cancel_attempted_;
 };
 
 class FakeListener final : public Server::ListenerInterface {
@@ -445,6 +621,8 @@ class ServerConnectionManagementTest : public ::testing::Test {
     if (!IsServerConnectionManagementEnabled()) {
       GTEST_SKIP() << "Requires server_connection_management experiment";
     }
+    time_source_ = std::make_unique<FakeTimeSource>(
+        Timestamp::FromMillisecondsAfterProcessEpoch(100000));
     event_engine_ = std::make_shared<::testing::NiceMock<FakeEventEngine>>();
     args_ = CoreConfiguration::Get()
                 .channel_args_preconditioning()
@@ -466,9 +644,11 @@ class ServerConnectionManagementTest : public ::testing::Test {
     if (server_ == nullptr) return;
     {
       ExecCtx exec_ctx;
-      // Clear any remaining active connections before shutdown until Server
-      // shutdown is wired to ListenerState::active_connections_.
-      ServerTestPeer(server_.get()).ClearActiveConnections(listener_state_);
+      // Clear any remaining active/draining connections before shutdown until
+      // Server shutdown is wired to ListenerState and draining_connections_.
+      ServerTestPeer peer(server_.get());
+      peer.ClearActiveConnections(listener_state_);
+      peer.DisconnectAllDrainingConnections();
     }
     event_engine_->DrainRunQueue();
     {
@@ -488,6 +668,7 @@ class ServerConnectionManagementTest : public ::testing::Test {
     }
     event_engine_->DrainRunQueue();
     grpc_completion_queue_destroy(cq_);
+    time_source_.reset();
   }
 
   struct AddedConnection {
@@ -521,6 +702,7 @@ class ServerConnectionManagementTest : public ::testing::Test {
     return {conn_ptr, std::move(transport_ref)};
   }
 
+  std::unique_ptr<FakeTimeSource> time_source_;
   std::shared_ptr<FakeEventEngine> event_engine_;
   ChannelArgs args_;
   OrphanablePtr<Server> server_;
@@ -925,6 +1107,333 @@ TEST_F(ServerConnectionManagementTest,
   event_engine_->DrainRunQueue();
   EXPECT_EQ(transport_ref->disconnect_count(), 1);
   EXPECT_EQ(transport_ref->orphan_count(), 1);
+}
+
+TEST_F(ServerConnectionManagementTest, OutOfOrderDrainGracePeriods) {
+  ServerTestPeer peer(server_.get());
+  auto conn_a = AddActiveConnection();
+  auto conn_b = AddActiveConnection();
+
+  // Start draining A with 1 hour.
+  peer.StartDrainingConnection(listener_state_, conn_a.connection, "drain A",
+                               Duration::Hours(1));
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_a.transport->goaway_count(), 1);
+  EXPECT_EQ(conn_a.transport->disconnect_count(), 0);
+  EXPECT_EQ(peer.DrainingBucketCount(), 1);
+  ASSERT_EQ(event_engine_->RunAfterCount(), 1);
+  EXPECT_EQ(event_engine_->LastRunAfterDuration(), std::chrono::hours(1));
+  TaskHandle timer_a = event_engine_->LastTimerHandle();
+
+  // Start draining B with 100 ms; timer should cancel and reschedule to 100 ms.
+  peer.StartDrainingConnection(listener_state_, conn_b.connection, "drain B",
+                               Duration::Milliseconds(100));
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_b.transport->goaway_count(), 1);
+  EXPECT_EQ(peer.DrainingBucketCount(), 2);
+  EXPECT_EQ(event_engine_->CancelCount(), 1);
+  ASSERT_EQ(event_engine_->RunAfterCount(), 2);
+  EXPECT_EQ(event_engine_->LastRunAfterDuration(),
+            std::chrono::milliseconds(100));
+  TaskHandle timer_b = event_engine_->LastTimerHandle();
+  EXPECT_NE(timer_a, timer_b);
+  EXPECT_EQ(event_engine_->ActiveTimerCount(), 1);
+
+  // Advance 100 ms and fire B's timer. Only B should disconnect.
+  time_source_->Advance(Duration::Milliseconds(100));
+  event_engine_->FireTimer(timer_b);
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_b.transport->disconnect_count(), 1);
+  EXPECT_TRUE(conn_b.transport->orphaned());
+  EXPECT_EQ(conn_a.transport->disconnect_count(), 0);
+  EXPECT_FALSE(conn_a.transport->orphaned());
+  EXPECT_EQ(peer.DrainingBucketCount(), 1);
+  EXPECT_EQ(peer.NumDrainingConnections(), 1);
+  ASSERT_EQ(event_engine_->RunAfterCount(), 3);
+  EXPECT_EQ(event_engine_->LastRunAfterDuration(),
+            std::chrono::hours(1) - std::chrono::milliseconds(100));
+  TaskHandle timer_a2 = event_engine_->LastTimerHandle();
+
+  // Advance remaining time and fire A's timer.
+  time_source_->Advance(Duration::Hours(1) - Duration::Milliseconds(100));
+  event_engine_->FireTimer(timer_a2);
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_a.transport->disconnect_count(), 1);
+  EXPECT_TRUE(conn_a.transport->orphaned());
+  EXPECT_EQ(peer.DrainingBucketCount(), 0);
+  EXPECT_EQ(peer.NumDrainingConnections(), 0);
+  EXPECT_EQ(event_engine_->ActiveTimerCount(), 0);
+  EXPECT_FALSE(peer.DrainGraceTimerHandle().has_value());
+}
+
+TEST_F(ServerConnectionManagementTest, CoalescesEqualDeadlines) {
+  ServerTestPeer peer(server_.get());
+  auto conn_a = AddActiveConnection();
+  auto conn_b = AddActiveConnection();
+
+  peer.StartDrainingConnection(listener_state_, conn_a.connection, "drain A",
+                               Duration::Seconds(10));
+  TaskHandle timer = event_engine_->LastTimerHandle();
+  peer.StartDrainingConnection(listener_state_, conn_b.connection, "drain B",
+                               Duration::Seconds(10));
+  event_engine_->DrainRunQueue();
+
+  EXPECT_EQ(peer.DrainingBucketCount(), 1);
+  EXPECT_EQ(peer.NumDrainingConnections(), 2);
+  EXPECT_EQ(event_engine_->RunAfterCount(), 1);
+  EXPECT_EQ(event_engine_->CancelCount(), 0);
+
+  time_source_->Advance(Duration::Seconds(10));
+  event_engine_->FireTimer(timer);
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_a.transport->disconnect_count(), 1);
+  EXPECT_EQ(conn_b.transport->disconnect_count(), 1);
+  EXPECT_EQ(peer.DrainingBucketCount(), 0);
+}
+
+TEST_F(ServerConnectionManagementTest, InfiniteGracePeriodSkipsTimer) {
+  ServerTestPeer peer(server_.get());
+  auto conn_inf = AddActiveConnection();
+  auto conn_short = AddActiveConnection();
+
+  peer.StartDrainingConnection(listener_state_, conn_inf.connection, "inf",
+                               Duration::Infinity());
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_inf.transport->goaway_count(), 1);
+  EXPECT_EQ(event_engine_->RunAfterCount(), 0);
+  EXPECT_FALSE(peer.DrainGraceTimerHandle().has_value());
+
+  // Adding a finite deadline schedules a timer.
+  peer.StartDrainingConnection(listener_state_, conn_short.connection, "short",
+                               Duration::Seconds(10));
+  EXPECT_EQ(event_engine_->RunAfterCount(), 1);
+  EXPECT_EQ(event_engine_->ActiveTimerCount(), 1);
+
+  // Removing the finite connection cancels the timer and leaves no timer for
+  // the infinite entry.
+  peer.RemoveDrainingConnection(conn_short.connection);
+  EXPECT_EQ(event_engine_->CancelCount(), 1);
+  EXPECT_EQ(event_engine_->ActiveTimerCount(), 0);
+  EXPECT_FALSE(peer.DrainGraceTimerHandle().has_value());
+  EXPECT_EQ(peer.NumDrainingConnections(), 1);
+}
+
+TEST_F(ServerConnectionManagementTest,
+       FailedCancelDefersRescheduleNoDoubleCancel) {
+  ServerTestPeer peer(server_.get());
+  auto conn_a = AddActiveConnection();
+  auto conn_b = AddActiveConnection();
+  auto conn_c = AddActiveConnection();
+
+  peer.StartDrainingConnection(listener_state_, conn_a.connection, "drain A",
+                               Duration::Seconds(100));
+  TaskHandle timer_a = event_engine_->LastTimerHandle();
+
+  // Simulate timer_a already firing and blocked on mu_global_.
+  event_engine_->FailNextCancel();
+  peer.StartDrainingConnection(listener_state_, conn_b.connection, "drain B",
+                               Duration::Seconds(10));
+  EXPECT_EQ(event_engine_->CancelCount(), 1);
+  EXPECT_EQ(event_engine_->RunAfterCount(), 1);
+  EXPECT_EQ(peer.DrainGraceTimerHandle(), TaskHandle::kInvalid);
+
+  // Another earlier deadline before timer_a runs must NOT call Cancel() again
+  // or spawn a duplicate timer.
+  peer.StartDrainingConnection(listener_state_, conn_c.connection, "drain C",
+                               Duration::Seconds(5));
+  EXPECT_EQ(event_engine_->CancelCount(), 1);
+  EXPECT_EQ(event_engine_->RunAfterCount(), 1);
+  EXPECT_EQ(peer.DrainGraceTimerHandle(), TaskHandle::kInvalid);
+
+  // When in-flight timer_a finally runs (at t = 0), nothing disconnects and it
+  // schedules a single timer for conn_c (5 s).
+  event_engine_->FireTimer(timer_a);
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_a.transport->disconnect_count(), 0);
+  EXPECT_EQ(conn_b.transport->disconnect_count(), 0);
+  EXPECT_EQ(conn_c.transport->disconnect_count(), 0);
+  ASSERT_EQ(event_engine_->RunAfterCount(), 2);
+  EXPECT_EQ(event_engine_->LastRunAfterDuration(), std::chrono::seconds(5));
+  EXPECT_EQ(event_engine_->ActiveTimerCount(), 1);
+}
+
+TEST_F(ServerConnectionManagementTest,
+       ImmediateTimerKInvalidTrackedAsInFlight) {
+  ServerTestPeer peer(server_.get());
+  auto conn_a = AddActiveConnection();
+  auto conn_b = AddActiveConnection();
+
+  // Zero grace period causes RunAfter() to return TaskHandle::kInvalid and
+  // queue the callback via Run().
+  peer.StartDrainingConnection(listener_state_, conn_a.connection, "zero",
+                               Duration::Zero());
+  EXPECT_EQ(event_engine_->RunAfterCount(), 1);
+  EXPECT_EQ(peer.DrainGraceTimerHandle(), TaskHandle::kInvalid);
+
+  // Negative grace period arriving before the queued callback runs must not
+  // call Cancel(kInvalid) or schedule a duplicate callback.
+  peer.StartDrainingConnection(listener_state_, conn_b.connection, "neg",
+                               Duration::Seconds(-1));
+  EXPECT_EQ(event_engine_->CancelCount(), 0);
+  EXPECT_EQ(event_engine_->RunAfterCount(), 1);
+  EXPECT_EQ(peer.DrainGraceTimerHandle(), TaskHandle::kInvalid);
+
+  // Draining the run queue executes the single callback and disconnects both.
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_a.transport->disconnect_count(), 1);
+  EXPECT_EQ(conn_b.transport->disconnect_count(), 1);
+  EXPECT_EQ(peer.DrainingBucketCount(), 0);
+  EXPECT_FALSE(peer.DrainGraceTimerHandle().has_value());
+}
+
+TEST_F(ServerConnectionManagementTest, RemoveFrontBucketWhenCancelFails) {
+  ServerTestPeer peer(server_.get());
+  auto conn_a = AddActiveConnection();
+  auto conn_b = AddActiveConnection();
+
+  peer.StartDrainingConnection(listener_state_, conn_a.connection, "drain A",
+                               Duration::Seconds(10));
+  TaskHandle timer_a = event_engine_->LastTimerHandle();
+  peer.StartDrainingConnection(listener_state_, conn_b.connection, "drain B",
+                               Duration::Seconds(100));
+
+  event_engine_->FailNextCancel();
+  peer.RemoveDrainingConnection(conn_a.connection);
+  // Empty bucket is erased immediately even when Cancel() returned false.
+  EXPECT_EQ(peer.DrainingBucketCount(), 1);
+  EXPECT_EQ(peer.NumDrainingConnections(), 1);
+  EXPECT_EQ(peer.DrainGraceTimerHandle(), TaskHandle::kInvalid);
+
+  // Firing stale timer_a at t = 10 s must NOT prematurely disconnect conn_b.
+  time_source_->Advance(Duration::Seconds(10));
+  event_engine_->FireTimer(timer_a);
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_b.transport->disconnect_count(), 0);
+  EXPECT_EQ(peer.NumDrainingConnections(), 1);
+  ASSERT_EQ(event_engine_->RunAfterCount(), 2);
+  EXPECT_EQ(event_engine_->LastRunAfterDuration(), std::chrono::seconds(90));
+}
+
+TEST_F(ServerConnectionManagementTest, EarlyTimerWakeupRearms) {
+  ServerTestPeer peer(server_.get());
+  auto conn = AddActiveConnection();
+
+  peer.StartDrainingConnection(listener_state_, conn.connection, "drain",
+                               Duration::Seconds(10));
+  TaskHandle timer = event_engine_->LastTimerHandle();
+
+  // Wake up 100 ms early.
+  time_source_->Advance(Duration::Milliseconds(9900));
+  event_engine_->FireTimer(timer);
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn.transport->disconnect_count(), 0);
+  EXPECT_EQ(peer.NumDrainingConnections(), 1);
+  ASSERT_EQ(event_engine_->RunAfterCount(), 2);
+  EXPECT_EQ(event_engine_->LastRunAfterDuration(),
+            std::chrono::milliseconds(100));
+}
+
+TEST_F(ServerConnectionManagementTest, StartDrainingEmptyIsNoOp) {
+  ServerTestPeer peer(server_.get());
+  peer.StartDrainingEmpty("empty", Duration::Seconds(5));
+  EXPECT_EQ(peer.DrainingBucketCount(), 0);
+  EXPECT_EQ(event_engine_->RunAfterCount(), 0);
+  EXPECT_FALSE(peer.DrainGraceTimerHandle().has_value());
+}
+
+TEST_F(ServerConnectionManagementTest,
+       ExpiredConnectionsStayTrackedInInfFutureUntilTransportShutdown) {
+  ServerTestPeer peer(server_.get());
+  auto conn = AddActiveConnection();
+
+  peer.StartDrainingConnection(listener_state_, conn.connection, "drain",
+                               Duration::Seconds(10));
+  TaskHandle timer = event_engine_->LastTimerHandle();
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn.transport->goaway_count(), 1);
+
+  // Fire timer without draining run queue yet: connection moves to InfFuture()
+  // bucket with no re-armed timer until async DisconnectWithError() runs.
+  time_source_->Advance(Duration::Seconds(10));
+  event_engine_->FireTimer(timer);
+  EXPECT_EQ(conn.transport->disconnect_count(), 0);
+  EXPECT_EQ(peer.DrainingBucketCount(), 1);
+  EXPECT_EQ(peer.NumDrainingConnections(), 1);
+  EXPECT_EQ(event_engine_->ActiveTimerCount(), 0);
+  EXPECT_FALSE(peer.DrainGraceTimerHandle().has_value());
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      1);
+
+  // Draining run queue delivers DisconnectWithError -> ConnectivityWatcher ->
+  // RemoveDrainingConnectionLocked -> Close() -> quota released & orphaned.
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn.transport->disconnect_count(), 1);
+  EXPECT_TRUE(conn.transport->orphaned());
+  EXPECT_EQ(peer.DrainingBucketCount(), 0);
+  EXPECT_EQ(peer.NumDrainingConnections(), 0);
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      0);
+}
+
+TEST_F(ServerConnectionManagementTest,
+       DisconnectAllDrainingConnectionsDisconnectsAndClearsTimers) {
+  ServerTestPeer peer(server_.get());
+  auto conn_a = AddActiveConnection();
+  auto conn_b = AddActiveConnection();
+
+  peer.StartDrainingConnection(listener_state_, conn_a.connection, "drain A",
+                               Duration::Seconds(10));
+  peer.StartDrainingConnection(listener_state_, conn_b.connection, "drain B",
+                               Duration::Infinity());
+  EXPECT_EQ(peer.DrainingBucketCount(), 2);
+  EXPECT_EQ(peer.NumDrainingConnections(), 2);
+  EXPECT_EQ(event_engine_->ActiveTimerCount(), 1);
+
+  peer.DisconnectAllDrainingConnections();
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_a.transport->disconnect_count(), 1);
+  EXPECT_EQ(conn_b.transport->disconnect_count(), 1);
+  EXPECT_TRUE(conn_a.transport->orphaned());
+  EXPECT_TRUE(conn_b.transport->orphaned());
+  EXPECT_EQ(peer.DrainingBucketCount(), 0);
+  EXPECT_EQ(peer.NumDrainingConnections(), 0);
+  EXPECT_EQ(event_engine_->ActiveTimerCount(), 0);
+  EXPECT_FALSE(peer.DrainGraceTimerHandle().has_value());
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      0);
+}
+
+TEST_F(ServerConnectionManagementTest,
+       DisconnectDrainingConnectionBetweenRegisterAndStartCleansUp) {
+  ServerTestPeer peer(server_.get());
+  ASSERT_TRUE(listener_state_->connection_quota()->AllowIncomingConnection(
+      listener_state_->memory_quota(), "peer"));
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      1);
+
+  auto transport = MakeOrphanable<FakeServerTransport>();
+  auto transport_ref = transport->RefAsSubclass<FakeServerTransport>();
+  {
+    ExecCtx exec_ctx;
+    EXPECT_FALSE(peer.RunDisconnectBetweenDrainingRegisterAndStart(
+        listener_state_, std::move(transport), args_,
+        /*hold_connection_quota=*/true));
+  }
+  EXPECT_EQ(transport_ref->set_call_destination_count(), 0);
+  EXPECT_EQ(transport_ref->watch_count(), 0);
+  EXPECT_EQ(peer.NumDrainingConnections(), 0);
+  EXPECT_EQ(peer.DrainingBucketCount(), 0);
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      0);
+
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(transport_ref->disconnect_count(), 1);
+  EXPECT_TRUE(transport_ref->orphaned());
 }
 
 }  // namespace

@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -738,6 +739,26 @@ class Server : public ServerInterface,
     const bool hold_connection_quota_;
   };
 
+  void RemoveDrainingConnectionLocked(Connection* connection)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
+
+  void StartDrainingConnectionLocked(OwningConnectionPtr connection,
+                                     absl::string_view reason,
+                                     Timestamp deadline)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
+
+  void StartDrainingConnectionsLocked(ConnectionSet connections,
+                                      absl::string_view reason,
+                                      Timestamp deadline)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
+
+  void OnDrainGraceTimer();
+  void RescheduleDrainGraceTimerLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
+
+  void DisconnectAllDrainingConnectionsLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
+
   // TODO(roth): Remove this as part of removing the
   // server_connection_management experiment.
   grpc_error_handle LegacySetupTransport(
@@ -778,6 +799,9 @@ class Server : public ServerInterface,
 
   void FailCall(size_t cq_idx, RequestedCall* rc, grpc_error_handle error);
   grpc_call_error QueueRequestedCall(size_t cq_idx, RequestedCall* rc);
+
+  size_t NumDrainingConnectionsLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 
   void MaybeFinishShutdown() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_)
       ABSL_LOCKS_EXCLUDED(mu_call_);
@@ -913,6 +937,24 @@ class Server : public ServerInterface,
       ABSL_GUARDED_BY(mu_global_);
   RefCountedPtr<ServerConfigFetcher::ConnectionManager> connection_manager_
       ABSL_GUARDED_BY(mu_global_);
+
+  // Tracks connections that are in the process of draining.
+  // A connection starts draining when we send a GOAWAY.  Then, some
+  // period of time later, we will terminate the connections.
+  //
+  // Map from disconnection timestamp to the set of connections to terminate
+  // at that timestamp.  At most one OnDrainGraceTimer() callback is scheduled
+  // or in-flight at any time:
+  // - std::nullopt: no timer is scheduled or in-flight.
+  // - TaskHandle::kInvalid: a callback is already queued or running and cannot
+  //   be cancelled (either Cancel() returned false or RunAfter() returned
+  //   kInvalid for an immediate timer); OnDrainGraceTimer() will reschedule
+  //   once it acquires mu_global_.
+  // - Any other TaskHandle: timer is scheduled and cancellable.
+  std::map<Timestamp, ConnectionSet> draining_connections_
+      ABSL_GUARDED_BY(mu_global_);
+  std::optional<grpc_event_engine::experimental::EventEngine::TaskHandle>
+      drain_grace_timer_handle_ ABSL_GUARDED_BY(mu_global_);
 
   std::list<RefCountedPtr<ListenerState>> listener_states_;
   size_t listeners_destroyed_ = 0;
