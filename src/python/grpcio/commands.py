@@ -301,7 +301,7 @@ class BuildExt(build_ext.build_ext):
             if not os.path.exists("pyb"):
                 os.mkdir("pyb")
 
-            self.build_temp = tempfile.mkdtemp(dir="pyb")
+            self.build_temp = os.path.relpath(tempfile.mkdtemp(dir="pyb"))
             print(f"Using temp build directory: {self.build_temp}")
 
         # This is to let UnixCompiler get either C or C++ compiler options depending on the source.
