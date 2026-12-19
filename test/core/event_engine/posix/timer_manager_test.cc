@@ -24,6 +24,7 @@
 #include "src/core/lib/event_engine/posix_engine/timer.h"
 #include "src/core/lib/event_engine/thread_pool/thread_pool.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
+#include "src/core/util/notification.h"
 #include "test/core/test_util/test_config.h"
 #include "gtest/gtest.h"
 #include "absl/functional/any_invocable.h"
@@ -91,6 +92,34 @@ TEST(TimerManagerTest, ShutDownBeforeAllCallbacksAreExecuted) {
   ASSERT_EQ(called.load(), 0);
   pool->Quiesce();
 }
+
+#if GRPC_ENABLE_FORK_SUPPORT
+TEST(TimerManagerTest, CanSuspendAndRestart) {
+  grpc_core::ExecCtx exec_ctx;
+  auto pool = MakeThreadPool(4);
+  Timer pending_timer;
+  Timer restarted_timer;
+  grpc_core::Notification restarted_timer_ran;
+  AnyInvocableClosure pending_closure([] { ADD_FAILURE(); });
+  AnyInvocableClosure restarted_closure([&] { restarted_timer_ran.Notify(); });
+  {
+    TimerManager manager(pool);
+    manager.TimerInit(&pending_timer, grpc_core::Timestamp::InfFuture(),
+                      &pending_closure);
+    manager.PrepareFork();
+    pool->PrepareFork();
+    pool->PostFork();
+    manager.PostFork();
+    EXPECT_TRUE(manager.TimerCancel(&pending_timer));
+    manager.TimerInit(&restarted_timer, manager.Now(), &restarted_closure);
+    if (!restarted_timer_ran.WaitForNotificationWithTimeout(absl::Seconds(5))) {
+      manager.TimerCancel(&restarted_timer);
+      ADD_FAILURE() << "Timer did not run after restarting the timer manager";
+    }
+  }
+  pool->Quiesce();
+}
+#endif  // GRPC_ENABLE_FORK_SUPPORT
 
 }  // namespace experimental
 }  // namespace grpc_event_engine
