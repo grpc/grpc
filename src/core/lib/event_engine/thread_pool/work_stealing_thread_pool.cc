@@ -41,6 +41,7 @@
 #include "src/core/util/thd.h"
 #include "src/core/util/time.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/log.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -432,7 +433,8 @@ void WorkStealingThreadPool::WorkStealingThreadPoolImpl::Lifeguard::
         backoff_.Reset();
       }
       // Sleep for a bit.
-      pool_->work_signal()->WaitWithTimeout(backoff_.NextAttemptDelay());
+      pool_->work_signal()->WaitWithTimeout(
+          backoff_.NextAttemptDelay(), [this] { return pool_->IsForking(); });
       continue;
     }
     lifeguard_should_shut_down_->WaitForNotificationWithTimeout(
@@ -590,8 +592,9 @@ bool WorkStealingThreadPool::ThreadState::Step() {
     // No closures were retrieved from anywhere.
     // Quit the thread if the pool has been shut down.
     if (pool_->IsShutdown()) break;
-    bool timed_out =
-        pool_->work_signal()->WaitWithTimeout(backoff_.NextAttemptDelay());
+    bool timed_out = pool_->work_signal()->WaitWithTimeout(
+        backoff_.NextAttemptDelay(),
+        [this] { return pool_->IsForking() || pool_->IsShutdown(); });
     if (pool_->IsForking() || pool_->IsShutdown()) break;
     // Quit a thread if the pool has more than it requires, and this thread
     // has been idle long enough.
@@ -653,8 +656,11 @@ void WorkStealingThreadPool::WorkSignal::SignalAll() {
 }
 
 bool WorkStealingThreadPool::WorkSignal::WaitWithTimeout(
-    grpc_core::Duration time) {
+    grpc_core::Duration time, absl::FunctionRef<bool()> stop_waiting) {
   grpc_core::MutexLock lock(mu_);
+  // The shutdown or fork broadcast may have occurred before we acquired mu_.
+  // Recheck the stop condition under the same mutex used by SignalAll().
+  if (stop_waiting()) return false;
   return cv_.WaitWithTimeout(&mu_, absl::Milliseconds(time.millis()));
 }
 

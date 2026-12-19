@@ -39,6 +39,63 @@
 namespace grpc_event_engine {
 namespace experimental {
 
+class WorkSignalTest : public testing::Test {
+ protected:
+  using WorkSignal = WorkStealingThreadPool::WorkSignal;
+};
+
+TEST_F(WorkSignalTest, BroadcastBeforeWait) {
+  WorkSignal signal;
+  std::atomic<bool> stop{false};
+  grpc_core::Notification checked_stop;
+  grpc_core::Notification broadcast_complete;
+  bool timed_out = false;
+  bool predicate_checked = false;
+  std::thread worker([&] {
+    EXPECT_FALSE(stop.load(std::memory_order_relaxed));
+    checked_stop.Notify();
+    broadcast_complete.WaitForNotification();
+    timed_out =
+        signal.WaitWithTimeout(grpc_core::Duration::Milliseconds(100), [&] {
+          predicate_checked = true;
+          return stop.load(std::memory_order_relaxed);
+        });
+  });
+  checked_stop.WaitForNotification();
+  stop.store(true, std::memory_order_relaxed);
+  signal.SignalAll();
+  broadcast_complete.Notify();
+  worker.join();
+  EXPECT_TRUE(predicate_checked);
+  EXPECT_FALSE(timed_out);
+}
+
+TEST_F(WorkSignalTest, BroadcastDuringWait) {
+  WorkSignal signal;
+  std::atomic<bool> stop{false};
+  grpc_core::Notification checked_stop;
+  bool timed_out = false;
+  std::thread worker([&] {
+    timed_out = signal.WaitWithTimeout(grpc_core::Duration::Seconds(5), [&] {
+      bool stopped = stop.load(std::memory_order_relaxed);
+      checked_stop.Notify();
+      return stopped;
+    });
+  });
+  bool checked = checked_stop.WaitForNotificationWithTimeout(absl::Seconds(5));
+  stop.store(true, std::memory_order_relaxed);
+  signal.SignalAll();
+  worker.join();
+  EXPECT_TRUE(checked);
+  EXPECT_FALSE(timed_out);
+}
+
+TEST_F(WorkSignalTest, TimesOutWhenNotStopping) {
+  WorkSignal signal;
+  EXPECT_TRUE(signal.WaitWithTimeout(grpc_core::Duration::Milliseconds(10),
+                                     [] { return false; }));
+}
+
 template <typename T>
 class ThreadPoolTest : public testing::Test {};
 
