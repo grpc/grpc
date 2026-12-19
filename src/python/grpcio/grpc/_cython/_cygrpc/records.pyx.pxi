@@ -190,9 +190,13 @@ cdef class CompressionOptions:
 
 
 def compression_algorithm_name(grpc_compression_algorithm algorithm):
-  cdef const char* name
+  cdef const char* name = NULL
+  cdef int success
   with nogil:
-    grpc_compression_algorithm_name(algorithm, &name)
+    success = grpc_compression_algorithm_name(algorithm, &name)
+  if not success:
+    raise ValueError(
+        "Invalid compression algorithm: {}".format(algorithm))
   # Let Cython do the right thing with string casting
   return name
 
