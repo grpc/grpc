@@ -33,6 +33,7 @@ from typing import (
     Tuple,
     Union,
 )
+import weakref
 
 import grpc
 from grpc import _common
@@ -174,6 +175,9 @@ class _RPCState:
         self.cancelled = False
         self.callbacks = []
         self.fork_epoch = cygrpc.get_fork_epoch()
+        # So that a fork child can replace the condition, in case another
+        # thread held it at fork() time.
+        cygrpc.fork_register_rpc_state(self)
 
     def reset_postfork_child(self):
         self.condition = threading.Condition()
@@ -1696,18 +1700,52 @@ class _InitialMetadataFlags(int):
 
 
 class _ChannelCallState:
+    """State shared by a Channel and the multi-callables created from it.
+
+    The multi-callables that stubs hold keep this state alive even after the
+    Channel itself is garbage collected, and collecting this state closes the
+    underlying channel. So this state, not the Channel, is what a fork child
+    cleans up (see fork_register_channel).
+    """
+
     channel: cygrpc.Channel
     managed_calls: int
     threading: bool
 
-    def __init__(self, channel: cygrpc.Channel):
+    def __init__(
+        self,
+        channel: cygrpc.Channel,
+        connectivity_state: "_ChannelConnectivityState",
+    ):
         self.lock = threading.Lock()
         self.channel = channel
         self.managed_calls = 0
         self.threading = False
+        # Weak, so that stubs keeping this state alive don't also keep the
+        # Channel's connectivity subscriptions (which Channel.__del__ ends)
+        # alive.
+        self._connectivity_state = weakref.ref(connectivity_state)
 
     def reset_postfork_child(self) -> None:
+        self.lock = threading.Lock()
         self.managed_calls = 0
+
+    def _postfork_child(self) -> None:
+        # Only the forking thread survives fork(). A lock that another thread
+        # held at that moment can never be released, so replace every lock that
+        # the cleanup below (or later use of this channel) may take.
+        self.reset_postfork_child()
+        connectivity_state = self._connectivity_state()
+        if connectivity_state is not None:
+            connectivity_state.reset_postfork_child()
+        self.channel.cancel_calls_on_fork(
+            cygrpc.StatusCode.cancelled, "Call cancelled in fork child"
+        )
+
+    def _postfork_child_start_threads(self) -> None:
+        connectivity_state = self._connectivity_state()
+        if connectivity_state is not None:
+            _maybe_spawn_poll_connectivity_postfork(connectivity_state)
 
     def __del__(self):
         try:
@@ -1828,6 +1866,7 @@ class _ChannelConnectivityState:
         self.delivering = False
 
     def reset_postfork_child(self) -> None:
+        self.lock = threading.RLock()
         self.polling = False
         self.connectivity = None
         self.delivering = False
@@ -2069,9 +2108,11 @@ class Channel(grpc.Channel):
             credentials,
         )
         self._target = target
-        self._call_state = _ChannelCallState(self._channel)
         self._connectivity_state = _ChannelConnectivityState(self._channel)
-        cygrpc.fork_register_channel(self)
+        self._call_state = _ChannelCallState(
+            self._channel, self._connectivity_state
+        )
+        cygrpc.fork_register_channel(self._call_state)
         if cygrpc.g_gevent_activated:
             cygrpc.gevent_increment_channel_count()
 
@@ -2220,15 +2261,9 @@ class Channel(grpc.Channel):
     def _close(self) -> None:
         self._unsubscribe_all()
         self._channel.close(cygrpc.StatusCode.cancelled, "Channel closed!")
-        cygrpc.fork_unregister_channel(self)
+        cygrpc.fork_unregister_channel(self._call_state)
         if cygrpc.g_gevent_activated:
             cygrpc.gevent_decrement_channel_count()
-
-    def _postfork_child(self) -> None:
-        self._channel.cancel_calls_on_fork(
-            cygrpc.StatusCode.cancelled, "Call cancelled in fork child"
-        )
-        _maybe_spawn_poll_connectivity_postfork(self._connectivity_state)
 
     def __enter__(self):
         return self

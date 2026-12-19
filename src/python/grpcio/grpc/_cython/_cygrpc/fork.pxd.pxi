@@ -12,6 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+cdef extern from *:
+    """
+    static inline int _grpc_enable_fork_support_default() {
+    #ifdef GRPC_ENABLE_FORK_SUPPORT
+    #ifdef GRPC_ENABLE_FORK_SUPPORT_DEFAULT
+      return (GRPC_ENABLE_FORK_SUPPORT_DEFAULT) ? 1 : 0;
+    #else
+      return 1;
+    #endif
+    #else
+      return 0;
+    #endif
+    }
+    """
+    bint _grpc_enable_fork_support_default() noexcept nogil
+
+
 cdef void __prefork() noexcept nogil
 
 

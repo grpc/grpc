@@ -14,6 +14,7 @@
 
 import os
 import sys
+import weakref
 
 _AWAIT_THREADS_TIMEOUT_SECONDS = 5
 
@@ -28,10 +29,17 @@ _TRUE_VALUES = ['yes',  'Yes',  'YES', 'true', 'True', 'TRUE', '1']
 # Python-spawned threads into user code (e.g., callbacks for asynchronous RPCs)
 # must  not block and should execute quickly.
 #
+# Defaults to C-core's compile-time fork support setting (matching
+# GRPC_ENABLE_FORK_SUPPORT_DEFAULT in src/core/config/config_vars.cc) without
+# calling ConfigVars::Get() at import time, so ConfigVars is not cached before
+# user code sets environment variables or parses flags.
+#
 # This flag is not supported on Windows.
 # This flag is also not supported for non-native IO manager.
+_DEFAULT_ENABLE_FORK_SUPPORT = (
+    '1' if _grpc_enable_fork_support_default() else '0')
 _GRPC_ENABLE_FORK_SUPPORT = (
-    os.environ.get('GRPC_ENABLE_FORK_SUPPORT', '0')
+    os.environ.get('GRPC_ENABLE_FORK_SUPPORT', _DEFAULT_ENABLE_FORK_SUPPORT)
         .lower() in _TRUE_VALUES)
 
 if sys.platform == "win32":
@@ -81,10 +89,22 @@ cdef void __postfork_child() noexcept nogil:
                 state_to_reset.reset_postfork_child()
             _fork_state.postfork_states_to_reset = []
             _fork_state.fork_epoch += 1
-            for channel in _fork_state.channels:
+            # Another thread may have held these process-wide locks at fork()
+            # time. Replace them once, before the channel cleanup below can
+            # take them.
+            for rpc_state in tuple(_fork_state.rpc_states):
+                rpc_state.reset_postfork_child()
+            _observability.reset_postfork_child()
+            channels = tuple(_fork_state.channels)
+            for channel in channels:
                 channel._postfork_child()
             with _fork_state.fork_in_progress_condition:
                 _fork_state.fork_in_progress = False
+            # Start background threads only after every channel is cleaned up,
+            # so that they (and the callbacks they run) never see a channel or
+            # lock mid-cleanup, or wait on a fork that is still in progress.
+            for channel in channels:
+                channel._postfork_child_start_threads()
         except:
             _LOGGER.error('Exiting child due to raised exception')
             _LOGGER.error(sys.exc_info()[0])
@@ -160,14 +180,29 @@ def is_fork_support_enabled():
     return _GRPC_ENABLE_FORK_SUPPORT
 
 
-def fork_register_channel(channel):
-    if _GRPC_ENABLE_FORK_SUPPORT:
-        _fork_state.channels.add(channel)
+# Exposed for tests verifying Python's default matches C-core's ConfigVars.
+def _core_enable_fork_support():
+    return ConfigVars.Get().EnableForkSupport()
 
 
-def fork_unregister_channel(channel):
+# Tracks an open channel so that a fork child can clean it up: the child calls
+# _postfork_child() on every tracked channel, and then
+# _postfork_child_start_threads() on each once all of them are cleaned up.
+def fork_register_channel(channel_state):
     if _GRPC_ENABLE_FORK_SUPPORT:
-        _fork_state.channels.discard(channel)
+        _fork_state.channels.add(channel_state)
+
+
+def fork_unregister_channel(channel_state):
+    if _GRPC_ENABLE_FORK_SUPPORT:
+        _fork_state.channels.discard(channel_state)
+
+
+# Tracks an RPC so that a fork child calls its reset_postfork_child() before
+# cleaning up any channel.
+def fork_register_rpc_state(rpc_state):
+    if _GRPC_ENABLE_FORK_SUPPORT:
+        _fork_state.rpc_states.add(rpc_state)
 
 
 class _ActiveThreadCount:
@@ -211,7 +246,10 @@ class _ForkState:
         self.fork_handler_registered = False
         self.active_thread_count = _ActiveThreadCount()
         self.fork_epoch = 0
-        self.channels = set()
+        # Weak, so that tracking doesn't keep anything alive: an unclosed
+        # channel must still be closed when garbage collected.
+        self.channels = weakref.WeakSet()
+        self.rpc_states = weakref.WeakSet()
 
 
 _fork_state = _ForkState()
