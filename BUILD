@@ -2384,6 +2384,7 @@ grpc_cc_library(
         "//src/core:transport/auth_context.h",
     ],
     external_deps = [
+        "absl/base:core_headers",
         "absl/log:log",
         "absl/strings",
     ],
@@ -2404,6 +2405,7 @@ grpc_cc_library(
         "//src/core:connection_context",
         "//src/core:grpc_check",
         "//src/core:ref_counted",
+        "//src/core:sync",
         "//src/core:useful",
     ],
 )

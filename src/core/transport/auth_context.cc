@@ -24,8 +24,6 @@
 #include <grpc/support/string_util.h>
 #include <string.h>
 
-#include <algorithm>
-
 #include "src/core/config/core_configuration.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/debug/trace.h"
@@ -34,6 +32,8 @@
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "absl/log/log.h"
+
+constexpr size_t kInitialChunkCapacity = 8;
 
 void grpc_auth_context_release(grpc_auth_context* context) {
   GRPC_TRACE_LOG(api, INFO)
@@ -89,25 +89,14 @@ const grpc_auth_property* grpc_auth_property_iterator_next(
   GRPC_TRACE_LOG(api, INFO)
       << "grpc_auth_property_iterator_next(it=" << it << ")";
   if (it == nullptr || it->ctx == nullptr) return nullptr;
-  while (it->index == it->ctx->properties().count) {
-    if (it->ctx->chained() == nullptr) return nullptr;
+  while (it->ctx != nullptr) {
+    const grpc_auth_property* prop =
+        it->ctx->next_property(&it->index, it->name);
+    if (prop != nullptr) return prop;
     it->ctx = it->ctx->chained();
     it->index = 0;
   }
-  if (it->name == nullptr) {
-    return &it->ctx->properties().array[it->index++];
-  } else {
-    while (it->index < it->ctx->properties().count) {
-      const grpc_auth_property* prop =
-          &it->ctx->properties().array[it->index++];
-      GRPC_CHECK_NE(prop->name, nullptr);
-      if (strcmp(it->name, prop->name) == 0) {
-        return prop;
-      }
-    }
-    // We could not find the name, try another round.
-    return grpc_auth_property_iterator_next(it);
-  }
+  return nullptr;
 }
 
 grpc_auth_property_iterator grpc_auth_context_find_properties_by_name(
@@ -131,26 +120,99 @@ grpc_auth_property_iterator grpc_auth_context_peer_identity(
       ctx, ctx->peer_identity_property_name());
 }
 
-void grpc_auth_context::ensure_capacity() {
-  if (properties_.count == properties_.capacity) {
-    properties_.capacity =
-        std::max(properties_.capacity + 8, properties_.capacity * 2);
-    properties_.array = static_cast<grpc_auth_property*>(gpr_realloc(
-        properties_.array, properties_.capacity * sizeof(grpc_auth_property)));
+// Properties are stored in an append-only list of chunks with doubling
+// capacities. Chunks never move or shrink, so property pointers remain valid
+// for the lifetime of the context. Writers (under mu_) fill a slot before the
+// release store of `count`, and fill a new chunk's first slot and `count`
+// before the release store of `head_` or `next`. A chunk only gets a successor
+// once it is full, so a property's position across chunks never changes;
+// next_property() uses that position as the iterator index.
+struct grpc_auth_context::PropertyChunk {
+  explicit PropertyChunk(size_t cap)
+      : capacity(cap),
+        properties(std::make_unique<grpc_auth_property[]>(cap)) {}
+  ~PropertyChunk() {
+    const size_t n = count.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < n; ++i) {
+      grpc_auth_property_reset(&properties[i]);
+    }
   }
+
+  const size_t capacity;
+  std::unique_ptr<grpc_auth_property[]> properties;
+  std::atomic<size_t> count{0};
+  std::atomic<PropertyChunk*> next{nullptr};
+};
+
+grpc_auth_context::~grpc_auth_context() {
+  chained_.reset(DEBUG_LOCATION, "chained");
+  PropertyChunk* chunk = head_.load(std::memory_order_relaxed);
+  while (chunk != nullptr) {
+    PropertyChunk* next = chunk->next.load(std::memory_order_relaxed);
+    delete chunk;
+    chunk = next;
+  }
+}
+
+const grpc_auth_property* grpc_auth_context::next_property(
+    size_t* index, const char* name) const {
+  size_t offset = *index;
+  PropertyChunk* chunk = head_.load(std::memory_order_acquire);
+  while (chunk != nullptr) {
+    if (offset >= chunk->capacity) {
+      offset -= chunk->capacity;
+      chunk = chunk->next.load(std::memory_order_acquire);
+      continue;
+    }
+    const size_t count = chunk->count.load(std::memory_order_acquire);
+    while (offset < count) {
+      const grpc_auth_property* prop = &chunk->properties[offset++];
+      (*index)++;
+      GRPC_CHECK_NE(prop->name, nullptr);
+      if (name == nullptr || strcmp(name, prop->name) == 0) {
+        return prop;
+      }
+    }
+    if (count < chunk->capacity) {
+      return nullptr;
+    }
+    offset -= chunk->capacity;
+    chunk = chunk->next.load(std::memory_order_acquire);
+  }
+  return nullptr;
 }
 
 void grpc_auth_context::add_property(const char* name, const char* value,
                                      size_t value_length) {
-  ensure_capacity();
-  grpc_auth_property* prop = &properties_.array[properties_.count++];
-  prop->name = gpr_strdup(name);
-  prop->value = static_cast<char*>(gpr_malloc(value_length + 1));
+  GRPC_CHECK_NE(name, nullptr);
+  grpc_auth_property property;
+  property.name = gpr_strdup(name);
+  property.value = static_cast<char*>(gpr_malloc(value_length + 1));
   if (value != nullptr) {
-    memcpy(prop->value, value, value_length);
+    memcpy(property.value, value, value_length);
   }
-  prop->value[value_length] = '\0';
-  prop->value_length = value_length;
+  property.value[value_length] = '\0';
+  property.value_length = value_length;
+  grpc_core::MutexLock lock(mu_);
+  if (tail_ == nullptr) {
+    auto* chunk = new PropertyChunk(kInitialChunkCapacity);
+    chunk->properties[0] = property;
+    chunk->count.store(1, std::memory_order_relaxed);
+    tail_ = chunk;
+    head_.store(chunk, std::memory_order_release);
+    return;
+  }
+  const size_t count = tail_->count.load(std::memory_order_relaxed);
+  if (count == tail_->capacity) {
+    auto* chunk = new PropertyChunk(tail_->capacity * 2);
+    chunk->properties[0] = property;
+    chunk->count.store(1, std::memory_order_relaxed);
+    tail_->next.store(chunk, std::memory_order_release);
+    tail_ = chunk;
+    return;
+  }
+  tail_->properties[count] = property;
+  tail_->count.store(count + 1, std::memory_order_release);
 }
 
 void grpc_auth_context::set_protocol(absl::string_view protocol) {
@@ -178,11 +240,7 @@ void grpc_auth_context_add_property(grpc_auth_context* ctx, const char* name,
 
 void grpc_auth_context::add_cstring_property(const char* name,
                                              const char* value) {
-  ensure_capacity();
-  grpc_auth_property* prop = &properties_.array[properties_.count++];
-  prop->name = gpr_strdup(name);
-  prop->value = gpr_strdup(value);
-  prop->value_length = strlen(value);
+  add_property(name, value, strlen(value));
 }
 
 void grpc_auth_context_add_cstring_property(grpc_auth_context* ctx,
