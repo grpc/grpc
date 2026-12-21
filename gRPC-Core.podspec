@@ -207,7 +207,7 @@ Pod::Spec.new do |s|
     ss.libraries = 'z'
     ss.dependency "#{s.name}/Interface", version
     ss.dependency "#{s.name}/Privacy", version
-    ss.dependency 'BoringSSL-GRPC', '0.0.44'
+    ss.dependency 'BoringSSL-GRPC', '0.0.45'
     ss.dependency 'abseil/algorithm/container', abseil_version
     ss.dependency 'abseil/base/base', abseil_version
     ss.dependency 'abseil/base/config', abseil_version
@@ -321,6 +321,8 @@ Pod::Spec.new do |s|
                       'src/core/client_channel/client_channel_plugin.cc',
                       'src/core/client_channel/client_channel_service_config.cc',
                       'src/core/client_channel/client_channel_service_config.h',
+                      'src/core/client_channel/client_channel_utils.cc',
+                      'src/core/client_channel/client_channel_utils.h',
                       'src/core/client_channel/config_selector.h',
                       'src/core/client_channel/connector.h',
                       'src/core/client_channel/direct_channel.cc',
@@ -2064,6 +2066,7 @@ Pod::Spec.new do |s|
                       'src/core/resolver/fake/fake_resolver.cc',
                       'src/core/resolver/fake/fake_resolver.h',
                       'src/core/resolver/google_c2p/google_c2p_resolver.cc',
+                      'src/core/resolver/google_c2p/google_c2p_resolver.h',
                       'src/core/resolver/polling_resolver.cc',
                       'src/core/resolver/polling_resolver.h',
                       'src/core/resolver/resolver.cc',
@@ -2126,8 +2129,6 @@ Pod::Spec.new do |s|
                       'src/core/transport/endpoint_transport_client_channel_factory.h',
                       'src/core/transport/message_size_service_config.cc',
                       'src/core/transport/message_size_service_config.h',
-                      'src/core/transport/session_endpoint.cc',
-                      'src/core/transport/session_endpoint.h',
                       'src/core/tsi/alts/crypt/aes_gcm.cc',
                       'src/core/tsi/alts/crypt/gsec.cc',
                       'src/core/tsi/alts/crypt/gsec.h',
@@ -2753,6 +2754,7 @@ Pod::Spec.new do |s|
                               'src/core/client_channel/client_channel_filter.h',
                               'src/core/client_channel/client_channel_internal.h',
                               'src/core/client_channel/client_channel_service_config.h',
+                              'src/core/client_channel/client_channel_utils.h',
                               'src/core/client_channel/config_selector.h',
                               'src/core/client_channel/connector.h',
                               'src/core/client_channel/direct_channel.h',
@@ -3746,6 +3748,7 @@ Pod::Spec.new do |s|
                               'src/core/resolver/dns/service_config_helper.h',
                               'src/core/resolver/endpoint_addresses.h',
                               'src/core/resolver/fake/fake_resolver.h',
+                              'src/core/resolver/google_c2p/google_c2p_resolver.h',
                               'src/core/resolver/polling_resolver.h',
                               'src/core/resolver/resolver.h',
                               'src/core/resolver/resolver_factory.h',
@@ -3781,7 +3784,6 @@ Pod::Spec.new do |s|
                               'src/core/transport/endpoint_transport.h',
                               'src/core/transport/endpoint_transport_client_channel_factory.h',
                               'src/core/transport/message_size_service_config.h',
-                              'src/core/transport/session_endpoint.h',
                               'src/core/tsi/alts/crypt/gsec.h',
                               'src/core/tsi/alts/frame_protector/alts_counter.h',
                               'src/core/tsi/alts/frame_protector/alts_crypter.h',

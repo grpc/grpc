@@ -80,6 +80,7 @@ grpc_fuzz_test(
         "//:gpr",
         "//:grpc",
         "//:stats",
+        "//src/core:per_cpu",
         "//src/core:stats_data",
         "//test/core/test_util:grpc_test_util",
     ],

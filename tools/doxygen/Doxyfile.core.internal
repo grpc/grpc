@@ -974,6 +974,8 @@ src/core/client_channel/client_channel_internal.h \
 src/core/client_channel/client_channel_plugin.cc \
 src/core/client_channel/client_channel_service_config.cc \
 src/core/client_channel/client_channel_service_config.h \
+src/core/client_channel/client_channel_utils.cc \
+src/core/client_channel/client_channel_utils.h \
 src/core/client_channel/config_selector.h \
 src/core/client_channel/connector.h \
 src/core/client_channel/direct_channel.cc \
@@ -2770,6 +2772,7 @@ src/core/resolver/fake/fake_resolver.cc \
 src/core/resolver/fake/fake_resolver.h \
 src/core/resolver/google_c2p/AGENTS.md \
 src/core/resolver/google_c2p/google_c2p_resolver.cc \
+src/core/resolver/google_c2p/google_c2p_resolver.h \
 src/core/resolver/polling_resolver.cc \
 src/core/resolver/polling_resolver.h \
 src/core/resolver/resolver.cc \
@@ -2839,8 +2842,6 @@ src/core/transport/endpoint_transport_client_channel_factory.cc \
 src/core/transport/endpoint_transport_client_channel_factory.h \
 src/core/transport/message_size_service_config.cc \
 src/core/transport/message_size_service_config.h \
-src/core/transport/session_endpoint.cc \
-src/core/transport/session_endpoint.h \
 src/core/tsi/AGENTS.md \
 src/core/tsi/README.md \
 src/core/tsi/alts/AGENTS.md \

@@ -516,6 +516,15 @@ absl::StatusOr<std::shared_ptr<const XdsClusterResource>> CdsResourceParse(
       }
     }
   }
+  // transport_socket_matches is not supported (see gRFC A29), so NACK the
+  // resource if it is set rather than silently ignoring the field.
+  size_t num_transport_socket_matches;
+  envoy_config_cluster_v3_Cluster_transport_socket_matches(
+      cluster, &num_transport_socket_matches);
+  if (num_transport_socket_matches > 0) {
+    ValidationErrors::ScopedField field(&errors, ".transport_socket_matches");
+    errors.AddError("field not supported");
+  }
   // Record LRS server name (if any).
   const envoy_config_core_v3_ConfigSource* lrs_server =
       envoy_config_cluster_v3_Cluster_lrs_server(cluster);

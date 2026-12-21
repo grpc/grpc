@@ -995,20 +995,15 @@ uint64_t LowContentionBackend::Sum(size_t index) {
   return counters_[index].load(std::memory_order_relaxed);
 }
 
-HighContentionBackend::HighContentionBackend(size_t size) {
-  for (auto& shard : counters_) {
-    shard = std::make_unique<std::atomic<int64_t>[]>(size);
-    for (size_t i = 0; i < size; ++i) {
-      shard[i].store(0, std::memory_order_relaxed);
-    }
-  }
-}
+HighContentionBackend::HighContentionBackend(size_t size) : size_(size) {}
 
 uint64_t HighContentionBackend::Sum(size_t index) {
   uint64_t positive_sum = 0;
   uint64_t negative_sum = 0;
-  for (auto& shard : counters_) {
-    int64_t value = shard[index].load(std::memory_order_relaxed);
+  for (const auto& shard : counters_) {
+    const auto* counters = shard.Get();
+    if (counters == nullptr) continue;
+    int64_t value = counters[index].load(std::memory_order_relaxed);
     if (value > 0) {
       positive_sum += value;
     } else if (value < 0) {
