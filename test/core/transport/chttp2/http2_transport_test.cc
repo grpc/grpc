@@ -1297,8 +1297,9 @@ class TarpitManagerTest : public TestsNeedingStreamObjects {
                       TarpitEntry entry = std::move(*result.value());
                       EXPECT_EQ(entry.GetStreamId(), stream->GetStreamId());
 
+                      const absl::Status status = entry.GetCancellationStatus();
                       const StreamStateChange change =
-                          GetTarpitManager().OnTarpit(*stream);
+                          GetTarpitManager().OnTarpit(*stream, status);
                       ExpectTarpitActive(stream);
                       EXPECT_TRUE(change.reads_became_closed);
                       EXPECT_TRUE(stream->IsClosedForReads());
@@ -1311,6 +1312,16 @@ class TarpitManagerTest : public TestsNeedingStreamObjects {
                     done.Notify();
                   });
     done.WaitForNotification();
+  }
+
+  // Creates an OutgoingReset entry with a placeholder non-OK status for tests
+  // that only depend on the stream id and expiration time.
+  static TarpitEntry CreateOutgoingResetEntry(const uint32_t stream_id,
+                                              const Timestamp expire_time) {
+    return TarpitEntry::CreateOutgoingReset(
+        stream_id, /*http2_error_code=*/0,
+        /*trailing_metadata_status=*/absl::CancelledError("test reset"),
+        expire_time);
   }
 
   void AddToQueueOnParty(TarpitEntry entry) {
@@ -1464,18 +1475,50 @@ TEST_P(TarpitManagerTest, TarpitManagerStartTarpitTrailersTest) {
   EXPECT_TRUE(stream->IsClosedForReads());
 }
 
+TEST_P(TarpitManagerTest, TarpitEntryCancellationStatusTest) {
+  const Timestamp now = Timestamp::Now();
+
+  // OutgoingResetPayload: returns the trailing_metadata_status.
+  const TarpitEntry outgoing_reset = TarpitEntry::CreateOutgoingReset(
+      /*stream_id=*/1u, /*http2_error_code=*/0,
+      absl::ResourceExhaustedError("Resource exhausted"), now);
+  EXPECT_EQ(outgoing_reset.GetCancellationStatus(),
+            absl::ResourceExhaustedError("Resource exhausted"));
+
+  // OutgoingTrailingMetadataPayload: extracts GrpcStatusMetadata and message.
+  Arena::PoolPtr<ServerMetadata> trailers =
+      Arena::MakePooledForOverwrite<ServerMetadata>();
+  trailers->Set(GrpcStatusMetadata(), GRPC_STATUS_PERMISSION_DENIED);
+  trailers->Set(GrpcMessageMetadata(),
+                Slice::FromStaticString("Access denied"));
+  const TarpitEntry outgoing_trailers =
+      TarpitEntry::CreateOutgoingTrailingMetadata(/*stream_id=*/5u,
+                                                  std::move(trailers), now);
+  EXPECT_EQ(outgoing_trailers.GetCancellationStatus(),
+            absl::PermissionDeniedError("Access denied"));
+
+  // OutgoingTrailingMetadataPayload with OK status falls back to
+  // CancelledError so OnInitiateReset always receives a non-OK status.
+  Arena::PoolPtr<ServerMetadata> ok_trailers =
+      Arena::MakePooledForOverwrite<ServerMetadata>();
+  ok_trailers->Set(GrpcStatusMetadata(), GRPC_STATUS_OK);
+  const TarpitEntry outgoing_ok_trailers =
+      TarpitEntry::CreateOutgoingTrailingMetadata(/*stream_id=*/7u,
+                                                  std::move(ok_trailers), now);
+  EXPECT_EQ(outgoing_ok_trailers.GetCancellationStatus(),
+            absl::CancelledError("Stream closed with trailing metadata"));
+}
+
 // Verifies ordering and strict expiration (expire_time <= now) behavior of
 // TarpitManager queue. Entries configured with future durations remain in the
 // queue, and entries whose expiration time has arrived are drained in the order
 // of expiration time.
 TEST_P(TarpitManagerTest, TarpitManagerOrderingAndDrainTest) {
   const Timestamp future_time = Timestamp::Now() + Duration::Hours(1);
-  TarpitEntry entry_future1 = TarpitEntry::CreateOutgoingReset(
-      1u, /*http2_error_code=*/0, /*trailing_metadata_status=*/absl::OkStatus(),
-      future_time);
-  TarpitEntry entry_future2 = TarpitEntry::CreateOutgoingReset(
-      3u, /*http2_error_code=*/0, /*trailing_metadata_status=*/absl::OkStatus(),
-      future_time);
+  TarpitEntry entry_future1 =
+      CreateOutgoingResetEntry(/*stream_id=*/1u, future_time);
+  TarpitEntry entry_future2 =
+      CreateOutgoingResetEntry(/*stream_id=*/3u, future_time);
 
   GetTarpitManager().AddToQueue(std::move(entry_future1));
   GetTarpitManager().AddToQueue(std::move(entry_future2));
@@ -1492,15 +1535,12 @@ TEST_P(TarpitManagerTest, TarpitManagerOrderingAndDrainTest) {
   const Timestamp t3 = now - Duration::Seconds(10);
 
   // Add entries out of chronological order (t2, t3, t1).
-  GetTarpitManager().AddToQueue(TarpitEntry::CreateOutgoingReset(
-      20u, /*http2_error_code=*/0,
-      /*trailing_metadata_status=*/absl::OkStatus(), t2));
-  GetTarpitManager().AddToQueue(TarpitEntry::CreateOutgoingReset(
-      30u, /*http2_error_code=*/0,
-      /*trailing_metadata_status=*/absl::OkStatus(), t3));
-  GetTarpitManager().AddToQueue(TarpitEntry::CreateOutgoingReset(
-      10u, /*http2_error_code=*/0,
-      /*trailing_metadata_status=*/absl::OkStatus(), t1));
+  GetTarpitManager().AddToQueue(
+      CreateOutgoingResetEntry(/*stream_id=*/20u, t2));
+  GetTarpitManager().AddToQueue(
+      CreateOutgoingResetEntry(/*stream_id=*/30u, t3));
+  GetTarpitManager().AddToQueue(
+      CreateOutgoingResetEntry(/*stream_id=*/10u, t1));
 
   // Verify expiration order: t1, t2, t3.
   const std::vector<TarpitEntry> ordered_batch =
@@ -1515,9 +1555,8 @@ TEST_P(TarpitManagerTest, TarpitManagerOrderingAndDrainTest) {
 
   // Enqueuing and draining multiple expired entries.
   for (uint32_t i = 1u; i <= 150u; ++i) {
-    GetTarpitManager().AddToQueue(TarpitEntry::CreateOutgoingReset(
-        i, /*http2_error_code=*/0,
-        /*trailing_metadata_status=*/absl::OkStatus(), Timestamp::Now()));
+    GetTarpitManager().AddToQueue(
+        CreateOutgoingResetEntry(i, Timestamp::Now()));
   }
 
   // All expired entries are drained in a single batch.
@@ -1573,9 +1612,8 @@ TEST_P(TarpitManagerTest, TarpitManagerWaitForTimerExpireTest) {
 
   // Enqueue an entry to wake up WaitForTimerExpire.
   const RefCountedPtr<Stream> stream = CreateMinimalTestStream(1u);
-  AddToQueueOnParty(TarpitEntry::CreateOutgoingReset(
-      stream->GetStreamId(), /*http2_error_code=*/0,
-      /*trailing_metadata_status=*/absl::OkStatus(), Timestamp::Now()));
+  AddToQueueOnParty(
+      CreateOutgoingResetEntry(stream->GetStreamId(), Timestamp::Now()));
 
   timer_done.WaitForNotification();
 
@@ -1641,6 +1679,8 @@ TEST_P(TarpitManagerTest, TarpitManagerChannelzPropertiesTest) {
   const channelz::PropertyList disabled_props =
       disabled_manager.ChannelzProperties();
   EXPECT_EQ(std::get<bool>(*GetProp(disabled_props, "allow_tarpit")), false);
+  EXPECT_EQ(GetProp(disabled_props, "min_tarpit_duration"), std::nullopt);
+  EXPECT_EQ(GetProp(disabled_props, "max_tarpit_duration"), std::nullopt);
   EXPECT_EQ(std::get<uint64_t>(
                 *GetProp(disabled_props, "current_tarpitted_streams_count")),
             0u);
@@ -1653,12 +1693,10 @@ TEST_P(TarpitManagerTest, TarpitManagerChannelzPropertiesTest) {
   // earliest_expiration_time.
   const Timestamp expire_time1 = Timestamp::Now() + Duration::Seconds(20);
   const Timestamp expire_time2 = Timestamp::Now() + Duration::Seconds(50);
-  enabled_manager.AddToQueue(TarpitEntry::CreateOutgoingReset(
-      1u, /*http2_error_code=*/0, /*trailing_metadata_status=*/absl::OkStatus(),
-      expire_time1));
-  enabled_manager.AddToQueue(TarpitEntry::CreateOutgoingReset(
-      3u, /*http2_error_code=*/0, /*trailing_metadata_status=*/absl::OkStatus(),
-      expire_time2));
+  enabled_manager.AddToQueue(
+      CreateOutgoingResetEntry(/*stream_id=*/1u, expire_time1));
+  enabled_manager.AddToQueue(
+      CreateOutgoingResetEntry(/*stream_id=*/3u, expire_time2));
 
   const channelz::PropertyList queued_props =
       enabled_manager.ChannelzProperties();
