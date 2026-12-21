@@ -737,7 +737,7 @@ TEST_F(ServerConnectionManagementTest, OwningConnectionPtrMoveAndReset) {
 
   // Move-construct transfers ownership without closing.
   ServerTestPeer::OwningConnectionPtr owner1_moved(std::move(owner1));
-  EXPECT_EQ(owner1, nullptr);
+  EXPECT_EQ(owner1, nullptr);  // NOLINT(bugprone-use-after-move)
   EXPECT_EQ(owner1_moved.get(), conn1.get());
   EXPECT_EQ(
       listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
@@ -746,7 +746,7 @@ TEST_F(ServerConnectionManagementTest, OwningConnectionPtrMoveAndReset) {
   // Move-assign closes the displaced target (conn1) and takes over conn2.
   ServerTestPeer::OwningConnectionPtr owner2(conn2);
   owner1_moved = std::move(owner2);
-  EXPECT_EQ(owner2, nullptr);
+  EXPECT_EQ(owner2, nullptr);  // NOLINT(bugprone-use-after-move)
   EXPECT_EQ(owner1_moved.get(), conn2.get());
   EXPECT_EQ(
       listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),

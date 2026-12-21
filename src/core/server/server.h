@@ -54,7 +54,6 @@
 #include "src/core/lib/resource_quota/connection_quota.h"
 #include "src/core/lib/resource_quota/stream_quota.h"
 #include "src/core/lib/slice/slice.h"
-#include "src/core/lib/surface/call.h"
 #include "src/core/lib/surface/channel.h"
 #include "src/core/lib/surface/completion_queue.h"
 #include "src/core/lib/transport/transport.h"
@@ -74,9 +73,6 @@
 #include "absl/random/random.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-
-#define GRPC_ARG_SERVER_INTERNAL_PARENT_CALL_ARENA \
-  "grpc.internal.parent_call_arena"
 
 namespace grpc_core {
 
@@ -445,14 +441,6 @@ class Server : public ServerInterface,
                                    const ChannelArgs& args)
       ABSL_LOCKS_EXCLUDED(mu_global_);
 
-  // Variant of SetupTransport that allows for specifying the channel stack
-  // type.
-  grpc_error_handle SetupTransport(Transport* transport,
-                                   grpc_pollset* accepting_pollset,
-                                   const ChannelArgs& args,
-                                   grpc_channel_stack_type channel_stack_type)
-      ABSL_LOCKS_EXCLUDED(mu_global_);
-
   void RegisterCompletionQueue(grpc_completion_queue* cq);
 
   // Functions to specify that a specific registered method or the unregistered
@@ -529,11 +517,6 @@ class Server : public ServerInterface,
     Channel* channel() const { return channel_.get(); }
     size_t cq_idx() const { return cq_idx_; }
 
-    RefCountedPtr<Arena> parent_arena() const { return parent_arena_; }
-    void set_parent_arena(RefCountedPtr<Arena> parent_arena) {
-      parent_arena_ = std::move(parent_arena);
-    }
-
     // Filter vtable functions.
     static grpc_error_handle InitChannelElement(
         grpc_channel_element* elem, grpc_channel_element_args* args);
@@ -560,8 +543,6 @@ class Server : public ServerInterface,
     std::optional<std::list<ChannelData*>::iterator> list_position_;
 
     grpc_closure finish_destroy_channel_closure_;
-
-    RefCountedPtr<Arena> parent_arena_;
   };
 
   class CallData {
@@ -761,9 +742,9 @@ class Server : public ServerInterface,
 
   // TODO(roth): Remove this as part of removing the
   // server_connection_management experiment.
-  grpc_error_handle LegacySetupTransport(
-      Transport* transport, grpc_pollset* accepting_pollset,
-      const ChannelArgs& args, grpc_channel_stack_type channel_stack_type)
+  grpc_error_handle LegacySetupTransport(Transport* transport,
+                                         grpc_pollset* accepting_pollset,
+                                         const ChannelArgs& args)
       ABSL_LOCKS_EXCLUDED(mu_global_);
 
   // TODO(roth): After the v3 migration, the caller should already have
@@ -771,7 +752,7 @@ class Server : public ServerInterface,
   // ServerTransport& and just return absl::Status.
   absl::StatusOr<OrphanablePtr<ServerTransport>> SetupCallLinkageForTransport(
       Transport* transport, grpc_pollset* accepting_pollset,
-      const ChannelArgs& args, grpc_channel_stack_type channel_stack_type);
+      const ChannelArgs& args);
 
   // Performs the fallible part of setting up call linkage for `transport`
   // without starting call acceptance/reading, installs the owned
@@ -865,8 +846,7 @@ class Server : public ServerInterface,
   auto MatchAndPublishCall(CallHandler call_handler, size_t cq_idx);
   // `cq_idx` is the transport's preferred CQ.
   absl::StatusOr<RefCountedPtr<UnstartedCallDestination>> MakeCallDestination(
-      const ChannelArgs& args, grpc_channel_stack_type channel_stack_type,
-      size_t cq_idx);
+      const ChannelArgs& args, size_t cq_idx);
   // Returns the index of the CQ that new calls on a transport are matched
   // against first: the CQ whose pollset accepted the connection, or a random
   // CQ if none matches. Shared by the CallV1 and CallV3 transport paths so that
