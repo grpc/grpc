@@ -3097,7 +3097,6 @@ add_library(grpc
   src/core/transport/auth_context.cc
   src/core/transport/endpoint_transport_client_channel_factory.cc
   src/core/transport/message_size_service_config.cc
-  src/core/transport/session_endpoint.cc
   src/core/tsi/alts/crypt/aes_gcm.cc
   src/core/tsi/alts/crypt/gsec.cc
   src/core/tsi/alts/frame_protector/alts_counter.cc
@@ -3927,7 +3926,6 @@ add_library(grpc_unsecure
   src/core/transport/auth_context.cc
   src/core/transport/endpoint_transport_client_channel_factory.cc
   src/core/transport/message_size_service_config.cc
-  src/core/transport/session_endpoint.cc
   src/core/tsi/alts/handshaker/transport_security_common_api.cc
   src/core/tsi/fake_transport_security.cc
   src/core/tsi/local_transport_security.cc
@@ -5044,7 +5042,6 @@ endif()
 endif()
 
 add_library(grpc++
-  src/core/client_channel/virtual_channel.cc
   src/cpp/client/call_context_registry.cc
   src/cpp/client/call_credentials.cc
   src/cpp/client/channel_cc.cc
@@ -5812,7 +5809,6 @@ target_link_libraries(grpc++_test_util
 endif()
 
 add_library(grpc++_unsecure
-  src/core/client_channel/virtual_channel.cc
   src/cpp/client/call_context_registry.cc
   src/cpp/client/call_credentials.cc
   src/cpp/client/channel_cc.cc
@@ -30711,7 +30707,6 @@ add_executable(qps_json_driver
   test/cpp/qps/server_async.cc
   test/cpp/qps/server_callback.cc
   test/cpp/qps/server_sync.cc
-  test/cpp/qps/session_util.cc
   test/cpp/qps/usage_timer.cc
 )
 if(WIN32 AND MSVC)
@@ -30825,7 +30820,6 @@ add_executable(qps_worker
   test/cpp/qps/server_async.cc
   test/cpp/qps/server_callback.cc
   test/cpp/qps/server_sync.cc
-  test/cpp/qps/session_util.cc
   test/cpp/qps/usage_timer.cc
   test/cpp/qps/worker.cc
 )
