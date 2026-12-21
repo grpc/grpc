@@ -1949,8 +1949,9 @@ auto Http2ServerTransport::MakeTarpitDrainLoop() {
                      "tarpit entry for stream_id="
                   << msg.GetStreamId();
 
-              HandleStreamStateChange(*stream,
-                                      tarpit_manager_.OnTarpit(*stream));
+              HandleStreamStateChange(
+                  *stream, tarpit_manager_.OnTarpit(
+                               *stream, msg.GetCancellationStatus()));
               tarpit_manager_.AddToQueue(std::move(msg));
               return Continue();
             });
