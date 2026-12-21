@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <iosfwd>
+#include <limits>
 #include <memory>
 #include <ostream>
 #include <string>
@@ -69,6 +70,91 @@ TEST(CallArenaAllocatorTest, SettlesWithAllocation) {
     allocator->MakeArena()->Alloc(10000);
   }
   LOG(INFO) << estimate;
+}
+
+namespace {
+
+// The largest value CallSizeEstimate() may return: the bound on the tracked
+// estimate plus the round up slack added by CallSizeEstimate().
+constexpr size_t kMaxReturnedEstimate =
+    CallSizeEstimator::kMaxCallSizeEstimate + 512;
+
+// Reports `size` to the estimator. An update is a single weak compare-exchange
+// that is allowed to fail spuriously, so repeat it.
+void Update(CallSizeEstimator& estimator, size_t size) {
+  for (int i = 0; i < 16; i++) {
+    estimator.UpdateCallSizeEstimate(size);
+  }
+}
+
+}  // namespace
+
+TEST(CallSizeEstimatorTest, InitialEstimateIsBounded) {
+  for (size_t initial : {CallSizeEstimator::kMaxCallSizeEstimate + 256,
+                         size_t{1} << 30, std::numeric_limits<size_t>::max()}) {
+    CallSizeEstimator estimator(initial);
+    EXPECT_GE(estimator.CallSizeEstimate(),
+              CallSizeEstimator::kMaxCallSizeEstimate)
+        << initial;
+    EXPECT_LE(estimator.CallSizeEstimate(), kMaxReturnedEstimate) << initial;
+  }
+}
+
+TEST(CallSizeEstimatorTest, UpdateIsBounded) {
+  for (size_t size : {CallSizeEstimator::kMaxCallSizeEstimate + 256,
+                      size_t{1} << 30, std::numeric_limits<size_t>::max()}) {
+    CallSizeEstimator estimator(1024);
+    Update(estimator, size);
+    EXPECT_GE(estimator.CallSizeEstimate(),
+              CallSizeEstimator::kMaxCallSizeEstimate)
+        << size;
+    EXPECT_LE(estimator.CallSizeEstimate(), kMaxReturnedEstimate) << size;
+  }
+}
+
+TEST(CallSizeEstimatorTest, UpdateBelowBoundIsTracked) {
+  CallSizeEstimator estimator(1024);
+  Update(estimator, 10000);
+  // 10000 plus the round up slack, rounded down to a multiple of 256.
+  EXPECT_EQ(estimator.CallSizeEstimate(), size_t{10496});
+}
+
+TEST(CallSizeEstimatorTest, DecaysFromBound) {
+  CallSizeEstimator estimator(1024);
+  Update(estimator, size_t{1} << 30);
+  EXPECT_EQ(estimator.CallSizeEstimate(), kMaxReturnedEstimate);
+  for (int i = 0; i < 2000; i++) {
+    estimator.UpdateCallSizeEstimate(1024);
+  }
+  EXPECT_LT(estimator.CallSizeEstimate(), size_t{4096});
+}
+
+TEST(CallArenaAllocatorTest, EstimateIsBoundedAfterLargeArena) {
+  auto allocator = MakeRefCounted<CallArenaAllocator>(
+      ResourceQuota::Default()->memory_quota()->CreateMemoryAllocator(
+          "test-allocator"),
+      1024);
+  {
+    auto arena = allocator->MakeArena();
+    void* p = arena->Alloc(4 * CallSizeEstimator::kMaxCallSizeEstimate);
+    EXPECT_NE(p, nullptr);
+    EXPECT_GT(arena->TotalUsedBytes(),
+              4 * CallSizeEstimator::kMaxCallSizeEstimate);
+  }
+  EXPECT_LE(allocator->CallSizeEstimate(), kMaxReturnedEstimate);
+  // Later arenas are still usable beyond the bound.
+  auto arena = allocator->MakeArena();
+  EXPECT_NE(arena->Alloc(4 * CallSizeEstimator::kMaxCallSizeEstimate), nullptr);
+}
+
+TEST(CallArenaAllocatorTest, MakeArenaWithLargeInitialEstimate) {
+  auto allocator = MakeRefCounted<CallArenaAllocator>(
+      ResourceQuota::Default()->memory_quota()->CreateMemoryAllocator(
+          "test-allocator"),
+      size_t{1} << 30);
+  EXPECT_LE(allocator->CallSizeEstimate(), kMaxReturnedEstimate);
+  auto arena = allocator->MakeArena();
+  EXPECT_NE(arena->Alloc(1024), nullptr);
 }
 
 }  // namespace grpc_core

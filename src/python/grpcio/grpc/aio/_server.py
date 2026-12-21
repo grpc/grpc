@@ -235,6 +235,8 @@ def server(
     Args:
       migration_thread_pool: A futures.ThreadPoolExecutor to be used by the
         Server to execute non-AsyncIO RPC handlers for migration purpose.
+        Callbacks these handlers register with ServicerContext.add_callback
+        run on a separate pool of up to 10 threads, managed by the Server.
       handlers: An optional list of GenericRpcHandlers used for executing RPCs.
         More handlers may be added by calling add_generic_rpc_handlers any time
         before the server is started.

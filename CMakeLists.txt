@@ -1586,6 +1586,7 @@ if(gRPC_BUILD_TESTS)
   if(_gRPC_PLATFORM_LINUX OR _gRPC_PLATFORM_MAC OR _gRPC_PLATFORM_POSIX)
     add_dependencies(buildtests_cxx handshake_server_with_readahead_handshaker_test)
   endif()
+  add_dependencies(buildtests_cxx handshaker_test)
   add_dependencies(buildtests_cxx head_of_line_blocking_bad_client_test)
   add_dependencies(buildtests_cxx header_assembler_test)
   add_dependencies(buildtests_cxx headers_bad_client_test)
@@ -3097,7 +3098,6 @@ add_library(grpc
   src/core/transport/auth_context.cc
   src/core/transport/endpoint_transport_client_channel_factory.cc
   src/core/transport/message_size_service_config.cc
-  src/core/transport/session_endpoint.cc
   src/core/tsi/alts/crypt/aes_gcm.cc
   src/core/tsi/alts/crypt/gsec.cc
   src/core/tsi/alts/frame_protector/alts_counter.cc
@@ -3927,7 +3927,6 @@ add_library(grpc_unsecure
   src/core/transport/auth_context.cc
   src/core/transport/endpoint_transport_client_channel_factory.cc
   src/core/transport/message_size_service_config.cc
-  src/core/transport/session_endpoint.cc
   src/core/tsi/alts/handshaker/transport_security_common_api.cc
   src/core/tsi/fake_transport_security.cc
   src/core/tsi/local_transport_security.cc
@@ -5044,7 +5043,6 @@ endif()
 endif()
 
 add_library(grpc++
-  src/core/client_channel/virtual_channel.cc
   src/cpp/client/call_context_registry.cc
   src/cpp/client/call_credentials.cc
   src/cpp/client/channel_cc.cc
@@ -5812,7 +5810,6 @@ target_link_libraries(grpc++_test_util
 endif()
 
 add_library(grpc++_unsecure
-  src/core/client_channel/virtual_channel.cc
   src/cpp/client/call_context_registry.cc
   src/cpp/client/call_credentials.cc
   src/cpp/client/channel_cc.cc
@@ -21718,6 +21715,49 @@ endif()
 endif()
 if(gRPC_BUILD_TESTS)
 
+add_executable(handshaker_test
+  test/core/handshake/handshaker_test.cc
+)
+if(WIN32 AND MSVC)
+  if(BUILD_SHARED_LIBS)
+    target_compile_definitions(handshaker_test
+    PRIVATE
+      "GPR_DLL_IMPORTS"
+      "GRPC_DLL_IMPORTS"
+    )
+  endif()
+endif()
+target_compile_features(handshaker_test PUBLIC cxx_std_17)
+target_include_directories(handshaker_test
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${_gRPC_ADDRESS_SORTING_INCLUDE_DIR}
+    ${_gRPC_CEL_C_INCLUDE_DIR}
+    ${_gRPC_RE2_INCLUDE_DIR}
+    ${_gRPC_SSL_INCLUDE_DIR}
+    ${_gRPC_UPB_GENERATED_DIR}
+    ${_gRPC_UPB_GRPC_GENERATED_DIR}
+    ${_gRPC_UPB_INCLUDE_DIR}
+    ${_gRPC_XXHASH_INCLUDE_DIR}
+    ${_gRPC_ZLIB_INCLUDE_DIR}
+    third_party/googletest/googletest/include
+    third_party/googletest/googletest
+    third_party/googletest/googlemock/include
+    third_party/googletest/googlemock
+    ${_gRPC_PROTO_GENS_DIR}
+)
+
+target_link_libraries(handshaker_test
+  ${_gRPC_ALLTARGETS_LIBRARIES}
+  gtest
+  grpc_test_util
+)
+
+
+endif()
+if(gRPC_BUILD_TESTS)
+
 add_executable(head_of_line_blocking_bad_client_test
   test/core/bad_client/bad_client.cc
   test/core/bad_client/tests/head_of_line_blocking.cc
@@ -22464,6 +22504,7 @@ add_executable(http2_transport_stats_test
   test/core/event_engine/event_engine_test_utils.cc
   test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.cc
   test/core/transport/chttp2/http2_transport_stats_test.cc
+  test/core/transport/util/mock_promise_endpoint.cc
 )
 if(WIN32 AND MSVC)
   if(BUILD_SHARED_LIBS)
@@ -30667,7 +30708,6 @@ add_executable(qps_json_driver
   test/cpp/qps/server_async.cc
   test/cpp/qps/server_callback.cc
   test/cpp/qps/server_sync.cc
-  test/cpp/qps/session_util.cc
   test/cpp/qps/usage_timer.cc
 )
 if(WIN32 AND MSVC)
@@ -30781,7 +30821,6 @@ add_executable(qps_worker
   test/cpp/qps/server_async.cc
   test/cpp/qps/server_callback.cc
   test/cpp/qps/server_sync.cc
-  test/cpp/qps/session_util.cc
   test/cpp/qps/usage_timer.cc
   test/cpp/qps/worker.cc
 )
