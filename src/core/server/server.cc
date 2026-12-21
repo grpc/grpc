@@ -1697,7 +1697,7 @@ Server::PrepareCallLinkageForTransport(Connection* connection,
     auto destination = MakeCallDestination(
         args.SetObject(owned_transport.get())
             .SetObject<channelz::BaseNode>(socket_node),
-        GRPC_SERVER_CHANNEL, PickCqIndexForTransport(accepting_pollset));
+        PickCqIndexForTransport(accepting_pollset));
     if (!destination.ok()) return destination.status();
     call_destination = std::move(*destination);
   } else {
