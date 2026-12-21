@@ -327,11 +327,11 @@ class Subchannel : public DualRefCounted<Subchannel> {
   // key_ if overridden by proxy mapper.
   grpc_resolved_address address_for_connect_;
   // Channel args.
-  ChannelArgs args_;
+  const ChannelArgs args_;
   // pollset_set tracking who's interested in a connection being setup.
   grpc_pollset_set* pollset_set_;
   // Channelz tracking.
-  RefCountedPtr<channelz::SubchannelNode> channelz_node_;
+  const RefCountedPtr<channelz::SubchannelNode> channelz_node_;
   // Minimum connection timeout.
   Duration min_connect_timeout_;
 
@@ -370,7 +370,8 @@ class Subchannel : public DualRefCounted<Subchannel> {
   std::optional<grpc_event_engine::experimental::EventEngine::TaskHandle>
       retry_timer_handle_ ABSL_GUARDED_BY(mu_);
 
-  // Keepalive time period
+  // Keepalive time period.  If non-zero, overrides the keepalive time in
+  // args_ for new connections.
   Duration keepalive_time_ ABSL_GUARDED_BY(mu_);
 
   // Data producer map.

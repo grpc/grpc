@@ -116,7 +116,10 @@ MEMBER_TYPE = {
 
 FLAG_TYPE = {
     "int": "absl::optional<int32_t>",
-    "double": "absl::optional<double>",
+    # Doubles are wrapped in ConfigDoubleFlag: an absl::optional<double> flag
+    # links absl::HighPrecision(double) / std::to_chars (~100KB of lookup
+    # tables) into every binary just to unparse the flag.
+    "double": "absl::optional<grpc_core::ConfigDoubleFlag>",
     "string": "absl::optional<std::string>",
     "comma_separated_string": "std::vector<std::string>",
     "bool": "absl::optional<bool>",

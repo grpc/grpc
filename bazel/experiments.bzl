@@ -21,7 +21,6 @@ EXPERIMENT_ENABLES = {
     "call_tracer_in_transport": "call_tracer_in_transport",
     "call_tracer_send_initial_metadata_is_an_annotation": "call_tracer_send_initial_metadata_is_an_annotation",
     "call_tracer_send_trailing_metadata_is_an_annotation": "call_tracer_send_trailing_metadata_is_an_annotation",
-    "callv3_batch_validation": "callv3_batch_validation",
     "callv3_server_shutdown_broadcast": "callv3_server_shutdown_broadcast",
     "chaotic_good_framing_layer": "chaotic_good_framing_layer",
     "chaotic_good_send_supported_features": "chaotic_good_send_supported_features",
@@ -159,6 +158,9 @@ EXPERIMENTS = {
                 "tcp_frame_size_tuning",
                 "tcp_rcv_lowat",
             ],
+            "finalization_filter_test": [
+                "ph2_client_server",
+            ],
             "flow_control_test": [
                 "tcp_frame_size_tuning",
                 "tcp_rcv_lowat",
@@ -196,7 +198,6 @@ EXPERIMENTS = {
         },
         "on": {
             "core_end2end_test": [
-                "callv3_batch_validation",
                 "event_engine_client",
                 "event_engine_for_all_other_endpoints",
                 "map_host_header_to_authority",
@@ -206,6 +207,9 @@ EXPERIMENTS = {
             ],
             "hpack_test": [
                 "map_host_header_to_authority",
+            ],
+            "http2_server_transport_test": [
+                "call_tracer_in_transport",
             ],
             "xds_end2end_test": [
                 "map_host_header_to_authority",

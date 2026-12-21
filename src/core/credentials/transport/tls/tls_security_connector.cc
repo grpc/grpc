@@ -51,6 +51,7 @@
 #include "src/core/util/status_helper.h"
 #include "absl/functional/bind_front.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 
@@ -58,14 +59,31 @@ namespace grpc_core {
 
 namespace {
 
-char* CopyCoreString(char* src, size_t length) {
+// Copies the value of |prop| into a newly allocated null-terminated C string.
+// A value containing an embedded null byte would be silently truncated when
+// exposed as a C string in grpc_tls_custom_verification_check_request, so in
+// that case |status| is set to an error (if not already set) and the request
+// must not be passed to the certificate verifier.
+char* CopyPeerPropertyValue(const tsi_peer_property& prop,
+                            absl::Status* status) {
+  GRPC_CHECK_NE(status, nullptr);
+  const size_t length = prop.value.length;
+  if (length > 0 && memchr(prop.value.data, '\0', length) != nullptr &&
+      status->ok()) {
+    *status = absl::UnauthenticatedError(absl::StrCat(
+        "Peer property ", prop.name, " contains an embedded null byte."));
+  }
   char* target = static_cast<char*>(gpr_malloc(length + 1));
-  memcpy(target, src, length);
+  if (length > 0) {
+    memcpy(target, prop.value.data, length);
+  }
   target[length] = '\0';
   return target;
 }
 
-void PendingVerifierRequestInit(
+// Populates |request| from |peer|. Returns a non-OK status if any of the peer
+// properties cannot be safely exposed to the verifier.
+absl::Status PendingVerifierRequestInit(
     const char* target_name, tsi_peer peer,
     grpc_tls_custom_verification_check_request* request) {
   GRPC_CHECK_NE(request, nullptr);
@@ -83,41 +101,36 @@ void PendingVerifierRequestInit(
   std::vector<char*> dns_names;
   std::vector<char*> email_names;
   std::vector<char*> ip_names;
+  absl::Status status;
   for (size_t i = 0; i < peer.property_count; ++i) {
     const tsi_peer_property* prop = &peer.properties[i];
     if (prop->name == nullptr) continue;
     if (strcmp(prop->name, TSI_X509_SUBJECT_COMMON_NAME_PEER_PROPERTY) == 0) {
-      request->peer_info.common_name =
-          CopyCoreString(prop->value.data, prop->value.length);
+      request->peer_info.common_name = CopyPeerPropertyValue(*prop, &status);
       has_common_name = true;
     } else if (strcmp(prop->name, TSI_X509_PEM_CERT_PROPERTY) == 0) {
-      request->peer_info.peer_cert =
-          CopyCoreString(prop->value.data, prop->value.length);
+      request->peer_info.peer_cert = CopyPeerPropertyValue(*prop, &status);
       has_peer_cert = true;
     } else if (strcmp(prop->name, TSI_X509_PEM_CERT_CHAIN_PROPERTY) == 0) {
       request->peer_info.peer_cert_full_chain =
-          CopyCoreString(prop->value.data, prop->value.length);
+          CopyPeerPropertyValue(*prop, &status);
       has_peer_cert_full_chain = true;
     } else if (strcmp(prop->name, TSI_X509_URI_PEER_PROPERTY) == 0) {
-      char* uri = CopyCoreString(prop->value.data, prop->value.length);
-      uri_names.emplace_back(uri);
+      uri_names.emplace_back(CopyPeerPropertyValue(*prop, &status));
     } else if (strcmp(prop->name, TSI_X509_DNS_PEER_PROPERTY) == 0) {
-      char* dns = CopyCoreString(prop->value.data, prop->value.length);
-      dns_names.emplace_back(dns);
+      dns_names.emplace_back(CopyPeerPropertyValue(*prop, &status));
     } else if (strcmp(prop->name, TSI_X509_EMAIL_PEER_PROPERTY) == 0) {
-      char* email = CopyCoreString(prop->value.data, prop->value.length);
-      email_names.emplace_back(email);
+      email_names.emplace_back(CopyPeerPropertyValue(*prop, &status));
     } else if (strcmp(prop->name, TSI_X509_IP_PEER_PROPERTY) == 0) {
-      char* ip = CopyCoreString(prop->value.data, prop->value.length);
-      ip_names.emplace_back(ip);
+      ip_names.emplace_back(CopyPeerPropertyValue(*prop, &status));
     } else if (strcmp(prop->name,
                       TSI_X509_VERIFIED_ROOT_CERT_SUBECT_PEER_PROPERTY) == 0) {
       request->peer_info.verified_root_cert_subject =
-          CopyCoreString(prop->value.data, prop->value.length);
+          CopyPeerPropertyValue(*prop, &status);
       has_verified_root_cert_subject = true;
     } else if (strcmp(prop->name, TSI_SSL_NEGOTIATED_KEY_EXCHANGE_GROUP) == 0) {
       request->peer_info.negotiated_key_exchange_group =
-          CopyCoreString(prop->value.data, prop->value.length);
+          CopyPeerPropertyValue(*prop, &status);
       has_negotiated_key_exchange_group = true;
     }
   }
@@ -184,6 +197,7 @@ void PendingVerifierRequestInit(
   } else {
     request->peer_info.san_names.ip_names = nullptr;
   }
+  return status;
 }
 
 void PendingVerifierRequestDestroy(
@@ -410,6 +424,13 @@ void TlsChannelSecurityConnector::check_peer(
   auto* pending_request = new ChannelPendingVerifierRequest(
       RefAsSubclass<TlsChannelSecurityConnector>(), on_peer_checked, peer,
       target_name);
+  if (!pending_request->init_status().ok()) {
+    error = pending_request->init_status();
+    delete pending_request;
+    auth_context->reset();
+    ExecCtx::Run(DEBUG_LOCATION, on_peer_checked, error);
+    return;
+  }
   {
     MutexLock lock(verifier_request_map_mu_);
     pending_verifier_requests_.emplace(on_peer_checked, pending_request);
@@ -510,7 +531,7 @@ TlsChannelSecurityConnector::ChannelPendingVerifierRequest::
         grpc_closure* on_peer_checked, tsi_peer peer, const char* target_name)
     : security_connector_(std::move(security_connector)),
       on_peer_checked_(on_peer_checked) {
-  PendingVerifierRequestInit(target_name, peer, &request_);
+  init_status_ = PendingVerifierRequestInit(target_name, peer, &request_);
   tsi_peer_destruct(&peer);
 }
 
@@ -705,6 +726,13 @@ void TlsServerSecurityConnector::check_peer(
   if (options_->certificate_verifier() != nullptr) {
     auto* pending_request = new ServerPendingVerifierRequest(
         RefAsSubclass<TlsServerSecurityConnector>(), on_peer_checked, peer);
+    if (!pending_request->init_status().ok()) {
+      error = pending_request->init_status();
+      delete pending_request;
+      auth_context->reset();
+      ExecCtx::Run(DEBUG_LOCATION, on_peer_checked, error);
+      return;
+    }
     {
       MutexLock lock(verifier_request_map_mu_);
       pending_verifier_requests_.emplace(on_peer_checked, pending_request);
@@ -798,7 +826,7 @@ TlsServerSecurityConnector::ServerPendingVerifierRequest::
         grpc_closure* on_peer_checked, tsi_peer peer)
     : security_connector_(std::move(security_connector)),
       on_peer_checked_(on_peer_checked) {
-  PendingVerifierRequestInit(nullptr, peer, &request_);
+  init_status_ = PendingVerifierRequestInit(nullptr, peer, &request_);
   tsi_peer_destruct(&peer);
 }
 

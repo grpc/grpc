@@ -21,6 +21,7 @@
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/event_engine/slice.h>
 #include <grpc/grpc.h>
+#include <grpc/support/time.h>
 
 #include <algorithm>
 #include <climits>
@@ -55,6 +56,7 @@
 #include "src/core/lib/promise/sleep.h"
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/promise/try_seq.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/notification.h"
 #include "src/core/util/orphanable.h"
@@ -574,11 +576,12 @@ TEST(Http2CommonTransportTest, ProcessIncomingDataFrameFlowControlNullStream) {
   chttp2::TransportFlowControl flow_control(
       /*peer_name=*/"TestFlowControl", /*enable_bdp_probe=*/false,
       /*memory_owner=*/nullptr);
-  Http2FrameHeader frame_header;
-  frame_header.length = frame_payload_size;
-  frame_header.type = 0;  // DATA Frame
-  frame_header.flags = 0;
-  frame_header.stream_id = 1;
+  const Http2FrameHeader frame_header{
+      /*length=*/frame_payload_size,
+      /*type=*/0u,  // DATA Frame
+      /*flags=*/0u,
+      /*stream_id=*/1u,
+  };
 
   EXPECT_EQ(flow_control.test_only_announced_window(), chttp2::kDefaultWindow);
 
@@ -627,11 +630,12 @@ TEST(Http2CommonTransportTest, ProcessIncomingDataFrameFlowControlNullStream1) {
   chttp2::TransportFlowControl flow_control(
       /*peer_name=*/"TestFlowControl", /*enable_bdp_probe=*/false,
       /*memory_owner=*/nullptr);
-  Http2FrameHeader frame_header;
-  frame_header.length = frame_payload_size;
-  frame_header.type = 0;  // DATA Frame
-  frame_header.flags = 0;
-  frame_header.stream_id = 1;
+  Http2FrameHeader frame_header{
+      /*length=*/frame_payload_size,
+      /*type=*/0u,  // DATA Frame
+      /*flags=*/0u,
+      /*stream_id=*/1u,
+  };
 
   EXPECT_EQ(flow_control.test_only_announced_window(), chttp2::kDefaultWindow);
 
@@ -672,11 +676,12 @@ TEST_P(TestsNeedingStreamObjects,
        ProcessIncomingDataFrameFlowControlWithStream) {
   const uint32_t frame_payload_size = 20000;
   RefCountedPtr<Stream> stream = CreateMinimalTestStream(1);
-  Http2FrameHeader frame_header;
-  frame_header.length = frame_payload_size;
-  frame_header.type = 0;  // DATA Frame
-  frame_header.flags = 0;
-  frame_header.stream_id = 1;
+  const Http2FrameHeader frame_header{
+      /*length=*/frame_payload_size,
+      /*type=*/0u,  // DATA Frame
+      /*flags=*/0u,
+      /*stream_id=*/1u,
+  };
 
   EXPECT_EQ(transport_flow_control_.test_only_announced_window(),
             chttp2::kDefaultWindow);
@@ -733,11 +738,12 @@ TEST_P(TestsNeedingStreamObjects,
        ProcessIncomingDataFrameTransportWindowUpdate) {
   const uint32_t frame_payload_size = 60000;
   RefCountedPtr<Stream> stream = CreateMinimalTestStream(1);
-  Http2FrameHeader frame_header;
-  frame_header.length = frame_payload_size;
-  frame_header.type = 0;  // DATA Frame
-  frame_header.flags = 0;
-  frame_header.stream_id = 1;
+  const Http2FrameHeader frame_header{
+      /*length=*/frame_payload_size,
+      /*type=*/0u,  // DATA Frame
+      /*flags=*/0u,
+      /*stream_id=*/1u,
+  };
 
   EXPECT_EQ(transport_flow_control_.test_only_announced_window(),
             chttp2::kDefaultWindow);
@@ -781,11 +787,12 @@ TEST_P(TestsNeedingStreamObjects,
        ProcessIncomingDataFrameTransportAndStreamWindowUpdate) {
   const uint32_t frame_payload_size = 60000;
   RefCountedPtr<Stream> stream = CreateMinimalTestStream(1);
-  Http2FrameHeader frame_header;
-  frame_header.length = frame_payload_size;
-  frame_header.type = 0;  // DATA Frame
-  frame_header.flags = 0;
-  frame_header.stream_id = 1;
+  const Http2FrameHeader frame_header{
+      /*length=*/frame_payload_size,
+      /*type=*/0u,  // DATA Frame
+      /*flags=*/0u,
+      /*stream_id=*/1u,
+  };
   int64_t expected_announced_window = chttp2::kDefaultWindow;
   int64_t expected_announced_window_delta = 0;
 
@@ -1142,11 +1149,8 @@ TEST_F(Http2ReadContextTest, SetAndGetFrameHeader) {
       /*max_new_streams_per_read_cycle=*/32u, mock_endpoint.promise_endpoint,
       true, GrpcErrors::kMaxSecurityFrameSize,
       /*ping_on_rst_stream_percent=*/1u, Http2TransportStats(ChannelArgs()));
-  Http2FrameHeader header;
-  header.length = 100u;
-  header.type = 1u;
-  header.flags = 2u;
-  header.stream_id = 3u;
+  const Http2FrameHeader header{/*length=*/100u, /*type=*/1u, /*flags=*/2u,
+                                /*stream_id=*/3u};
 
   context.SetCurrentFrameHeader(header);
   const Http2FrameHeader& retrieved_header = context.GetCurrentFrameHeader();
@@ -1293,8 +1297,9 @@ class TarpitManagerTest : public TestsNeedingStreamObjects {
                       TarpitEntry entry = std::move(*result.value());
                       EXPECT_EQ(entry.GetStreamId(), stream->GetStreamId());
 
+                      const absl::Status status = entry.GetCancellationStatus();
                       const StreamStateChange change =
-                          GetTarpitManager().OnTarpit(*stream);
+                          GetTarpitManager().OnTarpit(*stream, status);
                       ExpectTarpitActive(stream);
                       EXPECT_TRUE(change.reads_became_closed);
                       EXPECT_TRUE(stream->IsClosedForReads());
@@ -1307,6 +1312,16 @@ class TarpitManagerTest : public TestsNeedingStreamObjects {
                     done.Notify();
                   });
     done.WaitForNotification();
+  }
+
+  // Creates an OutgoingReset entry with a placeholder non-OK status for tests
+  // that only depend on the stream id and expiration time.
+  static TarpitEntry CreateOutgoingResetEntry(const uint32_t stream_id,
+                                              const Timestamp expire_time) {
+    return TarpitEntry::CreateOutgoingReset(
+        stream_id, /*http2_error_code=*/0,
+        /*trailing_metadata_status=*/absl::CancelledError("test reset"),
+        expire_time);
   }
 
   void AddToQueueOnParty(TarpitEntry entry) {
@@ -1460,18 +1475,50 @@ TEST_P(TarpitManagerTest, TarpitManagerStartTarpitTrailersTest) {
   EXPECT_TRUE(stream->IsClosedForReads());
 }
 
+TEST_P(TarpitManagerTest, TarpitEntryCancellationStatusTest) {
+  const Timestamp now = Timestamp::Now();
+
+  // OutgoingResetPayload: returns the trailing_metadata_status.
+  const TarpitEntry outgoing_reset = TarpitEntry::CreateOutgoingReset(
+      /*stream_id=*/1u, /*http2_error_code=*/0,
+      absl::ResourceExhaustedError("Resource exhausted"), now);
+  EXPECT_EQ(outgoing_reset.GetCancellationStatus(),
+            absl::ResourceExhaustedError("Resource exhausted"));
+
+  // OutgoingTrailingMetadataPayload: extracts GrpcStatusMetadata and message.
+  Arena::PoolPtr<ServerMetadata> trailers =
+      Arena::MakePooledForOverwrite<ServerMetadata>();
+  trailers->Set(GrpcStatusMetadata(), GRPC_STATUS_PERMISSION_DENIED);
+  trailers->Set(GrpcMessageMetadata(),
+                Slice::FromStaticString("Access denied"));
+  const TarpitEntry outgoing_trailers =
+      TarpitEntry::CreateOutgoingTrailingMetadata(/*stream_id=*/5u,
+                                                  std::move(trailers), now);
+  EXPECT_EQ(outgoing_trailers.GetCancellationStatus(),
+            absl::PermissionDeniedError("Access denied"));
+
+  // OutgoingTrailingMetadataPayload with OK status falls back to
+  // CancelledError so OnInitiateReset always receives a non-OK status.
+  Arena::PoolPtr<ServerMetadata> ok_trailers =
+      Arena::MakePooledForOverwrite<ServerMetadata>();
+  ok_trailers->Set(GrpcStatusMetadata(), GRPC_STATUS_OK);
+  const TarpitEntry outgoing_ok_trailers =
+      TarpitEntry::CreateOutgoingTrailingMetadata(/*stream_id=*/7u,
+                                                  std::move(ok_trailers), now);
+  EXPECT_EQ(outgoing_ok_trailers.GetCancellationStatus(),
+            absl::CancelledError("Stream closed with trailing metadata"));
+}
+
 // Verifies ordering and strict expiration (expire_time <= now) behavior of
 // TarpitManager queue. Entries configured with future durations remain in the
 // queue, and entries whose expiration time has arrived are drained in the order
 // of expiration time.
 TEST_P(TarpitManagerTest, TarpitManagerOrderingAndDrainTest) {
   const Timestamp future_time = Timestamp::Now() + Duration::Hours(1);
-  TarpitEntry entry_future1 = TarpitEntry::CreateOutgoingReset(
-      1u, /*http2_error_code=*/0, /*trailing_metadata_status=*/absl::OkStatus(),
-      future_time);
-  TarpitEntry entry_future2 = TarpitEntry::CreateOutgoingReset(
-      3u, /*http2_error_code=*/0, /*trailing_metadata_status=*/absl::OkStatus(),
-      future_time);
+  TarpitEntry entry_future1 =
+      CreateOutgoingResetEntry(/*stream_id=*/1u, future_time);
+  TarpitEntry entry_future2 =
+      CreateOutgoingResetEntry(/*stream_id=*/3u, future_time);
 
   GetTarpitManager().AddToQueue(std::move(entry_future1));
   GetTarpitManager().AddToQueue(std::move(entry_future2));
@@ -1488,15 +1535,12 @@ TEST_P(TarpitManagerTest, TarpitManagerOrderingAndDrainTest) {
   const Timestamp t3 = now - Duration::Seconds(10);
 
   // Add entries out of chronological order (t2, t3, t1).
-  GetTarpitManager().AddToQueue(TarpitEntry::CreateOutgoingReset(
-      20u, /*http2_error_code=*/0,
-      /*trailing_metadata_status=*/absl::OkStatus(), t2));
-  GetTarpitManager().AddToQueue(TarpitEntry::CreateOutgoingReset(
-      30u, /*http2_error_code=*/0,
-      /*trailing_metadata_status=*/absl::OkStatus(), t3));
-  GetTarpitManager().AddToQueue(TarpitEntry::CreateOutgoingReset(
-      10u, /*http2_error_code=*/0,
-      /*trailing_metadata_status=*/absl::OkStatus(), t1));
+  GetTarpitManager().AddToQueue(
+      CreateOutgoingResetEntry(/*stream_id=*/20u, t2));
+  GetTarpitManager().AddToQueue(
+      CreateOutgoingResetEntry(/*stream_id=*/30u, t3));
+  GetTarpitManager().AddToQueue(
+      CreateOutgoingResetEntry(/*stream_id=*/10u, t1));
 
   // Verify expiration order: t1, t2, t3.
   const std::vector<TarpitEntry> ordered_batch =
@@ -1511,9 +1555,8 @@ TEST_P(TarpitManagerTest, TarpitManagerOrderingAndDrainTest) {
 
   // Enqueuing and draining multiple expired entries.
   for (uint32_t i = 1u; i <= 150u; ++i) {
-    GetTarpitManager().AddToQueue(TarpitEntry::CreateOutgoingReset(
-        i, /*http2_error_code=*/0,
-        /*trailing_metadata_status=*/absl::OkStatus(), Timestamp::Now()));
+    GetTarpitManager().AddToQueue(
+        CreateOutgoingResetEntry(i, Timestamp::Now()));
   }
 
   // All expired entries are drained in a single batch.
@@ -1569,9 +1612,8 @@ TEST_P(TarpitManagerTest, TarpitManagerWaitForTimerExpireTest) {
 
   // Enqueue an entry to wake up WaitForTimerExpire.
   const RefCountedPtr<Stream> stream = CreateMinimalTestStream(1u);
-  AddToQueueOnParty(TarpitEntry::CreateOutgoingReset(
-      stream->GetStreamId(), /*http2_error_code=*/0,
-      /*trailing_metadata_status=*/absl::OkStatus(), Timestamp::Now()));
+  AddToQueueOnParty(
+      CreateOutgoingResetEntry(stream->GetStreamId(), Timestamp::Now()));
 
   timer_done.WaitForNotification();
 
@@ -1637,6 +1679,8 @@ TEST_P(TarpitManagerTest, TarpitManagerChannelzPropertiesTest) {
   const channelz::PropertyList disabled_props =
       disabled_manager.ChannelzProperties();
   EXPECT_EQ(std::get<bool>(*GetProp(disabled_props, "allow_tarpit")), false);
+  EXPECT_EQ(GetProp(disabled_props, "min_tarpit_duration"), std::nullopt);
+  EXPECT_EQ(GetProp(disabled_props, "max_tarpit_duration"), std::nullopt);
   EXPECT_EQ(std::get<uint64_t>(
                 *GetProp(disabled_props, "current_tarpitted_streams_count")),
             0u);
@@ -1649,12 +1693,10 @@ TEST_P(TarpitManagerTest, TarpitManagerChannelzPropertiesTest) {
   // earliest_expiration_time.
   const Timestamp expire_time1 = Timestamp::Now() + Duration::Seconds(20);
   const Timestamp expire_time2 = Timestamp::Now() + Duration::Seconds(50);
-  enabled_manager.AddToQueue(TarpitEntry::CreateOutgoingReset(
-      1u, /*http2_error_code=*/0, /*trailing_metadata_status=*/absl::OkStatus(),
-      expire_time1));
-  enabled_manager.AddToQueue(TarpitEntry::CreateOutgoingReset(
-      3u, /*http2_error_code=*/0, /*trailing_metadata_status=*/absl::OkStatus(),
-      expire_time2));
+  enabled_manager.AddToQueue(
+      CreateOutgoingResetEntry(/*stream_id=*/1u, expire_time1));
+  enabled_manager.AddToQueue(
+      CreateOutgoingResetEntry(/*stream_id=*/3u, expire_time2));
 
   const channelz::PropertyList queued_props =
       enabled_manager.ChannelzProperties();
@@ -1684,6 +1726,121 @@ TEST_P(TarpitManagerTest, TarpitManagerChannelzPropertiesTest) {
 
 INSTANTIATE_TEST_SUITE_P(TarpitManagerTest, TarpitManagerTest,
                          ::testing::Bool());
+
+// Tests HttpAnnotation stats and key-value output for each annotation type.
+TEST(HttpAnnotationTest, PopulatesStatsAndExportsKeyValues) {
+  const gpr_timespec ts = {1700000000, 123456789, GPR_CLOCK_REALTIME};
+  chttp2::TransportFlowControl transport_flow_control(
+      /*peer_name=*/"test_peer", /*enable_bdp_probe=*/false,
+      /*memory_owner=*/nullptr);
+  chttp2::StreamFlowControl stream_flow_control(&transport_flow_control);
+  const chttp2::TransportFlowControl::Stats expected_transport_stats =
+      transport_flow_control.stats();
+  const chttp2::StreamFlowControl::Stats expected_stream_stats =
+      stream_flow_control.stats();
+
+  const auto verify_annotation =
+      [&ts](const HttpAnnotation& annotation,
+            const HttpAnnotation::Type expected_type,
+            const std::optional<chttp2::TransportFlowControl::Stats>&
+                expected_transport,
+            const std::optional<chttp2::StreamFlowControl::Stats>&
+                expected_stream,
+            const std::optional<HttpAnnotation::WriteStats>& expected_write) {
+        EXPECT_EQ(
+            annotation.type(),
+            CallTracerAnnotationInterface::AnnotationType::kHttpTransport);
+        EXPECT_EQ(annotation.http_type(), expected_type);
+        EXPECT_EQ(annotation.time().tv_sec, ts.tv_sec);
+        EXPECT_EQ(annotation.time().tv_nsec, ts.tv_nsec);
+
+        EXPECT_EQ(annotation.transport_stats().has_value(),
+                  expected_transport.has_value());
+        if (expected_transport.has_value() &&
+            annotation.transport_stats().has_value()) {
+          EXPECT_EQ(annotation.transport_stats()->remote_window,
+                    expected_transport->remote_window);
+          EXPECT_EQ(annotation.transport_stats()->announced_window,
+                    expected_transport->announced_window);
+          EXPECT_EQ(annotation.transport_stats()->target_window,
+                    expected_transport->target_window);
+        }
+
+        EXPECT_EQ(annotation.stream_stats().has_value(),
+                  expected_stream.has_value());
+        if (expected_stream.has_value() &&
+            annotation.stream_stats().has_value()) {
+          EXPECT_EQ(annotation.stream_stats()->remote_window_delta,
+                    expected_stream->remote_window_delta);
+          EXPECT_EQ(annotation.stream_stats()->min_progress_size,
+                    expected_stream->min_progress_size);
+        }
+
+        EXPECT_EQ(annotation.write_stats().has_value(),
+                  expected_write.has_value());
+        if (expected_write.has_value() &&
+            annotation.write_stats().has_value()) {
+          EXPECT_EQ(annotation.write_stats()->target_write_size,
+                    expected_write->target_write_size);
+        }
+
+        std::vector<std::pair<std::string, int64_t>> kvs;
+        annotation.ForEachKeyValue(
+            [&kvs](absl::string_view key,
+                   CallTracerAnnotationInterface::Annotation::ValueType val) {
+              kvs.emplace_back(std::string(key), std::get<int64_t>(val));
+            });
+        const size_t expected_kv_count = expected_write.has_value() ? 4u : 3u;
+        ASSERT_EQ(kvs.size(), expected_kv_count);
+        EXPECT_EQ(kvs[0u], std::make_pair(std::string("type"),
+                                          static_cast<int64_t>(expected_type)));
+        EXPECT_EQ(kvs[1u],
+                  std::make_pair(std::string("time_sec"), int64_t{ts.tv_sec}));
+        EXPECT_EQ(kvs[2u], std::make_pair(std::string("time_nsec"),
+                                          int64_t{ts.tv_nsec}));
+        if (expected_write.has_value()) {
+          EXPECT_EQ(kvs[3u],
+                    std::make_pair(std::string("target_write_size"),
+                                   static_cast<int64_t>(
+                                       expected_write->target_write_size)));
+        }
+      };
+
+  // Step 1: Verify kStart without WriteStats omits target_write_size.
+  const HttpAnnotation start_annotation =
+      HttpAnnotation(HttpAnnotation::Type::kStart, ts)
+          .Add(expected_transport_stats)
+          .Add(expected_stream_stats);
+  verify_annotation(start_annotation, HttpAnnotation::Type::kStart,
+                    expected_transport_stats, expected_stream_stats,
+                    std::nullopt);
+
+  // Step 2: Verify kHeadWritten includes WriteStats and target_write_size.
+  chttp2::TransportFlowControl::Stats head_written_transport_stats =
+      expected_transport_stats;
+  head_written_transport_stats.remote_window -= 1024;
+  head_written_transport_stats.announced_window -= 2048;
+  head_written_transport_stats.target_window += 4096;
+  const HttpAnnotation::WriteStats write_stats{32768u};
+  const HttpAnnotation head_written_annotation =
+      HttpAnnotation(HttpAnnotation::Type::kHeadWritten, ts)
+          .Add(head_written_transport_stats)
+          .Add(expected_stream_stats)
+          .Add(write_stats);
+  verify_annotation(head_written_annotation, HttpAnnotation::Type::kHeadWritten,
+                    head_written_transport_stats, expected_stream_stats,
+                    write_stats);
+
+  // Step 3: Verify kEnd without optional stats.
+  const HttpAnnotation end_annotation(HttpAnnotation::Type::kEnd, ts);
+  verify_annotation(end_annotation, HttpAnnotation::Type::kEnd, std::nullopt,
+                    std::nullopt, std::nullopt);
+
+  // Step 4: Verify kUnknown without optional stats.
+  const HttpAnnotation unknown_annotation(HttpAnnotation::Type::kUnknown, ts);
+  verify_annotation(unknown_annotation, HttpAnnotation::Type::kUnknown,
+                    std::nullopt, std::nullopt, std::nullopt);
+}
 
 }  // namespace testing
 }  // namespace http2
