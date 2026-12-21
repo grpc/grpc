@@ -189,7 +189,7 @@ class ClientCall final
   const grpc_compression_options compression_options_;
   ServerMetadataHandle received_initial_metadata_;
   ServerMetadataHandle received_trailing_metadata_;
-  bool is_trailers_only_;
+  bool is_trailers_only_ = false;
   std::atomic<bool> saw_trailing_metadata_{false};
 };
 
