@@ -205,6 +205,11 @@ using Http2Frame =
 // No validation on the header is done during parsing - the fields should be
 // instead interpreted by the frame type parser.
 struct Http2FrameHeader {
+  Http2FrameHeader() = delete;
+  constexpr Http2FrameHeader(uint32_t length, uint8_t type, uint8_t flags,
+                             uint32_t stream_id)
+      : length(length), type(type), flags(flags), stream_id(stream_id) {}
+
   uint32_t length;
   uint8_t type;
   uint8_t flags;

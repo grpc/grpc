@@ -576,11 +576,12 @@ TEST(Http2CommonTransportTest, ProcessIncomingDataFrameFlowControlNullStream) {
   chttp2::TransportFlowControl flow_control(
       /*peer_name=*/"TestFlowControl", /*enable_bdp_probe=*/false,
       /*memory_owner=*/nullptr);
-  Http2FrameHeader frame_header;
-  frame_header.length = frame_payload_size;
-  frame_header.type = 0;  // DATA Frame
-  frame_header.flags = 0;
-  frame_header.stream_id = 1;
+  const Http2FrameHeader frame_header{
+      /*length=*/frame_payload_size,
+      /*type=*/0u,  // DATA Frame
+      /*flags=*/0u,
+      /*stream_id=*/1u,
+  };
 
   EXPECT_EQ(flow_control.test_only_announced_window(), chttp2::kDefaultWindow);
 
@@ -629,11 +630,12 @@ TEST(Http2CommonTransportTest, ProcessIncomingDataFrameFlowControlNullStream1) {
   chttp2::TransportFlowControl flow_control(
       /*peer_name=*/"TestFlowControl", /*enable_bdp_probe=*/false,
       /*memory_owner=*/nullptr);
-  Http2FrameHeader frame_header;
-  frame_header.length = frame_payload_size;
-  frame_header.type = 0;  // DATA Frame
-  frame_header.flags = 0;
-  frame_header.stream_id = 1;
+  Http2FrameHeader frame_header{
+      /*length=*/frame_payload_size,
+      /*type=*/0u,  // DATA Frame
+      /*flags=*/0u,
+      /*stream_id=*/1u,
+  };
 
   EXPECT_EQ(flow_control.test_only_announced_window(), chttp2::kDefaultWindow);
 
@@ -674,11 +676,12 @@ TEST_P(TestsNeedingStreamObjects,
        ProcessIncomingDataFrameFlowControlWithStream) {
   const uint32_t frame_payload_size = 20000;
   RefCountedPtr<Stream> stream = CreateMinimalTestStream(1);
-  Http2FrameHeader frame_header;
-  frame_header.length = frame_payload_size;
-  frame_header.type = 0;  // DATA Frame
-  frame_header.flags = 0;
-  frame_header.stream_id = 1;
+  const Http2FrameHeader frame_header{
+      /*length=*/frame_payload_size,
+      /*type=*/0u,  // DATA Frame
+      /*flags=*/0u,
+      /*stream_id=*/1u,
+  };
 
   EXPECT_EQ(transport_flow_control_.test_only_announced_window(),
             chttp2::kDefaultWindow);
@@ -735,11 +738,12 @@ TEST_P(TestsNeedingStreamObjects,
        ProcessIncomingDataFrameTransportWindowUpdate) {
   const uint32_t frame_payload_size = 60000;
   RefCountedPtr<Stream> stream = CreateMinimalTestStream(1);
-  Http2FrameHeader frame_header;
-  frame_header.length = frame_payload_size;
-  frame_header.type = 0;  // DATA Frame
-  frame_header.flags = 0;
-  frame_header.stream_id = 1;
+  const Http2FrameHeader frame_header{
+      /*length=*/frame_payload_size,
+      /*type=*/0u,  // DATA Frame
+      /*flags=*/0u,
+      /*stream_id=*/1u,
+  };
 
   EXPECT_EQ(transport_flow_control_.test_only_announced_window(),
             chttp2::kDefaultWindow);
@@ -783,11 +787,12 @@ TEST_P(TestsNeedingStreamObjects,
        ProcessIncomingDataFrameTransportAndStreamWindowUpdate) {
   const uint32_t frame_payload_size = 60000;
   RefCountedPtr<Stream> stream = CreateMinimalTestStream(1);
-  Http2FrameHeader frame_header;
-  frame_header.length = frame_payload_size;
-  frame_header.type = 0;  // DATA Frame
-  frame_header.flags = 0;
-  frame_header.stream_id = 1;
+  const Http2FrameHeader frame_header{
+      /*length=*/frame_payload_size,
+      /*type=*/0u,  // DATA Frame
+      /*flags=*/0u,
+      /*stream_id=*/1u,
+  };
   int64_t expected_announced_window = chttp2::kDefaultWindow;
   int64_t expected_announced_window_delta = 0;
 
@@ -1144,11 +1149,8 @@ TEST_F(Http2ReadContextTest, SetAndGetFrameHeader) {
       /*max_new_streams_per_read_cycle=*/32u, mock_endpoint.promise_endpoint,
       true, GrpcErrors::kMaxSecurityFrameSize,
       /*ping_on_rst_stream_percent=*/1u, Http2TransportStats(ChannelArgs()));
-  Http2FrameHeader header;
-  header.length = 100u;
-  header.type = 1u;
-  header.flags = 2u;
-  header.stream_id = 3u;
+  const Http2FrameHeader header{/*length=*/100u, /*type=*/1u, /*flags=*/2u,
+                                /*stream_id=*/3u};
 
   context.SetCurrentFrameHeader(header);
   const Http2FrameHeader& retrieved_header = context.GetCurrentFrameHeader();

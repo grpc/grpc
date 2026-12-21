@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -120,6 +121,9 @@ Http2Status ValidateFrame(I... i) {
               ? Http2Status::Ok()
               : ValueOrHttp2Status<Http2Frame>::TakeStatus(std::move(frame)));
 }
+
+static_assert(!std::is_default_constructible_v<Http2FrameHeader>);
+static_assert(std::is_trivially_copyable_v<Http2FrameHeader>);
 
 TEST(Header, Serialization) {
   EXPECT_EQ(Serialize(Http2FrameHeader{0, 0, 0, 0}),
