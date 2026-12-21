@@ -103,6 +103,10 @@ const std::vector<uint8_t> kGrpcStatusCancelledOnly = {
     0x40, 0x0b, 'g', 'r', 'p', 'c',  '-', 's',
     't',  'a',  't', 'u', 's', 0x01, '1'};
 
+// Tarpit duration that only expires if a test advances the simulated clock
+// past it.
+constexpr int kLongTarpitDurationMs = 60 * 60 * 1000;  // 1 hour.
+
 class Http2ServerTransportTest : public Http2TransportTest {
  public:
   Http2ServerTransportTest() = default;
@@ -1805,6 +1809,74 @@ TEST_F(Http2ServerTransportTest, ServerTrailingMetadataTarpitTest) {
   teardown_step->Wait();
 }
 
+// Verifies that OK server trailing metadata annotated with GrpcTarPit is still
+// tarpitted: the original OK trailers are sent only after the tarpit duration.
+TEST_F(Http2ServerTransportTest, OkServerTrailingMetadataIsTarpitted) {
+  ExecCtx ctx;
+
+  // Step 1: Use a long tarpit duration. A tarpitted response would only be
+  // written after the simulated clock passes it. Disable keepalive, so that
+  // advancing the clock that far does not also send keepalive PINGs.
+  InitTransport(
+      GetChannelArgs()
+          .Set(GRPC_ARG_HTTP_ALLOW_TARPIT, true)
+          .Set(GRPC_ARG_HTTP_TARPIT_MIN_DURATION_MS, kLongTarpitDurationMs)
+          .Set(GRPC_ARG_HTTP_TARPIT_MAX_DURATION_MS, kLongTarpitDurationMs)
+          .Set(GRPC_ARG_KEEPALIVE_TIME_MS, std::numeric_limits<int>::max()));
+
+  // Step 2: The server application pushes OK trailing metadata annotated with
+  // GrpcTarPit.
+  auto factory_factory = [](CallHandler call_handler) {
+    return [call_handler]() mutable {
+      return TrySeq(
+          call_handler.PullClientInitialMetadata(),
+          [call_handler](ClientMetadataHandle /*metadata*/) mutable {
+            Arena::PoolPtr<ServerMetadata> trailers =
+                Arena::MakePooledForOverwrite<ServerMetadata>();
+            trailers->Set(GrpcStatusMetadata(), GRPC_STATUS_OK);
+            trailers->Set(GrpcTarPit(), Empty());
+            const StatusFlag push_status =
+                call_handler.PushServerTrailingMetadata(std::move(trailers));
+            EXPECT_TRUE(push_status.ok());
+          });
+    };
+  };
+  AddStream(std::move(factory_factory));
+  SpawnTransportLoopsAndExchangeSettings();
+
+  // Step 3: The trailing metadata HEADERS frame, still carrying grpc-status 0,
+  // and RST_STREAM(NO_ERROR) are written only once the simulated clock reaches
+  // the tarpit duration.
+  const grpc_event_engine::experimental::FuzzingEventEngine::Time start_time =
+      event_engine()->Now();
+  const std::shared_ptr<EventSequenceEndpoint::Step> request_step =
+      endpoint()->NewStep();
+  request_step->ThenPerformRead({
+      helper_.SerializedHeaderFrame(std::string(kPathDemoServiceStep.begin(),
+                                                kPathDemoServiceStep.end())),
+  });
+  request_step->ThenExpectWrite(
+      {helper_.SerializedHeaderFrame(
+           std::string(kGrpcStatusOK.begin(), kGrpcStatusOK.end()),
+           /*stream_id=*/1, /*end_headers=*/true,
+           /*end_stream=*/true),
+       helper_.SerializedResetStreamFrame(
+           /*stream_id=*/1,
+           /*error_code=*/static_cast<uint32_t>(Http2ErrorCode::kNoError))});
+  request_step->Wait();
+  const int64_t elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          event_engine()->Now() - start_time)
+          .count();
+  EXPECT_GE(elapsed_ms, kLongTarpitDurationMs);
+
+  // Step 4: Gracefully teardown the transport connection.
+  const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/1);
+  teardown_step->Wait();
+}
+
 // RST_STREAM received from the client must close the stream immediately, so
 // that the stream no longer counts towards MAX_CONCURRENT_STREAMS.
 TEST_F(Http2ServerTransportTest,
@@ -1895,15 +1967,16 @@ TEST_F(Http2ServerTransportTest,
   ExecCtx ctx;
 
   // Step 1: Initialize the transport with MAX_CONCURRENT_STREAMS = 1 and a
-  // very long tarpit duration, so that the tarpit timer never expires during
-  // the test.
-  InitTransport(GetChannelArgs()
-                    .Set(GRPC_ARG_HTTP_ALLOW_TARPIT, true)
-                    .Set(GRPC_ARG_HTTP_TARPIT_MIN_DURATION_MS,
-                         std::numeric_limits<int>::max())
-                    .Set(GRPC_ARG_HTTP_TARPIT_MAX_DURATION_MS,
-                         std::numeric_limits<int>::max())
-                    .Set(GRPC_ARG_MAX_CONCURRENT_STREAMS, 1));
+  // long tarpit duration, so that the tarpit timer only expires once Step 4
+  // advances the simulated clock past it. Disable keepalive, so that advancing
+  // the clock does not also send keepalive PINGs.
+  InitTransport(
+      GetChannelArgs()
+          .Set(GRPC_ARG_HTTP_ALLOW_TARPIT, true)
+          .Set(GRPC_ARG_HTTP_TARPIT_MIN_DURATION_MS, kLongTarpitDurationMs)
+          .Set(GRPC_ARG_HTTP_TARPIT_MAX_DURATION_MS, kLongTarpitDurationMs)
+          .Set(GRPC_ARG_KEEPALIVE_TIME_MS, std::numeric_limits<int>::max())
+          .Set(GRPC_ARG_MAX_CONCURRENT_STREAMS, 1));
   const std::vector<Http2SettingsFrame::Setting> server_settings = {
       {Http2Settings::kMaxConcurrentStreamsWireId, 1u},
       {Http2Settings::kInitialWindowSizeWireId, 65535u},
@@ -1976,7 +2049,14 @@ TEST_F(Http2ServerTransportTest,
   });
   reset_step->Wait();
 
-  // Step 4: Teardown the transport. Only stream 3 is reset. No frames are
+  // Step 4: Advance the simulated clock past the tarpit duration, so that the
+  // pending tarpit entry for the closed stream 1 expires. Nothing may be
+  // written for it: any write here fails the test as unexpected.
+  event_engine()->TickForDuration(
+      std::chrono::milliseconds(kLongTarpitDurationMs) +
+      std::chrono::seconds(1));
+
+  // Step 5: Teardown the transport. Only stream 3 is reset. No frames are
   // written for stream 1, as it was already closed by the client.
   const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
       endpoint()->NewStep();

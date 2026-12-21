@@ -2042,8 +2042,6 @@ let package = Package(
         "src/core/transport/endpoint_transport_client_channel_factory.h",
         "src/core/transport/message_size_service_config.cc",
         "src/core/transport/message_size_service_config.h",
-        "src/core/transport/session_endpoint.cc",
-        "src/core/transport/session_endpoint.h",
         "src/core/tsi/alts/crypt/aes_gcm.cc",
         "src/core/tsi/alts/crypt/gsec.cc",
         "src/core/tsi/alts/crypt/gsec.h",
@@ -2657,7 +2655,6 @@ let package = Package(
         "third_party/bloaty",
       ] + bazelExcludes,
       sources: [
-        "src/core/client_channel/virtual_channel.cc",
         "src/cpp/",
       ],
       resources: [

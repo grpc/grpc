@@ -55,7 +55,6 @@
 #include "src/core/lib/resource_quota/connection_quota.h"
 #include "src/core/lib/resource_quota/stream_quota.h"
 #include "src/core/lib/slice/slice.h"
-#include "src/core/lib/surface/call.h"
 #include "src/core/lib/surface/channel.h"
 #include "src/core/lib/surface/completion_queue.h"
 #include "src/core/lib/transport/transport.h"
@@ -76,9 +75,6 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
-
-#define GRPC_ARG_SERVER_INTERNAL_PARENT_CALL_ARENA \
-  "grpc.internal.parent_call_arena"
 
 namespace grpc_core {
 
@@ -593,16 +589,6 @@ class Server : public ServerInterface,
                                    const ChannelArgs& args)
       ABSL_LOCKS_EXCLUDED(mu_global_);
 
-  // Variant of SetupTransport that allows for specifying the channel stack
-  // type.
-  // TODO(roth): Remove this as part of removing the
-  // server_connection_management experiment.
-  grpc_error_handle SetupTransport(Transport* transport,
-                                   grpc_pollset* accepting_pollset,
-                                   const ChannelArgs& args,
-                                   grpc_channel_stack_type channel_stack_type)
-      ABSL_LOCKS_EXCLUDED(mu_global_);
-
   // TODO(roth): When we have time, migrate all callers to manage
   // connections in ListenerState and remove this method.  This will
   // require changing at least the following callers:
@@ -696,11 +682,6 @@ class Server : public ServerInterface,
     Channel* channel() const { return channel_.get(); }
     size_t cq_idx() const { return cq_idx_; }
 
-    RefCountedPtr<Arena> parent_arena() const { return parent_arena_; }
-    void set_parent_arena(RefCountedPtr<Arena> parent_arena) {
-      parent_arena_ = std::move(parent_arena);
-    }
-
     // Filter vtable functions.
     static grpc_error_handle InitChannelElement(
         grpc_channel_element* elem, grpc_channel_element_args* args);
@@ -728,7 +709,6 @@ class Server : public ServerInterface,
 
     grpc_closure finish_destroy_channel_closure_;
 
-    RefCountedPtr<Arena> parent_arena_;
     std::shared_ptr<experimental::Connection> connection_;
   };
 
@@ -1032,8 +1012,7 @@ class Server : public ServerInterface,
   auto MatchAndPublishCall(CallHandler call_handler, size_t cq_idx);
   // `cq_idx` is the transport's preferred CQ.
   absl::StatusOr<RefCountedPtr<UnstartedCallDestination>> MakeCallDestination(
-      const ChannelArgs& args, grpc_channel_stack_type channel_stack_type,
-      size_t cq_idx,
+      const ChannelArgs& args, size_t cq_idx,
       std::shared_ptr<experimental::Connection> connection = nullptr);
   // Returns the index of the CQ that new calls on a transport are matched
   // against first: the CQ whose pollset accepted the connection, or a random
