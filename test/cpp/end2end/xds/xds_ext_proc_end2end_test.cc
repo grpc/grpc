@@ -1983,13 +1983,14 @@ TEST_P(XdsExtProcEnd2endTest, ExtProcFlowControlClientWindowUpdateForRequests) {
   EXPECT_THAT(stream.ReadMessage(),
               ::testing::Optional(MatchesEchoResponse(large_message)));
   // Nothing is left to return.
+  stream.StartReadMessage();
   stream.StartWritesDone();
   auto eos_req = ext_proc_stream->GetNextRequest();
   ASSERT_THAT(eos_req, ::testing::Optional(
                            MatchesRequestBody(kEmptyBody, kEndOfStream)));
   EXPECT_FALSE(eos_req->has_client_window_update());
   ext_proc_stream->SendResponse(MakeRequestHalfCloseResponse());
-  EXPECT_FALSE(stream.ReadMessage().has_value());
+  EXPECT_FALSE(stream.WaitForRead().has_value());
   EXPECT_THAT(stream.WaitForStatus(), ::testing::Optional(IsStatusOk()));
 }
 
