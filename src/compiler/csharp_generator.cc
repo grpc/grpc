@@ -498,7 +498,8 @@ void GenerateServerClass(Printer* out, const ServiceDescriptor* service,
   out->Print("\n");
 }
 
-void GenerateClientStub(Printer* out, const ServiceDescriptor* service) {
+void GenerateClientStub(Printer* out, const ServiceDescriptor* service,
+                        bool enable_nrt) {
   out->Print("/// <summary>Client for $servicename$</summary>\n", "servicename",
              GetServiceClassName(service));
   GenerateObsoleteAttribute(out, service->options().deprecated());
@@ -560,14 +561,15 @@ void GenerateClientStub(Printer* out, const ServiceDescriptor* service) {
       GenerateGeneratedCodeAttribute(out);
       out->Print(
           "public virtual $response$ $methodname$($request$ request, "
-          "grpc::Metadata "
+          "grpc::Metadata$qmark$ "
           "headers = null, global::System.DateTime? deadline = null, "
           "global::System.Threading.CancellationToken "
           "cancellationToken = "
           "default(global::System.Threading.CancellationToken))\n",
           "methodname", method->name(), "request",
           GRPC_CUSTOM_CSHARP_GETCLASSNAME(method->input_type()), "response",
-          GRPC_CUSTOM_CSHARP_GETCLASSNAME(method->output_type()));
+          GRPC_CUSTOM_CSHARP_GETCLASSNAME(method->output_type()), "qmark",
+          enable_nrt ? "?" : "");
       out->Print("{\n");
       out->Indent();
       out->Print(
@@ -607,14 +609,14 @@ void GenerateClientStub(Printer* out, const ServiceDescriptor* service) {
     GenerateGeneratedCodeAttribute(out);
     out->Print(
         "public virtual $returntype$ "
-        "$methodname$($request_maybe$grpc::Metadata "
+        "$methodname$($request_maybe$grpc::Metadata$qmark$ "
         "headers = null, global::System.DateTime? deadline = null, "
         "global::System.Threading.CancellationToken "
         "cancellationToken = "
         "default(global::System.Threading.CancellationToken))\n",
         "methodname", method_name, "request_maybe",
         GetMethodRequestParamMaybe(method), "returntype",
-        GetMethodReturnTypeClient(method));
+        GetMethodReturnTypeClient(method), "qmark", enable_nrt ? "?" : "");
     out->Print("{\n");
     out->Indent();
 
@@ -734,7 +736,8 @@ void GenerateBindServiceMethod(Printer* out, const ServiceDescriptor* service,
 
 void GenerateBindServiceWithBinderMethod(Printer* out,
                                          const ServiceDescriptor* service,
-                                         bool append_async_suffix) {
+                                         bool append_async_suffix,
+                                         bool enable_nrt) {
   out->Print(
       "/// <summary>Register service method with a service "
       "binder with or without implementation. Useful when customizing the "
@@ -752,12 +755,15 @@ void GenerateBindServiceWithBinderMethod(Printer* out,
   GenerateGeneratedCodeAttribute(out);
   out->Print(
       "public static void BindService(grpc::ServiceBinderBase serviceBinder, "
-      "$implclass$ "
+      "$implclass$$qmark$ "
       "serviceImpl)\n",
-      "implclass", GetServerClassName(service));
+      "implclass", GetServerClassName(service), "qmark", enable_nrt ? "?" : "");
   out->Print("{\n");
   out->Indent();
 
+  // The null-forgiving operator (!) is included for compatibility with older
+  // Grpc.Core.Api versions whose ServiceBinderBase.AddMethod overloads did not
+  // annotate the handler parameter as nullable (fixed in grpc-dotnet#2270).
   for (int i = 0; i < service->method_count(); i++) {
     const MethodDescriptor* method = service->method(i);
     std::string method_name(method->name());
@@ -769,14 +775,15 @@ void GenerateBindServiceWithBinderMethod(Printer* out,
     }
 
     out->Print(
-        "serviceBinder.AddMethod($methodfield$, serviceImpl == null ? null : "
+        "serviceBinder.AddMethod($methodfield$, serviceImpl == null ? "
+        "null$nullforgiving$ : "
         "new $servermethodtype$<$inputtype$, $outputtype$>("
         "serviceImpl.$methodname$));\n",
         "methodfield", GetMethodFieldName(method), "servermethodtype",
         GetCSharpServerMethodType(method), "inputtype",
         GRPC_CUSTOM_CSHARP_GETCLASSNAME(method->input_type()), "outputtype",
         GRPC_CUSTOM_CSHARP_GETCLASSNAME(method->output_type()), "methodname",
-        method_name);
+        method_name, "nullforgiving", enable_nrt ? "!" : "");
   }
 
   out->Outdent();
@@ -786,7 +793,8 @@ void GenerateBindServiceWithBinderMethod(Printer* out,
 
 void GenerateService(Printer* out, const ServiceDescriptor* service,
                      bool generate_client, bool generate_server,
-                     bool internal_access, bool append_async_suffix) {
+                     bool internal_access, bool append_async_suffix,
+                     bool enable_nrt) {
   GenerateDocCommentBody(out, service);
 
   GenerateObsoleteAttribute(out, service->options().deprecated());
@@ -810,11 +818,12 @@ void GenerateService(Printer* out, const ServiceDescriptor* service,
     GenerateServerClass(out, service, append_async_suffix);
   }
   if (generate_client) {
-    GenerateClientStub(out, service);
+    GenerateClientStub(out, service, enable_nrt);
   }
   if (generate_server) {
     GenerateBindServiceMethod(out, service, append_async_suffix);
-    GenerateBindServiceWithBinderMethod(out, service, append_async_suffix);
+    GenerateBindServiceWithBinderMethod(out, service, append_async_suffix,
+                                        enable_nrt);
   }
 
   out->Outdent();
@@ -825,7 +834,7 @@ void GenerateService(Printer* out, const ServiceDescriptor* service,
 
 std::string GetServices(const FileDescriptor* file, bool generate_client,
                         bool generate_server, bool internal_access,
-                        bool append_async_suffix) {
+                        bool append_async_suffix, bool enable_nrt) {
   std::string output;
   {
     // Scope the output stream so it closes and finalizes output to the string.
@@ -853,6 +862,9 @@ std::string GetServices(const FileDescriptor* file, bool generate_client,
       out.PrintRaw(leading_comments.c_str());
     }
 
+    if (enable_nrt) {
+      out.Print("#nullable enable\n");
+    }
     out.Print("#pragma warning disable 0414, 1591, 8981, 0612\n");
 
     out.Print("#region Designer generated code\n");
@@ -867,7 +879,7 @@ std::string GetServices(const FileDescriptor* file, bool generate_client,
     }
     for (int i = 0; i < file->service_count(); i++) {
       GenerateService(&out, file->service(i), generate_client, generate_server,
-                      internal_access, append_async_suffix);
+                      internal_access, append_async_suffix, enable_nrt);
     }
     if (file_namespace != "") {
       out.Outdent();
