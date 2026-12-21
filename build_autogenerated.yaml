@@ -1259,7 +1259,6 @@ libs:
   - src/core/transport/endpoint_transport.h
   - src/core/transport/endpoint_transport_client_channel_factory.h
   - src/core/transport/message_size_service_config.h
-  - src/core/transport/session_endpoint.h
   - src/core/tsi/alts/crypt/gsec.h
   - src/core/tsi/alts/frame_protector/alts_counter.h
   - src/core/tsi/alts/frame_protector/alts_crypter.h
@@ -2225,7 +2224,6 @@ libs:
   - src/core/transport/auth_context.cc
   - src/core/transport/endpoint_transport_client_channel_factory.cc
   - src/core/transport/message_size_service_config.cc
-  - src/core/transport/session_endpoint.cc
   - src/core/tsi/alts/crypt/aes_gcm.cc
   - src/core/tsi/alts/crypt/gsec.cc
   - src/core/tsi/alts/frame_protector/alts_counter.cc
@@ -3037,7 +3035,6 @@ libs:
   - src/core/transport/endpoint_transport.h
   - src/core/transport/endpoint_transport_client_channel_factory.h
   - src/core/transport/message_size_service_config.h
-  - src/core/transport/session_endpoint.h
   - src/core/tsi/alts/handshaker/transport_security_common_api.h
   - src/core/tsi/fake_transport_security.h
   - src/core/tsi/local_transport_security.h
@@ -3525,7 +3522,6 @@ libs:
   - src/core/transport/auth_context.cc
   - src/core/transport/endpoint_transport_client_channel_factory.cc
   - src/core/transport/message_size_service_config.cc
-  - src/core/transport/session_endpoint.cc
   - src/core/tsi/alts/handshaker/transport_security_common_api.cc
   - src/core/tsi/fake_transport_security.cc
   - src/core/tsi/local_transport_security.cc
@@ -4288,7 +4284,6 @@ libs:
   - include/grpcpp/version_info.h
   - include/grpcpp/xds_server_builder.h
   headers:
-  - src/core/client_channel/virtual_channel.h
   - src/core/xds/grpc/xds_enabled_server.h
   - src/cpp/client/client_stats_interceptor.h
   - src/cpp/client/create_channel_internal.h
@@ -4302,7 +4297,6 @@ libs:
   - src/cpp/server/thread_pool_interface.h
   - src/cpp/thread_manager/thread_manager.h
   src:
-  - src/core/client_channel/virtual_channel.cc
   - src/cpp/client/call_context_registry.cc
   - src/cpp/client/call_credentials.cc
   - src/cpp/client/channel_cc.cc
@@ -4676,7 +4670,6 @@ libs:
   - include/grpcpp/support/validate_service_config.h
   - include/grpcpp/version_info.h
   headers:
-  - src/core/client_channel/virtual_channel.h
   - src/cpp/client/client_stats_interceptor.h
   - src/cpp/client/create_channel_internal.h
   - src/cpp/server/backend_metric_recorder.h
@@ -4686,7 +4679,6 @@ libs:
   - src/cpp/server/thread_pool_interface.h
   - src/cpp/thread_manager/thread_manager.h
   src:
-  - src/core/client_channel/virtual_channel.cc
   - src/cpp/client/call_context_registry.cc
   - src/cpp/client/call_credentials.cc
   - src/cpp/client/channel_cc.cc
@@ -22035,7 +22027,6 @@ targets:
   - test/cpp/qps/qps_worker.h
   - test/cpp/qps/report.h
   - test/cpp/qps/server.h
-  - test/cpp/qps/session_util.h
   - test/cpp/qps/stats.h
   - test/cpp/qps/usage_timer.h
   src:
@@ -22092,7 +22083,6 @@ targets:
   - test/cpp/qps/server_async.cc
   - test/cpp/qps/server_callback.cc
   - test/cpp/qps/server_sync.cc
-  - test/cpp/qps/session_util.cc
   - test/cpp/qps/usage_timer.cc
   deps:
   - grpc++_test_config
@@ -22160,7 +22150,6 @@ targets:
   - test/cpp/qps/qps_server_builder.h
   - test/cpp/qps/qps_worker.h
   - test/cpp/qps/server.h
-  - test/cpp/qps/session_util.h
   - test/cpp/qps/stats.h
   - test/cpp/qps/usage_timer.h
   src:
@@ -22210,7 +22199,6 @@ targets:
   - test/cpp/qps/server_async.cc
   - test/cpp/qps/server_callback.cc
   - test/cpp/qps/server_sync.cc
-  - test/cpp/qps/session_util.cc
   - test/cpp/qps/usage_timer.cc
   - test/cpp/qps/worker.cc
   deps:
