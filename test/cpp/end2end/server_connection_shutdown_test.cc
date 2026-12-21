@@ -667,8 +667,8 @@ TEST_F(ServerConnectionShutdownTest, ConcurrentShutdownAndRpcStress) {
     }
   });
 
-  constexpr int kNumThreads = 4;
-  constexpr int kRpcsPerThread = 25;
+  static constexpr int kNumThreads = 4;
+  static constexpr int kRpcsPerThread = 25;
   std::vector<std::thread> threads;
   threads.reserve(kNumThreads);
   for (int t = 0; t < kNumThreads; ++t) {
