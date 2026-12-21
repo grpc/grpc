@@ -88,6 +88,28 @@ RUN python3.10 -m ensurepip && \
     python3.10 -m pip install coverage
 
 #=================
+# Compile CPython 3.11.4 from source
+
+RUN apt-get update && apt-get install -y zlib1g-dev libssl-dev libsqlite3-dev && apt-get clean
+RUN apt-get update && apt-get install -y jq build-essential libffi-dev && apt-get clean
+
+RUN cd /tmp && \
+    wget -q https://www.python.org/ftp/python/3.11.4/Python-3.11.4.tgz && \
+    tar xzvf Python-3.11.4.tgz && \
+    cd Python-3.11.4 && \
+    ./configure && \
+    make -j4 && \
+    make install
+
+
+RUN cd /tmp && \
+    echo "bf6ec50f2f3bfa6ffbdb385286f2c628  Python-3.11.4.tgz" > checksum.md5 && \
+    md5sum -c checksum.md5
+
+RUN python3.11 -m ensurepip && \
+    python3.11 -m pip install coverage
+
+#=================
 # Compile CPython 3.12.0 from source
 
 RUN apt-get update && apt-get install -y zlib1g-dev libssl-dev libsqlite3-dev && apt-get clean
@@ -108,6 +130,71 @@ RUN cd /tmp && \
 
 RUN python3.12 -m ensurepip && \
     python3.12 -m pip install coverage
+
+#=================
+# Compile CPython 3.13.0rc2 from source
+
+RUN apt-get update && apt-get install -y zlib1g-dev libssl-dev libsqlite3-dev && apt-get clean
+RUN apt-get update && apt-get install -y jq build-essential libffi-dev && apt-get clean
+
+RUN cd /tmp && \
+    wget -q https://www.python.org/ftp/python/3.13.0/Python-3.13.0rc2.tgz && \
+    tar xzvf Python-3.13.0rc2.tgz && \
+    cd Python-3.13.0rc2 && \
+    ./configure && \
+    make -j4 && \
+    make install
+
+
+RUN cd /tmp && \
+    echo "ad7f44153649e27ec385e7633e853e03  Python-3.13.0rc2.tgz" > checksum.md5 && \
+    md5sum -c checksum.md5
+
+RUN python3.13 -m ensurepip && \
+    python3.13 -m pip install coverage
+
+#=================
+# Compile CPython 3.14.0rc1 from source
+
+RUN apt-get update && apt-get install -y zlib1g-dev libssl-dev libsqlite3-dev && apt-get clean
+RUN apt-get update && apt-get install -y jq build-essential libffi-dev && apt-get clean
+
+RUN cd /tmp && \
+    wget -q https://www.python.org/ftp/python/3.14.0/Python-3.14.0rc1.tgz && \
+    tar xzvf Python-3.14.0rc1.tgz && \
+    cd Python-3.14.0rc1 && \
+    ./configure && \
+    make -j4 && \
+    make install
+
+
+RUN cd /tmp && \
+    echo "11fba5eb7576c1889498af3f8555ed2d  Python-3.14.0rc1.tgz" > checksum.md5 && \
+    md5sum -c checksum.md5
+
+RUN python3.14 -m ensurepip && \
+    python3.14 -m pip install coverage
+
+#=================
+# Compile CPython 3.15.0rc1 from source
+
+RUN apt-get update && apt-get install -y zlib1g-dev libssl-dev libsqlite3-dev && apt-get clean
+RUN apt-get update && apt-get install -y jq build-essential libffi-dev && apt-get clean
+
+RUN cd /tmp && \
+    wget -q https://www.python.org/ftp/python/3.15.0/Python-3.15.0rc1.tgz && \
+    tar xzvf Python-3.15.0rc1.tgz && \
+    cd Python-3.15.0rc1 && \
+    ./configure && \
+    make -j4 && \
+    make install
+
+RUN cd /tmp && \
+    echo "f1b833d716083c87dd70cb4f71fefd07  Python-3.15.0rc1.tgz" > checksum.md5 && \
+    md5sum -c checksum.md5
+
+RUN python3.15 -m ensurepip && \
+    python3.15 -m pip install coverage
 
 
 # Python test coverage requires libsqlite3, and it have
