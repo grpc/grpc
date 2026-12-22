@@ -707,6 +707,9 @@ bool ChannelInit::CreateStack(ChannelStackBuilder* builder) const {
 void ChannelInit::AddToInterceptionChainBuilder(
     grpc_channel_stack_type type, InterceptionChainBuilder& builder) const {
   const auto& stack_config = stack_configs_[type];
+  GRPC_TRACE_LOG(channel_stack, INFO)
+      << "AddToInterceptionChainBuilder "
+      << grpc_channel_stack_type_string(type) << ":";
   // Based on predicates build a list of filters to include in this segment.
   for (const auto& filter : stack_config.filters) {
     if (SkipV3(filter.version)) continue;
@@ -716,6 +719,7 @@ void ChannelInit::AddToInterceptionChainBuilder(
           absl::StrCat("Filter ", filter.name, " has no v3-callstack vtable")));
       return;
     }
+    GRPC_TRACE_LOG(channel_stack, INFO) << "  Adding filter: " << filter.name;
     filter.filter_adder(builder);
   }
 }
