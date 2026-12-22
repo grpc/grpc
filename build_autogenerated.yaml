@@ -234,6 +234,7 @@ libs:
   - src/core/client_channel/client_channel_filter.h
   - src/core/client_channel/client_channel_internal.h
   - src/core/client_channel/client_channel_service_config.h
+  - src/core/client_channel/client_channel_utils.h
   - src/core/client_channel/config_selector.h
   - src/core/client_channel/connector.h
   - src/core/client_channel/direct_channel.h
@@ -352,6 +353,7 @@ libs:
   - src/core/ext/transport/chttp2/transport/http2_client_transport.h
   - src/core/ext/transport/chttp2/transport/http2_server_transport.h
   - src/core/ext/transport/chttp2/transport/http2_settings.h
+  - src/core/ext/transport/chttp2/transport/http2_settings_handshaker.h
   - src/core/ext/transport/chttp2/transport/http2_settings_manager.h
   - src/core/ext/transport/chttp2/transport/http2_settings_promises.h
   - src/core/ext/transport/chttp2/transport/http2_stats_collector.h
@@ -1230,6 +1232,7 @@ libs:
   - src/core/resolver/dns/service_config_helper.h
   - src/core/resolver/endpoint_addresses.h
   - src/core/resolver/fake/fake_resolver.h
+  - src/core/resolver/google_c2p/google_c2p_resolver.h
   - src/core/resolver/polling_resolver.h
   - src/core/resolver/resolver.h
   - src/core/resolver/resolver_factory.h
@@ -1459,6 +1462,7 @@ libs:
   - src/core/client_channel/client_channel_filter.cc
   - src/core/client_channel/client_channel_plugin.cc
   - src/core/client_channel/client_channel_service_config.cc
+  - src/core/client_channel/client_channel_utils.cc
   - src/core/client_channel/direct_channel.cc
   - src/core/client_channel/dynamic_filters.cc
   - src/core/client_channel/global_subchannel_pool.cc
@@ -1579,6 +1583,7 @@ libs:
   - src/core/ext/transport/chttp2/transport/http2_client_transport.cc
   - src/core/ext/transport/chttp2/transport/http2_server_transport.cc
   - src/core/ext/transport/chttp2/transport/http2_settings.cc
+  - src/core/ext/transport/chttp2/transport/http2_settings_handshaker.cc
   - src/core/ext/transport/chttp2/transport/http2_settings_manager.cc
   - src/core/ext/transport/chttp2/transport/http2_stats_collector.cc
   - src/core/ext/transport/chttp2/transport/http2_transport.cc
@@ -2570,6 +2575,7 @@ libs:
   - src/core/client_channel/client_channel_filter.h
   - src/core/client_channel/client_channel_internal.h
   - src/core/client_channel/client_channel_service_config.h
+  - src/core/client_channel/client_channel_utils.h
   - src/core/client_channel/config_selector.h
   - src/core/client_channel/connector.h
   - src/core/client_channel/direct_channel.h
@@ -2650,6 +2656,7 @@ libs:
   - src/core/ext/transport/chttp2/transport/http2_client_transport.h
   - src/core/ext/transport/chttp2/transport/http2_server_transport.h
   - src/core/ext/transport/chttp2/transport/http2_settings.h
+  - src/core/ext/transport/chttp2/transport/http2_settings_handshaker.h
   - src/core/ext/transport/chttp2/transport/http2_settings_manager.h
   - src/core/ext/transport/chttp2/transport/http2_settings_promises.h
   - src/core/ext/transport/chttp2/transport/http2_stats_collector.h
@@ -3149,6 +3156,7 @@ libs:
   - src/core/client_channel/client_channel_filter.cc
   - src/core/client_channel/client_channel_plugin.cc
   - src/core/client_channel/client_channel_service_config.cc
+  - src/core/client_channel/client_channel_utils.cc
   - src/core/client_channel/direct_channel.cc
   - src/core/client_channel/dynamic_filters.cc
   - src/core/client_channel/global_subchannel_pool.cc
@@ -3227,6 +3235,7 @@ libs:
   - src/core/ext/transport/chttp2/transport/http2_client_transport.cc
   - src/core/ext/transport/chttp2/transport/http2_server_transport.cc
   - src/core/ext/transport/chttp2/transport/http2_settings.cc
+  - src/core/ext/transport/chttp2/transport/http2_settings_handshaker.cc
   - src/core/ext/transport/chttp2/transport/http2_settings_manager.cc
   - src/core/ext/transport/chttp2/transport/http2_stats_collector.cc
   - src/core/ext/transport/chttp2/transport/http2_transport.cc
@@ -4170,6 +4179,7 @@ libs:
   - include/grpcpp/generic/callback_generic_service.h
   - include/grpcpp/generic/generic_stub.h
   - include/grpcpp/generic/generic_stub_callback.h
+  - include/grpcpp/google_c2p.h
   - include/grpcpp/grpcpp.h
   - include/grpcpp/health_check_service_interface.h
   - include/grpcpp/impl/allowed_call_context_types.h
@@ -4322,6 +4332,7 @@ libs:
   - src/cpp/client/create_channel_internal.cc
   - src/cpp/client/create_channel_posix.cc
   - src/cpp/client/global_callback_hook.cc
+  - src/cpp/client/google_c2p.cc
   - src/cpp/client/insecure_credentials.cc
   - src/cpp/client/secure_credentials.cc
   - src/cpp/client/xds_credentials.cc
@@ -6047,7 +6058,8 @@ targets:
   gtest: true
   build: test
   language: c++
-  headers: []
+  headers:
+  - test/core/event_engine/util/delegating_event_engine.h
   src:
   - test/cpp/common/alarm_test.cc
   deps:
@@ -7114,6 +7126,9 @@ targets:
   - test/core/test_util/test_call_creds.cc
   deps:
   - gtest
+  - absl/log:log_entry
+  - absl/log:log_sink
+  - absl/log:log_sink_registry
   - protobuf
   - grpc_test_util
 - name: call_creds_registry_test
@@ -13859,7 +13874,13 @@ targets:
   build: test
   language: c++
   headers:
+  - src/core/call/custom_metadata.h
   - src/core/call/message.h
+  - src/core/call/metadata_batch.h
+  - src/core/call/metadata_compression_traits.h
+  - src/core/call/metadata_info.h
+  - src/core/call/parsed_metadata.h
+  - src/core/call/simple_slice_based_metadata.h
   - src/core/channelz/channel_trace.h
   - src/core/channelz/channelz.h
   - src/core/channelz/channelz_registry.h
@@ -13868,9 +13889,11 @@ targets:
   - src/core/ext/transport/chttp2/transport/flow_control.h
   - src/core/ext/transport/chttp2/transport/flow_control_manager.h
   - src/core/ext/transport/chttp2/transport/frame.h
+  - src/core/ext/transport/chttp2/transport/hpack_constants.h
   - src/core/ext/transport/chttp2/transport/http2_settings.h
   - src/core/ext/transport/chttp2/transport/http2_settings_manager.h
   - src/core/ext/transport/chttp2/transport/http2_status.h
+  - src/core/ext/transport/chttp2/transport/internal_channel_arg_names.h
   - src/core/ext/upb-gen/google/protobuf/any.upb.h
   - src/core/ext/upb-gen/google/protobuf/any.upb_minitable.h
   - src/core/ext/upb-gen/google/protobuf/duration.upb.h
@@ -13900,6 +13923,7 @@ targets:
   - src/core/lib/address_utils/parse_address.h
   - src/core/lib/address_utils/sockaddr_utils.h
   - src/core/lib/channel/channel_args.h
+  - src/core/lib/compression/compression_internal.h
   - src/core/lib/debug/trace.h
   - src/core/lib/debug/trace_flags.h
   - src/core/lib/debug/trace_impl.h
@@ -13946,17 +13970,22 @@ targets:
   - src/core/lib/slice/slice_string_helpers.h
   - src/core/lib/surface/channel_stack_type.h
   - src/core/lib/transport/bdp_estimator.h
+  - src/core/lib/transport/call_final_info.h
   - src/core/lib/transport/connectivity_state.h
   - src/core/lib/transport/status_conversion.h
+  - src/core/lib/transport/timeout_encoding.h
+  - src/core/telemetry/call_tracer.h
   - src/core/telemetry/histogram.h
   - src/core/telemetry/histogram_view.h
   - src/core/telemetry/instrument.h
   - src/core/telemetry/stats.h
   - src/core/telemetry/stats_data.h
+  - src/core/telemetry/tcp_tracer.h
   - src/core/util/atomic_utils.h
   - src/core/util/avl.h
   - src/core/util/backoff.h
   - src/core/util/bitset.h
+  - src/core/util/chunked_vector.h
   - src/core/util/cpp_impl_of.h
   - src/core/util/down_cast.h
   - src/core/util/dual_ref_counted.h
@@ -13965,6 +13994,7 @@ targets:
   - src/core/util/glob.h
   - src/core/util/grpc_check.h
   - src/core/util/grpc_if_nametoindex.h
+  - src/core/util/if_list.h
   - src/core/util/json/json.h
   - src/core/util/json/json_reader.h
   - src/core/util/json/json_writer.h
@@ -13975,6 +14005,7 @@ targets:
   - src/core/util/notification.h
   - src/core/util/orphanable.h
   - src/core/util/overload.h
+  - src/core/util/packed_table.h
   - src/core/util/per_cpu.h
   - src/core/util/postmortem_emit.h
   - src/core/util/ref_counted.h
@@ -13982,15 +14013,21 @@ targets:
   - src/core/util/ref_counted_string.h
   - src/core/util/shared_bit_gen.h
   - src/core/util/single_set_ptr.h
+  - src/core/util/sorted_pack.h
   - src/core/util/spinlock.h
   - src/core/util/status_helper.h
+  - src/core/util/table.h
   - src/core/util/time.h
+  - src/core/util/type_list.h
   - src/core/util/upb_utils.h
   - src/core/util/uri.h
   - src/core/util/work_serializer.h
   - third_party/upb/upb/generated_code_support.h
   src:
   - src/core/call/message.cc
+  - src/core/call/metadata_batch.cc
+  - src/core/call/metadata_info.cc
+  - src/core/call/parsed_metadata.cc
   - src/core/channelz/channel_trace.cc
   - src/core/channelz/channelz.cc
   - src/core/channelz/channelz_registry.cc
@@ -14020,6 +14057,8 @@ targets:
   - src/core/lib/address_utils/parse_address.cc
   - src/core/lib/address_utils/sockaddr_utils.cc
   - src/core/lib/channel/channel_args.cc
+  - src/core/lib/compression/compression.cc
+  - src/core/lib/compression/compression_internal.cc
   - src/core/lib/debug/trace.cc
   - src/core/lib/debug/trace_flags.cc
   - src/core/lib/experiments/config.cc
@@ -14046,12 +14085,16 @@ targets:
   - src/core/lib/slice/slice_string_helpers.cc
   - src/core/lib/surface/channel_stack_type.cc
   - src/core/lib/transport/bdp_estimator.cc
+  - src/core/lib/transport/call_final_info.cc
   - src/core/lib/transport/connectivity_state.cc
   - src/core/lib/transport/status_conversion.cc
+  - src/core/lib/transport/timeout_encoding.cc
+  - src/core/telemetry/call_tracer.cc
   - src/core/telemetry/histogram_view.cc
   - src/core/telemetry/instrument.cc
   - src/core/telemetry/stats.cc
   - src/core/telemetry/stats_data.cc
+  - src/core/telemetry/tcp_tracer.cc
   - src/core/util/backoff.cc
   - src/core/util/dump_args.cc
   - src/core/util/glob.cc
@@ -14073,6 +14116,7 @@ targets:
   deps:
   - gtest
   - upb_textformat_lib
+  - absl/base:no_destructor
   - absl/container:btree
   - absl/container:flat_hash_map
   - absl/container:inlined_vector
@@ -14090,7 +14134,13 @@ targets:
   build: test
   language: c++
   headers:
+  - src/core/call/custom_metadata.h
   - src/core/call/message.h
+  - src/core/call/metadata_batch.h
+  - src/core/call/metadata_compression_traits.h
+  - src/core/call/metadata_info.h
+  - src/core/call/parsed_metadata.h
+  - src/core/call/simple_slice_based_metadata.h
   - src/core/channelz/channel_trace.h
   - src/core/channelz/channelz.h
   - src/core/channelz/channelz_registry.h
@@ -14098,9 +14148,11 @@ targets:
   - src/core/channelz/text_encode.h
   - src/core/ext/transport/chttp2/transport/flow_control.h
   - src/core/ext/transport/chttp2/transport/frame.h
+  - src/core/ext/transport/chttp2/transport/hpack_constants.h
   - src/core/ext/transport/chttp2/transport/http2_settings.h
   - src/core/ext/transport/chttp2/transport/http2_settings_manager.h
   - src/core/ext/transport/chttp2/transport/http2_status.h
+  - src/core/ext/transport/chttp2/transport/internal_channel_arg_names.h
   - src/core/ext/upb-gen/google/protobuf/any.upb.h
   - src/core/ext/upb-gen/google/protobuf/any.upb_minitable.h
   - src/core/ext/upb-gen/google/protobuf/duration.upb.h
@@ -14130,6 +14182,7 @@ targets:
   - src/core/lib/address_utils/parse_address.h
   - src/core/lib/address_utils/sockaddr_utils.h
   - src/core/lib/channel/channel_args.h
+  - src/core/lib/compression/compression_internal.h
   - src/core/lib/debug/trace.h
   - src/core/lib/debug/trace_flags.h
   - src/core/lib/debug/trace_impl.h
@@ -14176,17 +14229,22 @@ targets:
   - src/core/lib/slice/slice_string_helpers.h
   - src/core/lib/surface/channel_stack_type.h
   - src/core/lib/transport/bdp_estimator.h
+  - src/core/lib/transport/call_final_info.h
   - src/core/lib/transport/connectivity_state.h
   - src/core/lib/transport/status_conversion.h
+  - src/core/lib/transport/timeout_encoding.h
+  - src/core/telemetry/call_tracer.h
   - src/core/telemetry/histogram.h
   - src/core/telemetry/histogram_view.h
   - src/core/telemetry/instrument.h
   - src/core/telemetry/stats.h
   - src/core/telemetry/stats_data.h
+  - src/core/telemetry/tcp_tracer.h
   - src/core/util/atomic_utils.h
   - src/core/util/avl.h
   - src/core/util/backoff.h
   - src/core/util/bitset.h
+  - src/core/util/chunked_vector.h
   - src/core/util/cpp_impl_of.h
   - src/core/util/down_cast.h
   - src/core/util/dual_ref_counted.h
@@ -14195,6 +14253,7 @@ targets:
   - src/core/util/glob.h
   - src/core/util/grpc_check.h
   - src/core/util/grpc_if_nametoindex.h
+  - src/core/util/if_list.h
   - src/core/util/json/json.h
   - src/core/util/json/json_reader.h
   - src/core/util/json/json_writer.h
@@ -14205,6 +14264,7 @@ targets:
   - src/core/util/notification.h
   - src/core/util/orphanable.h
   - src/core/util/overload.h
+  - src/core/util/packed_table.h
   - src/core/util/per_cpu.h
   - src/core/util/postmortem_emit.h
   - src/core/util/ref_counted.h
@@ -14212,15 +14272,21 @@ targets:
   - src/core/util/ref_counted_string.h
   - src/core/util/shared_bit_gen.h
   - src/core/util/single_set_ptr.h
+  - src/core/util/sorted_pack.h
   - src/core/util/spinlock.h
   - src/core/util/status_helper.h
+  - src/core/util/table.h
   - src/core/util/time.h
+  - src/core/util/type_list.h
   - src/core/util/upb_utils.h
   - src/core/util/uri.h
   - src/core/util/work_serializer.h
   - third_party/upb/upb/generated_code_support.h
   src:
   - src/core/call/message.cc
+  - src/core/call/metadata_batch.cc
+  - src/core/call/metadata_info.cc
+  - src/core/call/parsed_metadata.cc
   - src/core/channelz/channel_trace.cc
   - src/core/channelz/channelz.cc
   - src/core/channelz/channelz_registry.cc
@@ -14250,6 +14316,8 @@ targets:
   - src/core/lib/address_utils/parse_address.cc
   - src/core/lib/address_utils/sockaddr_utils.cc
   - src/core/lib/channel/channel_args.cc
+  - src/core/lib/compression/compression.cc
+  - src/core/lib/compression/compression_internal.cc
   - src/core/lib/debug/trace.cc
   - src/core/lib/debug/trace_flags.cc
   - src/core/lib/experiments/config.cc
@@ -14276,12 +14344,16 @@ targets:
   - src/core/lib/slice/slice_string_helpers.cc
   - src/core/lib/surface/channel_stack_type.cc
   - src/core/lib/transport/bdp_estimator.cc
+  - src/core/lib/transport/call_final_info.cc
   - src/core/lib/transport/connectivity_state.cc
   - src/core/lib/transport/status_conversion.cc
+  - src/core/lib/transport/timeout_encoding.cc
+  - src/core/telemetry/call_tracer.cc
   - src/core/telemetry/histogram_view.cc
   - src/core/telemetry/instrument.cc
   - src/core/telemetry/stats.cc
   - src/core/telemetry/stats_data.cc
+  - src/core/telemetry/tcp_tracer.cc
   - src/core/util/backoff.cc
   - src/core/util/dump_args.cc
   - src/core/util/glob.cc
@@ -14303,6 +14375,7 @@ targets:
   deps:
   - gtest
   - upb_textformat_lib
+  - absl/base:no_destructor
   - absl/container:btree
   - absl/container:flat_hash_map
   - absl/container:inlined_vector
@@ -15535,6 +15608,18 @@ targets:
   - linux
   - posix
   - mac
+- name: handshaker_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/event_engine/mock_event_engine.h
+  src:
+  - test/core/handshake/handshaker_test.cc
+  deps:
+  - gtest
+  - grpc_test_util
+  uses_polling: false
 - name: head_of_line_blocking_bad_client_test
   gtest: true
   build: test
@@ -15792,12 +15877,14 @@ targets:
   - test/core/test_util/postmortem.h
   - test/core/transport/chttp2/http2_common_test_inputs.h
   - test/core/transport/chttp2/http2_frame_test_helper.h
+  - test/core/transport/util/mock_promise_endpoint.h
   - test/core/transport/util/transport_test.h
   src:
   - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.proto
   - test/core/event_engine/event_engine_test_utils.cc
   - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.cc
   - test/core/transport/chttp2/http2_transport_stats_test.cc
+  - test/core/transport/util/mock_promise_endpoint.cc
   deps:
   - gtest
   - protobuf
@@ -16797,6 +16884,17 @@ targets:
   deps:
   - gtest
   - grpc_test_util
+- name: inproc_transport_test
+  gtest: true
+  build: test
+  language: c++
+  headers: []
+  src:
+  - test/core/transport/inproc_transport_test.cc
+  deps:
+  - gtest
+  - grpc
+  uses_polling: false
 - name: insecure_credentials_test
   gtest: true
   build: test
@@ -17291,6 +17389,7 @@ targets:
   - test/cpp/interop/backend_metrics_lb_policy.h
   - test/cpp/interop/client_helper.h
   - test/cpp/interop/interop_client.h
+  - test/cpp/interop/otel_helper.h
   src:
   - src/proto/grpc/testing/empty.proto
   - src/proto/grpc/testing/messages.proto
@@ -17300,6 +17399,7 @@ targets:
   - test/cpp/interop/client.cc
   - test/cpp/interop/client_helper.cc
   - test/cpp/interop/interop_client.cc
+  - test/cpp/interop/otel_helper.cc
   deps:
   - grpc++_test_config
   - grpc++_test_util
@@ -17309,6 +17409,7 @@ targets:
   language: c++
   headers:
   - src/cpp/server/orca/orca_service.h
+  - test/cpp/interop/otel_helper.h
   - test/cpp/interop/server_helper.h
   src:
   - src/proto/grpc/testing/empty.proto
@@ -17317,6 +17418,7 @@ targets:
   - src/cpp/server/orca/orca_service.cc
   - test/cpp/interop/interop_server.cc
   - test/cpp/interop/interop_server_bootstrap.cc
+  - test/cpp/interop/otel_helper.cc
   - test/cpp/interop/server_helper.cc
   deps:
   - grpc++_test_config
@@ -27559,6 +27661,24 @@ targets:
   - protobuf
   - grpc_test_util
   uses_polling: false
+- name: weighted_target_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/event_engine/event_engine_test_utils.h
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h
+  - test/core/load_balancing/lb_policy_test_lib.h
+  src:
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.proto
+  - test/core/event_engine/event_engine_test_utils.cc
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.cc
+  - test/core/load_balancing/weighted_target_test.cc
+  deps:
+  - gtest
+  - protobuf
+  - grpc_test_util
+  uses_polling: false
 - name: win_socket_test
   gtest: true
   build: test
@@ -29741,6 +29861,25 @@ targets:
   - linux
   - posix
   - mac
+- name: xds_dependency_manager_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/event_engine/event_engine_test_utils.h
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h
+  - test/core/xds/fake_xds_client.h
+  src:
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.proto
+  - test/core/event_engine/event_engine_test_utils.cc
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.cc
+  - test/core/resolver/xds_dependency_manager_test.cc
+  - test/core/xds/fake_xds_client.cc
+  deps:
+  - gtest
+  - protobuf
+  - grpc_test_util
+  uses_polling: false
 - name: xds_enabled_server_end2end_test
   gtest: true
   build: test

@@ -207,7 +207,7 @@ Pod::Spec.new do |s|
     ss.libraries = 'z'
     ss.dependency "#{s.name}/Interface", version
     ss.dependency "#{s.name}/Privacy", version
-    ss.dependency 'BoringSSL-GRPC', '0.0.44'
+    ss.dependency 'BoringSSL-GRPC', '0.0.45'
     ss.dependency 'abseil/algorithm/container', abseil_version
     ss.dependency 'abseil/base/base', abseil_version
     ss.dependency 'abseil/base/config', abseil_version
@@ -321,6 +321,8 @@ Pod::Spec.new do |s|
                       'src/core/client_channel/client_channel_plugin.cc',
                       'src/core/client_channel/client_channel_service_config.cc',
                       'src/core/client_channel/client_channel_service_config.h',
+                      'src/core/client_channel/client_channel_utils.cc',
+                      'src/core/client_channel/client_channel_utils.h',
                       'src/core/client_channel/config_selector.h',
                       'src/core/client_channel/connector.h',
                       'src/core/client_channel/direct_channel.cc',
@@ -564,6 +566,8 @@ Pod::Spec.new do |s|
                       'src/core/ext/transport/chttp2/transport/http2_server_transport.h',
                       'src/core/ext/transport/chttp2/transport/http2_settings.cc',
                       'src/core/ext/transport/chttp2/transport/http2_settings.h',
+                      'src/core/ext/transport/chttp2/transport/http2_settings_handshaker.cc',
+                      'src/core/ext/transport/chttp2/transport/http2_settings_handshaker.h',
                       'src/core/ext/transport/chttp2/transport/http2_settings_manager.cc',
                       'src/core/ext/transport/chttp2/transport/http2_settings_manager.h',
                       'src/core/ext/transport/chttp2/transport/http2_settings_promises.h',
@@ -2077,6 +2081,7 @@ Pod::Spec.new do |s|
                       'src/core/resolver/fake/fake_resolver.cc',
                       'src/core/resolver/fake/fake_resolver.h',
                       'src/core/resolver/google_c2p/google_c2p_resolver.cc',
+                      'src/core/resolver/google_c2p/google_c2p_resolver.h',
                       'src/core/resolver/polling_resolver.cc',
                       'src/core/resolver/polling_resolver.h',
                       'src/core/resolver/resolver.cc',
@@ -2768,6 +2773,7 @@ Pod::Spec.new do |s|
                               'src/core/client_channel/client_channel_filter.h',
                               'src/core/client_channel/client_channel_internal.h',
                               'src/core/client_channel/client_channel_service_config.h',
+                              'src/core/client_channel/client_channel_utils.h',
                               'src/core/client_channel/config_selector.h',
                               'src/core/client_channel/connector.h',
                               'src/core/client_channel/direct_channel.h',
@@ -2888,6 +2894,7 @@ Pod::Spec.new do |s|
                               'src/core/ext/transport/chttp2/transport/http2_client_transport.h',
                               'src/core/ext/transport/chttp2/transport/http2_server_transport.h',
                               'src/core/ext/transport/chttp2/transport/http2_settings.h',
+                              'src/core/ext/transport/chttp2/transport/http2_settings_handshaker.h',
                               'src/core/ext/transport/chttp2/transport/http2_settings_manager.h',
                               'src/core/ext/transport/chttp2/transport/http2_settings_promises.h',
                               'src/core/ext/transport/chttp2/transport/http2_stats_collector.h',
@@ -3769,6 +3776,7 @@ Pod::Spec.new do |s|
                               'src/core/resolver/dns/service_config_helper.h',
                               'src/core/resolver/endpoint_addresses.h',
                               'src/core/resolver/fake/fake_resolver.h',
+                              'src/core/resolver/google_c2p/google_c2p_resolver.h',
                               'src/core/resolver/polling_resolver.h',
                               'src/core/resolver/resolver.h',
                               'src/core/resolver/resolver_factory.h',

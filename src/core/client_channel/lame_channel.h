@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "src/core/lib/surface/channel.h"
+#include "src/core/telemetry/metrics.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 
@@ -34,10 +35,7 @@ class LameChannel final : public Channel {
   LameChannel(std::string target, const ChannelArgs& args,
               std::shared_ptr<grpc_event_engine::experimental::EventEngine>
                   event_engine,
-              absl::Status status)
-      : Channel(std::move(target), args),
-        event_engine_(std::move(event_engine)),
-        status_(std::move(status)) {}
+              absl::Status status);
 
   void Orphaned() override {}
   void StartCall(UnstartedCallHandler unstarted_handler) override;
@@ -71,6 +69,8 @@ class LameChannel final : public Channel {
   }
 
  private:
+  const std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
+      stats_plugin_group_;
   const std::shared_ptr<grpc_event_engine::experimental::EventEngine>
       event_engine_;
   const absl::Status status_;

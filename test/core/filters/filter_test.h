@@ -119,6 +119,17 @@ class FilterTest : public YodelTest {
   // implicit initiator and handler. May be called only once per test.
   void StartCallForFilter(ClientMetadataHandle client_initial_metadata);
 
+  void CloseCallHandles() {
+    initiator_.reset();
+    handler_.reset();
+  }
+
+  void CancelCall() {
+    if (initiator_.has_value()) {
+      initiator_->SpawnCancel();
+    }
+  }
+
   // Driving the six call operations.
   //
   // Push*() is asynchronous and serializes operations onto the call's party in
@@ -212,6 +223,29 @@ class FilterTest : public YodelTest {
   // override this to release them.
   virtual void Cleanup() {}
 
+  // Run `factory` to completion on `half`'s party, ticking the event engine
+  // until it resolves, and return what it resolved to.
+  template <typename CallHalf, typename PromiseFactory>
+  auto BlockingRun(CallHalf half, absl::string_view name,
+                   PromiseFactory factory) {
+    using Result = typename promise_detail::OncePromiseFactory<
+        void, PromiseFactory>::Promise::Result;
+    std::shared_ptr<std::optional<Result>> result =
+        std::make_shared<std::optional<Result>>();
+    half.SpawnInfallible(name,
+                         [factory = std::move(factory), result]() mutable {
+                           return Map(factory(), [result](Result r) {
+                             *result = std::move(r);
+                             return Empty{};
+                           });
+                         });
+    auto poll = [result]() -> Poll<Result> {
+      if (!result->has_value()) return Pending{};
+      return std::move(**result);
+    };
+    return TickUntil(absl::FunctionRef<Poll<Result>()>(poll));
+  }
+
  private:
   static constexpr absl::string_view kTestPath = "/test_method";
 
@@ -235,29 +269,6 @@ class FilterTest : public YodelTest {
    private:
     std::queue<CallHandler> handlers_;
   };
-
-  // Run `factory` to completion on `half`'s party, ticking the event engine
-  // until it resolves, and return what it resolved to.
-  template <typename CallHalf, typename PromiseFactory>
-  auto BlockingRun(CallHalf half, absl::string_view name,
-                   PromiseFactory factory) {
-    using Result = typename promise_detail::OncePromiseFactory<
-        void, PromiseFactory>::Promise::Result;
-    std::shared_ptr<std::optional<Result>> result =
-        std::make_shared<std::optional<Result>>();
-    half.SpawnInfallible(name,
-                         [factory = std::move(factory), result]() mutable {
-                           return Map(factory(), [result](Result r) {
-                             *result = std::move(r);
-                             return Empty{};
-                           });
-                         });
-    auto poll = [result]() -> Poll<Result> {
-      if (!result->has_value()) return Pending{};
-      return std::move(**result);
-    };
-    return TickUntil(absl::FunctionRef<Poll<Result>()>(poll));
-  }
 
   ChannelArgs WithTestChannelArgs(const ChannelArgs& args);
   absl::Status FinishInitChannel(InterceptionChainBuilder& builder);

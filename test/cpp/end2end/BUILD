@@ -189,6 +189,7 @@ grpc_cc_test(
     ],
     deps = [
         ":end2end_test_utils",
+        "//:channel_arg_names",
         "//:config_vars",
         "//:debug_location",
         "//:gpr",
@@ -549,8 +550,15 @@ grpc_cc_test(
         "//src/core/tsi/test_creds:server1.pem",
     ],
     external_deps = [
+        "absl/base:core_headers",
+        "absl/cleanup",
         "absl/log:check",
         "absl/memory",
+        "absl/status",
+        "absl/status:statusor",
+        "absl/strings:string_view",
+        "absl/synchronization",
+        "absl/time",
         "gtest",
     ],
     # TODO(yulin-liang): The test is not able to load the certificate files on
@@ -564,6 +572,7 @@ grpc_cc_test(
     deps = [
         ":end2end_test_utils",
         ":test_service_impl",
+        "//:channelz",
         "//:gpr",
         "//:grpc",
         "//:grpc++",

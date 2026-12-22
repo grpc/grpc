@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "src/core/call/message.h"
@@ -229,6 +230,77 @@ TEST(Frame, Http2GoawayFrameSerialization) {
               /* Reserved (1), Last-Stream-ID (31) */ 0x7f, 0xff, 0xff, 0xff,
               /* Error Code (32) */ 0xff, 0xff, 0xff, 0xff,
               /* Additional Debug Data (..) */ 'h', 'e', 'l', 'l', 'o'));
+}
+
+void VerifyGoawayDebugDataSerialization(const size_t input_length,
+                                        const size_t expected_length) {
+  ASSERT_GT(expected_length, 0u);
+  ASSERT_LE(expected_length, input_length);
+  constexpr uint32_t kLastStreamId = 0x12345678u;
+  constexpr uint32_t kErrorCode =
+      static_cast<uint32_t>(Http2ErrorCode::kProtocolError);
+
+  // Build debug data with distinct start, end, and overflow bytes.
+  MutableSlice mutable_debug_data =
+      MutableSlice::CreateUninitialized(input_length);
+  std::fill(mutable_debug_data.begin(), mutable_debug_data.end(), 'a');
+  mutable_debug_data[0u] = 'b';
+  mutable_debug_data[expected_length - 1u] = 'c';
+  if (input_length > expected_length) {
+    mutable_debug_data[expected_length] = 'd';
+  }
+  Slice debug_data(std::move(mutable_debug_data));
+  const Slice expected_debug_data = debug_data.RefSubSlice(0u, expected_length);
+
+  // Serialize the GOAWAY frame.
+  std::vector<Http2Frame> frames;
+  frames.emplace_back(
+      Http2GoawayFrame{kLastStreamId, kErrorCode, std::move(debug_data)});
+  SliceBuffer out;
+  Serialize(absl::Span<Http2Frame>(frames), out);
+
+  // Verify serialized wire size and frame header fields.
+  const size_t expected_payload_length = 8u + expected_length;
+  ASSERT_EQ(out.Length(), kFrameHeaderSize + expected_payload_length);
+  uint8_t header_bytes[kFrameHeaderSize];
+  out.MoveFirstNBytesIntoBuffer(kFrameHeaderSize, header_bytes);
+  const Http2FrameHeader header = Http2FrameHeader::Parse(header_bytes);
+  EXPECT_EQ(header.length, expected_payload_length);
+  EXPECT_EQ(header.type, 7u);
+  EXPECT_EQ(header.flags, 0u);
+  EXPECT_EQ(header.stream_id, 0u);
+
+  // Parse the serialized payload and verify fields and debug data bytes.
+  ValueOrHttp2Status<Http2Frame> parsed =
+      ParseFramePayload(header, std::move(out));
+  ASSERT_TRUE(parsed.IsOk()) << parsed.DebugString();
+  ASSERT_TRUE(std::holds_alternative<Http2GoawayFrame>(parsed.value()));
+  const Http2GoawayFrame& parsed_goaway =
+      std::get<Http2GoawayFrame>(parsed.value());
+  EXPECT_EQ(parsed_goaway.last_stream_id, kLastStreamId);
+  EXPECT_EQ(parsed_goaway.error_code, kErrorCode);
+  EXPECT_EQ(parsed_goaway.debug_data.length(), expected_length);
+  EXPECT_TRUE(parsed_goaway.debug_data == expected_debug_data);
+}
+
+TEST(Frame, Http2GoawayFrameSerializationDebugDataLengthBounds) {
+  // Verify no truncation below or at kMaxGoawayDebugDataLength.
+  // Verify truncation occurs at kMaxGoawayDebugDataLength + 1.
+  {
+    SCOPED_TRACE("length < kMaxGoawayDebugDataLength");
+    VerifyGoawayDebugDataSerialization(RFC9113::kMaxGoawayDebugDataLength - 1u,
+                                       RFC9113::kMaxGoawayDebugDataLength - 1u);
+  }
+  {
+    SCOPED_TRACE("length == kMaxGoawayDebugDataLength");
+    VerifyGoawayDebugDataSerialization(RFC9113::kMaxGoawayDebugDataLength,
+                                       RFC9113::kMaxGoawayDebugDataLength);
+  }
+  {
+    SCOPED_TRACE("length == kMaxGoawayDebugDataLength + 1");
+    VerifyGoawayDebugDataSerialization(RFC9113::kMaxGoawayDebugDataLength + 1u,
+                                       RFC9113::kMaxGoawayDebugDataLength);
+  }
 }
 
 TEST(Frame, Http2WindowUpdateFrameSerialization) {
@@ -1503,19 +1575,45 @@ TEST_P(ValidateFrameHeaderTest, ValidateFrameHeader) {
                                          ", Received size : 16385")));
 }
 
-// Validates that exceeding maximum limits for empty DATA frames, empty
-// CONTINUATION frames, and SETTINGS frames correctly returns an InternalError.
+// Validates that exceeding maximum limits for empty DATA frames and empty
+// CONTINUATION frames correctly returns an EnhanceYourCalm error.
 TEST_P(ValidateFrameHeaderTest, Http2FrameCountTrackerLimits) {
   const bool is_client = GetParam();
   constexpr uint32_t kLastStreamId = 1;
 
-  // Step 1: Test too many zero-length data frames limit.
-  // Checks that a flood of zero-length data frames triggers an InternalError.
+  // Step 1: Test zero-length DATA frame limit and non-counted cases.
   {
     Http2FrameCountTracker data_tracker;
     data_tracker.noop_data_frames = kMaxNoopDataFrames - 5;
     Http2FrameHeader data_header{/*length=*/0, /*type=kData*/ 0, /*flags=*/0,
                                  /*stream_id=*/1};
+    const Http2FrameHeader non_empty_data_header{
+        /*length=*/10u, /*type=kData*/ 0u, /*flags=*/0u, /*stream_id=*/1u};
+    const Http2FrameHeader end_stream_data_header{
+        /*length=*/0u, /*type=kData*/ 0u, /*flags=END_STREAM*/ 1u,
+        /*stream_id=*/1u};
+
+    // Non-empty and END_STREAM DATA frames must not increment count.
+    EXPECT_TRUE(
+        ValidateFrameHeader(/*max_frame_size_setting=*/100u,
+                            /*incoming_header_in_progress=*/false,
+                            /*incoming_header_stream_id=*/0u,
+                            non_empty_data_header, kLastStreamId, is_client,
+                            /*is_first_settings_processed=*/true, data_tracker,
+                            GrpcErrors::kMaxSecurityFrameSize)
+            .IsOk());
+    EXPECT_EQ(data_tracker.noop_data_frames, kMaxNoopDataFrames - 5u);
+    EXPECT_TRUE(
+        ValidateFrameHeader(/*max_frame_size_setting=*/100u,
+                            /*incoming_header_in_progress=*/false,
+                            /*incoming_header_stream_id=*/0u,
+                            end_stream_data_header, kLastStreamId, is_client,
+                            /*is_first_settings_processed=*/true, data_tracker,
+                            GrpcErrors::kMaxSecurityFrameSize)
+            .IsOk());
+    EXPECT_EQ(data_tracker.noop_data_frames, kMaxNoopDataFrames - 5u);
+
+    // Empty DATA frames without END_STREAM must increment the count.
     for (int i = data_tracker.noop_data_frames;
          i < static_cast<int>(kMaxNoopDataFrames) - 1; ++i) {
       EXPECT_TRUE(ValidateFrameHeader(/*max_frame_size_setting=*/100,
@@ -1527,6 +1625,10 @@ TEST_P(ValidateFrameHeaderTest, Http2FrameCountTrackerLimits) {
                                       GrpcErrors::kMaxSecurityFrameSize)
                       .IsOk());
     }
+    EXPECT_EQ(data_tracker.noop_data_frames, kMaxNoopDataFrames - 1u);
+
+    // The kMaxNoopDataFrames-th empty DATA frame without END_STREAM triggers
+    // an ENHANCE_YOUR_CALM connection error.
     Http2Status status = ValidateFrameHeader(
         /*max_frame_size_setting=*/100,
         /*incoming_header_in_progress=*/false,
@@ -1535,36 +1637,69 @@ TEST_P(ValidateFrameHeaderTest, Http2FrameCountTrackerLimits) {
         GrpcErrors::kMaxSecurityFrameSize);
     EXPECT_THAT(status,
                 Http2StatusIs(Http2Status::Http2ErrorType::kConnectionError,
-                              Http2ErrorCode::kInternalError,
+                              Http2ErrorCode::kEnhanceYourCalm,
                               GrpcErrors::kTooManyZeroLengthDataFrames));
   }
 
-  // Step 2: Test too many zero-length continuation frames limit.
-  // Checks that a flood of empty continuation frames triggers an InternalError.
+  // Step 2: Test zero-length CONTINUATION frame limit and non-counted cases.
   {
+    constexpr uint8_t kContinuationFrameType = 9u;
+    constexpr uint8_t kEndHeadersFlag = 4u;
     Http2FrameCountTracker continuation_tracker;
-    Http2FrameHeader continuation_header{/*length=*/0, /*type=kContinuation*/ 9,
-                                         /*flags=*/0, /*stream_id=*/1};
-    for (int i = 0; i < 127; ++i) {
+    const Http2FrameHeader empty_continuation_header{
+        /*length=*/0u, kContinuationFrameType, /*flags=*/0u, /*stream_id=*/1u};
+    const Http2FrameHeader non_empty_continuation_header{
+        /*length=*/10u, kContinuationFrameType, /*flags=*/0u, /*stream_id=*/1u};
+    const Http2FrameHeader end_headers_continuation_header{
+        /*length=*/0u, kContinuationFrameType, /*flags=*/kEndHeadersFlag,
+        /*stream_id=*/1u};
+
+    // Non-empty and END_HEADERS CONTINUATION frames must not increment count.
+    EXPECT_TRUE(ValidateFrameHeader(
+                    /*max_frame_size_setting=*/100u,
+                    /*incoming_header_in_progress=*/true,
+                    /*incoming_header_stream_id=*/1u,
+                    non_empty_continuation_header, kLastStreamId, is_client,
+                    /*is_first_settings_processed=*/true, continuation_tracker,
+                    GrpcErrors::kMaxSecurityFrameSize)
+                    .IsOk());
+    EXPECT_EQ(continuation_tracker.noop_continuation_frames, 0u);
+    EXPECT_TRUE(ValidateFrameHeader(
+                    /*max_frame_size_setting=*/100u,
+                    /*incoming_header_in_progress=*/true,
+                    /*incoming_header_stream_id=*/1u,
+                    end_headers_continuation_header, kLastStreamId, is_client,
+                    /*is_first_settings_processed=*/true, continuation_tracker,
+                    GrpcErrors::kMaxSecurityFrameSize)
+                    .IsOk());
+    EXPECT_EQ(continuation_tracker.noop_continuation_frames, 0u);
+
+    // Empty CONTINUATION frames without END_HEADERS must increment the count.
+    for (uint16_t i = 0u; i < kMaxNoopContinuationFrames - 1u; ++i) {
       EXPECT_TRUE(ValidateFrameHeader(
-                      /*max_frame_size_setting=*/100,
+                      /*max_frame_size_setting=*/100u,
                       /*incoming_header_in_progress=*/true,
-                      /*incoming_header_stream_id=*/1, continuation_header,
-                      kLastStreamId, is_client,
+                      /*incoming_header_stream_id=*/1u,
+                      empty_continuation_header, kLastStreamId, is_client,
                       /*is_first_settings_processed=*/true,
                       continuation_tracker, GrpcErrors::kMaxSecurityFrameSize)
                       .IsOk());
     }
-    Http2Status status = ValidateFrameHeader(
-        /*max_frame_size_setting=*/100,
+    EXPECT_EQ(continuation_tracker.noop_continuation_frames,
+              kMaxNoopContinuationFrames - 1u);
+
+    // The kMaxNoopContinuationFrames-th empty CONTINUATION frame without
+    // END_HEADERS triggers an ENHANCE_YOUR_CALM connection error.
+    const Http2Status status = ValidateFrameHeader(
+        /*max_frame_size_setting=*/100u,
         /*incoming_header_in_progress=*/true,
-        /*incoming_header_stream_id=*/1, continuation_header, kLastStreamId,
-        is_client,
+        /*incoming_header_stream_id=*/1u, empty_continuation_header,
+        kLastStreamId, is_client,
         /*is_first_settings_processed=*/true, continuation_tracker,
         GrpcErrors::kMaxSecurityFrameSize);
     EXPECT_THAT(status, Http2StatusIs(
                             Http2Status::Http2ErrorType::kConnectionError,
-                            Http2ErrorCode::kInternalError,
+                            Http2ErrorCode::kEnhanceYourCalm,
                             GrpcErrors::kTooManyZeroLengthContinuationFrames));
   }
 }

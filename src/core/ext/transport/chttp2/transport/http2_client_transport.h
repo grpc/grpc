@@ -583,6 +583,18 @@ class Http2ClientTransport final : public ClientTransport,
   absl::Status HandleError(RefCountedPtr<Stream> stream, Http2Status status,
                            DebugLocation whence = {});
 
+  // Handles the error by delegating to HandleError(RefCountedPtr<Stream>, ...).
+  // Looks up `stream_id` only for stream errors and passes nullptr for
+  // connection errors.
+  absl::Status HandleError(const uint32_t stream_id, Http2Status status,
+                           DebugLocation whence = {}) {
+    RefCountedPtr<Stream> stream =
+        status.GetType() == Http2Status::Http2ErrorType::kStreamError
+            ? LookupStream(stream_id)
+            : nullptr;
+    return HandleError(std::move(stream), std::move(status), whence);
+  }
+
   //////////////////////////////////////////////////////////////////////////////
   // Misc Transport Stuff
 

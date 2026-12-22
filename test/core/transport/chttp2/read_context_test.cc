@@ -47,6 +47,10 @@ namespace testing {
 ///////////////////////////////////////////////////////////////////////////////
 // ReadContextTest
 
+// Note: Once any read-path operation returns a connection error, the transport
+// terminates the read loop and stops reading or processing further frames.
+// Tests should not continue feeding frames into `readContext` after a
+// connection error.
 class ReadContextTest : public ::testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
@@ -847,6 +851,291 @@ TEST_P(ReadContextTest, IncomingStreamLimitBeforeSettingsAck) {
   EXPECT_TRUE(
       readContext->ValidateIncomingStreamBeforeSettingsAck(/*stream_id=*/5u)
           .IsOk());
+}
+
+TEST_P(ReadContextTest, ZeroLengthContinuationFrameLimit) {
+  // Verifies ReadContext tracks zero-length CONTINUATION frames across
+  // ValidateHeader calls and rejects the kMaxNoopContinuationFrames-th
+  // zero-length CONTINUATION frame without END_HEADERS with ENHANCE_YOUR_CALM.
+  constexpr uint32_t kMaxFrameSize = 16384u;
+  constexpr uint8_t kContinuationFrameType = 9u;
+  constexpr uint8_t kEndHeadersFlag = 4u;
+
+  // Step 1: Start a header block on stream 1 and send the maximum allowed
+  // zero-length CONTINUATION frames without END_HEADERS plus one non-empty
+  // CONTINUATION frame.
+  const Http2HeaderFrame stream1_headers = GenerateHeaderFrame(
+      "", /*stream_id=*/1u, /*end_headers=*/false, /*end_stream=*/false);
+  readContext->UpdateState(stream1_headers, /*is_existing_stream=*/false);
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+
+  const Http2FrameHeader stream1_empty_cont{
+      /*length=*/0u, kContinuationFrameType, /*flags=*/0u, /*stream_id=*/1u};
+  const Http2FrameHeader stream1_non_empty_cont{
+      /*length=*/10u, kContinuationFrameType, /*flags=*/0u, /*stream_id=*/1u};
+  const Http2ContinuationFrame stream1_cont_frame =
+      GenerateContinuationFrame("", /*stream_id=*/1u, /*end_headers=*/false);
+  for (uint16_t i = 0u; i < kMaxNoopContinuationFrames - 1u; ++i) {
+    EXPECT_TRUE(readContext
+                    ->ValidateHeader(kMaxFrameSize, stream1_empty_cont,
+                                     /*last_stream_id=*/1u,
+                                     /*is_first_settings_processed=*/true)
+                    .IsOk());
+    readContext->UpdateState(stream1_cont_frame, /*is_existing_stream=*/true);
+  }
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+  EXPECT_TRUE(readContext
+                  ->ValidateHeader(kMaxFrameSize, stream1_non_empty_cont,
+                                   /*last_stream_id=*/1u,
+                                   /*is_first_settings_processed=*/true)
+                  .IsOk());
+  readContext->UpdateState(stream1_cont_frame, /*is_existing_stream=*/true);
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+
+  // Step 2: End stream 1's header block with a zero-length CONTINUATION frame
+  // with END_HEADERS set. ValidateHeader must accept it, and UpdateState must
+  // reset the zero-length CONTINUATION counter.
+  const Http2FrameHeader stream1_end_cont{/*length=*/0u, kContinuationFrameType,
+                                          /*flags=*/kEndHeadersFlag,
+                                          /*stream_id=*/1u};
+  EXPECT_TRUE(readContext
+                  ->ValidateHeader(kMaxFrameSize, stream1_end_cont,
+                                   /*last_stream_id=*/1u,
+                                   /*is_first_settings_processed=*/true)
+                  .IsOk());
+  const Http2ContinuationFrame stream1_final_frame =
+      GenerateContinuationFrame("", /*stream_id=*/1u, /*end_headers=*/true);
+  readContext->UpdateState(stream1_final_frame, /*is_existing_stream=*/true);
+  EXPECT_FALSE(readContext->IsWaitingForContinuationFrame());
+
+  // Step 3: Start a second header block on stream 3. Because the counter was
+  // reset in Step 2, kMaxNoopContinuationFrames - 1 zero-length CONTINUATION
+  // frames without END_HEADERS must succeed again.
+  const Http2HeaderFrame stream3_headers = GenerateHeaderFrame(
+      "", /*stream_id=*/3u, /*end_headers=*/false, /*end_stream=*/false);
+  readContext->UpdateState(stream3_headers, /*is_existing_stream=*/false);
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+
+  const Http2FrameHeader stream3_empty_cont{
+      /*length=*/0u, kContinuationFrameType, /*flags=*/0u, /*stream_id=*/3u};
+  const Http2ContinuationFrame stream3_cont_frame =
+      GenerateContinuationFrame("", /*stream_id=*/3u, /*end_headers=*/false);
+  for (uint16_t i = 0u; i < kMaxNoopContinuationFrames - 1u; ++i) {
+    EXPECT_TRUE(readContext
+                    ->ValidateHeader(kMaxFrameSize, stream3_empty_cont,
+                                     /*last_stream_id=*/3u,
+                                     /*is_first_settings_processed=*/true)
+                    .IsOk());
+    readContext->UpdateState(stream3_cont_frame, /*is_existing_stream=*/true);
+  }
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+
+  // Step 4: A read cycle boundary (e.g. a completed write cycle resuming the
+  // read loop) resets the per-read-cycle counters but must not reset the
+  // zero-length CONTINUATION counter.
+  readContext->ResumeReadLoopIfPaused();
+
+  // Step 5: The kMaxNoopContinuationFrames-th zero-length CONTINUATION frame
+  // without END_HEADERS must fail with ENHANCE_YOUR_CALM.
+  const Http2Status status = readContext->ValidateHeader(
+      kMaxFrameSize, stream3_empty_cont, /*last_stream_id=*/3u,
+      /*is_first_settings_processed=*/true);
+  EXPECT_EQ(status.GetType(), Http2Status::Http2ErrorType::kConnectionError);
+  EXPECT_EQ(status.GetConnectionErrorCode(), Http2ErrorCode::kEnhanceYourCalm);
+  EXPECT_EQ(status.GetAbslConnectionError().message(),
+            GrpcErrors::kTooManyZeroLengthContinuationFrames);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Security Frames Limit Testing.
+
+TEST_P(ReadContextTest, ValidateHeaderMaxSecurityFramesPerReadCycle) {
+  // Up to kCurrentCycleMaxSecurityFrames SECURITY frames (mixing empty and
+  // non-empty payloads) are allowed in a single read cycle.
+  Http2FrameHeader security_header;
+  security_header.type = kSecurityFrameType;
+  security_header.flags = 0u;
+  security_header.stream_id = 0u;
+
+  uint64_t expected_bytes_read = 0u;
+  for (uint32_t i = 0u; i < kCurrentCycleMaxSecurityFrames; ++i) {
+    security_header.length = (i % 2u == 0u) ? 0u : 32u;
+    const Http2Status result = readContext->ValidateHeader(
+        /*max_frame_size_setting=*/16384u, security_header,
+        /*last_stream_id=*/0u, /*is_first_settings_processed=*/true);
+    EXPECT_TRUE(result.IsOk());
+    readContext->SetCurrentFrameHeader(security_header);
+    expected_bytes_read += kFrameHeaderSize + security_header.length;
+  }
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/expected_bytes_read,
+      /*expected_read_count=*/kCurrentCycleMaxSecurityFrames,
+      /*should_pause=*/false,
+      /*expected_security_frames=*/kCurrentCycleMaxSecurityFrames));
+
+  // The next SECURITY frame in the same read cycle must trigger an
+  // ENHANCE_YOUR_CALM connection error.
+  security_header.length = 0u;
+  const Http2Status overflow_result = readContext->ValidateHeader(
+      /*max_frame_size_setting=*/16384u, security_header,
+      /*last_stream_id=*/0u, /*is_first_settings_processed=*/true);
+  EXPECT_FALSE(overflow_result.IsOk());
+  EXPECT_EQ(overflow_result.GetType(),
+            Http2Status::Http2ErrorType::kConnectionError);
+  EXPECT_EQ(overflow_result.GetConnectionErrorCode(),
+            Http2ErrorCode::kEnhanceYourCalm);
+  EXPECT_EQ(overflow_result.GetAbslConnectionError().message(),
+            GrpcErrors::kTooManySecurityFrames);
+}
+
+TEST_P(ReadContextTest, ValidateHeaderSecurityFramesResetAcrossReadCycles) {
+  // Verifies that both SetPauseReadLoop() and ResumeReadLoopIfPaused() reset
+  // the per-read-cycle SECURITY frame counter, allowing full quotas in
+  // subsequent cycles until a single cycle exceeds the limit.
+  Http2FrameHeader security_header;
+  security_header.length = 16u;
+  security_header.type = kSecurityFrameType;
+  security_header.flags = 0u;
+  security_header.stream_id = 0u;
+  const uint64_t expected_cycle_bytes =
+      (kFrameHeaderSize + security_header.length) *
+      kCurrentCycleMaxSecurityFrames;
+
+  // Consume the full security frame quota.
+  for (uint32_t i = 0u; i < kCurrentCycleMaxSecurityFrames; ++i) {
+    EXPECT_TRUE(readContext
+                    ->ValidateHeader(/*max_frame_size_setting=*/16384u,
+                                     security_header, /*last_stream_id=*/0u,
+                                     /*is_first_settings_processed=*/true)
+                    .IsOk());
+    readContext->SetCurrentFrameHeader(security_header);
+  }
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/expected_cycle_bytes,
+      /*expected_read_count=*/kCurrentCycleMaxSecurityFrames,
+      /*should_pause=*/false,
+      /*expected_security_frames=*/kCurrentCycleMaxSecurityFrames));
+
+  // Resuming the read loop (e.g., when a write cycle completes) resets the
+  // counter so another full quota succeeds.
+  readContext->ResumeReadLoopIfPaused();
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/0u, /*expected_read_count=*/0u,
+      /*should_pause=*/false, /*expected_security_frames=*/0u));
+  for (uint32_t i = 0u; i < kCurrentCycleMaxSecurityFrames; ++i) {
+    EXPECT_TRUE(readContext
+                    ->ValidateHeader(/*max_frame_size_setting=*/16384u,
+                                     security_header, /*last_stream_id=*/0u,
+                                     /*is_first_settings_processed=*/true)
+                    .IsOk());
+    readContext->SetCurrentFrameHeader(security_header);
+  }
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/expected_cycle_bytes,
+      /*expected_read_count=*/kCurrentCycleMaxSecurityFrames,
+      /*should_pause=*/false,
+      /*expected_security_frames=*/kCurrentCycleMaxSecurityFrames));
+
+  // Pausing the read loop (e.g., due to other read-cycle thresholds)
+  // resets the counter so another full quota succeeds once resumed.
+  for (uint32_t i = 0u; i < GrpcErrors::kDefaultMaxPendingInducedFrames; ++i) {
+    readContext->OnPingFrameReceived();
+  }
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/0u, /*expected_read_count=*/0u,
+      /*should_pause=*/true, /*expected_security_frames=*/0u));
+  readContext->ResumeReadLoopIfPaused();
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/0u, /*expected_read_count=*/0u,
+      /*should_pause=*/false, /*expected_security_frames=*/0u));
+  for (uint32_t i = 0u; i < kCurrentCycleMaxSecurityFrames; ++i) {
+    EXPECT_TRUE(readContext
+                    ->ValidateHeader(/*max_frame_size_setting=*/16384u,
+                                     security_header, /*last_stream_id=*/0u,
+                                     /*is_first_settings_processed=*/true)
+                    .IsOk());
+    readContext->SetCurrentFrameHeader(security_header);
+  }
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/expected_cycle_bytes,
+      /*expected_read_count=*/kCurrentCycleMaxSecurityFrames,
+      /*should_pause=*/false,
+      /*expected_security_frames=*/kCurrentCycleMaxSecurityFrames));
+
+  // The next SECURITY frame in the same read cycle must trigger an
+  // ENHANCE_YOUR_CALM connection error.
+  const Http2Status overflow_result = readContext->ValidateHeader(
+      /*max_frame_size_setting=*/16384u, security_header,
+      /*last_stream_id=*/0u, /*is_first_settings_processed=*/true);
+  EXPECT_FALSE(overflow_result.IsOk());
+  EXPECT_EQ(overflow_result.GetType(),
+            Http2Status::Http2ErrorType::kConnectionError);
+  EXPECT_EQ(overflow_result.GetConnectionErrorCode(),
+            Http2ErrorCode::kEnhanceYourCalm);
+  EXPECT_EQ(overflow_result.GetAbslConnectionError().message(),
+            GrpcErrors::kTooManySecurityFrames);
+}
+
+TEST_P(ReadContextTest, ValidateHeaderSecurityFrameBeforeFirstSettings) {
+  // Receiving a SECURITY frame before the first SETTINGS frame is processed
+  // must fail with a PROTOCOL_ERROR connection error.
+  Http2FrameHeader security_header;
+  security_header.length = 0u;
+  security_header.type = kSecurityFrameType;
+  security_header.flags = 0u;
+  security_header.stream_id = 0u;
+
+  const Http2Status pre_settings_result = readContext->ValidateHeader(
+      /*max_frame_size_setting=*/16384u, security_header,
+      /*last_stream_id=*/0u, /*is_first_settings_processed=*/false);
+  EXPECT_FALSE(pre_settings_result.IsOk());
+  EXPECT_EQ(pre_settings_result.GetType(),
+            Http2Status::Http2ErrorType::kConnectionError);
+  EXPECT_EQ(pre_settings_result.GetConnectionErrorCode(),
+            Http2ErrorCode::kProtocolError);
+}
+
+TEST_P(ReadContextTest, ValidateHeaderOversizedSecurityFrameAtLimit) {
+  // Verifies that size validation runs before the count limit on security
+  // frames. After consuming the full per-read-cycle SECURITY frame quota,
+  // an oversized next SECURITY frame must fail with FRAME_SIZE_ERROR
+  // rather than ENHANCE_YOUR_CALM.
+  Http2FrameHeader security_header;
+  security_header.length = 0u;
+  security_header.type = kSecurityFrameType;
+  security_header.flags = 0u;
+  security_header.stream_id = 0u;
+  const uint64_t expected_cycle_bytes =
+      (kFrameHeaderSize + security_header.length) *
+      kCurrentCycleMaxSecurityFrames;
+
+  for (uint32_t i = 0u; i < kCurrentCycleMaxSecurityFrames; ++i) {
+    EXPECT_TRUE(readContext
+                    ->ValidateHeader(/*max_frame_size_setting=*/65535u,
+                                     security_header, /*last_stream_id=*/0u,
+                                     /*is_first_settings_processed=*/true)
+                    .IsOk());
+    readContext->SetCurrentFrameHeader(security_header);
+  }
+  EXPECT_TRUE(readContext->TestOnlyCheckCounters(
+      /*expected_bytes_read=*/expected_cycle_bytes,
+      /*expected_read_count=*/kCurrentCycleMaxSecurityFrames,
+      /*should_pause=*/false,
+      /*expected_security_frames=*/kCurrentCycleMaxSecurityFrames));
+
+  Http2FrameHeader oversized_security_header;
+  oversized_security_header.length = GrpcErrors::kMaxSecurityFrameSize + 1u;
+  oversized_security_header.type = kSecurityFrameType;
+  oversized_security_header.flags = 0u;
+  oversized_security_header.stream_id = 0u;
+  const Http2Status oversized_result = readContext->ValidateHeader(
+      /*max_frame_size_setting=*/65535u, oversized_security_header,
+      /*last_stream_id=*/0u, /*is_first_settings_processed=*/true);
+  EXPECT_FALSE(oversized_result.IsOk());
+  EXPECT_EQ(oversized_result.GetType(),
+            Http2Status::Http2ErrorType::kConnectionError);
+  EXPECT_EQ(oversized_result.GetConnectionErrorCode(),
+            Http2ErrorCode::kFrameSizeError);
 }
 
 INSTANTIATE_TEST_SUITE_P(ReadContext, ReadContextTest, ::testing::Bool());

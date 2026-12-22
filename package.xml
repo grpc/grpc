@@ -185,6 +185,8 @@
     <file baseinstalldir="/" name="src/core/client_channel/client_channel_plugin.cc" role="src" />
     <file baseinstalldir="/" name="src/core/client_channel/client_channel_service_config.cc" role="src" />
     <file baseinstalldir="/" name="src/core/client_channel/client_channel_service_config.h" role="src" />
+    <file baseinstalldir="/" name="src/core/client_channel/client_channel_utils.cc" role="src" />
+    <file baseinstalldir="/" name="src/core/client_channel/client_channel_utils.h" role="src" />
     <file baseinstalldir="/" name="src/core/client_channel/config_selector.h" role="src" />
     <file baseinstalldir="/" name="src/core/client_channel/connector.h" role="src" />
     <file baseinstalldir="/" name="src/core/client_channel/direct_channel.cc" role="src" />
@@ -428,6 +430,8 @@
     <file baseinstalldir="/" name="src/core/ext/transport/chttp2/transport/http2_server_transport.h" role="src" />
     <file baseinstalldir="/" name="src/core/ext/transport/chttp2/transport/http2_settings.cc" role="src" />
     <file baseinstalldir="/" name="src/core/ext/transport/chttp2/transport/http2_settings.h" role="src" />
+    <file baseinstalldir="/" name="src/core/ext/transport/chttp2/transport/http2_settings_handshaker.cc" role="src" />
+    <file baseinstalldir="/" name="src/core/ext/transport/chttp2/transport/http2_settings_handshaker.h" role="src" />
     <file baseinstalldir="/" name="src/core/ext/transport/chttp2/transport/http2_settings_manager.cc" role="src" />
     <file baseinstalldir="/" name="src/core/ext/transport/chttp2/transport/http2_settings_manager.h" role="src" />
     <file baseinstalldir="/" name="src/core/ext/transport/chttp2/transport/http2_settings_promises.h" role="src" />
@@ -1941,6 +1945,7 @@
     <file baseinstalldir="/" name="src/core/resolver/fake/fake_resolver.cc" role="src" />
     <file baseinstalldir="/" name="src/core/resolver/fake/fake_resolver.h" role="src" />
     <file baseinstalldir="/" name="src/core/resolver/google_c2p/google_c2p_resolver.cc" role="src" />
+    <file baseinstalldir="/" name="src/core/resolver/google_c2p/google_c2p_resolver.h" role="src" />
     <file baseinstalldir="/" name="src/core/resolver/polling_resolver.cc" role="src" />
     <file baseinstalldir="/" name="src/core/resolver/polling_resolver.h" role="src" />
     <file baseinstalldir="/" name="src/core/resolver/resolver.cc" role="src" />
@@ -2907,6 +2912,7 @@
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/cpu_arm_linux.h" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/cpu_intel.cc" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/crypto.cc" role="src" />
+    <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/curve25519/cpace.cc" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/curve25519/curve25519.cc" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/curve25519/curve25519_64_adx.cc" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/curve25519/curve25519_tables.h" role="src" />
@@ -2917,6 +2923,7 @@
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/dh/dh_asn1.cc" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/dh/params.cc" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/digest/digest_extra.cc" role="src" />
+    <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/digest/p_keccak.cc" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/dsa/dsa.cc" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/dsa/dsa_asn1.cc" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/dsa/internal.h" role="src" />
@@ -2943,6 +2950,7 @@
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/evp/p_mldsa.cc" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/evp/p_mlkem.cc" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/evp/p_rsa.cc" role="src" />
+    <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/evp/p_slhdsa.cc" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/evp/p_x25519.cc" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/evp/p_xwing.cc" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/crypto/evp/pbkdf.cc" role="src" />
@@ -3297,6 +3305,7 @@
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/include/openssl/srtp.h" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/include/openssl/ssl.h" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/include/openssl/ssl3.h" role="src" />
+    <file baseinstalldir="/" name="third_party/boringssl-with-bazel/include/openssl/ssl_deprecated.h" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/include/openssl/stack.h" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/include/openssl/target.h" role="src" />
     <file baseinstalldir="/" name="third_party/boringssl-with-bazel/include/openssl/thread.h" role="src" />

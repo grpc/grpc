@@ -24,11 +24,11 @@
 
 #include <cstdint>
 #include <optional>
-#include <string>
 
 #include "src/core/channelz/channelz.h"
 #include "src/core/ext/transport/chttp2/transport/flow_control.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
+#include "src/core/ext/transport/chttp2/transport/transport_common.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/debug/trace.h"
 #include "src/core/lib/iomgr/buffer_list.h"
@@ -57,16 +57,24 @@ grpc_core::Transport* grpc_create_chttp2_transport(
 /// If non-null, the endpoint will be removed from
 /// interested_parties_until_recv_settings before
 /// notify_on_receive_settings is invoked.
+/// If \a handshake_settings_sent_time is set, the initial SETTINGS ACK timeout
+/// watchdog is armed (after draining \a read_buffer) relative to that send
+/// timestamp rather than when the transport was constructed.
 //
-// TODO(roth): Consider using the new StateWatcher API in the connector
-// code instead of supporting notify_on_receive_settings and
-// notify_on_close here.  This might be easier after pollset_set goes away.
+// TODO(roth): Remove the notify_on_receive_settings and
+// interested_parties_until_recv_settings parameters as part of removing
+// the server_connection_management experiment.
 void grpc_chttp2_transport_start_reading(
     grpc_core::Transport* transport, grpc_slice_buffer* read_buffer,
     absl::AnyInvocable<void(absl::StatusOr<uint32_t>)>
         notify_on_receive_settings,
     grpc_pollset_set* interested_parties_until_recv_settings,
-    absl::AnyInvocable<void()> notify_on_close);
+    absl::AnyInvocable<void()> notify_on_close,
+    std::optional<grpc_core::Timestamp> handshake_settings_sent_time =
+        std::nullopt);
+
+grpc_error_handle grpc_chttp2_try_http1_parsing(
+    const grpc_slice_buffer& read_buffer);
 
 namespace grpc_core {
 typedef void (*TestOnlyGlobalHttp2TransportInitCallback)();
@@ -100,62 +108,6 @@ WriteTimestampsCallback GrpcHttp2GetWriteTimestampsCallback();
 // operation.
 void ForEachContextListEntryExecute(void* arg, Timestamps* ts,
                                     grpc_error_handle error);
-
-class HttpAnnotation : public CallTracerAnnotationInterface::Annotation {
- public:
-  enum class Type : uint8_t {
-    kUnknown = 0,
-    // When the first byte enters the HTTP transport.
-    kStart,
-    // When the first byte leaves the HTTP transport.
-    kHeadWritten,
-    // When the last byte leaves the HTTP transport.
-    kEnd,
-  };
-
-  // A snapshot of write stats to export.
-  struct WriteStats {
-    size_t target_write_size;
-  };
-
-  HttpAnnotation(Type type, gpr_timespec time);
-
-  HttpAnnotation& Add(const chttp2::TransportFlowControl::Stats& stats) {
-    transport_stats_ = stats;
-    return *this;
-  }
-
-  HttpAnnotation& Add(const chttp2::StreamFlowControl::Stats& stats) {
-    stream_stats_ = stats;
-    return *this;
-  }
-
-  HttpAnnotation& Add(const WriteStats& stats) {
-    write_stats_ = stats;
-    return *this;
-  }
-
-  std::string ToString() const override;
-  void ForEachKeyValue(
-      absl::FunctionRef<void(absl::string_view, ValueType)> f) const override;
-
-  Type http_type() const { return type_; }
-  gpr_timespec time() const { return time_; }
-  std::optional<chttp2::TransportFlowControl::Stats> transport_stats() const {
-    return transport_stats_;
-  }
-  std::optional<chttp2::StreamFlowControl::Stats> stream_stats() const {
-    return stream_stats_;
-  }
-  std::optional<WriteStats> write_stats() const { return write_stats_; }
-
- private:
-  const Type type_;
-  const gpr_timespec time_;
-  std::optional<chttp2::TransportFlowControl::Stats> transport_stats_;
-  std::optional<chttp2::StreamFlowControl::Stats> stream_stats_;
-  std::optional<WriteStats> write_stats_;
-};
 
 }  // namespace grpc_core
 

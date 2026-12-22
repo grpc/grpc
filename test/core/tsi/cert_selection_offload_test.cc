@@ -20,6 +20,7 @@
 #include <grpc/private_key_signer.h>
 #include <openssl/bio.h>
 #include <openssl/pem.h>
+#include <openssl/ssl.h>
 
 #include <cstdint>
 #include <memory>
@@ -694,7 +695,8 @@ TEST_P(CertSelectionOffloadTest, HandshakeHintsSucceeds) {
   fixture->Run(/*expect_success=*/true, event_engine_.get());
   EXPECT_THAT(
       selector->observed_verify_algorithms(),
-      ElementsAre(SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_RSA_PSS_RSAE_SHA256,
+      ElementsAre(SSL_SIGN_ML_DSA_87, SSL_SIGN_ML_DSA_65, SSL_SIGN_ML_DSA_44,
+                  SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_RSA_PSS_RSAE_SHA256,
                   SSL_SIGN_RSA_PKCS1_SHA256, SSL_SIGN_ECDSA_SECP384R1_SHA384,
                   SSL_SIGN_RSA_PSS_RSAE_SHA384, SSL_SIGN_RSA_PKCS1_SHA384,
                   SSL_SIGN_RSA_PSS_RSAE_SHA512, SSL_SIGN_RSA_PKCS1_SHA512,

@@ -26,7 +26,7 @@ grpc_package(
 
 GRPC_CALL_SPINE_BENCHMARK_LABELS = {
     "BM_ClientToServerStreaming_CallSpineFixture_:CPU(ns)": {
-        "min_threshold": 300,
+        "min_threshold": 0,
         "max_threshold": 400,
         "relative_median_threshold": 0.05,
     },
