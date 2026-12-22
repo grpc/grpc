@@ -144,6 +144,13 @@ class HeaderMatcher {
   // Valid for kSafeRegex.
   RE2* regex_matcher() const { return matcher_.regex_matcher(); }
 
+  // If set, a header that is not present is matched as if it were present
+  // with an empty value.  Has no effect on Type::kPresent.
+  void set_treat_missing_as_empty(bool treat_missing_as_empty) {
+    treat_missing_as_empty_ = treat_missing_as_empty;
+  }
+  bool treat_missing_as_empty() const { return treat_missing_as_empty_; }
+
   bool Match(const std::optional<absl::string_view>& value) const;
 
   std::string ToString() const;
@@ -165,6 +172,7 @@ class HeaderMatcher {
   int64_t range_end_;
   bool present_match_;
   bool invert_match_ = false;
+  bool treat_missing_as_empty_ = false;
 };
 
 }  // namespace grpc_core

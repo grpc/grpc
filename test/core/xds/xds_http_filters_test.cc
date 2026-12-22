@@ -1319,6 +1319,36 @@ TEST_P(XdsRbacFilterConfigTest, ParseMixedCaseHeaderMatcherNamesLowercased) {
             "StringMatcher{exact=blocked}}}]}}}, audit_loggers={}}");
 }
 
+TEST_P(XdsRbacFilterConfigTest, ParseHeaderMatcherTreatMissingAsEmpty) {
+  RBAC rbac;
+  auto* rules = rbac.mutable_rules();
+  rules->set_action(rules->DENY);
+  auto& policy = (*rules->mutable_policies())["policy_name"];
+  auto* header = policy.add_permissions()->mutable_header();
+  header->set_name("header_name1");
+  header->mutable_string_match()->set_exact("exact_match");
+  header->set_invert_match(true);
+  header->set_treat_missing_header_as_empty(true);
+  header = policy.add_principals()->mutable_header();
+  header->set_name("header_name2");
+  header->set_exact_match("exact_match");
+  header->set_treat_missing_header_as_empty(true);
+  auto config = ParseConfig(rbac);
+  ASSERT_TRUE(errors_.ok()) << errors_.status(
+      absl::StatusCode::kInvalidArgument, "unexpected errors");
+  ASSERT_NE(config, nullptr);
+  EXPECT_EQ(config->ToString(),
+            "Rbac{name=, action=Deny, audit_condition=None, policies={"
+            "policy_name={permissions={or=["
+            "{header=HeaderMatcher{header_name1 not "
+            "StringMatcher{exact=exact_match}, treat_missing_as_empty}}"
+            "]}, principals={or=["
+            "{header=HeaderMatcher{header_name2 "
+            "StringMatcher{exact=exact_match}, treat_missing_as_empty}}"
+            "]}}}, "
+            "audit_loggers={}}");
+}
+
 TEST_P(XdsRbacFilterConfigTest, ParseInvalidStringMatchers) {
   RBAC rbac;
   auto* rules = rbac.mutable_rules();

@@ -262,6 +262,38 @@ TEST(HeaderMatcherTest, PresentMatcherFalseWithInvertMatch) {
   EXPECT_FALSE(header_matcher->Match(std::nullopt));
 }
 
+TEST(HeaderMatcherTest, TreatMissingAsEmpty) {
+  // Without the flag, a missing header never matches, even when inverted.
+  auto exact = HeaderMatcher::Create("key", HeaderMatcher::Type::kExact, "foo",
+                                     0, 0, false, /*invert_match=*/true);
+  ASSERT_TRUE(exact.ok());
+  EXPECT_FALSE(exact->Match(std::nullopt));
+  // With the flag, a missing header is matched as an empty value.
+  exact->set_treat_missing_as_empty(true);
+  EXPECT_TRUE(exact->Match(std::nullopt));
+  EXPECT_TRUE(exact->Match("bar"));
+  EXPECT_FALSE(exact->Match("foo"));
+  auto empty_regex =
+      HeaderMatcher::Create("key", HeaderMatcher::Type::kSafeRegex, "^$");
+  ASSERT_TRUE(empty_regex.ok());
+  EXPECT_FALSE(empty_regex->Match(std::nullopt));
+  empty_regex->set_treat_missing_as_empty(true);
+  EXPECT_TRUE(empty_regex->Match(std::nullopt));
+  auto range = HeaderMatcher::Create("key", HeaderMatcher::Type::kRange, "", 0,
+                                     10, false, /*invert_match=*/true);
+  ASSERT_TRUE(range.ok());
+  EXPECT_FALSE(range->Match(std::nullopt));
+  range->set_treat_missing_as_empty(true);
+  EXPECT_TRUE(range->Match(std::nullopt));
+  // The flag does not change present matching.
+  auto present = HeaderMatcher::Create("key", HeaderMatcher::Type::kPresent, "",
+                                       0, 0, /*present_match=*/true);
+  ASSERT_TRUE(present.ok());
+  present->set_treat_missing_as_empty(true);
+  EXPECT_FALSE(present->Match(std::nullopt));
+  EXPECT_TRUE(present->Match("foo"));
+}
+
 TEST(HeaderMatcherTest, NameIsLowercased) {
   absl::StatusOr<HeaderMatcher> exact_matcher =
       HeaderMatcher::Create(/*name=*/"X-Role", HeaderMatcher::Type::kExact,
