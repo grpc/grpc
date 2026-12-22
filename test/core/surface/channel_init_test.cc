@@ -658,6 +658,54 @@ TEST(ChannelInitServerV3FilterTest, UnconstrainedTieBreakingPreserved) {
   EXPECT_EQ(v3_order, std::vector<std::string>({"A", "B", "C"}));
 }
 
+TEST(ChannelInitServerV3FilterTest, FusedFiltersWithServerSideOrdering) {
+  auto build_channel_init = [](bool fix_v3_filter_stack_server_side_ordering) {
+    ChannelInit::Builder b{fix_v3_filter_stack_server_side_ordering};
+    auto& reg_a = b.RegisterFilter<V3FilterA>(GRPC_SERVER_CHANNEL);
+    auto& reg_b = b.RegisterFilter<V3FilterB>(GRPC_SERVER_CHANNEL);
+    b.RegisterFilter<V3FilterC>(GRPC_SERVER_CHANNEL);
+    if (fix_v3_filter_stack_server_side_ordering) {
+      reg_a.After<V3FilterB>();
+      reg_b.After<V3FilterC>();
+    } else {
+      reg_a.Before<V3FilterB>();
+      reg_b.Before<V3FilterC>();
+    }
+    b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator")).Terminal();
+    b.RegisterFusedFilter(GRPC_SERVER_CHANNEL, FilterNamed("A+B+C"));
+    b.RegisterFusedFilter(GRPC_SERVER_CHANNEL, FilterNamed("C+B+A"));
+    return b.Build();
+  };
+
+  auto get_v3_order = [](const ChannelInit& init) {
+    std::vector<std::string> v3_order;
+    ChannelArgs args = ChannelArgs().Set(
+        "ordering_tracker", ChannelArgs::UnownedPointer(&v3_order));
+    InterceptionChainBuilder chain_builder{args};
+    init.AddToInterceptionChainBuilder(GRPC_SERVER_CHANNEL, chain_builder);
+    return v3_order;
+  };
+
+  {
+    auto init =
+        build_channel_init(/*fix_v3_filter_stack_server_side_ordering=*/false);
+    EXPECT_EQ(GetFilterNames(init, GRPC_SERVER_CHANNEL, ChannelArgs()),
+              std::vector<std::string>({"A+B+C", "terminator"}));
+    EXPECT_EQ(get_v3_order(init), std::vector<std::string>({"A", "B", "C"}));
+  }
+
+  {
+    auto init =
+        build_channel_init(/*fix_v3_filter_stack_server_side_ordering=*/true);
+    // V1 CreateStack still uses V1 compat ordering and fuses A+B+C.
+    EXPECT_EQ(GetFilterNames(init, GRPC_SERVER_CHANNEL, ChannelArgs()),
+              std::vector<std::string>({"A+B+C", "terminator"}));
+    // V3 AddToInterceptionChainBuilder does not fuse filters and uses the
+    // reversed V3 ordering.
+    EXPECT_EQ(get_v3_order(init), std::vector<std::string>({"C", "B", "A"}));
+  }
+}
+
 TEST(ChannelInitDeathTest, AmbiguousTopCrashes) {
   ChannelInit::Builder b;
   b.RegisterFilter(GRPC_CLIENT_CHANNEL, FilterNamed("c")).FloatToTop();
