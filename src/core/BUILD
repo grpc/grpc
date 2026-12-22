@@ -6733,6 +6733,7 @@ grpc_cc_library(
         "xds_common_types",
         "xds_common_types_parser",
         "xds_http_filter",
+        "//:parse_address",
         "//:xds_client",
         "@com_google_protobuf//upb/base",
         "@com_google_protobuf//upb/message",

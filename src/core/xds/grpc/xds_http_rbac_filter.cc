@@ -37,6 +37,7 @@
 #include "google/protobuf/wrappers.upb.h"
 #include "src/core/config/experiment_env_var.h"
 #include "src/core/ext/filters/rbac/rbac_filter.h"
+#include "src/core/lib/address_utils/parse_address.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/util/down_cast.h"
 #include "src/core/util/upb_utils.h"
@@ -73,10 +74,18 @@ void XdsHttpRbacFilterFactory::AddFilter(
 
 namespace {
 
-Rbac::CidrRange ParseCidrRange(const envoy_config_core_v3_CidrRange* range) {
+Rbac::CidrRange ParseCidrRange(const envoy_config_core_v3_CidrRange* range,
+                               ValidationErrors* errors) {
   Rbac::CidrRange cidr_range;
   cidr_range.address_prefix = UpbStringToStdString(
       envoy_config_core_v3_CidrRange_address_prefix(range));
+  // A matcher whose address cannot be parsed never matches, so accepting one
+  // here would silently turn off a DENY rule or a negated ALLOW rule.
+  auto address = StringToSockaddr(cidr_range.address_prefix, /*port=*/0);
+  if (!address.ok()) {
+    ValidationErrors::ScopedField field(errors, ".address_prefix");
+    errors->AddError(address.status().message());
+  }
   cidr_range.prefix_len =
       ParseUInt32Value(envoy_config_core_v3_CidrRange_prefix_len(range))
           .value_or(0);
@@ -161,8 +170,9 @@ std::unique_ptr<Rbac::Permission> ParsePermission(
     *result = Rbac::Permission::MakePathPermission(ParsePathMatcher(
         context, envoy_config_rbac_v3_Permission_url_path(permission), errors));
   } else if (envoy_config_rbac_v3_Permission_has_destination_ip(permission)) {
+    ValidationErrors::ScopedField field(errors, ".destination_ip");
     *result = Rbac::Permission::MakeDestIpPermission(ParseCidrRange(
-        envoy_config_rbac_v3_Permission_destination_ip(permission)));
+        envoy_config_rbac_v3_Permission_destination_ip(permission), errors));
   } else if (envoy_config_rbac_v3_Permission_has_destination_port(permission)) {
     *result = Rbac::Permission::MakeDestPortPermission(
         envoy_config_rbac_v3_Permission_destination_port(permission));
@@ -246,14 +256,17 @@ std::unique_ptr<Rbac::Principal> ParsePrincipal(
     *result =
         Rbac::Principal::MakeAuthenticatedPrincipal(std::move(string_matcher));
   } else if (envoy_config_rbac_v3_Principal_has_source_ip(principal)) {
-    *result = Rbac::Principal::MakeSourceIpPrincipal(
-        ParseCidrRange(envoy_config_rbac_v3_Principal_source_ip(principal)));
+    ValidationErrors::ScopedField field(errors, ".source_ip");
+    *result = Rbac::Principal::MakeSourceIpPrincipal(ParseCidrRange(
+        envoy_config_rbac_v3_Principal_source_ip(principal), errors));
   } else if (envoy_config_rbac_v3_Principal_has_direct_remote_ip(principal)) {
+    ValidationErrors::ScopedField field(errors, ".direct_remote_ip");
     *result = Rbac::Principal::MakeDirectRemoteIpPrincipal(ParseCidrRange(
-        envoy_config_rbac_v3_Principal_direct_remote_ip(principal)));
+        envoy_config_rbac_v3_Principal_direct_remote_ip(principal), errors));
   } else if (envoy_config_rbac_v3_Principal_has_remote_ip(principal)) {
-    *result = Rbac::Principal::MakeRemoteIpPrincipal(
-        ParseCidrRange(envoy_config_rbac_v3_Principal_remote_ip(principal)));
+    ValidationErrors::ScopedField field(errors, ".remote_ip");
+    *result = Rbac::Principal::MakeRemoteIpPrincipal(ParseCidrRange(
+        envoy_config_rbac_v3_Principal_remote_ip(principal), errors));
   } else if (envoy_config_rbac_v3_Principal_has_header(principal)) {
     ValidationErrors::ScopedField field(errors, ".header");
     *result = Rbac::Principal::MakeHeaderPrincipal(ParseHeaderMatcher(
