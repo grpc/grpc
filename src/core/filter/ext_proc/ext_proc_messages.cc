@@ -300,12 +300,10 @@ absl::StatusOr<ExtProcResponse> ExtProcResponse::Parse(
       auto grpc_status =
           envoy_service_ext_proc_v3_ImmediateResponse_grpc_status(
               immediate_response);
-      if (grpc_status == nullptr) {
-        return absl::InternalError(
-            "grpc_status is not set in ImmediateResponse");
-      }
-      grpc_status_code status_code;
-      if (!grpc_status_code_from_int(
+      // Per gRFC A93, an unset grpc_status means UNKNOWN.
+      grpc_status_code status_code = GRPC_STATUS_UNKNOWN;
+      if (grpc_status != nullptr &&
+          !grpc_status_code_from_int(
               envoy_service_ext_proc_v3_GrpcStatus_status(grpc_status),
               &status_code)) {
         return absl::InternalError(

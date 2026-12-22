@@ -1690,8 +1690,11 @@ TEST_F(ParseExtProcResponseTest, ImmediateResponseStatusMissing) {
   auto* immediate = response.mutable_immediate_response();
   immediate->set_details("invalid credentials");
   auto parsed = ParseResponse(response);
-  EXPECT_EQ(parsed.status(),
-            absl::InternalError("grpc_status is not set in ImmediateResponse"));
+  ASSERT_TRUE(parsed.ok()) << parsed.status();
+  EXPECT_THAT(parsed->response,
+              IsImmediateResponse(GRPC_STATUS_UNKNOWN, "invalid credentials",
+                                  IsHeaderMutation(::testing::IsEmpty(),
+                                                   ::testing::IsEmpty())));
 }
 
 TEST_F(ParseExtProcResponseTest, ImmediateResponseStatusInvalid) {
