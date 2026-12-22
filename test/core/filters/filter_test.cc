@@ -273,9 +273,14 @@ absl::Status FilterTest::PullServerTrailingStatus(CallInitiator initiator) {
 
 ValueOrFailure<ClientMetadataHandle> FilterTest::PullClientInitialMetadata(
     CallHandler handler) {
-  return BlockingRun(
-      handler, "pull-client-initial-metadata",
-      [handler]() mutable { return handler.PullClientInitialMetadata(); });
+  return TickUntil(StartPullClientInitialMetadata(std::move(handler)));
+}
+
+absl::AnyInvocable<Poll<ValueOrFailure<ClientMetadataHandle>>()>
+FilterTest::StartPullClientInitialMetadata(CallHandler handler) {
+  return StartRun(handler, "pull-client-initial-metadata", [handler]() mutable {
+    return handler.PullClientInitialMetadata();
+  });
 }
 
 ClientToServerNextMessage FilterTest::PullClientMessage(CallHandler handler) {

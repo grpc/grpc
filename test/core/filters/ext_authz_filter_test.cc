@@ -26,8 +26,8 @@
 // initial metadata, and that pull resolves only once the authorization service
 // has responded. So tests start the pull with StartPullClientInitialMetadata(),
 // play the authorization service, and then get the pull's result with
-// FinishPullClientInitialMetadata(). All of this happens on the test thread,
-// so that the FuzzingEventEngine alone decides how events interleave.
+// TickUntil(). All of this happens on the test thread, so that the
+// FuzzingEventEngine alone decides how events interleave.
 //
 // xDS config parsing is covered by test/core/xds/xds_http_filters_test.cc,
 // CheckRequest/CheckResponse conversion by ext_authz_message_test.cc, and
@@ -57,9 +57,6 @@
 #include "src/core/handshaker/endpoint_info/endpoint_info_handshaker.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/event_engine/channel_args_endpoint_config.h"
-#include "src/core/lib/promise/map.h"
-#include "src/core/lib/promise/poll.h"
-#include "src/core/lib/promise/status_flag.h"
 #include "src/core/telemetry/metrics.h"
 #include "src/core/transport/auth_context.h"
 #include "src/core/util/matchers.h"
@@ -258,12 +255,6 @@ class ExtAuthzFilterTest : public FilterTest {
     RefCountedPtr<ExtAuthzFilter::Config> config_;
   };
 
-  // A pull of the client initial metadata started by
-  // StartPullClientInitialMetadata(). Holds the pull's result once it
-  // resolves.
-  using PendingClientInitialMetadata =
-      std::shared_ptr<std::optional<ValueOrFailure<ClientMetadataHandle>>>;
-
   // Builds the chain [ExtAuthzFilter] -> backend, with the filter's Check
   // calls going to the fake transport.
   void Init(ConfigBuilder builder, const ChannelArgs& args = ChannelArgs()) {
@@ -336,46 +327,6 @@ class ExtAuthzFilterTest : public FilterTest {
       args = args.SetObject(std::move(auth_context));
     }
     return args;
-  }
-
-  //
-  // Backend
-  //
-
-  // Starts the backend's pull of the client initial metadata, which runs the
-  // filter's OnClientInitialMetadata(), without waiting for it to resolve:
-  // the filter may first need a response from the authorization service.
-  PendingClientInitialMetadata StartPullClientInitialMetadata(
-      CallHandler backend) {
-    auto result =
-        std::make_shared<std::optional<ValueOrFailure<ClientMetadataHandle>>>();
-    backend.SpawnInfallible(
-        "pull-client-initial-metadata",
-        [backend = std::optional<CallHandler>(backend), result]() mutable {
-          auto pull = backend->PullClientInitialMetadata();
-          // Drop the ref to the call: holding it until the pull resolves
-          // would keep the call alive, and so stop the pull from being
-          // cancelled, for as long as the filter is waiting.
-          backend.reset();
-          return Map(std::move(pull),
-                     [result](ValueOrFailure<ClientMetadataHandle> md) {
-                       *result = std::move(md);
-                       return Empty{};
-                     });
-        });
-    return result;
-  }
-
-  // Ticks the event engine until `pull` resolves, and returns its result: a
-  // failure if the filter failed the call.
-  ValueOrFailure<ClientMetadataHandle> FinishPullClientInitialMetadata(
-      const PendingClientInitialMetadata& pull) {
-    auto poll = [pull]() -> Poll<ValueOrFailure<ClientMetadataHandle>> {
-      if (!pull->has_value()) return Pending{};
-      return std::move(**pull);
-    };
-    return TickUntil(
-        absl::FunctionRef<Poll<ValueOrFailure<ClientMetadataHandle>>()>(poll));
   }
 
   //
@@ -537,9 +488,9 @@ FILTER_TEST(ExtAuthzFilterTest, FilterDisabledAllows) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   EXPECT_EQ(WaitForCheckCall(), nullptr);
-  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_TRUE(TickUntil(std::move(client_initial_metadata)).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
@@ -602,11 +553,11 @@ FILTER_TEST(ExtAuthzFilterTest, TransportFailureWithFailureModeDeny) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   check_call->SendResponse(absl::InternalError(kTransportErrorMessage));
-  EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_FALSE(TickUntil(std::move(client_initial_metadata)).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnavailableError(
                 absl::StrCat("INTERNAL: ", kTransportErrorMessage)));
@@ -627,12 +578,12 @@ FILTER_TEST(ExtAuthzFilterTest, TransportFailureWithFailureModeAllow) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   check_call->SendResponse(absl::InternalError(kTransportErrorMessage));
   EXPECT_THAT(
-      FinishPullClientInitialMetadata(pull),
+      TickUntil(std::move(client_initial_metadata)),
       IsOkAndHolds(Pointee(LacksMetadataKey(kFailureModeAllowedHeaderKey))));
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
@@ -652,12 +603,12 @@ FILTER_TEST(ExtAuthzFilterTest,
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   check_call->SendResponse(absl::InternalError(kTransportErrorMessage));
   EXPECT_THAT(
-      FinishPullClientInitialMetadata(pull),
+      TickUntil(std::move(client_initial_metadata)),
       IsOkAndHolds(Pointee(HasMetadataKeyValue(
           kFailureModeAllowedHeaderKey, kFailureModeAllowedHeaderValue))));
   PushServerTrailingMetadata(*backend,
@@ -673,11 +624,11 @@ FILTER_TEST(ExtAuthzFilterTest, NoResponseMessageWithFailureModeDeny) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   check_call->call().MaybeSendStatusToClient(absl::OkStatus());
-  EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_FALSE(TickUntil(std::move(client_initial_metadata)).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnavailableError("INTERNAL: No response message received"));
   WaitForAllPendingWork();
@@ -689,12 +640,12 @@ FILTER_TEST(ExtAuthzFilterTest, NoResponseMessageWithFailureModeAllow) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   check_call->call().MaybeSendStatusToClient(absl::OkStatus());
   EXPECT_THAT(
-      FinishPullClientInitialMetadata(pull),
+      TickUntil(std::move(client_initial_metadata)),
       IsOkAndHolds(Pointee(HasMetadataKeyValue(
           kFailureModeAllowedHeaderKey, kFailureModeAllowedHeaderValue))));
   PushServerTrailingMetadata(*backend,
@@ -710,14 +661,14 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseThenCallFailureWithFailureModeDeny) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   check_call->call().SendMessageToClient(
       MakeOkCheckResponse().SerializeAsString());
   check_call->call().MaybeSendStatusToClient(
       absl::InternalError(kTransportErrorMessage));
-  EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_FALSE(TickUntil(std::move(client_initial_metadata)).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnavailableError(
                 absl::StrCat("INTERNAL: ", kTransportErrorMessage)));
@@ -732,7 +683,7 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseThenCallFailureWithFailureModeAllow) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
@@ -741,7 +692,7 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseThenCallFailureWithFailureModeAllow) {
   check_call->call().SendMessageToClient(response.SerializeAsString());
   check_call->call().MaybeSendStatusToClient(
       absl::InternalError(kTransportErrorMessage));
-  EXPECT_THAT(FinishPullClientInitialMetadata(pull),
+  EXPECT_THAT(TickUntil(std::move(client_initial_metadata)),
               IsOkAndHolds(Pointee(
                   AllOf(HasMetadataKeyValue(kFailureModeAllowedHeaderKey,
                                             kFailureModeAllowedHeaderValue),
@@ -757,12 +708,12 @@ FILTER_TEST(ExtAuthzFilterTest, MalformedResponseWithFailureModeDeny) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   check_call->call().SendMessageToClient(kMalformedCheckResponse);
   check_call->call().MaybeSendStatusToClient(absl::OkStatus());
-  EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_FALSE(TickUntil(std::move(client_initial_metadata)).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnavailableError("INTERNAL: Failed to parse CheckResponse"));
   WaitForAllPendingWork();
@@ -776,13 +727,13 @@ FILTER_TEST(ExtAuthzFilterTest, MalformedResponseWithFailureModeAllow) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   check_call->call().SendMessageToClient(kMalformedCheckResponse);
   check_call->call().MaybeSendStatusToClient(absl::OkStatus());
   EXPECT_THAT(
-      FinishPullClientInitialMetadata(pull),
+      TickUntil(std::move(client_initial_metadata)),
       IsOkAndHolds(Pointee(HasMetadataKeyValue(
           kFailureModeAllowedHeaderKey, kFailureModeAllowedHeaderValue))));
   PushServerTrailingMetadata(*backend,
@@ -822,11 +773,11 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseAllows) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   check_call->SendResponse(MakeOkCheckResponse());
-  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_TRUE(TickUntil(std::move(client_initial_metadata)).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
@@ -848,14 +799,14 @@ FILTER_TEST(ExtAuthzFilterTest, NonOkStatusWithOkResponseDenies) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response;
   response.mutable_status()->set_code(GRPC_STATUS_PERMISSION_DENIED);
   response.mutable_ok_response();
   check_call->SendResponse(response);
-  EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_FALSE(TickUntil(std::move(client_initial_metadata)).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::PermissionDeniedError("ExtAuthz request is denied"));
   WaitForAllPendingWork();
@@ -866,7 +817,7 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseAdditionsBeforeRemovals) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
@@ -875,7 +826,7 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseAdditionsBeforeRemovals) {
   AddHeader(ok->add_headers(), kCustomHeaderKey2, kCustomHeaderValue2);
   ok->add_headers_to_remove(kCustomHeaderKey);
   check_call->SendResponse(response);
-  EXPECT_THAT(FinishPullClientInitialMetadata(pull),
+  EXPECT_THAT(TickUntil(std::move(client_initial_metadata)),
               IsOkAndHolds(Pointee(AllOf(
                   HasMetadataKeyValue(kCustomHeaderKey2, kCustomHeaderValue2),
                   LacksMetadataKey(kCustomHeaderKey)))));
@@ -890,7 +841,7 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseModifyResponseHeaders) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
@@ -900,7 +851,7 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseModifyResponseHeaders) {
   AddHeader(ok->add_response_headers_to_add(), kCustomHeaderKey2,
             kCustomHeaderValue2);
   check_call->SendResponse(response);
-  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_TRUE(TickUntil(std::move(client_initial_metadata)).ok());
   PushServerInitialMetadata(*backend, NewServerMetadata());
   EXPECT_THAT(
       PullServerInitialMetadata(client),
@@ -924,14 +875,14 @@ FILTER_TEST(ExtAuthzFilterTest, TrailersOnlyAddsResponseHeadersToTrailers) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   AddHeader(response.mutable_ok_response()->add_response_headers_to_add(),
             kCustomHeaderKey, kCustomHeaderValue);
   check_call->SendResponse(response);
-  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_TRUE(TickUntil(std::move(client_initial_metadata)).ok());
   ServerMetadataHandle trailers_only_md = NewServerMetadata();
   trailers_only_md->Set(GrpcTrailersOnly(), true);
   PushServerInitialMetadata(*backend, std::move(trailers_only_md));
@@ -955,14 +906,14 @@ FILTER_TEST(ExtAuthzFilterTest,
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   AddHeader(response.mutable_ok_response()->add_response_headers_to_add(),
             kCustomHeaderKey, kCustomHeaderValue);
   check_call->SendResponse(response);
-  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_TRUE(TickUntil(std::move(client_initial_metadata)).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_THAT(PullServerTrailingMetadata(client),
@@ -984,7 +935,7 @@ FILTER_TEST(ExtAuthzFilterTest, DeniedResponseFails) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeDeniedCheckResponse(
@@ -993,7 +944,7 @@ FILTER_TEST(ExtAuthzFilterTest, DeniedResponseFails) {
   AddHeader(denied->add_headers(), kCustomHeaderKey, kCustomHeaderValue);
   AddHeader(denied->add_headers(), kCustomHeaderKey2, kCustomHeaderValue2);
   check_call->SendResponse(response);
-  EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_FALSE(TickUntil(std::move(client_initial_metadata)).ok());
   EXPECT_THAT(
       PullServerTrailingMetadata(client),
       IsOkAndHolds(Pointee(AllOf(
@@ -1018,12 +969,12 @@ FILTER_TEST(ExtAuthzFilterTest, DeniedResponseWithFailureModeAllowStillDenies) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   check_call->SendResponse(MakeDeniedCheckResponse(
       kDeniedMessage, envoy::type::v3::StatusCode::Unauthorized));
-  EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_FALSE(TickUntil(std::move(client_initial_metadata)).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnauthenticatedError(kDeniedErrorMessage));
   WaitForAllPendingWork();
@@ -1043,14 +994,14 @@ FILTER_TEST(ExtAuthzFilterTest,
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   AddHeader(response.mutable_ok_response()->add_headers(), kCustomHeaderKey,
             kCustomHeaderValue);
   check_call->SendResponse(response);
-  EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_FALSE(TickUntil(std::move(client_initial_metadata)).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnavailableError(absl::StrCat(
                 "INTERNAL: ", kForbiddenHeaderMutationErrorMessage)));
@@ -1073,14 +1024,14 @@ FILTER_TEST(ExtAuthzFilterTest,
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   AddHeader(response.mutable_ok_response()->add_headers(), kCustomHeaderKey,
             kCustomHeaderValue);
   check_call->SendResponse(response);
-  EXPECT_THAT(FinishPullClientInitialMetadata(pull),
+  EXPECT_THAT(TickUntil(std::move(client_initial_metadata)),
               IsOkAndHolds(Pointee(
                   AllOf(HasMetadataKeyValue(kFailureModeAllowedHeaderKey,
                                             kFailureModeAllowedHeaderValue),
@@ -1105,13 +1056,13 @@ FILTER_TEST(ExtAuthzFilterTest, DisallowedRequestHeaderRemovalFailureModeDeny) {
       NewClientMetadata({{kCustomHeaderKey, kCustomHeaderValue}}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   response.mutable_ok_response()->add_headers_to_remove(kCustomHeaderKey);
   check_call->SendResponse(response);
-  EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_FALSE(TickUntil(std::move(client_initial_metadata)).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnavailableError(
                 "INTERNAL: Forbidden header removal: x-custom-header"));
@@ -1129,13 +1080,13 @@ FILTER_TEST(ExtAuthzFilterTest,
       NewClientMetadata({{kCustomHeaderKey, kCustomHeaderValue}}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   response.mutable_ok_response()->add_headers_to_remove(kCustomHeaderKey);
   check_call->SendResponse(response);
-  EXPECT_THAT(FinishPullClientInitialMetadata(pull),
+  EXPECT_THAT(TickUntil(std::move(client_initial_metadata)),
               IsOkAndHolds(Pointee(AllOf(
                   HasMetadataKeyValue(kFailureModeAllowedHeaderKey,
                                       kFailureModeAllowedHeaderValue),
@@ -1155,14 +1106,14 @@ FILTER_TEST(ExtAuthzFilterTest,
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
   AddHeader(response.mutable_ok_response()->add_response_headers_to_add(),
             kCustomHeaderKey, kCustomHeaderValue);
   check_call->SendResponse(response);
-  EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_FALSE(TickUntil(std::move(client_initial_metadata)).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnavailableError(absl::StrCat(
                 "INTERNAL: ", kForbiddenHeaderMutationErrorMessage)));
@@ -1182,7 +1133,7 @@ FILTER_TEST(ExtAuthzFilterTest,
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
@@ -1190,7 +1141,7 @@ FILTER_TEST(ExtAuthzFilterTest,
             kCustomHeaderKey, kCustomHeaderValue);
   check_call->SendResponse(response);
   EXPECT_THAT(
-      FinishPullClientInitialMetadata(pull),
+      TickUntil(std::move(client_initial_metadata)),
       IsOkAndHolds(Pointee(HasMetadataKeyValue(
           kFailureModeAllowedHeaderKey, kFailureModeAllowedHeaderValue))));
   PushServerInitialMetadata(*backend, NewServerMetadata());
@@ -1213,7 +1164,7 @@ FILTER_TEST(ExtAuthzFilterTest,
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeDeniedCheckResponse(
@@ -1221,7 +1172,7 @@ FILTER_TEST(ExtAuthzFilterTest,
   AddHeader(response.mutable_denied_response()->add_headers(), kCustomHeaderKey,
             kCustomHeaderValue);
   check_call->SendResponse(response);
-  EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_FALSE(TickUntil(std::move(client_initial_metadata)).ok());
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnavailableError(absl::StrCat(
                 "INTERNAL: ", kForbiddenHeaderMutationErrorMessage)));
@@ -1246,7 +1197,7 @@ FILTER_TEST(ExtAuthzFilterTest,
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeDeniedCheckResponse(
@@ -1255,7 +1206,7 @@ FILTER_TEST(ExtAuthzFilterTest,
             kCustomHeaderValue);
   check_call->SendResponse(response);
   EXPECT_THAT(
-      FinishPullClientInitialMetadata(pull),
+      TickUntil(std::move(client_initial_metadata)),
       IsOkAndHolds(Pointee(HasMetadataKeyValue(
           kFailureModeAllowedHeaderKey, kFailureModeAllowedHeaderValue))));
   PushServerTrailingMetadata(*backend,
@@ -1286,7 +1237,7 @@ FILTER_TEST(ExtAuthzFilterTest,
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
@@ -1296,7 +1247,7 @@ FILTER_TEST(ExtAuthzFilterTest,
   AddHeader(ok->add_response_headers_to_add(), kCustomHeaderKey2,
             kCustomHeaderValue2);
   check_call->SendResponse(response);
-  EXPECT_THAT(FinishPullClientInitialMetadata(pull),
+  EXPECT_THAT(TickUntil(std::move(client_initial_metadata)),
               IsOkAndHolds(Pointee(
                   AllOf(HasMetadataKeyValue(kFailureModeAllowedHeaderKey,
                                             kFailureModeAllowedHeaderValue),
@@ -1324,7 +1275,7 @@ FILTER_TEST(ExtAuthzFilterTest, DisallowedMutationsIgnoredOnOkResponse) {
       NewClientMetadata({{kCustomHeaderKey2, kCustomHeaderValue2}}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeOkCheckResponse();
@@ -1334,7 +1285,7 @@ FILTER_TEST(ExtAuthzFilterTest, DisallowedMutationsIgnoredOnOkResponse) {
   AddHeader(ok->add_response_headers_to_add(), kCustomHeaderKey,
             kCustomHeaderValue);
   check_call->SendResponse(response);
-  EXPECT_THAT(FinishPullClientInitialMetadata(pull),
+  EXPECT_THAT(TickUntil(std::move(client_initial_metadata)),
               IsOkAndHolds(Pointee(AllOf(
                   LacksMetadataKey(kCustomHeaderKey),
                   HasMetadataKeyValue(kCustomHeaderKey2, kCustomHeaderValue2),
@@ -1359,7 +1310,7 @@ FILTER_TEST(ExtAuthzFilterTest, DisallowedMutationsIgnoredOnDeniedResponse) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   CheckResponse response = MakeDeniedCheckResponse(
@@ -1367,7 +1318,7 @@ FILTER_TEST(ExtAuthzFilterTest, DisallowedMutationsIgnoredOnDeniedResponse) {
   AddHeader(response.mutable_denied_response()->add_headers(), kCustomHeaderKey,
             kCustomHeaderValue);
   check_call->SendResponse(response);
-  EXPECT_FALSE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_FALSE(TickUntil(std::move(client_initial_metadata)).ok());
   EXPECT_THAT(
       PullServerTrailingMetadata(client),
       IsOkAndHolds(Pointee(AllOf(
@@ -1385,13 +1336,13 @@ FILTER_TEST(ExtAuthzFilterTest, CheckRequestHasCallPath) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   const CheckRequest& request = check_call->request();
   EXPECT_EQ(request.attributes().request().http().path(), kPath);
   check_call->SendResponse(MakeOkCheckResponse());
-  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_TRUE(TickUntil(std::move(client_initial_metadata)).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
@@ -1408,7 +1359,7 @@ FILTER_TEST(ExtAuthzFilterTest, HeaderMapContainsOnlyAllowedHeaders) {
                                   kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   const CheckRequest& request = check_call->request();
@@ -1417,7 +1368,7 @@ FILTER_TEST(ExtAuthzFilterTest, HeaderMapContainsOnlyAllowedHeaders) {
                   Property(&HeaderValue::key, kCustomHeaderKey),
                   Property(&HeaderValue::raw_value, kCustomHeaderValue))));
   check_call->SendResponse(MakeOkCheckResponse());
-  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_TRUE(TickUntil(std::move(client_initial_metadata)).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
@@ -1434,7 +1385,7 @@ FILTER_TEST(ExtAuthzFilterTest, HeaderMapOmitsDisallowedHeaders) {
                                   kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   const CheckRequest& request = check_call->request();
@@ -1444,7 +1395,7 @@ FILTER_TEST(ExtAuthzFilterTest, HeaderMapOmitsDisallowedHeaders) {
   EXPECT_THAT(headers,
               Not(Contains(Property(&HeaderValue::key, kCustomHeaderKey2))));
   check_call->SendResponse(MakeOkCheckResponse());
-  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_TRUE(TickUntil(std::move(client_initial_metadata)).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
@@ -1462,7 +1413,7 @@ FILTER_TEST(ExtAuthzFilterTest, ClientCallOmitsSourceAndDestination) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   const CheckRequest& request = check_call->request();
@@ -1472,7 +1423,7 @@ FILTER_TEST(ExtAuthzFilterTest, ClientCallOmitsSourceAndDestination) {
   EXPECT_FALSE(attr.has_source());
   EXPECT_FALSE(attr.has_destination());
   check_call->SendResponse(MakeOkCheckResponse());
-  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_TRUE(TickUntil(std::move(client_initial_metadata)).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
@@ -1493,11 +1444,11 @@ FILTER_TEST(ExtAuthzFilterTest, ServerSideMetrics) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   check_call->SendResponse(MakeOkCheckResponse());
-  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_TRUE(TickUntil(std::move(client_initial_metadata)).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
@@ -1518,7 +1469,7 @@ FILTER_TEST(ExtAuthzFilterTest, ServerSidePopulatesSourceAndDestination) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   const CheckRequest& request = check_call->request();
@@ -1533,7 +1484,7 @@ FILTER_TEST(ExtAuthzFilterTest, ServerSidePopulatesSourceAndDestination) {
             kLocalAddressHost);
   EXPECT_EQ(attr.destination().address().socket_address().port_value(), 5678);
   check_call->SendResponse(MakeOkCheckResponse());
-  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_TRUE(TickUntil(std::move(client_initial_metadata)).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
@@ -1550,7 +1501,7 @@ FILTER_TEST(ExtAuthzFilterTest,
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   const CheckRequest& request = check_call->request();
@@ -1559,7 +1510,7 @@ FILTER_TEST(ExtAuthzFilterTest,
             "abc%3D%0A"
             "-----END%20CERTIFICATE-----%0A");
   check_call->SendResponse(MakeOkCheckResponse());
-  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_TRUE(TickUntil(std::move(client_initial_metadata)).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
@@ -1577,14 +1528,14 @@ FILTER_TEST(ExtAuthzFilterTest, ServerSideOmitsPeerCertificateByDefault) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   const CheckRequest& request = check_call->request();
   EXPECT_TRUE(request.attributes().has_source());
   EXPECT_THAT(request.attributes().source().certificate(), IsEmpty());
   check_call->SendResponse(MakeOkCheckResponse());
-  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_TRUE(TickUntil(std::move(client_initial_metadata)).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
@@ -1598,7 +1549,7 @@ FILTER_TEST(ExtAuthzFilterTest, ServerSideWithoutAuthContext) {
   CallInitiator client = StartCall(NewClientMetadata({}, kPath));
   std::optional<CallHandler> backend = GetNextHandler();
   ASSERT_TRUE(backend.has_value());
-  auto pull = StartPullClientInitialMetadata(*backend);
+  auto client_initial_metadata = StartPullClientInitialMetadata(*backend);
   auto check_call = WaitForExtAuthzRequest();
   ASSERT_TRUE(check_call.has_value());
   const CheckRequest& request = check_call->request();
@@ -1611,7 +1562,7 @@ FILTER_TEST(ExtAuthzFilterTest, ServerSideWithoutAuthContext) {
   EXPECT_EQ(attr.destination().address().socket_address().address(),
             kLocalAddressHost);
   check_call->SendResponse(MakeOkCheckResponse());
-  EXPECT_TRUE(FinishPullClientInitialMetadata(pull).ok());
+  EXPECT_TRUE(TickUntil(std::move(client_initial_metadata)).ok());
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());

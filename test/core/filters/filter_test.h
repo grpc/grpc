@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -31,12 +32,15 @@
 #include "src/core/call/metadata.h"
 #include "src/core/filter/filter_args.h"
 #include "src/core/lib/channel/channel_args.h"
+#include "src/core/lib/promise/map.h"
+#include "src/core/lib/promise/poll.h"
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/service_config/service_config.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "test/core/call/yodel/yodel_test.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 
@@ -179,6 +183,12 @@ class FilterTest : public YodelTest {
   ValueOrFailure<ClientMetadataHandle> PullClientInitialMetadata() {
     return PullClientInitialMetadata(*handler_);
   }
+  // As PullClientInitialMetadata(), but only starts the pull. For filters whose
+  // OnClientInitialMetadata() hook, which the pull triggers, waits for
+  // something that the test has to do first. Returns a promise for the result,
+  // to be passed to TickUntil().
+  absl::AnyInvocable<Poll<ValueOrFailure<ClientMetadataHandle>>()>
+  StartPullClientInitialMetadata(CallHandler handler);
   ClientToServerNextMessage PullClientMessage(CallHandler handler);
   ClientToServerNextMessage PullClientMessage() {
     return PullClientMessage(*handler_);
@@ -223,11 +233,21 @@ class FilterTest : public YodelTest {
   // override this to release them.
   virtual void Cleanup() {}
 
-  // Run `factory` to completion on `half`'s party, ticking the event engine
-  // until it resolves, and return what it resolved to.
+  using YodelTest::TickUntil;
+  // Tick the event engine until `promise` resolves, and return its result.
+  // `promise` is polled outside of any activity, so it must not need one: use
+  // StartRun() for promises that have to run on a call's party.
+  template <typename Promise>
+  auto TickUntil(Promise promise) {
+    using Result = typename PollTraits<decltype(promise())>::Type;
+    return YodelTest::TickUntil<Result>([&promise]() { return promise(); });
+  }
+
+  // Start running `factory` on `half`'s party, without waiting for it to
+  // resolve. Returns a promise for what it resolves to, to be passed to
+  // TickUntil().
   template <typename CallHalf, typename PromiseFactory>
-  auto BlockingRun(CallHalf half, absl::string_view name,
-                   PromiseFactory factory) {
+  auto StartRun(CallHalf half, absl::string_view name, PromiseFactory factory) {
     using Result = typename promise_detail::OncePromiseFactory<
         void, PromiseFactory>::Promise::Result;
     std::shared_ptr<std::optional<Result>> result =
@@ -239,11 +259,18 @@ class FilterTest : public YodelTest {
                              return Empty{};
                            });
                          });
-    auto poll = [result]() -> Poll<Result> {
+    return [result]() -> Poll<Result> {
       if (!result->has_value()) return Pending{};
       return std::move(**result);
     };
-    return TickUntil(absl::FunctionRef<Poll<Result>()>(poll));
+  }
+
+  // Run `factory` to completion on `half`'s party, ticking the event engine
+  // until it resolves, and return what it resolved to.
+  template <typename CallHalf, typename PromiseFactory>
+  auto BlockingRun(CallHalf half, absl::string_view name,
+                   PromiseFactory factory) {
+    return TickUntil(StartRun(std::move(half), name, std::move(factory)));
   }
 
  private:
