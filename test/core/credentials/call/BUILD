@@ -28,8 +28,12 @@ grpc_cc_test(
     name = "call_credentials_test",
     srcs = ["call_credentials_test.cc"],
     external_deps = [
+        "absl/base:log_severity",
         "absl/log:check",
         "absl/log:log",
+        "absl/log:log_entry",
+        "absl/log:log_sink",
+        "absl/log:log_sink_registry",
         "gtest",
         "absl/strings",
         "absl/strings:str_format",

@@ -1259,7 +1259,6 @@ libs:
   - src/core/transport/endpoint_transport.h
   - src/core/transport/endpoint_transport_client_channel_factory.h
   - src/core/transport/message_size_service_config.h
-  - src/core/transport/session_endpoint.h
   - src/core/tsi/alts/crypt/gsec.h
   - src/core/tsi/alts/frame_protector/alts_counter.h
   - src/core/tsi/alts/frame_protector/alts_crypter.h
@@ -2225,7 +2224,6 @@ libs:
   - src/core/transport/auth_context.cc
   - src/core/transport/endpoint_transport_client_channel_factory.cc
   - src/core/transport/message_size_service_config.cc
-  - src/core/transport/session_endpoint.cc
   - src/core/tsi/alts/crypt/aes_gcm.cc
   - src/core/tsi/alts/crypt/gsec.cc
   - src/core/tsi/alts/frame_protector/alts_counter.cc
@@ -3037,7 +3035,6 @@ libs:
   - src/core/transport/endpoint_transport.h
   - src/core/transport/endpoint_transport_client_channel_factory.h
   - src/core/transport/message_size_service_config.h
-  - src/core/transport/session_endpoint.h
   - src/core/tsi/alts/handshaker/transport_security_common_api.h
   - src/core/tsi/fake_transport_security.h
   - src/core/tsi/local_transport_security.h
@@ -3525,7 +3522,6 @@ libs:
   - src/core/transport/auth_context.cc
   - src/core/transport/endpoint_transport_client_channel_factory.cc
   - src/core/transport/message_size_service_config.cc
-  - src/core/transport/session_endpoint.cc
   - src/core/tsi/alts/handshaker/transport_security_common_api.cc
   - src/core/tsi/fake_transport_security.cc
   - src/core/tsi/local_transport_security.cc
@@ -4288,7 +4284,6 @@ libs:
   - include/grpcpp/version_info.h
   - include/grpcpp/xds_server_builder.h
   headers:
-  - src/core/client_channel/virtual_channel.h
   - src/core/xds/grpc/xds_enabled_server.h
   - src/cpp/client/client_stats_interceptor.h
   - src/cpp/client/create_channel_internal.h
@@ -4302,7 +4297,6 @@ libs:
   - src/cpp/server/thread_pool_interface.h
   - src/cpp/thread_manager/thread_manager.h
   src:
-  - src/core/client_channel/virtual_channel.cc
   - src/cpp/client/call_context_registry.cc
   - src/cpp/client/call_credentials.cc
   - src/cpp/client/channel_cc.cc
@@ -4676,7 +4670,6 @@ libs:
   - include/grpcpp/support/validate_service_config.h
   - include/grpcpp/version_info.h
   headers:
-  - src/core/client_channel/virtual_channel.h
   - src/cpp/client/client_stats_interceptor.h
   - src/cpp/client/create_channel_internal.h
   - src/cpp/server/backend_metric_recorder.h
@@ -4686,7 +4679,6 @@ libs:
   - src/cpp/server/thread_pool_interface.h
   - src/cpp/thread_manager/thread_manager.h
   src:
-  - src/core/client_channel/virtual_channel.cc
   - src/cpp/client/call_context_registry.cc
   - src/cpp/client/call_credentials.cc
   - src/cpp/client/channel_cc.cc
@@ -7109,6 +7101,9 @@ targets:
   - test/core/test_util/test_call_creds.cc
   deps:
   - gtest
+  - absl/log:log_entry
+  - absl/log:log_sink
+  - absl/log:log_sink_registry
   - protobuf
   - grpc_test_util
 - name: call_creds_registry_test
@@ -15507,6 +15502,18 @@ targets:
   - linux
   - posix
   - mac
+- name: handshaker_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/event_engine/mock_event_engine.h
+  src:
+  - test/core/handshake/handshaker_test.cc
+  deps:
+  - gtest
+  - grpc_test_util
+  uses_polling: false
 - name: head_of_line_blocking_bad_client_test
   gtest: true
   build: test
@@ -15764,12 +15771,14 @@ targets:
   - test/core/test_util/postmortem.h
   - test/core/transport/chttp2/http2_common_test_inputs.h
   - test/core/transport/chttp2/http2_frame_test_helper.h
+  - test/core/transport/util/mock_promise_endpoint.h
   - test/core/transport/util/transport_test.h
   src:
   - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.proto
   - test/core/event_engine/event_engine_test_utils.cc
   - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.cc
   - test/core/transport/chttp2/http2_transport_stats_test.cc
+  - test/core/transport/util/mock_promise_endpoint.cc
   deps:
   - gtest
   - protobuf
@@ -16769,6 +16778,17 @@ targets:
   deps:
   - gtest
   - grpc_test_util
+- name: inproc_transport_test
+  gtest: true
+  build: test
+  language: c++
+  headers: []
+  src:
+  - test/core/transport/inproc_transport_test.cc
+  deps:
+  - gtest
+  - grpc
+  uses_polling: false
 - name: insecure_credentials_test
   gtest: true
   build: test
@@ -17263,6 +17283,7 @@ targets:
   - test/cpp/interop/backend_metrics_lb_policy.h
   - test/cpp/interop/client_helper.h
   - test/cpp/interop/interop_client.h
+  - test/cpp/interop/otel_helper.h
   src:
   - src/proto/grpc/testing/empty.proto
   - src/proto/grpc/testing/messages.proto
@@ -17272,6 +17293,7 @@ targets:
   - test/cpp/interop/client.cc
   - test/cpp/interop/client_helper.cc
   - test/cpp/interop/interop_client.cc
+  - test/cpp/interop/otel_helper.cc
   deps:
   - grpc++_test_config
   - grpc++_test_util
@@ -17281,6 +17303,7 @@ targets:
   language: c++
   headers:
   - src/cpp/server/orca/orca_service.h
+  - test/cpp/interop/otel_helper.h
   - test/cpp/interop/server_helper.h
   src:
   - src/proto/grpc/testing/empty.proto
@@ -17289,6 +17312,7 @@ targets:
   - src/cpp/server/orca/orca_service.cc
   - test/cpp/interop/interop_server.cc
   - test/cpp/interop/interop_server_bootstrap.cc
+  - test/cpp/interop/otel_helper.cc
   - test/cpp/interop/server_helper.cc
   deps:
   - grpc++_test_config
@@ -22003,7 +22027,6 @@ targets:
   - test/cpp/qps/qps_worker.h
   - test/cpp/qps/report.h
   - test/cpp/qps/server.h
-  - test/cpp/qps/session_util.h
   - test/cpp/qps/stats.h
   - test/cpp/qps/usage_timer.h
   src:
@@ -22060,7 +22083,6 @@ targets:
   - test/cpp/qps/server_async.cc
   - test/cpp/qps/server_callback.cc
   - test/cpp/qps/server_sync.cc
-  - test/cpp/qps/session_util.cc
   - test/cpp/qps/usage_timer.cc
   deps:
   - grpc++_test_config
@@ -22128,7 +22150,6 @@ targets:
   - test/cpp/qps/qps_server_builder.h
   - test/cpp/qps/qps_worker.h
   - test/cpp/qps/server.h
-  - test/cpp/qps/session_util.h
   - test/cpp/qps/stats.h
   - test/cpp/qps/usage_timer.h
   src:
@@ -22178,7 +22199,6 @@ targets:
   - test/cpp/qps/server_async.cc
   - test/cpp/qps/server_callback.cc
   - test/cpp/qps/server_sync.cc
-  - test/cpp/qps/session_util.cc
   - test/cpp/qps/usage_timer.cc
   - test/cpp/qps/worker.cc
   deps:
@@ -22589,6 +22609,26 @@ targets:
   deps:
   - gtest
   - grpc++_test_util
+- name: rbac_filter_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/event_engine/event_engine_test_utils.h
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h
+  - test/core/filters/filter_matchers.h
+  - test/core/filters/filter_test_v2.h
+  src:
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.proto
+  - test/core/event_engine/event_engine_test_utils.cc
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.cc
+  - test/core/filters/filter_test_v2.cc
+  - test/core/filters/rbac_filter_test.cc
+  deps:
+  - gtest
+  - protobuf
+  - grpc_test_util
+  uses_polling: false
 - name: rbac_translator_test
   gtest: true
   build: test
@@ -27526,6 +27566,24 @@ targets:
   - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.cc
   - test/core/load_balancing/weighted_round_robin_test.cc
   - test/core/test_util/fake_stats_plugin.cc
+  deps:
+  - gtest
+  - protobuf
+  - grpc_test_util
+  uses_polling: false
+- name: weighted_target_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/event_engine/event_engine_test_utils.h
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h
+  - test/core/load_balancing/lb_policy_test_lib.h
+  src:
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.proto
+  - test/core/event_engine/event_engine_test_utils.cc
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.cc
+  - test/core/load_balancing/weighted_target_test.cc
   deps:
   - gtest
   - protobuf

@@ -330,10 +330,12 @@ TEST_P(ReadContextTest, MaxNewStreamsPausesReadLoop) {
     // Hence this check is only for Servers.
     return;
   }
-  Http2FrameHeader frame_header;
-  frame_header.length = 0u;
-  frame_header.type = 1u;  // HEADERS frame
-  frame_header.flags = 4u;
+  Http2FrameHeader frame_header{
+      /*length=*/0u,
+      /*type=*/1u,  // HEADERS frame
+      /*flags=*/4u,
+      /*stream_id=*/0u,
+  };
 
   // We send one less than the max number of streams per read cycle
   // Streams initiated by a client MUST use odd-numbered stream identifiers.
@@ -382,13 +384,14 @@ TEST_P(ReadContextTest, MaxNewStreamsPausesReadLoop) {
 }
 
 TEST_P(ReadContextTest, MaxInducedFramesPausesReadLoop) {
-  Http2FrameHeader frame_header;
-  frame_header.length = 0u;
   // OnSettingsFrameReceived() increments induced frames independently of frame
   // type. Solely used to populate read counters for reset verification.
-  frame_header.type = 4u;  // Settings frame
-  frame_header.flags = 0u;
-  frame_header.stream_id = 0u;
+  Http2FrameHeader frame_header{
+      /*length=*/0u,
+      /*type=*/4u,  // Settings frame
+      /*flags=*/0u,
+      /*stream_id=*/0u,
+  };
 
   // Pump the counter up to one less than the maximum limit.
   for (uint32_t i = 0u; i < GrpcErrors::kDefaultMaxPendingInducedFrames - 1u;
@@ -425,10 +428,12 @@ TEST_P(ReadContextTest, MaxInducedFramesPausesReadLoop) {
 }
 
 TEST_P(ReadContextTest, MaxResetStreamsPausesReadLoop) {
-  Http2FrameHeader frame_header;
-  frame_header.length = 4u;
-  frame_header.type = 3u;  // RST_STREAM frame
-  frame_header.flags = 0u;
+  Http2FrameHeader frame_header{
+      /*length=*/4u,
+      /*type=*/3u,  // RST_STREAM frame
+      /*flags=*/0u,
+      /*stream_id=*/0u,
+  };
 
   // Pump the counter up to one less than the maximum limit.
   // Streams initiated by a client MUST use odd-numbered stream identifiers.
@@ -463,11 +468,12 @@ TEST_P(ReadContextTest, MaxResetStreamsPausesReadLoop) {
 }
 
 TEST_P(ReadContextTest, MaxFramesPerReadCyclePausesReadLoop) {
-  Http2FrameHeader frame_header;
-  frame_header.length = 10u;  // Arbitrary payload length
-  frame_header.type = 0u;     // DATA frame
-  frame_header.flags = 0u;
-  frame_header.stream_id = 1u;
+  const Http2FrameHeader frame_header{
+      /*length=*/10u,  // Arbitrary payload length
+      /*type=*/0u,     // DATA frame
+      /*flags=*/0u,
+      /*stream_id=*/1u,
+  };
 
   // Pump the counter up to exactly one frame below the limit.
   for (uint32_t i = 0u; i < kMaxFramesReadPerReadCycle - 1u; ++i) {
@@ -520,11 +526,12 @@ TEST_P(ReadContextTest, OnResetFrameEnqueuedIncrementsInducedFrames) {
 
   // 2. error_code != 0 should increment the counter.
   // Pump the counter up to one less than the maximum limit.
-  Http2FrameHeader frame_header;
-  frame_header.length = 0u;
-  frame_header.type = 4u;  // Settings frame
-  frame_header.flags = 0u;
-  frame_header.stream_id = 0u;
+  const Http2FrameHeader frame_header{
+      /*length=*/0u,
+      /*type=*/4u,  // Settings frame
+      /*flags=*/0u,
+      /*stream_id=*/0u,
+  };
   for (uint32_t i = 0u; i < GrpcErrors::kDefaultMaxPendingInducedFrames - 1u;
        ++i) {
     readContext->SetCurrentFrameHeader(frame_header);
@@ -568,11 +575,12 @@ TEST_P(ReadContextTest, ResetFrameTriggersPingBasedOnPercent) {
       /*is_client=*/false, GrpcErrors::kMaxSecurityFrameSize,
       /*ping_on_rst_stream_percent=*/100u, Http2TransportStats(ChannelArgs()));
 
-  Http2FrameHeader frame_header;
-  frame_header.length = 0u;
-  frame_header.type = 3u;  // RST_STREAM frame
-  frame_header.flags = 0u;
-  frame_header.stream_id = 1u;
+  const Http2FrameHeader frame_header{
+      /*length=*/0u,
+      /*type=*/3u,  // RST_STREAM frame
+      /*flags=*/0u,
+      /*stream_id=*/1u,
+  };
   context_100.SetCurrentFrameHeader(frame_header);
 
   // It MUST return true, meaning the ping is triggered and Induced Frames
@@ -697,11 +705,12 @@ TEST_P(ReadContextTest, ParseAndDiscardHeadersInvalidData) {
 }
 
 TEST_P(ReadContextTest, ValidateHeaderSuccess) {
-  Http2FrameHeader frame_header;
-  frame_header.length = 100;
-  frame_header.type = 1;  // HEADERS frame
-  frame_header.flags = 0;
-  frame_header.stream_id = 5;
+  const Http2FrameHeader frame_header{
+      /*length=*/100u,
+      /*type=*/1u,  // HEADERS frame
+      /*flags=*/0u,
+      /*stream_id=*/5u,
+  };
 
   // Clients only receive frames on existing streams (<= last_stream_id),
   // whereas servers can accept new stream initiations (> last_stream_id) only
@@ -719,11 +728,12 @@ TEST_P(ReadContextTest, ValidateHeaderSuccess) {
 }
 
 TEST_P(ReadContextTest, ValidateHeaderOversizedFrame) {
-  Http2FrameHeader frame_header;
-  frame_header.length = 20000;
-  frame_header.type = 0;  // DATA frame
-  frame_header.flags = 0;
-  frame_header.stream_id = 5;
+  const Http2FrameHeader frame_header{
+      /*length=*/20000u,
+      /*type=*/0u,  // DATA frame
+      /*flags=*/0u,
+      /*stream_id=*/5u,
+  };
 
   Http2Status result = readContext->ValidateHeader(
       /*max_frame_size_setting=*/16384, frame_header,
@@ -743,11 +753,12 @@ TEST_P(ReadContextTest, ValidateHeaderExpectingContinuation) {
   readContext->UpdateState(initial_header_frame, /*is_existing_stream=*/false);
 
   // Now try to validate a NEW HEADERS frame on stream 7.
-  Http2FrameHeader new_header;
-  new_header.length = 100;
-  new_header.type = 1;  // HEADERS frame
-  new_header.flags = 0;
-  new_header.stream_id = 7;
+  const Http2FrameHeader new_header{
+      /*length=*/100u,
+      /*type=*/1u,  // HEADERS frame
+      /*flags=*/0u,
+      /*stream_id=*/7u,
+  };
 
   Http2Status result = readContext->ValidateHeader(
       /*max_frame_size_setting=*/16384, new_header,
@@ -760,11 +771,12 @@ TEST_P(ReadContextTest, ValidateHeaderExpectingContinuation) {
 }
 
 TEST_P(ReadContextTest, ValidateHeaderUnexpectedContinuation) {
-  Http2FrameHeader header;
-  header.length = 100;
-  header.type = 9;  // CONTINUATION frame
-  header.flags = 0;
-  header.stream_id = 5;
+  const Http2FrameHeader header{
+      /*length=*/100u,
+      /*type=*/9u,  // CONTINUATION frame
+      /*flags=*/0u,
+      /*stream_id=*/5u,
+  };
 
   // Notice we did NOT call UpdateState() first.
   // ReadContext is NOT expecting a continuation frame.
@@ -788,11 +800,12 @@ TEST_P(ReadContextTest, ValidateHeaderContinuationForWrongStream) {
   readContext->UpdateState(initial_header_frame, /*is_existing_stream=*/false);
 
   // The peer now sends a CONTINUATION frame, but for Stream 7.
-  Http2FrameHeader new_header;
-  new_header.length = 100;
-  new_header.type = 9;  // CONTINUATION frame
-  new_header.flags = 0;
-  new_header.stream_id = 7;
+  const Http2FrameHeader new_header{
+      /*length=*/100u,
+      /*type=*/9u,  // CONTINUATION frame
+      /*flags=*/0u,
+      /*stream_id=*/7u,
+  };
 
   Http2Status result = readContext->ValidateHeader(
       /*max_frame_size_setting=*/16384, new_header,
@@ -853,16 +866,111 @@ TEST_P(ReadContextTest, IncomingStreamLimitBeforeSettingsAck) {
           .IsOk());
 }
 
+TEST_P(ReadContextTest, ZeroLengthContinuationFrameLimit) {
+  // Verifies ReadContext tracks zero-length CONTINUATION frames across
+  // ValidateHeader calls and rejects the kMaxNoopContinuationFrames-th
+  // zero-length CONTINUATION frame without END_HEADERS with ENHANCE_YOUR_CALM.
+  constexpr uint32_t kMaxFrameSize = 16384u;
+  constexpr uint8_t kContinuationFrameType = 9u;
+  constexpr uint8_t kEndHeadersFlag = 4u;
+
+  // Step 1: Start a header block on stream 1 and send the maximum allowed
+  // zero-length CONTINUATION frames without END_HEADERS plus one non-empty
+  // CONTINUATION frame.
+  const Http2HeaderFrame stream1_headers = GenerateHeaderFrame(
+      "", /*stream_id=*/1u, /*end_headers=*/false, /*end_stream=*/false);
+  readContext->UpdateState(stream1_headers, /*is_existing_stream=*/false);
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+
+  const Http2FrameHeader stream1_empty_cont{
+      /*length=*/0u, kContinuationFrameType, /*flags=*/0u, /*stream_id=*/1u};
+  const Http2FrameHeader stream1_non_empty_cont{
+      /*length=*/10u, kContinuationFrameType, /*flags=*/0u, /*stream_id=*/1u};
+  const Http2ContinuationFrame stream1_cont_frame =
+      GenerateContinuationFrame("", /*stream_id=*/1u, /*end_headers=*/false);
+  for (uint16_t i = 0u; i < kMaxNoopContinuationFrames - 1u; ++i) {
+    EXPECT_TRUE(readContext
+                    ->ValidateHeader(kMaxFrameSize, stream1_empty_cont,
+                                     /*last_stream_id=*/1u,
+                                     /*is_first_settings_processed=*/true)
+                    .IsOk());
+    readContext->UpdateState(stream1_cont_frame, /*is_existing_stream=*/true);
+  }
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+  EXPECT_TRUE(readContext
+                  ->ValidateHeader(kMaxFrameSize, stream1_non_empty_cont,
+                                   /*last_stream_id=*/1u,
+                                   /*is_first_settings_processed=*/true)
+                  .IsOk());
+  readContext->UpdateState(stream1_cont_frame, /*is_existing_stream=*/true);
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+
+  // Step 2: End stream 1's header block with a zero-length CONTINUATION frame
+  // with END_HEADERS set. ValidateHeader must accept it, and UpdateState must
+  // reset the zero-length CONTINUATION counter.
+  const Http2FrameHeader stream1_end_cont{/*length=*/0u, kContinuationFrameType,
+                                          /*flags=*/kEndHeadersFlag,
+                                          /*stream_id=*/1u};
+  EXPECT_TRUE(readContext
+                  ->ValidateHeader(kMaxFrameSize, stream1_end_cont,
+                                   /*last_stream_id=*/1u,
+                                   /*is_first_settings_processed=*/true)
+                  .IsOk());
+  const Http2ContinuationFrame stream1_final_frame =
+      GenerateContinuationFrame("", /*stream_id=*/1u, /*end_headers=*/true);
+  readContext->UpdateState(stream1_final_frame, /*is_existing_stream=*/true);
+  EXPECT_FALSE(readContext->IsWaitingForContinuationFrame());
+
+  // Step 3: Start a second header block on stream 3. Because the counter was
+  // reset in Step 2, kMaxNoopContinuationFrames - 1 zero-length CONTINUATION
+  // frames without END_HEADERS must succeed again.
+  const Http2HeaderFrame stream3_headers = GenerateHeaderFrame(
+      "", /*stream_id=*/3u, /*end_headers=*/false, /*end_stream=*/false);
+  readContext->UpdateState(stream3_headers, /*is_existing_stream=*/false);
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+
+  const Http2FrameHeader stream3_empty_cont{
+      /*length=*/0u, kContinuationFrameType, /*flags=*/0u, /*stream_id=*/3u};
+  const Http2ContinuationFrame stream3_cont_frame =
+      GenerateContinuationFrame("", /*stream_id=*/3u, /*end_headers=*/false);
+  for (uint16_t i = 0u; i < kMaxNoopContinuationFrames - 1u; ++i) {
+    EXPECT_TRUE(readContext
+                    ->ValidateHeader(kMaxFrameSize, stream3_empty_cont,
+                                     /*last_stream_id=*/3u,
+                                     /*is_first_settings_processed=*/true)
+                    .IsOk());
+    readContext->UpdateState(stream3_cont_frame, /*is_existing_stream=*/true);
+  }
+  EXPECT_TRUE(readContext->IsWaitingForContinuationFrame());
+
+  // Step 4: A read cycle boundary (e.g. a completed write cycle resuming the
+  // read loop) resets the per-read-cycle counters but must not reset the
+  // zero-length CONTINUATION counter.
+  readContext->ResumeReadLoopIfPaused();
+
+  // Step 5: The kMaxNoopContinuationFrames-th zero-length CONTINUATION frame
+  // without END_HEADERS must fail with ENHANCE_YOUR_CALM.
+  const Http2Status status = readContext->ValidateHeader(
+      kMaxFrameSize, stream3_empty_cont, /*last_stream_id=*/3u,
+      /*is_first_settings_processed=*/true);
+  EXPECT_EQ(status.GetType(), Http2Status::Http2ErrorType::kConnectionError);
+  EXPECT_EQ(status.GetConnectionErrorCode(), Http2ErrorCode::kEnhanceYourCalm);
+  EXPECT_EQ(status.GetAbslConnectionError().message(),
+            GrpcErrors::kTooManyZeroLengthContinuationFrames);
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 // Security Frames Limit Testing.
 
 TEST_P(ReadContextTest, ValidateHeaderMaxSecurityFramesPerReadCycle) {
   // Up to kCurrentCycleMaxSecurityFrames SECURITY frames (mixing empty and
   // non-empty payloads) are allowed in a single read cycle.
-  Http2FrameHeader security_header;
-  security_header.type = kSecurityFrameType;
-  security_header.flags = 0u;
-  security_header.stream_id = 0u;
+  Http2FrameHeader security_header{
+      /*length=*/0u,
+      /*type=*/kSecurityFrameType,
+      /*flags=*/0u,
+      /*stream_id=*/0u,
+  };
 
   uint64_t expected_bytes_read = 0u;
   for (uint32_t i = 0u; i < kCurrentCycleMaxSecurityFrames; ++i) {
@@ -899,11 +1007,12 @@ TEST_P(ReadContextTest, ValidateHeaderSecurityFramesResetAcrossReadCycles) {
   // Verifies that both SetPauseReadLoop() and ResumeReadLoopIfPaused() reset
   // the per-read-cycle SECURITY frame counter, allowing full quotas in
   // subsequent cycles until a single cycle exceeds the limit.
-  Http2FrameHeader security_header;
-  security_header.length = 16u;
-  security_header.type = kSecurityFrameType;
-  security_header.flags = 0u;
-  security_header.stream_id = 0u;
+  const Http2FrameHeader security_header{
+      /*length=*/16u,
+      /*type=*/kSecurityFrameType,
+      /*flags=*/0u,
+      /*stream_id=*/0u,
+  };
   const uint64_t expected_cycle_bytes =
       (kFrameHeaderSize + security_header.length) *
       kCurrentCycleMaxSecurityFrames;
@@ -986,11 +1095,12 @@ TEST_P(ReadContextTest, ValidateHeaderSecurityFramesResetAcrossReadCycles) {
 TEST_P(ReadContextTest, ValidateHeaderSecurityFrameBeforeFirstSettings) {
   // Receiving a SECURITY frame before the first SETTINGS frame is processed
   // must fail with a PROTOCOL_ERROR connection error.
-  Http2FrameHeader security_header;
-  security_header.length = 0u;
-  security_header.type = kSecurityFrameType;
-  security_header.flags = 0u;
-  security_header.stream_id = 0u;
+  const Http2FrameHeader security_header{
+      /*length=*/0u,
+      /*type=*/kSecurityFrameType,
+      /*flags=*/0u,
+      /*stream_id=*/0u,
+  };
 
   const Http2Status pre_settings_result = readContext->ValidateHeader(
       /*max_frame_size_setting=*/16384u, security_header,
@@ -1007,11 +1117,12 @@ TEST_P(ReadContextTest, ValidateHeaderOversizedSecurityFrameAtLimit) {
   // frames. After consuming the full per-read-cycle SECURITY frame quota,
   // an oversized next SECURITY frame must fail with FRAME_SIZE_ERROR
   // rather than ENHANCE_YOUR_CALM.
-  Http2FrameHeader security_header;
-  security_header.length = 0u;
-  security_header.type = kSecurityFrameType;
-  security_header.flags = 0u;
-  security_header.stream_id = 0u;
+  const Http2FrameHeader security_header{
+      /*length=*/0u,
+      /*type=*/kSecurityFrameType,
+      /*flags=*/0u,
+      /*stream_id=*/0u,
+  };
   const uint64_t expected_cycle_bytes =
       (kFrameHeaderSize + security_header.length) *
       kCurrentCycleMaxSecurityFrames;
@@ -1030,11 +1141,12 @@ TEST_P(ReadContextTest, ValidateHeaderOversizedSecurityFrameAtLimit) {
       /*should_pause=*/false,
       /*expected_security_frames=*/kCurrentCycleMaxSecurityFrames));
 
-  Http2FrameHeader oversized_security_header;
-  oversized_security_header.length = GrpcErrors::kMaxSecurityFrameSize + 1u;
-  oversized_security_header.type = kSecurityFrameType;
-  oversized_security_header.flags = 0u;
-  oversized_security_header.stream_id = 0u;
+  const Http2FrameHeader oversized_security_header{
+      /*length=*/GrpcErrors::kMaxSecurityFrameSize + 1u,
+      /*type=*/kSecurityFrameType,
+      /*flags=*/0u,
+      /*stream_id=*/0u,
+  };
   const Http2Status oversized_result = readContext->ValidateHeader(
       /*max_frame_size_setting=*/65535u, oversized_security_header,
       /*last_stream_id=*/0u, /*is_first_settings_processed=*/true);

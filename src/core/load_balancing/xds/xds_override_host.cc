@@ -139,14 +139,8 @@ class XdsOverrideHostLb final : public LoadBalancingPolicy {
     void CancelConnectivityStateWatch(
         ConnectivityStateWatcherInterface* watcher) override;
 
-    RefCountedStringValue address_list() const
-        ABSL_EXCLUSIVE_LOCKS_REQUIRED(&XdsOverrideHostLb::mu_) {
-      return subchannel_entry_->address_list();
-    }
-
-    void set_last_used_time()
-        ABSL_EXCLUSIVE_LOCKS_REQUIRED(&XdsOverrideHostLb::mu_) {
-      subchannel_entry_->set_last_used_time();
+    SubchannelEntry* subchannel_entry() const {
+      return subchannel_entry_.get();
     }
 
     XdsOverrideHostLb* policy() const { return policy_.get(); }
@@ -432,8 +426,9 @@ XdsOverrideHostLb::Picker::PickOverriddenHost(
   if (cookie_address_list.empty()) return std::nullopt;
   // The cookie has an address list, so look through the addresses in order.
   absl::string_view address_with_no_subchannel;
+  absl::string_view connecting_subchannel_address;
+  absl::string_view idle_address;
   RefCountedPtr<SubchannelWrapper> idle_subchannel;
-  bool found_connecting = false;
   {
     MutexLock lock(policy_->mu_);
     for (absl::string_view address : absl::StrSplit(cookie_address_list, ',')) {
@@ -467,9 +462,14 @@ XdsOverrideHostLb::Picker::PickOverriddenHost(
             subchannel_entry->address_list());
         return PickResult::Complete(subchannel->wrapped_subchannel());
       } else if (connectivity_state == GRPC_CHANNEL_IDLE) {
-        if (idle_subchannel == nullptr) idle_subchannel = std::move(subchannel);
+        if (idle_subchannel == nullptr) {
+          idle_subchannel = std::move(subchannel);
+          idle_address = address;
+        }
       } else if (connectivity_state == GRPC_CHANNEL_CONNECTING) {
-        found_connecting = true;
+        if (connecting_subchannel_address.empty()) {
+          connecting_subchannel_address = address;
+        }
       }
     }
   }
@@ -483,14 +483,20 @@ XdsOverrideHostLb::Picker::PickOverriddenHost(
         [subchannel = std::move(idle_subchannel)]() {
           subchannel->RequestConnection();
         });
-    return PickResult::Queue();
+    return PickResult::Queue(
+        kDelayTypeConnecting,
+        absl::StrCat("xds_override_host: subchannel for ", idle_address,
+                     " was IDLE, connection requested"));
   }
   // No READY or IDLE subchannels.  If we found a CONNECTING subchannel,
   // queue the pick and wait for the connection attempt to complete.
-  if (found_connecting) {
+  if (!connecting_subchannel_address.empty()) {
     GRPC_TRACE_LOG(xds_override_host_lb, INFO)
         << "Picker override found CONNECTING subchannel";
-    return PickResult::Queue();
+    return PickResult::Queue(
+        kDelayTypeConnecting,
+        absl::StrCat("xds_override_host: waiting for subchannel ",
+                     connecting_subchannel_address, " to connect"));
   }
   // No READY, IDLE, or CONNECTING subchannels found.  If we found an
   // entry that has no subchannel, then queue the pick and trigger
@@ -503,7 +509,10 @@ XdsOverrideHostLb::Picker::PickOverriddenHost(
          address = std::string(address_with_no_subchannel)]() {
           policy->CreateSubchannelForAddress(address);
         });
-    return PickResult::Queue();
+    return PickResult::Queue(
+        kDelayTypeConnecting,
+        absl::StrCat("xds_override_host: creating subchannel for ",
+                     address_with_no_subchannel));
   }
   // No entry found that was not in TRANSIENT_FAILURE.
   return std::nullopt;
@@ -532,9 +541,13 @@ LoadBalancingPolicy::PickResult XdsOverrideHostLb::Picker::Pick(PickArgs args) {
     // Populate the address list in the override host attribute so that
     // the StatefulSession filter can set the cookie.
     if (override_host_attr != nullptr) {
-      MutexLock lock(wrapper->policy()->mu_);
-      wrapper->set_last_used_time();
-      override_host_attr->set_actual_address_list(wrapper->address_list());
+      RefCountedStringValue address_list;
+      if (auto* entry = wrapper->subchannel_entry(); entry != nullptr) {
+        MutexLock lock(wrapper->policy()->mu_);
+        entry->set_last_used_time();
+        address_list = entry->address_list();
+      }
+      override_host_attr->set_actual_address_list(std::move(address_list));
     }
     // Unwrap the subchannel.
     complete_pick->subchannel = wrapper->wrapped_subchannel();

@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
@@ -70,8 +71,9 @@ class RingHashTest : public LoadBalancingPolicyTest {
         {{"ring_hash_experimental", Json::FromObject(fields)}})}));
   }
 
-  RequestHashAttribute* MakeHashAttributeForString(absl::string_view key) {
-    std::string key_str = absl::StrCat(key, "_0");
+  RequestHashAttribute* MakeHashAttributeForString(absl::string_view key,
+                                                   size_t index = 0) {
+    std::string key_str = absl::StrCat(key, "_", index);
     uint64_t hash = XXH64(key_str.data(), key_str.size(), 0);
     attribute_storage_.emplace_back(
         std::make_unique<RequestHashAttribute>(hash));
@@ -93,13 +95,17 @@ TEST_F(RingHashTest, Basic) {
       absl::OkStatus());
   auto picker = ExpectState(GRPC_CHANNEL_IDLE);
   auto* address0_attribute = MakeHashAttribute(kAddresses[0]);
-  ExpectPickQueued(picker.get(), {address0_attribute});
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address0_attribute});
   auto* subchannel = FindSubchannel(kAddresses[0]);
   ASSERT_NE(subchannel, nullptr);
   EXPECT_TRUE(subchannel->ConnectionRequested());
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   picker = ExpectState(GRPC_CHANNEL_CONNECTING);
-  ExpectPickQueued(picker.get(), {address0_attribute});
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address0_attribute});
   EXPECT_EQ(nullptr, FindSubchannel(kAddresses[1]));
   EXPECT_EQ(nullptr, FindSubchannel(kAddresses[2]));
   subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
@@ -116,13 +122,17 @@ TEST_F(RingHashTest, SameAddressListedMultipleTimes) {
       absl::OkStatus());
   auto picker = ExpectState(GRPC_CHANNEL_IDLE);
   auto* address0_attribute = MakeHashAttribute(kAddresses[0]);
-  ExpectPickQueued(picker.get(), {address0_attribute});
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address0_attribute});
   auto* subchannel = FindSubchannel(kAddresses[0]);
   ASSERT_NE(subchannel, nullptr);
   EXPECT_TRUE(subchannel->ConnectionRequested());
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   picker = ExpectState(GRPC_CHANNEL_CONNECTING);
-  ExpectPickQueued(picker.get(), {address0_attribute});
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address0_attribute});
   subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
   picker = ExpectState(GRPC_CHANNEL_READY);
   auto address = ExpectPickComplete(picker.get(), {address0_attribute});
@@ -143,7 +153,9 @@ TEST_F(RingHashTest, MultipleAddressesPerEndpoint) {
   auto picker = ExpectState(GRPC_CHANNEL_IDLE);
   // Normal connection to first address of the first endpoint.
   auto* address0_attribute = MakeHashAttribute(kEndpoint1Addresses[0]);
-  ExpectPickQueued(picker.get(), {address0_attribute});
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address0_attribute});
   auto* subchannel = FindSubchannel(kEndpoint1Addresses[0]);
   ASSERT_NE(subchannel, nullptr);
   EXPECT_TRUE(subchannel->ConnectionRequested());
@@ -152,7 +164,9 @@ TEST_F(RingHashTest, MultipleAddressesPerEndpoint) {
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   picker = ExpectState(GRPC_CHANNEL_CONNECTING);
-  ExpectPickQueued(picker.get(), {address0_attribute});
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address0_attribute});
   subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
   picker = ExpectState(GRPC_CHANNEL_READY);
   auto address = ExpectPickComplete(picker.get(), {address0_attribute});
@@ -164,11 +178,15 @@ TEST_F(RingHashTest, MultipleAddressesPerEndpoint) {
   EXPECT_FALSE(subchannel->ConnectionRequested());
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   // The LB policy will try to reconnect when it gets another pick.
-  ExpectPickQueued(picker.get(), {address0_attribute});
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address0_attribute});
   EXPECT_TRUE(subchannel->ConnectionRequested());
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   picker = ExpectState(GRPC_CHANNEL_CONNECTING);
-  ExpectPickQueued(picker.get(), {address0_attribute});
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address0_attribute});
   // The connection attempt fails.
   subchannel->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
                                    absl::UnavailableError("ugh"));
@@ -177,7 +195,9 @@ TEST_F(RingHashTest, MultipleAddressesPerEndpoint) {
   EXPECT_TRUE(subchannel2->ConnectionRequested());
   subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   picker = ExpectState(GRPC_CHANNEL_CONNECTING);
-  ExpectPickQueued(picker.get(), {address0_attribute});
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address0_attribute});
   subchannel2->SetConnectivityState(GRPC_CHANNEL_READY);
   picker = ExpectState(GRPC_CHANNEL_READY);
   address = ExpectPickComplete(picker.get(), {address0_attribute});
@@ -201,7 +221,9 @@ TEST_F(RingHashTest,
   // Do a pick for subchannel 0.  This will trigger a connection attempt,
   // which will fail.
   auto* address0_attribute = MakeHashAttribute(kAddresses[0]);
-  ExpectPickQueued(picker.get(), {address0_attribute});
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address0_attribute});
   EXPECT_TRUE(subchannels[0]->ConnectionRequested());
   for (size_t i = 1; i < subchannels.size(); ++i) {
     EXPECT_FALSE(subchannels[i]->ConnectionRequested()) << "index " << i;
@@ -329,19 +351,89 @@ TEST_F(RingHashTest, EndpointHashKeys) {
       absl::OkStatus());
   auto picker = ExpectState(GRPC_CHANNEL_IDLE);
   auto* hash_attribute = MakeHashAttributeForString(kHashKeys[1]);
-  ExpectPickQueued(picker.get(), {hash_attribute});
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting, {hash_attribute});
   auto* subchannel = FindSubchannel(kAddresses[1]);
   ASSERT_NE(subchannel, nullptr);
   EXPECT_TRUE(subchannel->ConnectionRequested());
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   picker = ExpectState(GRPC_CHANNEL_CONNECTING);
-  ExpectPickQueued(picker.get(), {hash_attribute});
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting, {hash_attribute});
   EXPECT_EQ(nullptr, FindSubchannel(kAddresses[0]));
   EXPECT_EQ(nullptr, FindSubchannel(kAddresses[2]));
   subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
   picker = ExpectState(GRPC_CHANNEL_READY);
   auto address = ExpectPickComplete(picker.get(), {hash_attribute});
   EXPECT_EQ(address, kAddresses[1]);
+}
+
+class RingHashEndpointHashKeyLengthTest
+    : public RingHashTest,
+      public ::testing::WithParamInterface<size_t> {};
+
+TEST_P(RingHashEndpointHashKeyLengthTest, SingleEndpoint) {
+  constexpr absl::string_view kAddress = "ipv4:127.0.0.1:441";
+  const std::string hash_key(GetParam(), 'a');
+  const std::array<EndpointAddresses, 1> kEndpoints = {MakeEndpointAddresses(
+      {kAddress},
+      ChannelArgs().Set(GRPC_ARG_RING_HASH_ENDPOINT_HASH_KEY, hash_key))};
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate(kEndpoints, MakeRingHashConfig()), lb_policy()),
+      absl::OkStatus());
+  auto picker = ExpectState(GRPC_CHANNEL_IDLE);
+  auto* hash_attribute = MakeHashAttributeForString(hash_key);
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting, {hash_attribute});
+  auto* subchannel = FindSubchannel(kAddress);
+  ASSERT_NE(subchannel, nullptr);
+  EXPECT_TRUE(subchannel->ConnectionRequested());
+  subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  picker = ExpectState(GRPC_CHANNEL_CONNECTING);
+  subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get(), {hash_attribute}), kAddress);
+}
+
+INSTANTIATE_TEST_SUITE_P(EndpointHashKeyLengths,
+                         RingHashEndpointHashKeyLengthTest,
+                         ::testing::Values(100, 192, 193, 194, 195, 196, 391,
+                                           447, 511));
+
+TEST_F(RingHashTest, MultipleLongEndpointHashKeys) {
+  constexpr std::array<size_t, 6> kLengths = {195, 196, 391, 447, 511, 1023};
+  constexpr std::array<absl::string_view, 6> kAddresses = {
+      "ipv4:127.0.0.1:441", "ipv4:127.0.0.1:442", "ipv4:127.0.0.1:443",
+      "ipv4:127.0.0.1:444", "ipv4:127.0.0.1:445", "ipv4:127.0.0.1:446"};
+  std::vector<std::string> hash_keys;
+  std::vector<EndpointAddresses> endpoints;
+  hash_keys.reserve(kLengths.size());
+  endpoints.reserve(kLengths.size());
+  for (size_t i = 0; i < kLengths.size(); ++i) {
+    hash_keys.emplace_back(kLengths[i], static_cast<char>('a' + i));
+    endpoints.push_back(MakeEndpointAddresses(
+        {kAddresses[i]},
+        ChannelArgs().Set(GRPC_ARG_RING_HASH_ENDPOINT_HASH_KEY, hash_keys[i])));
+  }
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate(endpoints, MakeRingHashConfig()), lb_policy()),
+      absl::OkStatus());
+  auto picker = ExpectState(GRPC_CHANNEL_IDLE);
+  for (size_t i = 0; i < kLengths.size(); ++i) {
+    auto* hash_attr_0 = MakeHashAttributeForString(hash_keys[i], 0);
+    ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                     LoadBalancingPolicy::kDelayTypeConnecting, {hash_attr_0});
+    auto* subchannel = FindSubchannel(kAddresses[i]);
+    ASSERT_NE(subchannel, nullptr);
+    EXPECT_TRUE(subchannel->ConnectionRequested());
+    subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+    picker = ExpectState(i == 0 ? GRPC_CHANNEL_CONNECTING : GRPC_CHANNEL_READY);
+    subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
+    picker = ExpectState(GRPC_CHANNEL_READY);
+    EXPECT_EQ(ExpectPickComplete(picker.get(), {hash_attr_0}), kAddresses[i]);
+    auto* hash_attr_10 = MakeHashAttributeForString(hash_keys[i], 10);
+    EXPECT_EQ(ExpectPickComplete(picker.get(), {hash_attr_10}), kAddresses[i]);
+  }
 }
 
 TEST_F(RingHashTest, PickFailsWithoutRequestHashAttribute) {
@@ -381,13 +473,16 @@ TEST_F(RingHashTest, RequestHashHeader) {
   std::string hash_key =
       absl::StrCat(absl::StripPrefix(kAddresses[0], "ipv4:"), "_0");
   std::map<std::string, std::string> metadata = {{"foo", hash_key}};
-  ExpectPickQueued(picker.get(), /*call_attributes=*/{}, metadata);
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   /*call_attributes=*/{}, metadata);
   auto* subchannel = FindSubchannel(kAddresses[0]);
   ASSERT_NE(subchannel, nullptr);
   EXPECT_TRUE(subchannel->ConnectionRequested());
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   picker = ExpectState(GRPC_CHANNEL_CONNECTING);
-  ExpectPickQueued(picker.get(), {}, metadata);
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting, {}, metadata);
   EXPECT_EQ(nullptr, FindSubchannel(kAddresses[1]));
   EXPECT_EQ(nullptr, FindSubchannel(kAddresses[2]));
   subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
@@ -404,7 +499,7 @@ TEST_F(RingHashTest, RequestHashHeaderNotPresent) {
                   lb_policy()),
       absl::OkStatus());
   auto picker = ExpectState(GRPC_CHANNEL_IDLE);
-  ExpectPickQueued(picker.get());
+  ExpectPickQueued(picker.get(), "ring_hash: random endpoint connecting");
   // It will randomly pick one.
   size_t index = 0;
   SubchannelState* subchannel = nullptr;
@@ -419,7 +514,7 @@ TEST_F(RingHashTest, RequestHashHeaderNotPresent) {
   EXPECT_TRUE(subchannel->ConnectionRequested());
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   picker = ExpectState(GRPC_CHANNEL_CONNECTING);
-  ExpectPickQueued(picker.get());
+  ExpectPickQueued(picker.get(), "ring_hash: random endpoint connecting");
   // No other subchannels should have been created yet.
   for (size_t i = 0; i < kAddresses.size(); ++i) {
     if (i != index) EXPECT_EQ(nullptr, FindSubchannel(kAddresses[i]));
@@ -428,6 +523,36 @@ TEST_F(RingHashTest, RequestHashHeaderNotPresent) {
   picker = ExpectState(GRPC_CHANNEL_READY);
   auto address = ExpectPickComplete(picker.get());
   EXPECT_EQ(address, kAddresses[index]);
+}
+
+TEST_F(RingHashTest, FallbackDelayReason) {
+  const std::array<absl::string_view, 2> kAddresses = {"ipv4:127.0.0.1:441",
+                                                       "ipv4:127.0.0.1:442"};
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate(kAddresses, MakeRingHashConfig()), lb_policy()),
+      absl::OkStatus());
+  auto picker = ExpectState(GRPC_CHANNEL_IDLE);
+  auto* address0_attribute = MakeHashAttribute(kAddresses[0]);
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address0_attribute});
+  auto* subchannel0 = FindSubchannel(kAddresses[0]);
+  ASSERT_NE(subchannel0, nullptr);
+  EXPECT_TRUE(subchannel0->ConnectionRequested());
+  subchannel0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  picker = ExpectState(GRPC_CHANNEL_CONNECTING);
+  subchannel0->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                                    absl::UnavailableError("sc0 failed"));
+  ExpectReresolutionRequest();
+  picker = ExpectState(GRPC_CHANNEL_CONNECTING);
+  auto* subchannel1 = FindSubchannel(kAddresses[1]);
+  ASSERT_NE(subchannel1, nullptr);
+  EXPECT_TRUE(subchannel1->ConnectionRequested());
+  subchannel1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  picker = ExpectState(GRPC_CHANNEL_CONNECTING);
+  ExpectPickQueued(picker.get(), "ring_hash: fallback endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address0_attribute});
 }
 
 }  // namespace

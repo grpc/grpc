@@ -20,10 +20,13 @@
 #include <optional>
 
 #include "src/core/util/env.h"
+#include "absl/flags/flag.h"
 #include "absl/flags/marshalling.h"
 #include "absl/log/check.h"
 #include "absl/strings/numbers.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/types/optional.h"
 
 namespace grpc_core {
 
@@ -75,6 +78,25 @@ bool LoadConfigFromEnv(absl::string_view environment_variable,
             error.c_str());
   }
   return default_value;
+}
+
+bool AbslParseFlag(absl::string_view text, ConfigDoubleFlag* dst,
+                   std::string* error) {
+  return absl::ParseFlag(text, &dst->value, error);
+}
+
+std::string AbslUnparseFlag(ConfigDoubleFlag val) {
+  return absl::StrCat(absl::SixDigits(val.value));
+}
+
+double LoadConfig(const absl::Flag<absl::optional<ConfigDoubleFlag>>& flag,
+                  absl::string_view environment_variable,
+                  const absl::optional<double>& override,
+                  double default_value) {
+  if (override.has_value()) return *override;
+  auto from_flag = absl::GetFlag(flag);
+  if (from_flag.has_value()) return from_flag->value;
+  return LoadConfigFromEnv(environment_variable, default_value);
 }
 
 std::string LoadConfig(const absl::Flag<std::vector<std::string>>& flag,

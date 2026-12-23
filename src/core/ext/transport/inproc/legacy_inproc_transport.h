@@ -18,10 +18,20 @@
 #include <grpc/grpc.h>
 #include <grpc/support/port_platform.h>
 
+#include <utility>
+
 #include "src/core/lib/debug/trace.h"
+#include "src/core/lib/transport/transport.h"
 
 grpc_channel* grpc_legacy_inproc_channel_create(grpc_server* server,
                                                 const grpc_channel_args* args,
                                                 void* reserved);
+
+namespace grpc_core {
+
+std::pair<OrphanablePtr<Transport>, OrphanablePtr<Transport>>
+MakeLegacyInProcessTransportPair();
+
+}  // namespace grpc_core
 
 #endif  // GRPC_SRC_CORE_EXT_TRANSPORT_INPROC_LEGACY_INPROC_TRANSPORT_H

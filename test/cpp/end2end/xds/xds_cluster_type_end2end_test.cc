@@ -15,6 +15,7 @@
 
 #include <grpc/event_engine/endpoint_config.h>
 
+#include <string>
 #include <vector>
 
 #include "envoy/extensions/clusters/aggregate/v3/cluster.pb.h"
@@ -35,6 +36,7 @@
 #include "absl/log/log.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 
 namespace grpc {
 namespace testing {
@@ -836,6 +838,187 @@ TEST_P(AggregateClusterTest, UnderlyingClusterDoesNotExist) {
                            "CDS resource new_cluster_2: does not exist "
                            "\\(node ID:xds_end2end_test\\); "
                            "xDS node ID:xds_end2end_test"));
+}
+
+//
+// cluster type transition tests
+//
+
+class ClusterTypeSwitchTest : public ClusterTypeTest {
+ protected:
+  void SetUp() override {}  // Individual tests configure CDS/EDS before init.
+
+  Cluster MakeAggregateCluster(absl::string_view cluster_name,
+                               const std::vector<std::string>& leaf_clusters) {
+    Cluster cluster = default_cluster_;
+    cluster.set_name(std::string(cluster_name));
+    cluster.clear_type();
+    cluster.clear_eds_cluster_config();
+    auto* custom_cluster = cluster.mutable_cluster_type();
+    custom_cluster->set_name("envoy.clusters.aggregate");
+    ClusterConfig cluster_config;
+    for (const auto& leaf : leaf_clusters) {
+      cluster_config.add_clusters(leaf);
+    }
+    custom_cluster->mutable_typed_config()->PackFrom(cluster_config);
+    return cluster;
+  }
+
+  Cluster MakeLogicalDnsCluster(absl::string_view cluster_name) {
+    Cluster cluster = default_cluster_;
+    cluster.set_name(std::string(cluster_name));
+    cluster.clear_eds_cluster_config();
+    cluster.set_type(Cluster::LOGICAL_DNS);
+    auto* address = cluster.mutable_load_assignment()
+                        ->add_endpoints()
+                        ->add_lb_endpoints()
+                        ->mutable_endpoint()
+                        ->mutable_address()
+                        ->mutable_socket_address();
+    address->set_address(kServerName);
+    address->set_port_value(443);
+    return cluster;
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(XdsTest, ClusterTypeSwitchTest,
+                         ::testing::Values(XdsTestType()), &XdsTestType::Name);
+
+TEST_P(ClusterTypeSwitchTest, EdsToAggregateAndBack) {
+  CreateAndStartBackends(3);
+  constexpr char kChildClusterName[] = "child_cluster_1";
+  constexpr char kChildEdsServiceName[] = "child_eds_service_1";
+  // Start with default_cluster_ as an EDS leaf cluster pointing to backend 0.
+  balancer_->ads_service()->SetEdsResource(BuildEdsResource(
+      EdsResourceArgs({{"locality0", CreateEndpointsForBackends(0, 1)}})));
+  LogicalDnsInitClient();
+  WaitForBackend(DEBUG_LOCATION, 0);
+  // Switch default_cluster_ to an aggregate cluster referencing backend 1.
+  balancer_->ads_service()->SetEdsResource(BuildEdsResource(
+      EdsResourceArgs({{"locality0", CreateEndpointsForBackends(1, 2)}}),
+      kChildEdsServiceName));
+  Cluster child_cluster = default_cluster_;
+  child_cluster.set_name(kChildClusterName);
+  child_cluster.mutable_eds_cluster_config()->set_service_name(
+      kChildEdsServiceName);
+  balancer_->ads_service()->SetCdsResource(child_cluster);
+  balancer_->ads_service()->SetCdsResource(
+      MakeAggregateCluster(default_cluster_.name(), {kChildClusterName}));
+  WaitForBackend(DEBUG_LOCATION, 1);
+  auto response_state = balancer_->ads_service()->cds_response_state();
+  ASSERT_TRUE(response_state.has_value());
+  EXPECT_EQ(response_state->state, AdsServiceImpl::ResponseState::ACKED);
+  // Switch default_cluster_ back to an EDS leaf cluster pointing to backend 2.
+  balancer_->ads_service()->SetEdsResource(BuildEdsResource(
+      EdsResourceArgs({{"locality0", CreateEndpointsForBackends(2, 3)}})));
+  balancer_->ads_service()->SetCdsResource(default_cluster_);
+  WaitForBackend(DEBUG_LOCATION, 2);
+  response_state = balancer_->ads_service()->cds_response_state();
+  ASSERT_TRUE(response_state.has_value());
+  EXPECT_EQ(response_state->state, AdsServiceImpl::ResponseState::ACKED);
+}
+
+TEST_P(ClusterTypeSwitchTest, AggregateToEds) {
+  CreateAndStartBackends(2);
+  constexpr char kChildClusterName[] = "child_cluster_1";
+  constexpr char kChildEdsServiceName[] = "child_eds_service_1";
+  // Start with default_cluster_ as an aggregate cluster referencing backend 0.
+  balancer_->ads_service()->SetEdsResource(BuildEdsResource(
+      EdsResourceArgs({{"locality0", CreateEndpointsForBackends(0, 1)}}),
+      kChildEdsServiceName));
+  Cluster child_cluster = default_cluster_;
+  child_cluster.set_name(kChildClusterName);
+  child_cluster.mutable_eds_cluster_config()->set_service_name(
+      kChildEdsServiceName);
+  balancer_->ads_service()->SetCdsResource(child_cluster);
+  balancer_->ads_service()->SetCdsResource(
+      MakeAggregateCluster(default_cluster_.name(), {kChildClusterName}));
+  LogicalDnsInitClient();
+  WaitForBackend(DEBUG_LOCATION, 0);
+  // Switch default_cluster_ to an EDS leaf cluster pointing to backend 1.
+  balancer_->ads_service()->SetEdsResource(BuildEdsResource(
+      EdsResourceArgs({{"locality0", CreateEndpointsForBackends(1, 2)}})));
+  balancer_->ads_service()->SetCdsResource(default_cluster_);
+  WaitForBackend(DEBUG_LOCATION, 1);
+  auto response_state = balancer_->ads_service()->cds_response_state();
+  ASSERT_TRUE(response_state.has_value());
+  EXPECT_EQ(response_state->state, AdsServiceImpl::ResponseState::ACKED);
+}
+
+TEST_P(ClusterTypeSwitchTest, LogicalDnsToAggregateAndBack) {
+  CreateAndStartBackends(2);
+  constexpr char kChildClusterName[] = "child_cluster_1";
+  constexpr char kChildEdsServiceName[] = "child_eds_service_1";
+  // Start with default_cluster_ as a LOGICAL_DNS cluster pointing to backend 0.
+  balancer_->ads_service()->SetCdsResource(
+      MakeLogicalDnsCluster(default_cluster_.name()));
+  LogicalDnsInitClient();
+  {
+    grpc_core::ExecCtx exec_ctx;
+    grpc_core::Resolver::Result result;
+    result.addresses = CreateAddressListFromPortList(GetBackendPorts(0, 1));
+    logical_dns_cluster_resolver_response_generator_->SetResponseSynchronously(
+        std::move(result));
+  }
+  WaitForBackend(DEBUG_LOCATION, 0);
+  // Switch default_cluster_ to an aggregate cluster referencing backend 1.
+  balancer_->ads_service()->SetEdsResource(BuildEdsResource(
+      EdsResourceArgs({{"locality0", CreateEndpointsForBackends(1, 2)}}),
+      kChildEdsServiceName));
+  Cluster child_cluster = default_cluster_;
+  child_cluster.set_name(kChildClusterName);
+  child_cluster.mutable_eds_cluster_config()->set_service_name(
+      kChildEdsServiceName);
+  balancer_->ads_service()->SetCdsResource(child_cluster);
+  balancer_->ads_service()->SetCdsResource(
+      MakeAggregateCluster(default_cluster_.name(), {kChildClusterName}));
+  WaitForBackend(DEBUG_LOCATION, 1);
+  // Switch default_cluster_ back to LOGICAL_DNS pointing to backend 0.
+  balancer_->ads_service()->SetCdsResource(
+      MakeLogicalDnsCluster(default_cluster_.name()));
+  {
+    grpc_core::ExecCtx exec_ctx;
+    grpc_core::Resolver::Result result;
+    result.addresses = CreateAddressListFromPortList(GetBackendPorts(0, 1));
+    logical_dns_cluster_resolver_response_generator_->SetResponseSynchronously(
+        std::move(result));
+  }
+  WaitForBackend(DEBUG_LOCATION, 0);
+}
+
+TEST_P(ClusterTypeSwitchTest, GracefulSwitchFromEdsToAggregate) {
+  CreateAndStartBackends(2);
+  constexpr char kChildClusterName[] = "child_cluster_1";
+  constexpr char kChildEdsServiceName[] = "child_eds_service_1";
+  // Start with default_cluster_ as an EDS leaf cluster pointing to backend 0.
+  balancer_->ads_service()->SetEdsResource(BuildEdsResource(
+      EdsResourceArgs({{"locality0", CreateEndpointsForBackends(0, 1)}})));
+  LogicalDnsInitClient();
+  WaitForBackend(DEBUG_LOCATION, 0);
+  // Hold connections to backend 1 so the aggregate cluster stays in CONNECTING.
+  ConnectionAttemptInjector injector;
+  auto hold1 = injector.AddHold(backends_[1]->port());
+  // Switch default_cluster_ to an aggregate cluster referencing backend 1.
+  balancer_->ads_service()->SetEdsResource(BuildEdsResource(
+      EdsResourceArgs({{"locality0", CreateEndpointsForBackends(1, 2)}}),
+      kChildEdsServiceName));
+  Cluster child_cluster = default_cluster_;
+  child_cluster.set_name(kChildClusterName);
+  child_cluster.mutable_eds_cluster_config()->set_service_name(
+      kChildEdsServiceName);
+  balancer_->ads_service()->SetCdsResource(child_cluster);
+  balancer_->ads_service()->SetCdsResource(
+      MakeAggregateCluster(default_cluster_.name(), {kChildClusterName}));
+  // Wait for the new child policy to start connecting to backend 1.
+  hold1->Wait();
+  // While the new child policy is CONNECTING, traffic continues to backend 0.
+  ResetBackendCounters();
+  CheckRpcSendOk(DEBUG_LOCATION, 5);
+  EXPECT_EQ(backends_[0]->backend_service()->request_count(), 5);
+  EXPECT_EQ(backends_[1]->backend_service()->request_count(), 0);
+  // Allow the connection to backend 1 to complete and verify seamless cutover.
+  hold1->Resume();
+  WaitForBackend(DEBUG_LOCATION, 1);
 }
 
 }  // namespace
