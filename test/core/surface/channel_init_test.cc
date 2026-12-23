@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "src/core/call/call_arena_allocator.h"
+#include "src/core/call/filter_fusion.h"
 #include "src/core/lib/channel/channel_stack.h"
 #include "src/core/lib/channel/channel_stack_builder_impl.h"
 #include "src/core/lib/channel/promise_based_filter.h"
@@ -140,6 +141,32 @@ class V3FilterC : public ImplementChannelFilter<V3FilterC>,
 
 const grpc_channel_filter V3FilterC::kFilter =
     MakePromiseBasedFilter<V3FilterC, FilterEndpoint::kServer>();
+
+class MockServerCompressionFilter
+    : public ImplementChannelFilter<MockServerCompressionFilter>,
+      public OrderTrackingV3Filter<MockServerCompressionFilter> {
+ public:
+  using Call = NoOpCall;
+  static const grpc_channel_filter kFilter;
+  static absl::string_view TypeName() { return "compression"; }
+};
+
+const grpc_channel_filter MockServerCompressionFilter::kFilter =
+    MakePromiseBasedFilter<MockServerCompressionFilter,
+                           FilterEndpoint::kServer>();
+
+class MockServerMessageSizeFilter
+    : public ImplementChannelFilter<MockServerMessageSizeFilter>,
+      public OrderTrackingV3Filter<MockServerMessageSizeFilter> {
+ public:
+  using Call = NoOpCall;
+  static const grpc_channel_filter kFilter;
+  static absl::string_view TypeName() { return "message_size"; }
+};
+
+const grpc_channel_filter MockServerMessageSizeFilter::kFilter =
+    MakePromiseBasedFilter<MockServerMessageSizeFilter,
+                           FilterEndpoint::kServer>();
 
 TEST(ChannelInitTest, Empty) {
   ChannelInit::Builder b;
@@ -659,21 +686,22 @@ TEST(ChannelInitServerV3FilterTest, UnconstrainedTieBreakingPreserved) {
 }
 
 TEST(ChannelInitServerV3FilterTest, FusedFiltersWithServerSideOrdering) {
+  using FusedFilters =
+      FusedFilter<FilterEndpoint::kServer, 0, MockServerMessageSizeFilter,
+                  MockServerCompressionFilter>;
   auto build_channel_init = [](bool fix_v3_filter_stack_server_side_ordering) {
+    // Mimics logic in src/core/ext/filters/http/http_filters_plugin.cc
     ChannelInit::Builder b{fix_v3_filter_stack_server_side_ordering};
-    auto& reg_a = b.RegisterFilter<V3FilterA>(GRPC_SERVER_CHANNEL);
-    auto& reg_b = b.RegisterFilter<V3FilterB>(GRPC_SERVER_CHANNEL);
-    b.RegisterFilter<V3FilterC>(GRPC_SERVER_CHANNEL);
+    auto& compression_reg =
+        b.RegisterFilter<MockServerCompressionFilter>(GRPC_SERVER_CHANNEL);
+    b.RegisterFilter<MockServerMessageSizeFilter>(GRPC_SERVER_CHANNEL);
     if (fix_v3_filter_stack_server_side_ordering) {
-      reg_a.After<V3FilterB>();
-      reg_b.After<V3FilterC>();
+      compression_reg.Before<MockServerMessageSizeFilter>();
     } else {
-      reg_a.Before<V3FilterB>();
-      reg_b.Before<V3FilterC>();
+      compression_reg.After<MockServerMessageSizeFilter>();
     }
     b.RegisterFilter(GRPC_SERVER_CHANNEL, FilterNamed("terminator")).Terminal();
-    b.RegisterFusedFilter(GRPC_SERVER_CHANNEL, FilterNamed("A+B+C"));
-    b.RegisterFusedFilter(GRPC_SERVER_CHANNEL, FilterNamed("C+B+A"));
+    b.RegisterFusedFilter(GRPC_SERVER_CHANNEL, &FusedFilters::kFilter);
     return b.Build();
   };
 
@@ -689,20 +717,26 @@ TEST(ChannelInitServerV3FilterTest, FusedFiltersWithServerSideOrdering) {
   {
     auto init =
         build_channel_init(/*fix_v3_filter_stack_server_side_ordering=*/false);
-    EXPECT_EQ(GetFilterNames(init, GRPC_SERVER_CHANNEL, ChannelArgs()),
-              std::vector<std::string>({"A+B+C", "terminator"}));
-    EXPECT_EQ(get_v3_order(init), std::vector<std::string>({"A", "B", "C"}));
+    EXPECT_EQ(
+        GetFilterNames(init, GRPC_SERVER_CHANNEL, ChannelArgs()),
+        std::vector<std::string>({"message_size+compression", "terminator"}));
+    // The current incorrect behavior.
+    EXPECT_EQ(get_v3_order(init),
+              std::vector<std::string>({"message_size", "compression"}));
   }
 
   {
     auto init =
         build_channel_init(/*fix_v3_filter_stack_server_side_ordering=*/true);
-    // V1 CreateStack still uses V1 compat ordering and fuses A+B+C.
-    EXPECT_EQ(GetFilterNames(init, GRPC_SERVER_CHANNEL, ChannelArgs()),
-              std::vector<std::string>({"A+B+C", "terminator"}));
+    // V1 CreateStack still uses V1 compat ordering and fuses
+    // MockServerCompressionFilter+MockServerMessageSizeFilter.
+    EXPECT_EQ(
+        GetFilterNames(init, GRPC_SERVER_CHANNEL, ChannelArgs()),
+        std::vector<std::string>({"message_size+compression", "terminator"}));
     // V3 AddToInterceptionChainBuilder does not fuse filters and uses the
     // reversed V3 ordering.
-    EXPECT_EQ(get_v3_order(init), std::vector<std::string>({"C", "B", "A"}));
+    EXPECT_EQ(get_v3_order(init),
+              std::vector<std::string>({"compression", "message_size"}));
   }
 }
 
