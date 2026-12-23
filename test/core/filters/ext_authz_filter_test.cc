@@ -273,7 +273,7 @@ class ExtAuthzFilterTest : public FilterTest {
     ASSERT_TRUE(chain_status.ok()) << chain_status;
   }
 
-  // Registers stats_plugin() for the data plane channel whose target is
+  // Registers stats_plugin_ for the data plane channel whose target is
   // GRPC_ARG_SERVER_URI in `args` (or for the server, if `args` sets
   // GRPC_ARG_IS_SERVER_FILTER_STACK) and returns `args` with its stats plugin
   // group added, to be passed to Init().
@@ -294,11 +294,6 @@ class ExtAuthzFilterTest : public FilterTest {
                       args)));
     }
     return args.SetObject(stats_plugin_group_);
-  }
-
-  // The stats plugin registered by AddStatsPlugin().
-  const std::shared_ptr<FakeStatsPlugin>& stats_plugin() const {
-    return stats_plugin_;
   }
 
   // Builds an auth context with the peer and local X.509 properties that
@@ -428,6 +423,9 @@ class ExtAuthzFilterTest : public FilterTest {
     return ExtAuthzRequest(std::move(call), std::move(request));
   }
 
+  // Set by AddStatsPlugin().
+  std::shared_ptr<FakeStatsPlugin> stats_plugin_;
+
  private:
   // Drops everything holding a ref to event_engine() before YodelTest waits
   // for it to have a single owner. Runs after FilterTest has torn down the
@@ -458,8 +456,6 @@ class ExtAuthzFilterTest : public FilterTest {
                                     /*channel_creds_config=*/nullptr,
                                     /*call_creds_configs=*/{}};
   RefCountedPtr<FakeXdsTransportFactory> transport_factory_;
-  // Set by AddStatsPlugin().
-  std::shared_ptr<FakeStatsPlugin> stats_plugin_;
   // Set by AddStatsPlugin(). Held for the whole test, as a channel holds it via
   // its args: the filter's metrics are only visible to the stats plugin while
   // the group's collection scope is alive.
@@ -495,7 +491,7 @@ FILTER_TEST(ExtAuthzFilterTest, FilterDisabledAllows) {
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
   EXPECT_THAT(
-      stats_plugin(),
+      stats_plugin_,
       HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
                                                    /*failed=*/0,
                                                    /*filter_disabled=*/1}));
@@ -515,7 +511,7 @@ FILTER_TEST(ExtAuthzFilterTest, FilterDisabledWithDenyAtDisableFails) {
   EXPECT_EQ(PullServerTrailingStatus(client),
             absl::UnavailableError(kDisabledErrorMessage));
   EXPECT_THAT(
-      stats_plugin(),
+      stats_plugin_,
       HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
                                                    /*failed=*/0,
                                                    /*filter_disabled=*/1}));
@@ -562,7 +558,7 @@ FILTER_TEST(ExtAuthzFilterTest, TransportFailureWithFailureModeDeny) {
             absl::UnavailableError(
                 absl::StrCat("INTERNAL: ", kTransportErrorMessage)));
   EXPECT_THAT(
-      stats_plugin(),
+      stats_plugin_,
       HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
                                                    /*failed=*/1,
                                                    /*filter_disabled=*/0}));
@@ -589,7 +585,7 @@ FILTER_TEST(ExtAuthzFilterTest, TransportFailureWithFailureModeAllow) {
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
   EXPECT_THAT(
-      stats_plugin(),
+      stats_plugin_,
       HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
                                                    /*failed=*/1,
                                                    /*filter_disabled=*/0}));
@@ -782,7 +778,7 @@ FILTER_TEST(ExtAuthzFilterTest, OkResponseAllows) {
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
   EXPECT_THAT(
-      stats_plugin(),
+      stats_plugin_,
       HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
                                                    /*failed=*/0,
                                                    /*filter_disabled=*/0}));
@@ -952,7 +948,7 @@ FILTER_TEST(ExtAuthzFilterTest, DeniedResponseFails) {
           HasMetadataKeyValue(kCustomHeaderKey, kCustomHeaderValue),
           HasMetadataKeyValue(kCustomHeaderKey2, kCustomHeaderValue2)))));
   EXPECT_THAT(
-      stats_plugin(),
+      stats_plugin_,
       HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
                                                    /*failed=*/0,
                                                    /*filter_disabled=*/0}));
@@ -1006,7 +1002,7 @@ FILTER_TEST(ExtAuthzFilterTest,
             absl::UnavailableError(absl::StrCat(
                 "INTERNAL: ", kForbiddenHeaderMutationErrorMessage)));
   EXPECT_THAT(
-      stats_plugin(),
+      stats_plugin_,
       HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
                                                    /*failed=*/1,
                                                    /*filter_disabled=*/0}));
@@ -1040,7 +1036,7 @@ FILTER_TEST(ExtAuthzFilterTest,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
   EXPECT_THAT(
-      stats_plugin(),
+      stats_plugin_,
       HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
                                                    /*failed=*/1,
                                                    /*filter_disabled=*/0}));
@@ -1177,7 +1173,7 @@ FILTER_TEST(ExtAuthzFilterTest,
             absl::UnavailableError(absl::StrCat(
                 "INTERNAL: ", kForbiddenHeaderMutationErrorMessage)));
   EXPECT_THAT(
-      stats_plugin(),
+      stats_plugin_,
       HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/0, /*denied=*/1,
                                                    /*failed=*/1,
                                                    /*filter_disabled=*/0}));
@@ -1215,7 +1211,7 @@ FILTER_TEST(ExtAuthzFilterTest,
               IsOkAndHolds(Pointee(AllOf(HasMetadataResult(absl::OkStatus()),
                                          LacksMetadataKey(kCustomHeaderKey)))));
   EXPECT_THAT(
-      stats_plugin(),
+      stats_plugin_,
       HasClientMetrics(kServerUri, ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
                                                    /*failed=*/1,
                                                    /*filter_disabled=*/0}));
@@ -1453,11 +1449,11 @@ FILTER_TEST(ExtAuthzFilterTest, ServerSideMetrics) {
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
   // The server metrics have no labels. Only allowed_rpcs was incremented.
-  EXPECT_THAT(stats_plugin(),
+  EXPECT_THAT(stats_plugin_,
               HasServerMetrics(ExtAuthzMetrics{/*allowed=*/1, /*denied=*/0,
                                                /*failed=*/0,
                                                /*filter_disabled=*/0}));
-  EXPECT_EQ(stats_plugin()->GetUInt64MetricValueByName(
+  EXPECT_EQ(stats_plugin_->GetUInt64MetricValueByName(
                 "grpc.client_ext_authz.allowed_rpcs", {kServerUri}),
             std::nullopt);
   WaitForAllPendingWork();
