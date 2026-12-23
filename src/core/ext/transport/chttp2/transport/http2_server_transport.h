@@ -274,7 +274,12 @@ class Http2ServerTransport final : public ServerTransport,
   Http2Status ProcessIncomingMetadata(T&& frame,
                                       const RefCountedPtr<Stream>& stream);
 
+  absl::Status ProcessFrameHeader(Slice header_bytes);
+  absl::Status ProcessFramePayload(absl::StatusOr<SliceBuffer>&& payload);
   auto ReadAndProcessOneFrame();
+  void OnHandshakeReadBufferDrained();
+  auto DrainHandshakeReadBuffer(size_t initial_buffered_bytes);
+  void SpawnReadLoop();
 
   // Returns a promise to keep reading in a Loop till a fail/close is received.
   auto ReadLoop();
@@ -670,6 +675,8 @@ class Http2ServerTransport final : public ServerTransport,
   void ReadChannelArgs(const ChannelArgs& channel_args,
                        TransportChannelArgs& args);
 
+  void MaybeInitializeSecurityFrameHandler();
+
   auto SecurityFrameLoop() {
     GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::SecurityFrameLoop Factory";
     return AssertResultType<Empty>(Loop([this]() {
@@ -781,6 +788,9 @@ class Http2ServerTransport final : public ServerTransport,
 
   HPackCompressor encoder_;
   TransportShutdownTracker shutdown_tracker_;
+
+  // TODO(roth): Remove this as part of removing the
+  // server_connection_management experiment.
   absl::AnyInvocable<void()> on_close_callback_;
 
   ConnectivityStateTracker state_tracker_ ABSL_GUARDED_BY(transport_mutex_){
