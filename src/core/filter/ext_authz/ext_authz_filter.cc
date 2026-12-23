@@ -463,8 +463,14 @@ auto ExtAuthzFilter::Call::Authorize(ClientMetadata& md,
   // The alias is needed because ExtAuthzFilter::Call shadows the core Call
   // type in this scope.
   using CoreCall = ::grpc_core::Call;
-  const Duration elapsed = Duration::FromTimespec(gpr_cycle_counter_sub(
-      gpr_get_cycle_counter(), GetContext<CoreCall>()->start_time()));
+  // In the v3 server stack, the core Call is not created until the client's
+  // initial metadata has passed through all of the filters, so there is no
+  // Call here. In that case, we use the current time, as allowed by gRFC A92.
+  Duration elapsed;
+  if (auto* call = MaybeGetContext<CoreCall>(); call != nullptr) {
+    elapsed = Duration::FromTimespec(
+        gpr_cycle_counter_sub(gpr_get_cycle_counter(), call->start_time()));
+  }
   params.start_time =
       Timestamp::FromTimespecRoundDown(gpr_now(GPR_CLOCK_MONOTONIC)) - elapsed;
   // Used to populate AttributeContext.source on the server side.
