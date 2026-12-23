@@ -661,7 +661,6 @@ grpc_cc_test(
     deps = [
         "//:channel_arg_names",
         "//:config",
-        "//:config_vars",
         "//:debug_location",
         "//:exec_ctx",
         "//:gpr",
