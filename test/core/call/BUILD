@@ -190,7 +190,9 @@ grpc_cc_test(
     deps = [
         "//:grpc_base",
         "//src/core:call_final_info",
+        "//src/core:channelz_property_list",
         "//src/core:filter_fusion",
+        "//src/core:json",
     ],
 )
 
