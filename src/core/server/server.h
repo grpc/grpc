@@ -871,10 +871,13 @@ class Server : public ServerInterface,
     // connection in ListenerState / Server.
     void SetTransport(OrphanablePtr<ServerTransport> transport);
 
-    // Starts call acceptance (for v3, via SetCallDestination()) and the
-    // connectivity watch after registration (step 3).  Returns false if the
-    // connection was already disconnected or closed before starting (in which
-    // case the transport is not started).
+    // Starts the connection after registration (step 3): starts the
+    // connectivity watch and, for v3 connections (where `call_destination` is
+    // non-null), starts call acceptance via SetCallDestination().  For v1
+    // connections, `call_destination` must be null; call acceptance/reading
+    // does not start here (it begins when the caller starts the transport).
+    // Returns false if the connection was already disconnected or closed before
+    // starting (in which case the transport is not started).
     bool Start(const std::shared_ptr<Connection>& self,
                RefCountedPtr<ListenerState> listener_state,
                RefCountedPtr<UnstartedCallDestination> call_destination);

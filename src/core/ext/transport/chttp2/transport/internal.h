@@ -498,6 +498,10 @@ struct grpc_chttp2_transport final : public grpc_core::FilterStackTransport,
   int min_tarpit_duration_ms;
   int max_tarpit_duration_ms;
   bool allow_tarpit;
+  // True for a PADDED HEADERS frame until its leading Pad Length byte is read.
+  bool incoming_header_pad_length_pending = false;
+  // Trailing padding bytes to strip from the current HEADERS frame.
+  uint8_t incoming_header_pad_length = 0;
 
   grpc_chttp2_stream* incoming_stream = nullptr;
   // active parser

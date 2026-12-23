@@ -575,8 +575,25 @@ std::vector<CoreTestConfiguration> End2endTestConfigs() {
             "",
             /* exclude_specific_tests */
             GRPC_HTTP2_PH2_SERVER_AVOID_LIST},
-        // TODO(akshitpatel) : [PH2][P1] : Re-enable SslProxy fixture for PH2
-        // server once the proxy bug is fixed.
+        CoreTestConfiguration{
+            /*name=*/GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_SSL_PROXY,
+            /*feature_mask=*/FEATURE_MASK_SUPPORTS_CLIENT_CHANNEL |
+                FEATURE_MASK_IS_SECURE |
+                FEATURE_MASK_SUPPORTS_REQUEST_PROXYING |
+                FEATURE_MASK_SUPPORTS_PER_CALL_CREDENTIALS |
+                FEATURE_MASK_DO_NOT_FUZZ | GRPC_HTTP2_PH2_FEATURE_MASK,
+            "foo.test.google.fr",
+            [](const ChannelArgs& client_args, const ChannelArgs& server_args) {
+              return std::make_unique<SslProxyFixture>(client_args,
+                                                       server_args);
+            },
+            // TODO(akshitpatel) : [PH2][P3] : Add all test suites for proxy.
+            /* include_test_suites */
+            SECURE_SUITE,
+            /* include_specific_tests */
+            "",
+            /* exclude_specific_tests */
+            GRPC_HTTP2_PH2_SERVER_AVOID_LIST},
         CoreTestConfiguration{
             /*name=*/
             GRPC_HTTP2_CHTTP2_CLIENT_PH2_SERVER_CONFIG_SIMPLE_SSL_WITH_OAUTH2_FULLSTACK_TLS12,

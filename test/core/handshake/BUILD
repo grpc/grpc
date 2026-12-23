@@ -237,6 +237,7 @@ grpc_cc_test(
     name = "secure_endpoint_read_coalescing_test",
     srcs = ["secure_endpoint_read_coalescing_test.cc"],
     external_deps = [
+        "absl/functional:any_invocable",
         "absl/status",
         "absl/strings",
         "absl/strings:string_view",

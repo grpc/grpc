@@ -5829,7 +5829,25 @@ TEST_F(XdsClientTest, FederationDoesNotAcceptResourceFromWrongServer) {
                /*error_detail=*/absl::OkStatus(),
                /*resource_names=*/{kXdstpResourceName});
   CheckRequestNode(*request);  // Should be present on the first request.
-  // Send a response.
+  // Before the authority's server responds, send an update for the
+  // authority resource on the stream for the top-level server.
+  stream->SendMessageToClient(
+      ResponseBuilder(XdsFooResourceType::Get()->type_url())
+          .set_version_info("2")
+          .set_nonce("B")
+          .AddFooResource(XdsFooResource(kXdstpResourceName, 4))
+          .Serialize());
+  // The client should ACK.
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"2", /*response_nonce=*/"B",
+               /*error_detail=*/absl::OkStatus(), /*resource_names=*/{"foo1"});
+  // The update should be ignored by the client and must not cancel the
+  // does-not-exist timer for the authority's resource.
+  EXPECT_FALSE(watcher2->HasEvent());
+  EXPECT_TRUE(watcher2->WaitForDoesNotExist());
+  // Send a response from the authority's server.
   stream2->SendMessageToClient(
       ResponseBuilder(XdsFooResourceType::Get()->type_url())
           .set_version_info("2")
@@ -5854,7 +5872,7 @@ TEST_F(XdsClientTest, FederationDoesNotAcceptResourceFromWrongServer) {
       ResponseBuilder(XdsFooResourceType::Get()->type_url())
           .set_version_info("3")
           .set_nonce("C")
-          .AddFooResource(XdsFooResource(kXdstpResourceName, 4))
+          .AddFooResource(XdsFooResource(kXdstpResourceName, 5))
           .Serialize());
   // The client should ACK.
   request = WaitForRequest(stream.get());
@@ -5934,6 +5952,26 @@ TEST_F(XdsClientTest, FederationDoesNotAcceptResourceErrorFromWrongServer) {
                /*error_detail=*/absl::OkStatus(),
                /*resource_names=*/{kXdstpResourceName});
   CheckRequestNode(*request);  // Should be present on the first request.
+  // Before the authority's server responds, the top-level server sends an
+  // error for the authority's resource, even though it is not configured for
+  // that authority.
+  stream->SendMessageToClient(
+      ResponseBuilder(XdsFooResourceType::Get()->type_url())
+          .set_version_info("2")
+          .set_nonce("B")
+          .AddResourceError(kXdstpResourceName,
+                            absl::PermissionDeniedError("nope"))
+          .Serialize());
+  // The client should ACK the response from the top-level server.
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"2", /*response_nonce=*/"B",
+               /*error_detail=*/absl::OkStatus(), /*resource_names=*/{"foo1"});
+  // The error should be ignored by the client and must not cancel the
+  // does-not-exist timer for the authority's resource.
+  EXPECT_FALSE(watcher2->HasEvent());
+  EXPECT_TRUE(watcher2->WaitForDoesNotExist());
   // The authority's server sends a valid resource for the xdstp resource.
   stream2->SendMessageToClient(
       ResponseBuilder(XdsFooResourceType::Get()->type_url())
@@ -5957,8 +5995,8 @@ TEST_F(XdsClientTest, FederationDoesNotAcceptResourceErrorFromWrongServer) {
   // even though it is not configured for that authority.
   stream->SendMessageToClient(
       ResponseBuilder(XdsFooResourceType::Get()->type_url())
-          .set_version_info("2")
-          .set_nonce("B")
+          .set_version_info("3")
+          .set_nonce("C")
           .AddResourceError(kXdstpResourceName,
                             absl::PermissionDeniedError("nope"))
           .Serialize());
@@ -5966,7 +6004,7 @@ TEST_F(XdsClientTest, FederationDoesNotAcceptResourceErrorFromWrongServer) {
   request = WaitForRequest(stream.get());
   ASSERT_TRUE(request.has_value());
   CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
-               /*version_info=*/"2", /*response_nonce=*/"B",
+               /*version_info=*/"3", /*response_nonce=*/"C",
                /*error_detail=*/absl::OkStatus(), /*resource_names=*/{"foo1"});
   // The error should be ignored by the client, and the watcher for the
   // xdstp resource should see neither an error nor a resource update.
