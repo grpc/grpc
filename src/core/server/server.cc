@@ -965,7 +965,8 @@ void Server::Connection::DisconnectImmediately(absl::Status status) {
   // while holding the server's lock.  Call Run() while holding mu_ so that
   // listener_state_ keeps Server (and its EventEngine) alive across Run().
   listener_state_->server_->event_engine_->Run(
-      [transport = std::move(transport_), status = std::move(status)]() mutable {
+      [transport = std::move(transport_),
+       status = std::move(status)]() mutable {
         ExecCtx exec_ctx;
         transport->DisconnectWithError(std::move(status));
         transport.reset();  // While ExecCtx is in scope.
