@@ -502,6 +502,7 @@ grpc_cc_test(
         "//:gpr",
         "//:grpc",
         "//:grpc++",
+        "//:grpc++_base",
         "//src/core:notification",
         "//src/core:sync",
         "//src/core:time",
