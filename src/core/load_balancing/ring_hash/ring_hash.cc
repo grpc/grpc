@@ -492,19 +492,20 @@ RingHash::Ring::Ring(RingHash* ring_hash, RingHashLbConfig* config) {
     const std::string& hash_key = endpoint_weights[i].hash_key;
     hash_key_buffer.assign(hash_key.begin(), hash_key.end());
     hash_key_buffer.emplace_back('_');
-    auto offset_start = hash_key_buffer.end();
+    const size_t offset_start = hash_key_buffer.size();
     target_hashes += scale * endpoint_weights[i].normalized_weight;
     size_t count = 0;
     while (current_hashes < target_hashes) {
       const std::string count_str = absl::StrCat(count);
-      hash_key_buffer.insert(offset_start, count_str.begin(), count_str.end());
+      hash_key_buffer.insert(hash_key_buffer.end(), count_str.begin(),
+                             count_str.end());
       absl::string_view hash_key(hash_key_buffer.data(),
                                  hash_key_buffer.size());
       const uint64_t hash = XXH64(hash_key.data(), hash_key.size(), 0);
       ring_.push_back({hash, i});
       ++count;
       ++current_hashes;
-      hash_key_buffer.erase(offset_start, hash_key_buffer.end());
+      hash_key_buffer.resize(offset_start);
     }
     min_hashes_per_host =
         std::min(static_cast<uint64_t>(i), min_hashes_per_host);

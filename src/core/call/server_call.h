@@ -79,6 +79,18 @@ class ServerCall final : public Call, public DualRefCounted<ServerCall> {
     SourceConstructed();
   }
 
+  ~ServerCall() override {
+    // Call::ParentCall is the arena-allocated child-list state owned by this
+    // ServerCall when it acts as a parent of child calls (lazily created by
+    // Call::GetOrCreateParentCall()). Destroy it explicitly since arena
+    // allocations do not run destructors, matching
+    // FilterStackCall::DestroyCall(). All children hold InternalRef("child")
+    // until after MaybeUnpublishFromParent() unlocks child_list_mu.
+    if (ParentCall* pc = parent_call(); pc != nullptr) {
+      pc->~ParentCall();
+    }
+  }
+
   void CancelWithError(grpc_error_handle error) override {
     call_handler_.SpawnInfallible(
         "CancelWithError",
@@ -148,7 +160,12 @@ class ServerCall final : public Call, public DualRefCounted<ServerCall> {
     return gpr_strdup("unknown");
   }
 
-  bool Completed() final { Crash("unimplemented"); }
+  // True once RECV_CLOSE_ON_SERVER has observed completion, matching
+  // FilterStackCall::Completed(). Reuses saw_was_cancelled_ rather than adding
+  // a second atomic flag.
+  bool Completed() final {
+    return saw_was_cancelled_.load(std::memory_order_acquire);
+  }
   bool failed_before_recv_message() const final {
     return call_handler_.WasCancelledPushed();
   }
