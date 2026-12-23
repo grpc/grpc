@@ -285,13 +285,18 @@ TEST(HeaderMatcherTest, TreatMissingAsEmpty) {
   EXPECT_FALSE(range->Match(std::nullopt));
   range->set_treat_missing_as_empty(true);
   EXPECT_TRUE(range->Match(std::nullopt));
-  // The flag does not change present matching.
-  auto present = HeaderMatcher::Create("key", HeaderMatcher::Type::kPresent, "",
-                                       0, 0, /*present_match=*/true);
-  ASSERT_TRUE(present.ok());
-  present->set_treat_missing_as_empty(true);
-  EXPECT_FALSE(present->Match(std::nullopt));
-  EXPECT_TRUE(present->Match("foo"));
+  // With the flag, a missing header counts as present.
+  for (const bool present_match : {false, true}) {
+    for (const bool invert_match : {false, true}) {
+      auto present =
+          HeaderMatcher::Create("key", HeaderMatcher::Type::kPresent, "", 0, 0,
+                                present_match, invert_match);
+      ASSERT_TRUE(present.ok());
+      present->set_treat_missing_as_empty(true);
+      EXPECT_EQ(present->Match(std::nullopt), present_match != invert_match);
+      EXPECT_EQ(present->Match("foo"), present_match != invert_match);
+    }
+  }
 }
 
 TEST(HeaderMatcherTest, NameIsLowercased) {

@@ -302,7 +302,7 @@ bool HeaderMatcher::operator==(const HeaderMatcher& other) const {
 bool HeaderMatcher::Match(const std::optional<absl::string_view>& value) const {
   bool match;
   if (type_ == Type::kPresent) {
-    match = value.has_value() == present_match_;
+    match = (value.has_value() || treat_missing_as_empty_) == present_match_;
   } else if (!value.has_value() && !treat_missing_as_empty_) {
     // All other types fail to match if field is not present.
     return false;
@@ -327,9 +327,10 @@ std::string HeaderMatcher::ToString() const {
           invert_match_ ? "not " : "", range_start_, range_end_,
           treat_missing_as_empty_ ? ", treat_missing_as_empty" : "");
     case Type::kPresent:
-      return absl::StrFormat("HeaderMatcher{%s %spresent=%s}", name_,
-                             invert_match_ ? "not " : "",
-                             present_match_ ? "true" : "false");
+      return absl::StrFormat(
+          "HeaderMatcher{%s %spresent=%s%s}", name_,
+          invert_match_ ? "not " : "", present_match_ ? "true" : "false",
+          treat_missing_as_empty_ ? ", treat_missing_as_empty" : "");
     case Type::kExact:
     case Type::kPrefix:
     case Type::kSuffix:
