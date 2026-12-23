@@ -208,6 +208,7 @@ void grpc_run_client_side_validator(grpc_bad_client_arg* arg, uint32_t flags,
 void grpc_run_bad_client_test(
     grpc_bad_client_server_side_validator server_validator,
     grpc_bad_client_arg args[], int num_args, uint32_t flags) {
+  const bool prebuffer_slices = (flags & GRPC_BAD_CLIENT_PREBUFFER_SLICES) != 0;
   grpc_endpoint_pair sfd;
   thd_args a;
   grpc_core::Transport* transport;
@@ -239,12 +240,15 @@ void grpc_run_bad_client_test(
           .PreconditionChannelArgs(server_args.ToC().get()),
       grpc_core::OrphanablePtr<grpc_endpoint>(sfd.server), false);
   server_setup_transport(&a, transport);
-  grpc_chttp2_transport_start_reading(transport, nullptr, nullptr, nullptr,
-                                      nullptr);
 
   // Bind fds to pollsets
   grpc_endpoint_add_to_pollset(sfd.client, grpc_cq_pollset(client_cq));
   grpc_endpoint_add_to_pollset(sfd.server, grpc_cq_pollset(a.cq));
+
+  if (!prebuffer_slices) {
+    grpc_chttp2_transport_start_reading(transport, nullptr, nullptr, nullptr,
+                                        nullptr);
+  }
 
   // Check a ground truth
   GRPC_CHECK(grpc_core::Server::FromC(a.server)->HasOpenConnections());
@@ -252,12 +256,31 @@ void grpc_run_bad_client_test(
   gpr_event_init(&a.done_thd);
   a.validator = server_validator;
   // Start validator
-
   grpc_core::Thread server_validator_thd("grpc_bad_client", thd_func, &a);
   server_validator_thd.Start();
-  for (int i = 0; i < num_args; i++) {
-    grpc_run_client_side_validator(&args[i], i == (num_args - 1) ? flags : 0,
-                                   &sfd, client_cq);
+
+  if (prebuffer_slices) {
+    grpc_slice_buffer initial_read_buffer;
+    grpc_slice_buffer_init(&initial_read_buffer);
+    for (int i = 0; i < num_args; i++) {
+      GRPC_CHECK_EQ(args[i].client_validator, nullptr);
+      grpc_slice slice = grpc_slice_from_copied_buffer(
+          args[i].client_payload, args[i].client_payload_length);
+      grpc_slice_buffer_add_indexed(&initial_read_buffer, slice);
+    }
+    GRPC_CHECK_EQ(initial_read_buffer.count, static_cast<size_t>(num_args));
+    grpc_chttp2_transport_start_reading(transport, &initial_read_buffer,
+                                        nullptr, nullptr, nullptr);
+    grpc_slice_buffer_destroy(&initial_read_buffer);
+    grpc_core::ExecCtx::Get()->Flush();
+    if (flags & GRPC_BAD_CLIENT_DISCONNECT) {
+      shutdown_client(&sfd.client);
+    }
+  } else {
+    for (int i = 0; i < num_args; i++) {
+      grpc_run_client_side_validator(&args[i], i == (num_args - 1) ? flags : 0,
+                                     &sfd, client_cq);
+    }
   }
   // Wait for server thread to finish
   GRPC_CHECK(gpr_event_wait(&a.done_thd, grpc_timeout_seconds_to_deadline(5)));
