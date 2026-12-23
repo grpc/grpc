@@ -992,6 +992,7 @@ static grpc_error_handle init_settings_frame_parser(grpc_chttp2_transport* t) {
     if (!t->settings.AckLastSend()) {
       return GRPC_ERROR_CREATE("Received unexpected settings ack");
     }
+    t->handshake_settings_sent_time = grpc_core::Timestamp::InfFuture();
     t->hpack_parser.hpack_table()->SetMaxBytes(
         t->settings.acked().header_table_size());
     grpc_chttp2_act_on_flowctl_action(

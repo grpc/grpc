@@ -817,6 +817,7 @@ include/grpc/byte_buffer_reader.h \
 include/grpc/census.h \
 include/grpc/channel_factory.h \
 include/grpc/compression.h \
+include/grpc/connection.h \
 include/grpc/context_types.h \
 include/grpc/create_channel_from_endpoint.h \
 include/grpc/credentials.h \
@@ -900,6 +901,7 @@ src/core/README.md \
 src/core/call/AGENTS.md \
 src/core/call/call_arena_allocator.cc \
 src/core/call/call_arena_allocator.h \
+src/core/call/call_connection_context.h \
 src/core/call/call_destination.h \
 src/core/call/call_filters.cc \
 src/core/call/call_filters.h \

@@ -15,6 +15,8 @@
 #include "src/core/ext/transport/inproc/inproc_transport.h"
 
 #include <grpc/grpc.h>
+#include <grpc/impl/channel_arg_names.h>
+#include <grpc/support/time.h>
 
 #include <atomic>
 #include <cstddef>
@@ -35,8 +37,11 @@
 #include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/resource_quota/arena.h"
+#include "src/core/lib/surface/channel.h"
+#include "src/core/lib/surface/channel_stack_type.h"
 #include "src/core/lib/transport/connectivity_state.h"
 #include "src/core/lib/transport/transport.h"
+#include "src/core/server/server.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted_ptr.h"
@@ -575,6 +580,68 @@ TEST_F(LegacyInprocTransportTest,
     ASSERT_EQ(states.size(), 1);
     EXPECT_EQ(states[0].first, GRPC_CHANNEL_SHUTDOWN);
   }
+}
+
+TEST_F(LegacyInprocTransportTest,
+       ChannelDestroyAndChannelCreateFailureCleanUpServerConnection) {
+  grpc_completion_queue* cq = grpc_completion_queue_create_for_next(nullptr);
+  grpc_server* server = grpc_server_create(nullptr, nullptr);
+  grpc_server_register_completion_queue(server, cq, nullptr);
+  grpc_server_start(server);
+
+  auto wait_for_no_open_connections = [server]() {
+    const absl::Time deadline = absl::Now() + absl::Seconds(5);
+    while (Server::FromC(server)->HasOpenConnections() &&
+           absl::Now() < deadline) {
+      absl::SleepFor(absl::Milliseconds(5));
+    }
+    return !Server::FromC(server)->HasOpenConnections();
+  };
+
+  // Normal channel destroy must clean up the server-side connection before
+  // server shutdown.
+  grpc_channel* channel =
+      grpc_legacy_inproc_channel_create(server, nullptr, nullptr);
+  ASSERT_NE(channel, nullptr);
+  EXPECT_FALSE(Channel::FromC(channel)->IsLame());
+  EXPECT_TRUE(Server::FromC(server)->HasOpenConnections());
+  grpc_channel_destroy(channel);
+  EXPECT_TRUE(wait_for_no_open_connections());
+
+  // ChannelCreate() failure must return a lame channel without double-orphaning
+  // server_transport or leaking a zombie server connection.
+  static std::atomic<bool> strip_default_authority{false};
+  if (grpc_channel_args_get_client_channel_creation_mutator() == nullptr) {
+    grpc_channel_args_set_client_channel_creation_mutator(
+        [](const char* /*target*/, const ChannelArgs& args,
+           grpc_channel_stack_type type) {
+          if (type == GRPC_CLIENT_DIRECT_CHANNEL &&
+              strip_default_authority.load()) {
+            return args.Remove(GRPC_ARG_DEFAULT_AUTHORITY);
+          }
+          return args;
+        });
+  }
+  strip_default_authority.store(true);
+  grpc_channel* lame_channel =
+      grpc_legacy_inproc_channel_create(server, nullptr, nullptr);
+  strip_default_authority.store(false);
+  ASSERT_NE(lame_channel, nullptr);
+  EXPECT_TRUE(Channel::FromC(lame_channel)->IsLame());
+  EXPECT_TRUE(wait_for_no_open_connections());
+  grpc_channel_destroy(lame_channel);
+
+  grpc_server_shutdown_and_notify(server, cq, reinterpret_cast<void*>(1));
+  grpc_event ev = grpc_completion_queue_next(
+      cq, gpr_inf_future(GPR_CLOCK_REALTIME), nullptr);
+  EXPECT_EQ(ev.type, GRPC_OP_COMPLETE);
+  grpc_server_destroy(server);
+  grpc_completion_queue_shutdown(cq);
+  while (grpc_completion_queue_next(cq, gpr_inf_future(GPR_CLOCK_REALTIME),
+                                    nullptr)
+             .type != GRPC_QUEUE_SHUTDOWN) {
+  }
+  grpc_completion_queue_destroy(cq);
 }
 
 }  // namespace
