@@ -35,7 +35,6 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/config/config_vars.h"
 #include "src/core/config/core_configuration.h"
 #include "src/core/ext/transport/chttp2/transport/chttp2_transport.h"
 #include "src/core/ext/transport/chttp2/transport/frame_settings.h"
@@ -613,24 +612,6 @@ TEST(SettingsTimeout, HandshakeExpiredTimeoutWithoutBufferedAck) {
   }
 }
 
-class ScopedEnableMemoryOptimization02 {
- public:
-  ScopedEnableMemoryOptimization02() {
-#ifndef GRPC_EXPERIMENTS_ARE_FINAL
-    ConfigVars::Overrides overrides;
-    overrides.experiments = "memory_optimization_02";
-    ConfigVars::SetOverrides(overrides);
-    TestOnlyReloadExperimentsFromConfigVariables();
-#endif
-  }
-  ~ScopedEnableMemoryOptimization02() {
-#ifndef GRPC_EXPERIMENTS_ARE_FINAL
-    ConfigVars::SetOverrides(ConfigVars::Overrides{});
-    TestOnlyReloadExperimentsFromConfigVariables();
-#endif
-  }
-};
-
 // Must match DEFAULT_MAX_PENDING_INDUCED_FRAMES in chttp2_transport.cc.
 constexpr size_t kDefaultMaxPendingInducedFrames = 10000;
 
@@ -651,7 +632,6 @@ TEST(SettingsTimeout,
   // early after hitting DEFAULT_MAX_PENDING_INDUCED_FRAMES on slice 0,
   // handshake_settings_sent_time does not fire inline before slice 1's
   // buffered SETTINGS ACK is parsed.
-  ScopedEnableMemoryOptimization02 enable_experiment;
   if (!IsMemoryOptimization02Enabled()) {
     GTEST_SKIP() << "memory_optimization_02 cannot be enabled in this build";
   }
@@ -698,7 +678,6 @@ TEST(SettingsTimeout,
   // Verifies that when memory_optimization_02 breaks early on slice 0 and
   // slice 1 also has no SETTINGS ACK, the expired handshake settings timeout
   // still fires once all buffered handshake slices finish parsing.
-  ScopedEnableMemoryOptimization02 enable_experiment;
   if (!IsMemoryOptimization02Enabled()) {
     GTEST_SKIP() << "memory_optimization_02 cannot be enabled in this build";
   }
@@ -748,7 +727,6 @@ TEST(SettingsTimeout,
   // DEFAULT_MAX_PENDING_INDUCED_FRAMES induced frames (triggering early break),
   // parsing clears handshake_settings_sent_time so draining slice 1 does not
   // fire a spurious settings timeout.
-  ScopedEnableMemoryOptimization02 enable_experiment;
   if (!IsMemoryOptimization02Enabled()) {
     GTEST_SKIP() << "memory_optimization_02 cannot be enabled in this build";
   }
@@ -930,6 +908,9 @@ TEST(SettingsTimeout, HandshakeDoesNotSendDuplicateTransportWindowUpdate) {
 }  // namespace grpc_core
 
 int main(int argc, char** argv) {
+#ifndef GRPC_EXPERIMENTS_ARE_FINAL
+  grpc_core::ForceEnableExperiment("memory_optimization_02", true);
+#endif
   ::testing::InitGoogleTest(&argc, argv);
   grpc::testing::TestEnvironment env(&argc, argv);
   grpc_init();
