@@ -666,6 +666,7 @@ grpc_cc_test(
         "//:exec_ctx",
         "//:gpr",
         "//:grpc",
+        "//:grpc_base",
         "//:grpc_core_credentials_header",
         "//:grpc_transport_chttp2",
         "//:iomgr",
