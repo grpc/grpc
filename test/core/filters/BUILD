@@ -527,3 +527,31 @@ grpc_cc_test(
         "@envoy_api//envoy/service/ext_proc/v3:pkg_cc_proto",
     ],
 )
+
+grpc_cc_test(
+    name = "rbac_filter_test",
+    srcs = ["rbac_filter_test.cc"],
+    external_deps = [
+        "absl/status",
+        "absl/status:statusor",
+        "absl/strings",
+        "gtest",
+    ],
+    uses_event_engine = False,
+    uses_polling = False,
+    deps = [
+        ":filter_matchers",
+        ":filter_test_v2",
+        "//:grpc",
+        "//:grpc_base",
+        "//:grpc_security_base",
+        "//:ref_counted_ptr",
+        "//:transport_auth_context",
+        "//src/core:channel_args",
+        "//src/core:connection_context",
+        "//src/core:grpc_matchers",
+        "//src/core:grpc_rbac_engine",
+        "//src/core:grpc_rbac_filter",
+        "//src/core:unique_type_name",
+    ],
+)

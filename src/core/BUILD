@@ -5803,6 +5803,7 @@ grpc_cc_library(
         "//:grpc_base",
         "//:grpc_security_base",
         "//:promise",
+        "//:ref_counted_ptr",
         "//:transport_auth_context",
     ],
 )
