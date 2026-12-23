@@ -160,10 +160,18 @@ void ServerCall::CommitBatch(const grpc_op* ops, size_t nops, void* notify_tag,
            cancelled = op->data.recv_close_on_server.cancelled]() {
             return Map(self->call_handler_.WasCancelled(),
                        [cancelled, self](bool result) -> Success {
+                         // Matches FilterStackCall's release/acquire ordering
+                         // with Call::parent_call_ (call.cc). Note: this does
+                         // not prevent StoreLoad reordering for a concurrent
+                         // first-child PublishToParent() under C++20, and
+                         // ResetDeadline()'s mutex lock is not a StoreLoad
+                         // fence (and may be a no-op if no deadline is armed).
                          self->saw_was_cancelled_.store(
-                             true, std::memory_order_relaxed);
+                             true, std::memory_order_release);
                          self->ResetDeadline();
                          *cancelled = result ? 1 : 0;
+                         // Propagate cancellation to any interested children.
+                         self->PropagateCancellationToChildren();
                          return Success{};
                        });
           });
