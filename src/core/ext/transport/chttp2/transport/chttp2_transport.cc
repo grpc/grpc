@@ -252,6 +252,11 @@ using WriteEvent =
     ::grpc_event_engine::experimental::EventEngine::Endpoint::WriteEvent;
 
 grpc_core::WriteTimestampsCallback g_write_timestamps_callback = nullptr;
+
+bool is_transport_closing(const grpc_chttp2_transport* t) {
+  return !t->closed_with_error.ok() ||
+         !t->close_transport_on_writes_finished.ok();
+}
 }  // namespace
 
 namespace grpc_core {
@@ -623,7 +628,7 @@ void grpc_chttp2_transport::WriteSecurityFrameLocked(
   if (data == nullptr) {
     return;
   }
-  if (!closed_with_error.ok() || !close_transport_on_writes_finished.ok()) {
+  if (is_transport_closing(this)) {
     return;
   }
   if (!peer_settings_applied) {
@@ -2034,9 +2039,7 @@ void grpc_chttp2_ping_timeout(
 
 static void settings_timeout_locked(grpc_chttp2_transport* t) {
   if (grpc_core::IsServerConnectionManagementEnabled() &&
-      (!t->closed_with_error.ok() ||
-       !t->close_transport_on_writes_finished.ok() ||
-       !t->settings.IsAwaitingAck())) {
+      (is_transport_closing(t) || !t->settings.IsAwaitingAck())) {
     return;
   }
   GRPC_TRACE_LOG(http, INFO) << t->peer_string.as_string_view()
@@ -2054,9 +2057,7 @@ static void maybe_start_handshake_settings_timeout_locked(
     grpc_chttp2_transport* t,
     grpc_core::Timestamp handshake_settings_sent_time) {
   if (t->keepalive_timeout == grpc_core::Duration::Infinity() ||
-      !t->closed_with_error.ok() ||
-      !t->close_transport_on_writes_finished.ok() ||
-      !t->settings.IsAwaitingAck() ||
+      is_transport_closing(t) || !t->settings.IsAwaitingAck() ||
       t->settings_ack_watchdog != TaskHandle::kInvalid) {
     return;
   }
@@ -3041,6 +3042,11 @@ static void read_action_parse_loop_locked(
     grpc_slice_buffer_reset_and_unref(&t->read_buffer);
   }
 
+  // Under memory_optimization_02, the parse loop above may pause early with
+  // unparsed slices still in read_buffer (setting should_reset_buffer = false).
+  // Wait until the initial handshake buffer is fully drained before checking
+  // the handshake SETTINGS timeout, since the peer's SETTINGS ACK may still be
+  // in the remaining unparsed slices.
   bool checked_handshake_timeout = false;
   if (should_reset_buffer &&
       t->handshake_settings_sent_time != grpc_core::Timestamp::InfFuture()) {
@@ -3050,9 +3056,8 @@ static void read_action_parse_loop_locked(
                                grpc_core::Timestamp::InfFuture()));
   }
 
-  if (keep_reading && (!checked_handshake_timeout ||
-                       (t->closed_with_error.ok() &&
-                        t->close_transport_on_writes_finished.ok()))) {
+  if (keep_reading &&
+      (!checked_handshake_timeout || !is_transport_closing(t.get()))) {
     if (t->num_pending_induced_frames >= DEFAULT_MAX_PENDING_INDUCED_FRAMES) {
       t->reading_paused_on_pending_induced_frames = true;
       GRPC_TRACE_LOG(http, INFO)

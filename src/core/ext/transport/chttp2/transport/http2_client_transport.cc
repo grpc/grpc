@@ -1393,19 +1393,18 @@ void Http2ClientTransport::MaybeInitializeSecurityFrameHandler() {
 
 void Http2ClientTransport::SpawnTransportLoops() {
   GRPC_HTTP2_CLIENT_DLOG << "Http2ClientTransport::SpawnTransportLoops Begin";
-  SpawnGuardedTransportParty("SpawnTransportLoops",
-                             [self = RefAsSubclass<Http2ClientTransport>()] {
-                               self->SpawnTransportLoopsInternal();
-                               return absl::OkStatus();
-                             });
+  SpawnInfallibleTransportParty(
+      "SpawnTransportLoops", [self = RefAsSubclass<Http2ClientTransport>()]() {
+        return self->UntilTransportClosed([self]() -> Poll<Empty> {
+          self->SpawnTransportLoopsInternal();
+          return Empty{};
+        });
+      });
 }
 
 void Http2ClientTransport::SpawnTransportLoopsInternal() {
   GRPC_HTTP2_CLIENT_DLOG
       << "Http2ClientTransport::SpawnTransportLoopsInternal Begin";
-  if (shutdown_tracker_.IsPartyShutdownInitiated()) {
-    return;
-  }
   MaybeSpawnKeepaliveLoop();
   if (!TriggerWriteCycleOrHandleError()) {
     return;
@@ -1625,6 +1624,10 @@ auto Http2ClientTransport::CloseTransportFactory(
     // the connection; a receiver of a GOAWAY that has no more use for the
     // connection SHOULD still send a GOAWAY frame before terminating the
     // connection.
+    // TODO(akshitpatel) : [PH2][P4] : Replace is_multiplexer_loop_spawned_ with
+    // an OnDone handler when MultiplexerLoop does not spawn or exits with an
+    // error, transitioning GoawayManager to kDone so RequestGoaway() resolves
+    // immediately.
     return AssertResultType<Empty>(Map(
         If(
             self->is_multiplexer_loop_spawned_,
