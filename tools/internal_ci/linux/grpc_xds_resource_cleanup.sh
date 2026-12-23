@@ -41,7 +41,7 @@ cleanup::activate_secondary_cluster_as_primary() {
 }
 
 cleanup::job::cleanup_td() {
-  cleanup::run_clean "$1" --mode=td
+  cleanup::run_clean "$1" --mode=td --td_regions=us-west1
 }
 
 cleanup::job::cleanup_td_dualstack() {
