@@ -144,9 +144,16 @@ void Http2SettingsHandshaker::DoHandshake(
   GRPC_CHECK(settings_frame.has_value());
   Http2Frame frames[2] = {std::move(*settings_frame), Http2EmptyFrame{}};
   size_t num_frames = 1;
-  // Coalesce an initial connection-level WINDOW_UPDATE with SETTINGS when our
-  // target initial window exceeds the RFC 9113 default (65,535 bytes), so peers
-  // do not stall waiting for a post-handshake transport write on the first RPC.
+  // Per RFC 9113, SETTINGS_INITIAL_WINDOW_SIZE only raises the per-stream
+  // window; the connection-level window always starts at 65,535 bytes until we
+  // send a stream-0 WINDOW_UPDATE. Without the handshaker, chttp2 emits both
+  // frames together in its initial write. If the handshaker only sent SETTINGS
+  // and deferred WINDOW_UPDATE(0) until after the transport is created (which
+  // waits for the peer's SETTINGS to arrive), a peer that receives our SETTINGS
+  // first and immediately sends a >64 KiB RPC would hit the 65,535-byte
+  // connection window limit and stall for an extra RTT waiting for our
+  // post-handshake write. Coalesce WINDOW_UPDATE(0) with SETTINGS here whenever
+  // our target initial window exceeds 65,535 bytes.
   const uint32_t local_initial_window = settings_.local().initial_window_size();
   if (local_initial_window > Http2Settings::kDefaultInitialWindowSize) {
     initial_window_update_sent_ =
