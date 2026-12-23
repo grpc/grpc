@@ -109,8 +109,12 @@ class Server::ChannelData::V1ChannelTransport final : public ServerTransport {
     return "V1ChannelTransport";
   }
 
-  // This is always called while holding the server's mu_global_, but the
-  // compiler can't tell.
+  // Under the server_connection_management experiment, ChannelData::Destroy()
+  // accesses no state guarded by Server::mu_global_, so Orphan() may be called
+  // without holding mu_global_ (e.g., from an EventEngine callback).
+  // TODO(roth): Remove ABSL_NO_THREAD_SAFETY_ANALYSIS here (and
+  // ABSL_EXCLUSIVE_LOCKS_REQUIRED on ChannelData::Destroy()) when removing the
+  // server_connection_management experiment.
   void Orphan() override ABSL_NO_THREAD_SAFETY_ANALYSIS {
     ChannelData* chand = static_cast<ChannelData*>(
         grpc_channel_stack_element(channel_->channel_stack(), 0)->channel_data);
@@ -423,6 +427,196 @@ void Server::ListenerState::RemoveConnectionsToBeDrainedOnEmptyLocked(
       MaybeStartNewGraceTimerLocked();
     }
   }
+}
+
+Server::OwningConnectionPtr
+Server::ListenerState::ExtractActiveConnectionLocked(Connection* connection) {
+  auto nh = active_connections_.extract(connection);
+  if (nh.empty()) return nullptr;
+  return std::move(nh.value());
+}
+
+void Server::ListenerState::RemoveConnectionLocked(Connection* connection) {
+  GRPC_TRACE_LOG(server, INFO)
+      << "[server " << server_.get() << " listener_state " << this
+      << "] RemoveConnectionLocked(connection=" << connection << ")";
+  // First, check active connections.
+  OwningConnectionPtr owned_connection =
+      ExtractActiveConnectionLocked(connection);
+  if (owned_connection != nullptr) {
+    GRPC_TRACE_LOG(server, INFO) << "found active connection";
+    return;
+  }
+  // If we didn't find it there, look for a draining connection.
+  server_->RemoveDrainingConnectionLocked(connection);
+}
+
+//
+// Server::OwningConnectionPtr
+//
+
+void Server::OwningConnectionPtr::reset() {
+  if (conn_ != nullptr) {
+    conn_->Close();
+    conn_.reset();
+  }
+}
+
+//
+// Server::Connection::ConnectivityWatcher
+//
+
+class Server::Connection::ConnectivityWatcher final
+    : public AsyncConnectivityStateWatcherInterface {
+ public:
+  ConnectivityWatcher(std::weak_ptr<Connection> connection,
+                      RefCountedPtr<ListenerState> listener_state)
+      : connection_(std::move(connection)),
+        listener_state_(std::move(listener_state)) {}
+
+  void OnConnectivityStateChange(grpc_connectivity_state new_state,
+                                 const absl::Status& /*status*/) override {
+    GRPC_TRACE_LOG(server, INFO)
+        << "[server " << listener_state_->server_.get() << " listener_state "
+        << listener_state_.get()
+        << "] ConnectivityWatcher::OnConnectivityStateChange(): state="
+        << ConnectivityStateName(new_state);
+    // Don't do anything until we are being shut down.
+    if (new_state != GRPC_CHANNEL_SHUTDOWN) return;
+    // Shut down channel.  Holding listener_state_ keeps Server alive across
+    // mu_global_ even after RemoveConnectionLocked() runs Connection::Close().
+    MutexLock lock(listener_state_->server_->mu_global_);
+    if (auto conn = connection_.lock()) {
+      listener_state_->RemoveConnectionLocked(conn.get());
+    }
+    listener_state_->server_->stream_quota_->DecrementOpenChannels();
+    listener_state_->server_->MaybeFinishShutdown();
+  }
+
+ private:
+  std::weak_ptr<Connection> connection_;
+  RefCountedPtr<ListenerState> listener_state_;
+};
+
+//
+// Server::Connection
+//
+
+Server::Connection::Connection(RefCountedPtr<ListenerState> listener_state,
+                               bool hold_connection_quota)
+    : listener_state_(std::move(listener_state)),
+      hold_connection_quota_(hold_connection_quota) {}
+
+void Server::Connection::SetTransport(
+    OrphanablePtr<ServerTransport> transport) {
+  MutexLock lock(mu_);
+  GRPC_DCHECK(transport_ == nullptr);
+  transport_ = std::move(transport);
+}
+
+bool Server::Connection::Start(
+    const std::shared_ptr<Connection>& self,
+    RefCountedPtr<ListenerState> listener_state,
+    RefCountedPtr<UnstartedCallDestination> call_destination) {
+  RefCountedPtr<ServerTransport> transport_ref;
+  {
+    MutexLock lock(mu_);
+    if (transport_ != nullptr) {
+      GRPC_TRACE_LOG(server, INFO)
+          << "[server " << listener_state->server_.get() << " listener_state "
+          << listener_state.get() << " connection " << this
+          << "] Start(): transport=" << transport_.get();
+      transport_ref = transport_->RefAsSubclass<ServerTransport>();
+    }
+  }
+  if (transport_ref == nullptr) {
+    // Disconnected or closed between registration and Start().  Remove from
+    // server tracking if still present (e.g., CancelAllCalls() calls
+    // DisconnectImmediately() without removing from draining_connections_).
+    MutexLock lock(listener_state->server_->mu_global_);
+    listener_state->RemoveConnectionLocked(self.get());
+    listener_state->server_->MaybeFinishShutdown();
+    return false;
+  }
+  if (call_destination != nullptr) {
+    // Call SetCallDestination() outside Connection::mu_ so any inline call
+    // startup cannot re-enter Connection::mu_ or acquire Server::mu_global_.
+    // Concurrent PerformOp() / Orphan() is guaranteed safe by the
+    // ServerTransport contract.
+    transport_ref->SetCallDestination(std::move(call_destination));
+  }
+  listener_state->server_->stream_quota_->IncrementOpenChannels();
+  transport_ref->StartConnectivityWatch(
+      MakeOrphanable<ConnectivityWatcher>(self, std::move(listener_state)));
+  return true;
+}
+
+void Server::Connection::Close() {
+  RefCountedPtr<ListenerState> listener_state;
+  OrphanablePtr<ServerTransport> transport;
+  {
+    MutexLock lock(mu_);
+    listener_state = std::move(listener_state_);
+    transport = std::move(transport_);
+  }
+  if (listener_state == nullptr) return;
+  GRPC_TRACE_LOG(server, INFO)
+      << "[server " << listener_state->server_.get() << " listener_state "
+      << listener_state.get() << " connection " << this
+      << "] Close(): transport=" << transport.get();
+  if (hold_connection_quota_) {
+    listener_state->connection_quota_->ReleaseConnections(1);
+  }
+  if (transport != nullptr) {
+    listener_state->server_->event_engine_->Run(
+        [transport = std::move(transport)]() mutable {
+          ExecCtx exec_ctx;
+          transport->DisconnectWithError(
+              absl::UnavailableError("server closing connection"));
+          transport.reset();  // While ExecCtx is in scope.
+        });
+  }
+}
+
+void Server::Connection::SendGoaway(absl::string_view reason) {
+  MutexLock lock(mu_);
+  if (transport_ == nullptr) return;
+  GRPC_TRACE_LOG(server, INFO)
+      << "[server " << listener_state_->server_.get() << " listener_state "
+      << listener_state_.get() << " connection " << this
+      << "] SendGoaway(reason=\"" << reason
+      << "\"): transport=" << transport_.get();
+  // Do an async hop here, so that we're not calling into the transport
+  // while holding the server's lock.  Call Run() while holding mu_ so that
+  // listener_state_ keeps Server (and its EventEngine) alive across Run().
+  listener_state_->server_->event_engine_->Run(
+      [transport = transport_->RefAsSubclass<ServerTransport>(),
+       reason = std::string(reason)]() mutable {
+        ExecCtx exec_ctx;
+        transport->SendGoaway(reason);
+        transport.reset();  // While ExecCtx is in scope.
+      });
+}
+
+void Server::Connection::DisconnectImmediately(absl::Status status) {
+  GRPC_DCHECK(!status.ok());
+  MutexLock lock(mu_);
+  if (transport_ == nullptr) return;
+  GRPC_TRACE_LOG(server, INFO)
+      << "[server " << listener_state_->server_.get() << " listener_state "
+      << listener_state_.get() << " connection " << this
+      << "] DisconnectImmediately(status=" << status
+      << "): transport=" << transport_.get();
+  // Do an async hop here, so that we're not calling into the transport
+  // while holding the server's lock.  Call Run() while holding mu_ so that
+  // listener_state_ keeps Server (and its EventEngine) alive across Run().
+  listener_state_->server_->event_engine_->Run(
+      [transport = std::move(transport_),
+       status = std::move(status)]() mutable {
+        ExecCtx exec_ctx;
+        transport->DisconnectWithError(std::move(status));
+        transport.reset();  // While ExecCtx is in scope.
+      });
 }
 
 //
@@ -1281,6 +1475,9 @@ Server::Server(const ChannelArgs& args)
           channel_args_
               .GetInt(GRPC_ARG_SERVER_MAX_UNREQUESTED_TIME_IN_SERVER_SECONDS)
               .value_or(30))),
+      event_engine_(
+          channel_args_
+              .GetObject<grpc_event_engine::experimental::EventEngine>()),
       stream_quota_(channel_args_.GetObject<ResourceQuota>()->stream_quota()) {
   SourceConstructed();
 }
@@ -1475,6 +1672,60 @@ Server::SetupCallLinkageForTransport(Transport* transport,
   return owned_transport;
 }
 
+absl::StatusOr<RefCountedPtr<UnstartedCallDestination>>
+Server::PrepareCallLinkageForTransport(Connection* connection,
+                                       OrphanablePtr<Transport> transport,
+                                       grpc_pollset* accepting_pollset,
+                                       const ChannelArgs& args) {
+  // TODO(roth): In a subsequent PR, plumb connection object to be
+  // visible to RPCs.
+  global_stats().IncrementServerChannelsCreated();
+  auto socket_node = transport->GetSocketNode();  // Will be used below
+  OrphanablePtr<ServerTransport> owned_transport;
+  RefCountedPtr<UnstartedCallDestination> call_destination;
+  if (transport->server_transport() != nullptr) {
+    // Take ownership.
+    owned_transport.reset(transport.release()->server_transport());
+    auto destination =
+        MakeCallDestination(args.SetObject(owned_transport.get())
+                                .SetObject<channelz::BaseNode>(socket_node),
+                            PickCqIndexForTransport(accepting_pollset));
+    if (!destination.ok()) return destination.status();
+    call_destination = std::move(*destination);
+  } else {
+    GRPC_CHECK(transport->filter_stack_transport() != nullptr);
+    // LegacyChannel::Create() takes ownership of the transport and orphans it
+    // even if channel stack initialization fails (matching subchannel.cc).
+    Transport* raw_transport = transport.release();
+    absl::StatusOr<RefCountedPtr<Channel>> channel =
+        LegacyChannel::Create("",
+                              args.SetObject(raw_transport)
+                                  .SetObject<channelz::BaseNode>(socket_node),
+                              GRPC_SERVER_CHANNEL);
+    if (!channel.ok()) return channel.status();
+    GRPC_CHECK(*channel != nullptr);
+    auto* channel_stack = (*channel)->channel_stack();
+    GRPC_CHECK(channel_stack != nullptr);
+    ChannelData* chand = static_cast<ChannelData*>(
+        grpc_channel_stack_element(channel_stack, 0)->channel_data);
+    // Keep a local reference to the channel alive during setup to prevent
+    // premature destruction if the transport fails concurrently.
+    RefCountedPtr<Channel> channel_keep_alive = *channel;
+    // Wrap the channel in a transport, just to make it look the same as v3.
+    owned_transport = MakeOrphanable<ChannelData::V1ChannelTransport>(*channel);
+    // Set up call linkage.  For v1 transports, InitTransport() only registers
+    // accept_stream callbacks and does not start reading, so running it here
+    // cannot deliver RPCs before the connection is registered.
+    chand->InitTransport(Ref(), std::move(*channel),
+                         PickCqIndexForTransport(accepting_pollset),
+                         raw_transport);
+  }
+  // Setup channelz node.
+  if (socket_node != nullptr) socket_node->AddParent(channelz_node_.get());
+  connection->SetTransport(std::move(owned_transport));
+  return call_destination;
+}
+
 grpc_error_handle Server::LegacySetupTransport(Transport* transport,
                                                grpc_pollset* accepting_pollset,
                                                const ChannelArgs& args) {
@@ -1536,6 +1787,141 @@ grpc_error_handle Server::LegacySetupTransport(Transport* transport,
 bool Server::HasOpenConnections() {
   MutexLock lock(mu_global_);
   return !channels_.empty() || !connections_.empty();
+}
+
+size_t Server::NumDrainingConnectionsLocked() {
+  size_t num_draining_connections = 0;
+  for (const auto& entry : draining_connections_) {
+    num_draining_connections += entry.second.size();
+  }
+  return num_draining_connections;
+}
+
+void Server::RemoveDrainingConnectionLocked(Connection* connection) {
+  GRPC_TRACE_LOG(server, INFO)
+      << "[server " << this
+      << "] RemoveDrainingConnectionLocked(connection=" << connection << ")";
+  for (auto it = draining_connections_.begin();
+       it != draining_connections_.end(); ++it) {
+    auto nh = it->second.extract(connection);
+    if (!nh.empty()) {
+      GRPC_TRACE_LOG(server, INFO) << "found draining connection";
+      // If this set of draining connections is now empty, clean it up.
+      if (it->second.empty()) {
+        const bool was_first = (it == draining_connections_.begin());
+        draining_connections_.erase(it);
+        if (was_first) {
+          RescheduleDrainGraceTimerLocked();
+        }
+      }
+      return;
+    }
+  }
+  GRPC_TRACE_LOG(server, INFO) << "did NOT find draining connection";
+}
+
+void Server::StartDrainingConnectionLocked(OwningConnectionPtr connection,
+                                           absl::string_view reason,
+                                           Timestamp deadline) {
+  ConnectionSet connections;
+  connections.insert(std::move(connection));
+  StartDrainingConnectionsLocked(std::move(connections), reason, deadline);
+}
+
+void Server::StartDrainingConnectionsLocked(ConnectionSet connections,
+                                            absl::string_view reason,
+                                            Timestamp deadline) {
+  if (connections.empty()) return;
+  GRPC_TRACE_LOG(server, INFO)
+      << "[server " << this << "] StartDrainingConnectionsLocked("
+      << connections.size() << " connections, reason=\"" << reason
+      << "\", deadline=" << deadline << ")";
+  // Send a GOAWAY on each connection.
+  for (auto& connection : connections) {
+    connection->SendGoaway(reason);
+  }
+  // Add to the draining map ordered by expiration timestamp.
+  auto [it, inserted] = draining_connections_.try_emplace(deadline);
+  if (inserted) {
+    it->second = std::move(connections);
+  } else {
+    it->second.merge(connections);
+  }
+  if (inserted && it == draining_connections_.begin()) {
+    RescheduleDrainGraceTimerLocked();
+  }
+}
+
+void Server::OnDrainGraceTimer() {
+  GRPC_TRACE_LOG(server, INFO) << "[server " << this << "] OnDrainGraceTimer()";
+  MutexLock lock(mu_global_);
+  drain_grace_timer_handle_.reset();
+  const Timestamp now = Timestamp::Now();
+  ConnectionSet expired_connections;
+  while (!draining_connections_.empty() &&
+         draining_connections_.begin()->first != Timestamp::InfFuture() &&
+         draining_connections_.begin()->first <= now) {
+    if (expired_connections.empty()) {
+      expired_connections = std::move(draining_connections_.begin()->second);
+    } else {
+      expired_connections.merge(draining_connections_.begin()->second);
+    }
+    draining_connections_.erase(draining_connections_.begin());
+  }
+  for (auto& connection : expired_connections) {
+    connection->DisconnectImmediately(absl::UnavailableError(
+        "Drain grace time expired. Closing connection immediately."));
+  }
+  // Keep expired connections tracked in the InfFuture() bucket (so
+  // RescheduleDrainGraceTimerLocked() does not busy-loop) until their
+  // ConnectivityWatcher observes GRPC_CHANNEL_SHUTDOWN (or Connection::Start()
+  // cleans up if unstarted).
+  if (!expired_connections.empty()) {
+    auto [it, inserted] =
+        draining_connections_.try_emplace(Timestamp::InfFuture());
+    if (inserted) {
+      it->second = std::move(expired_connections);
+    } else {
+      it->second.merge(expired_connections);
+    }
+  }
+  RescheduleDrainGraceTimerLocked();
+}
+
+void Server::RescheduleDrainGraceTimerLocked() {
+  using TaskHandle = grpc_event_engine::experimental::EventEngine::TaskHandle;
+  if (drain_grace_timer_handle_.has_value()) {
+    if (*drain_grace_timer_handle_ == TaskHandle::kInvalid ||
+        !event_engine_->Cancel(*drain_grace_timer_handle_)) {
+      // Callback is already queued/running and waiting on mu_global_;
+      // let OnDrainGraceTimer() reschedule once it acquires mu_global_.
+      drain_grace_timer_handle_ = TaskHandle::kInvalid;
+      return;
+    }
+    drain_grace_timer_handle_.reset();
+  }
+  if (draining_connections_.empty() ||
+      draining_connections_.begin()->first == Timestamp::InfFuture()) {
+    return;
+  }
+  drain_grace_timer_handle_ = event_engine_->RunAfter(
+      draining_connections_.begin()->first - Timestamp::Now(),
+      [self = Ref()]() mutable {
+        ExecCtx exec_ctx;
+        self->OnDrainGraceTimer();
+        // resetting within an active ExecCtx
+        self.reset();
+      });
+}
+
+void Server::DisconnectAllDrainingConnectionsLocked() {
+  if (draining_connections_.empty()) return;
+  for (auto& entry : draining_connections_) {
+    for (auto& connection : entry.second) {
+      connection->DisconnectImmediately(
+          GRPC_ERROR_CREATE("Cancelling all calls"));
+    }
+  }
 }
 
 void Server::SetRegisteredMethodAllocator(
