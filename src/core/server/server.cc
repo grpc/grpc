@@ -579,48 +579,39 @@ void Server::Connection::Close() {
 }
 
 void Server::Connection::SendGoaway(absl::string_view reason) {
-  RefCountedPtr<ServerTransport> transport;
-  grpc_event_engine::experimental::EventEngine* event_engine = nullptr;
-  {
-    MutexLock lock(mu_);
-    if (transport_ == nullptr) return;
-    GRPC_TRACE_LOG(server, INFO)
-        << "[server " << listener_state_->server_.get() << " listener_state "
-        << listener_state_.get() << " connection " << this
-        << "] SendGoaway(reason=\"" << reason
-        << "\"): transport=" << transport_.get();
-    transport = transport_->RefAsSubclass<ServerTransport>();
-    event_engine = listener_state_->server_->event_engine_;
-  }
+  MutexLock lock(mu_);
+  if (transport_ == nullptr) return;
+  GRPC_TRACE_LOG(server, INFO)
+      << "[server " << listener_state_->server_.get() << " listener_state "
+      << listener_state_.get() << " connection " << this
+      << "] SendGoaway(reason=\"" << reason
+      << "\"): transport=" << transport_.get();
   // Do an async hop here, so that we're not calling into the transport
-  // while holding the server's lock.
-  event_engine->Run([transport = std::move(transport),
-                     reason = std::string(reason)]() mutable {
-    ExecCtx exec_ctx;
-    transport->SendGoaway(reason);
-    transport.reset();  // While ExecCtx is in scope.
-  });
+  // while holding the server's lock.  Call Run() while holding mu_ so that
+  // listener_state_ keeps Server (and its EventEngine) alive across Run().
+  listener_state_->server_->event_engine_->Run(
+      [transport = transport_->RefAsSubclass<ServerTransport>(),
+       reason = std::string(reason)]() mutable {
+        ExecCtx exec_ctx;
+        transport->SendGoaway(reason);
+        transport.reset();  // While ExecCtx is in scope.
+      });
 }
 
 void Server::Connection::DisconnectImmediately(absl::Status status) {
   GRPC_DCHECK(!status.ok());
-  OrphanablePtr<ServerTransport> transport;
-  grpc_event_engine::experimental::EventEngine* event_engine = nullptr;
-  {
-    MutexLock lock(mu_);
-    if (transport_ == nullptr) return;
-    GRPC_TRACE_LOG(server, INFO)
-        << "[server " << listener_state_->server_.get() << " listener_state "
-        << listener_state_.get() << " connection " << this
-        << "] DisconnectImmediately(status=" << status
-        << "): transport=" << transport_.get();
-    transport = std::move(transport_);
-    event_engine = listener_state_->server_->event_engine_;
-  }
+  MutexLock lock(mu_);
+  if (transport_ == nullptr) return;
+  GRPC_TRACE_LOG(server, INFO)
+      << "[server " << listener_state_->server_.get() << " listener_state "
+      << listener_state_.get() << " connection " << this
+      << "] DisconnectImmediately(status=" << status
+      << "): transport=" << transport_.get();
   // Do an async hop here, so that we're not calling into the transport
-  // while holding the server's lock.
-  event_engine->Run(
-      [transport = std::move(transport), status = std::move(status)]() mutable {
+  // while holding the server's lock.  Call Run() while holding mu_ so that
+  // listener_state_ keeps Server (and its EventEngine) alive across Run().
+  listener_state_->server_->event_engine_->Run(
+      [transport = std::move(transport_), status = std::move(status)]() mutable {
         ExecCtx exec_ctx;
         transport->DisconnectWithError(std::move(status));
         transport.reset();  // While ExecCtx is in scope.
