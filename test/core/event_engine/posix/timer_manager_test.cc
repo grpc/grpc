@@ -20,10 +20,12 @@
 #include <memory>
 #include <random>
 
+#include "src/core/config/config_vars.h"
 #include "src/core/lib/event_engine/common_closures.h"
 #include "src/core/lib/event_engine/posix_engine/timer.h"
 #include "src/core/lib/event_engine/thread_pool/thread_pool.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
+#include "src/core/util/notification.h"
 #include "test/core/test_util/test_config.h"
 #include "gtest/gtest.h"
 #include "absl/functional/any_invocable.h"
@@ -89,6 +91,39 @@ TEST(TimerManagerTest, ShutDownBeforeAllCallbacksAreExecuted) {
     }
   }
   ASSERT_EQ(called.load(), 0);
+  pool->Quiesce();
+}
+
+// TimerManager queues ready timer callbacks on its own pool thread, followed
+// by its continuation, which runs first and may block until the next deadline.
+// The callbacks must still run on time when local enqueues do not wake
+// workers.
+TEST(TimerManagerTest, TimersFireOnTimeWithoutLocalWakeups) {
+  grpc_core::ConfigVars::Overrides overrides;
+  overrides.event_engine_skip_local_wakeups = true;
+  grpc_core::ConfigVars::SetOverrides(overrides);
+  auto pool = MakeThreadPool(2);
+  grpc_core::ConfigVars::Reset();
+  {
+    TimerManager manager(pool);
+    // Let the idle worker back off to a long sleep.
+    absl::SleepFor(absl::Seconds(10));
+    for (int i = 0; i < 3; ++i) {
+      grpc_core::ExecCtx exec_ctx;
+      grpc_core::Notification fired;
+      AnyInvocableClosure closure([&fired] { fired.Notify(); });
+      Timer timer;
+      const absl::Time start = absl::Now();
+      manager.TimerInit(&timer,
+                        manager.Now() + grpc_core::Duration::Milliseconds(10),
+                        &closure);
+      fired.WaitForNotification();
+      EXPECT_LT(absl::Now() - start, absl::Milliseconds(500))
+          << "iteration " << i;
+      absl::SleepFor(absl::Seconds(2));
+    }
+    manager.Shutdown();
+  }
   pool->Quiesce();
 }
 

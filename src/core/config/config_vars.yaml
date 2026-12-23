@@ -89,6 +89,15 @@
     This is a comma-separated list of engines, which are tried in priority
     order first -> last.
   default: all
+- name: event_engine_skip_local_wakeups
+  type: bool
+  default: false
+  description:
+    EXPERIMENTAL. If true, an EventEngine thread pool worker does not wake
+    another worker for closures it adds to its own local queue, which it runs
+    itself. This saves a futex wakeup and a thread hop per closure, which
+    lowers CPU usage on servers handling mostly unary RPCs. Closures queued
+    from outside the pool still wake a worker.
 - name: abort_on_leaks
   type: bool
   default: false

@@ -26,6 +26,7 @@
 #include <utility>
 
 #include "src/core/lib/debug/trace.h"
+#include "src/core/lib/event_engine/thread_pool/work_stealing_thread_pool.h"
 #include "src/core/util/grpc_check.h"
 #include "absl/log/log.h"
 #include "absl/time/time.h"
@@ -62,6 +63,7 @@ bool TimerManager::WaitUntil(grpc_core::Timestamp next) {
 }
 
 void TimerManager::MainLoop() {
+  const ScopedLocalQueueWakeup preserve_timer_wakeups;
   grpc_core::Timestamp next = grpc_core::Timestamp::InfFuture();
   std::optional<std::vector<experimental::EventEngine::Closure*>> check_result =
       timer_list_->TimerCheck(&next);
