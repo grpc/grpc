@@ -423,10 +423,6 @@ class ExtAuthzFilterTest : public FilterTest {
     return ExtAuthzRequest(std::move(call), std::move(request));
   }
 
-  // Set by AddStatsPlugin().
-  std::shared_ptr<FakeStatsPlugin> stats_plugin_;
-
- private:
   // Drops everything holding a ref to event_engine() before YodelTest waits
   // for it to have a single owner. Runs after FilterTest has torn down the
   // stack under test.
@@ -456,6 +452,8 @@ class ExtAuthzFilterTest : public FilterTest {
                                     /*channel_creds_config=*/nullptr,
                                     /*call_creds_configs=*/{}};
   RefCountedPtr<FakeXdsTransportFactory> transport_factory_;
+  // Set by AddStatsPlugin().
+  std::shared_ptr<FakeStatsPlugin> stats_plugin_;
   // Set by AddStatsPlugin(). Held for the whole test, as a channel holds it via
   // its args: the filter's metrics are only visible to the stats plugin while
   // the group's collection scope is alive.
