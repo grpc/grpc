@@ -1211,8 +1211,6 @@ src/core/client_channel/subchannel_stream_client.cc \
 src/core/client_channel/subchannel_stream_client.h \
 src/core/client_channel/subchannel_stream_limiter.cc \
 src/core/client_channel/subchannel_stream_limiter.h \
-src/core/client_channel/virtual_channel.cc \
-src/core/client_channel/virtual_channel.h \
 src/core/config/config_vars.cc \
 src/core/config/config_vars.h \
 src/core/config/config_vars_non_generated.cc \
@@ -2994,8 +2992,6 @@ src/core/transport/endpoint_transport_client_channel_factory.cc \
 src/core/transport/endpoint_transport_client_channel_factory.h \
 src/core/transport/message_size_service_config.cc \
 src/core/transport/message_size_service_config.h \
-src/core/transport/session_endpoint.cc \
-src/core/transport/session_endpoint.h \
 src/core/tsi/alts/crypt/aes_gcm.cc \
 src/core/tsi/alts/crypt/gsec.cc \
 src/core/tsi/alts/crypt/gsec.h \

@@ -56,9 +56,6 @@ void RegisterHttpFilters(CoreConfiguration::Builder* builder) {
       ->RegisterFilter<HttpClientFilter>(GRPC_CLIENT_DIRECT_CHANNEL)
       .If(IsBuildingHttpLikeTransport)
       .After<ClientMessageSizeFilter>();
-  builder->channel_init()
-      ->RegisterFilter<HttpClientFilter>(GRPC_CLIENT_VIRTUAL_CHANNEL)
-      .If(IsBuildingHttpLikeTransport);
 
   // Server side filters.
   auto& compression_reg =
@@ -69,10 +66,6 @@ void RegisterHttpFilters(CoreConfiguration::Builder* builder) {
       builder->channel_init()
           ->RegisterFilter<HttpServerFilter>(GRPC_SERVER_CHANNEL)
           .If(IsBuildingHttpLikeTransport);
-
-  builder->channel_init()
-      ->RegisterFilter<HttpServerFilter>(GRPC_SERVER_VIRTUAL_CHANNEL)
-      .If(IsBuildingHttpLikeTransport);
 
   if (IsFixV3FilterStackServerSideOrderingEnabled()) {
     compression_reg.Before<HttpServerFilter>()

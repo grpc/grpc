@@ -151,7 +151,7 @@ class BaseNode;
 class ChannelTrace {
   struct EntryRef {
     uint16_t id;
-    uint16_t salt;
+    uint64_t salt;
     static EntryRef Sentinel() { return EntryRef{kSentinelId, 0}; }
   };
 
@@ -320,7 +320,7 @@ class ChannelTrace {
     // A counter incremented each time an entry at a particular index in
     // `entries_` is reused. Used by `EntryRef` to validate if a
     // reference is still pointing to the same logical entry.
-    uint16_t salt = 0;
+    uint64_t salt = 0;
     // Index of the parent entry in `entries_`, or `kSentinelId`.
     uint16_t parent;
     // Index of the first child of this entry, or `kSentinelId`.

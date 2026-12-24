@@ -94,7 +94,8 @@ ChannelTrace::EntryRef ChannelTrace::NewEntry(
     EntryRef parent, std::unique_ptr<Renderer> renderer) {
   if (parent.id != kSentinelId) {
     if (parent.id >= entries_.size()) return EntryRef::Sentinel();
-    if (parent.salt != entries_[parent.id].salt) {
+    const Entry& p = entries_[parent.id];
+    if (p.renderer == nullptr || parent.salt != p.salt) {
       // Parent no longer present: no point adding child
       return EntryRef::Sentinel();
     }
@@ -151,7 +152,7 @@ void ChannelTrace::DropEntry(EntryRef entry) {
   MutexLock lock(mu_);
   if (entry.id >= entries_.size()) return;
   Entry& e = entries_[entry.id];
-  if (e.salt != entry.salt) return;
+  if (e.renderer == nullptr || e.salt != entry.salt) return;
   DropEntryId(entry.id);
 }
 

@@ -193,6 +193,11 @@ class FilterTest : public YodelTest {
   ClientToServerNextMessage PullClientMessage() {
     return PullClientMessage(*handler_);
   }
+  // As PullClientMessage(), but only starts the pull. For tests that check that
+  // the filter holds the message until the test does something else. Returns a
+  // promise for the result, to be passed to TickUntil().
+  absl::AnyInvocable<Poll<ClientToServerNextMessage>()> StartPullClientMessage(
+      CallHandler handler);
   void PushServerInitialMetadata(CallHandler handler, ServerMetadataHandle md);
   void PushServerInitialMetadata(ServerMetadataHandle md) {
     PushServerInitialMetadata(*handler_, std::move(md));

@@ -59,6 +59,7 @@
 #include "src/core/util/sync.h"
 #include "src/core/util/time.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 
 namespace grpc_core {
 namespace http2 {
@@ -289,6 +290,7 @@ class TarpitEntry {
                                          const uint32_t http2_error_code,
                                          absl::Status trailing_metadata_status,
                                          const Timestamp expire_time) {
+    GRPC_DCHECK(!trailing_metadata_status.ok());
     return TarpitEntry(stream_id,
                        OutgoingResetPayload{std::move(trailing_metadata_status),
                                             http2_error_code},
@@ -311,6 +313,10 @@ class TarpitEntry {
   bool IsOutgoingTrailingMetadata() const {
     return std::holds_alternative<OutgoingTrailingMetadataPayload>(payload_);
   }
+
+  // Returns the non-OK status used to cancel the call when the stream enters
+  // the tarpit.
+  absl::Status GetCancellationStatus() const;
 
   // Consumes and extracts the payload when executing the post-tarpit action.
   // Returns std::nullopt if the payload type does not match.
@@ -426,12 +432,15 @@ class TarpitManager {
   // Transport-Party Confined Methods (Must be run on TransportParty)
   //----------------------------------------------------------------------------
 
-  // Prepares an incoming Stream on the transport party by marking the stream
-  // tarpitted and initiating read-silencing. Returns the StreamStateChange to
-  // be handled by the server transport.
-  StreamStateChange OnTarpit(Stream& stream);
+  // Marks `stream` as tarpitted, closes reads, and cancels the call with
+  // non-OK `status`.
+  StreamStateChange OnTarpit(Stream& stream, absl::Status status);
 
+  // Tradeoff note: If one tarpit entry has shorter tarpit time than its
+  // previous entry, the entry will be stalled. This is intentional to avoid
+  // performance overheads.
   void AddToQueue(TarpitEntry&& entry);
+
   std::vector<TarpitEntry> OnTimerExpired();
   void Shutdown();
 
