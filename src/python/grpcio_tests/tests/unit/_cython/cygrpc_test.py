@@ -559,6 +559,122 @@ class ServerClientMixin:
         client_events_future.result()  # force completion
         server_event_future.result()
 
+    def test_segregated_call_next_event_after_drain(self):
+        """next_event() on a drained segregated call raises, not crashes.
+
+        Once the last batch tag is processed, the call's completion
+        queue is destroyed. A further next_event() used to pass the
+        dangling queue pointer to grpc_completion_queue_next(), a
+        use-after-free that segfaulted on the released wheel
+        (grpc/grpc L947-C7: SIGSEGV, si_addr=0x38, indirect call
+        through the freed queue). With the fix the drained call
+        raises ValueError instead. A regression here crashes the
+        test runner rather than failing this test.
+        """
+        DEADLINE = time.time() + 5
+        METHOD = b"twinkies"
+
+        empty_metadata = ()
+
+        # Prologue (same choreography as test_6522, without messaging).
+        server_request_tag = object()
+        self.server.request_call(
+            self.server_completion_queue,
+            self.server_completion_queue,
+            server_request_tag,
+        )
+        client_call = self.client_channel.segregated_call(
+            0,
+            METHOD,
+            self.host_argument,
+            DEADLINE,
+            None,
+            None,
+            (
+                [
+                    (
+                        [
+                            cygrpc.SendInitialMetadataOperation(
+                                empty_metadata, _EMPTY_FLAGS
+                            ),
+                            cygrpc.ReceiveInitialMetadataOperation(
+                                _EMPTY_FLAGS
+                            ),
+                        ],
+                        object(),
+                    ),
+                    (
+                        [
+                            cygrpc.ReceiveStatusOnClientOperation(_EMPTY_FLAGS),
+                        ],
+                        object(),
+                    ),
+                ]
+            ),
+        )
+
+        client_initial_metadata_event_future = test_utilities.SimpleFuture(
+            client_call.next_event
+        )
+
+        request_event = self.server_completion_queue.poll(deadline=DEADLINE)
+        server_call = request_event.call
+
+        def perform_server_operations(operations, description):
+            return self._perform_queue_operations(
+                operations,
+                server_call,
+                self.server_completion_queue,
+                DEADLINE,
+                description,
+            )
+
+        server_event_future = perform_server_operations(
+            [
+                cygrpc.SendInitialMetadataOperation(
+                    empty_metadata, _EMPTY_FLAGS
+                ),
+            ],
+            "Server prologue",
+        )
+
+        client_initial_metadata_event_future.result()  # force completion
+        server_event_future.result()
+
+        # Epilogue: draining the last two tags destroys the call's
+        # completion queue.
+        client_call.operate(
+            [
+                cygrpc.SendCloseFromClientOperation(_EMPTY_FLAGS),
+            ],
+            "Client epilogue",
+        )
+        # One for ReceiveStatusOnClient, one for SendCloseFromClient.
+        client_events_future = test_utilities.SimpleFuture(
+            lambda: {
+                client_call.next_event(),
+                client_call.next_event(),
+            }
+        )
+
+        server_event_future = perform_server_operations(
+            [
+                cygrpc.ReceiveCloseOnServerOperation(_EMPTY_FLAGS),
+                cygrpc.SendStatusFromServerOperation(
+                    empty_metadata, cygrpc.StatusCode.ok, b"", _EMPTY_FLAGS
+                ),
+            ],
+            "Server epilogue",
+        )
+
+        client_events_future.result()  # force completion
+        server_event_future.result()
+
+        with self.assertRaisesRegex(
+            ValueError, "segregated call is complete"
+        ):
+            client_call.next_event()
+
 
 class InsecureServerInsecureClient(unittest.TestCase, ServerClientMixin):
     def setUp(self):
