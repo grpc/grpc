@@ -978,6 +978,406 @@ TEST_F(Http2ClientTransportTest, ReadGracefulGoawayCannotStartNewStreams) {
   step4->Wait();
 }
 
+TEST_F(Http2ClientTransportTest,
+       ReadGoawayIncreasingLastStreamIdPreservesBound) {
+  // RFC 9113 Section 6.8 forbids peers from increasing GOAWAY last_stream_id.
+  // Receiving a second GOAWAY with a larger last_stream_id must not abort in
+  // debug builds and must preserve the smaller max_allowed_stream_id_.
+  ExecCtx ctx;
+  InitTransport(GetChannelArgs());
+  SpawnTransportLoopsAndExchangeSettings();
+
+  std::string data_payload = "Hello!";
+  StrictMock<MockFunction<void()>> on_done;
+  EXPECT_CALL(on_done, Call()).Times(2);
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+  step->ThenExpectWrite({helper_.SerializedHeaderFrame(
+      std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()))});
+  step->ThenExpectWrite({
+      helper_.SerializedDataFrame(data_payload,
+                                  /*stream_id=*/1,
+                                  /*end_stream=*/true),
+  });
+  step->ThenPerformRead({
+      helper_.SerializedGoawayFrame(
+          "first", /*last_stream_id=*/1,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError)),
+      helper_.SerializedGoawayFrame(
+          "second", /*last_stream_id=*/5,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kProtocolError)),
+  });
+
+  CallInitiator initiator = StartCall(TestInitialMetadata());
+  initiator.SpawnGuarded("test-send", [initiator]() mutable {
+    return Seq(
+        initiator.PushMessage(Arena::MakePooled<Message>(
+            SliceBuffer(Slice::FromExternalString("Hello!")), 0)),
+        [initiator = initiator]() mutable { return initiator.FinishSends(); },
+        []() { return absl::OkStatus(); });
+  });
+  initiator.SpawnInfallible("test-wait", [initiator, &on_done]() mutable {
+    return Seq(initiator.PullServerTrailingMetadata(),
+               [&on_done](ServerMetadataHandle metadata) mutable {
+                 on_done.Call();
+                 EXPECT_EQ(
+                     metadata->DebugString(),
+                     ":path: /demo.Service/Step, GrpcStatusFromWire: true");
+                 return Empty{};
+               });
+  });
+
+  step->Wait();
+  event_engine()->Tick();
+
+  // Stream 3 would be allowed if last_stream_id=5 overwrote the bound, so
+  // rejecting it proves the original bound (1) was preserved.
+  std::shared_ptr<EventSequenceEndpoint::Step> step2 = endpoint()->NewStep();
+  CallInitiator initiator2 = StartCall(TestInitialMetadata());
+  initiator2.SpawnGuarded("test-wait-call2", [&on_done, initiator2]() mutable {
+    return Seq(
+        initiator2.PullServerTrailingMetadata(),
+        [&](ServerMetadataHandle metadata) mutable {
+          EXPECT_EQ(
+              metadata->get_pointer(GrpcMessageMetadata())->as_string_view(),
+              "No more stream ids available");
+          EXPECT_EQ(metadata->get(GrpcStatusMetadata()).value(),
+                    GRPC_STATUS_RESOURCE_EXHAUSTED);
+          on_done.Call();
+          return absl::OkStatus();
+        });
+  });
+  step2->Wait();
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step3 = endpoint()->NewStep();
+  step3->ThenPerformRead({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1,
+          /*end_headers=*/true, /*end_stream=*/true),
+  });
+  step3->Wait();
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step4 = endpoint()->NewStep();
+  AddTransportCloseExpectations(step4.get());
+  step4->Wait();
+}
+
+TEST_F(Http2ClientTransportTest,
+       ReadNonGracefulThenGracefulGoawayDoesNotIncreaseBound) {
+  // When a non-graceful GOAWAY(last_stream_id=0) is followed by a graceful
+  // GOAWAY while stream 1 is active (next_stream_id=3 -> computed
+  // last_stream_id=1 > 0), SetMaxAllowedStreamId must keep 0 without aborting.
+  ExecCtx ctx;
+  InitTransport(GetChannelArgs());
+  SpawnTransportLoopsAndExchangeSettings();
+
+  std::string data_payload = "Hello!";
+  StrictMock<MockFunction<void()>> on_done;
+  EXPECT_CALL(on_done, Call()).Times(2);
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+  step->ThenExpectWrite({helper_.SerializedHeaderFrame(
+      std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()))});
+  step->ThenExpectWrite({
+      helper_.SerializedDataFrame(data_payload,
+                                  /*stream_id=*/1,
+                                  /*end_stream=*/true),
+  });
+  step->ThenPerformRead({
+      helper_.SerializedGoawayFrame(
+          "closing", /*last_stream_id=*/0,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kProtocolError)),
+      helper_.SerializedGoawayFrame(
+          "graceful", /*last_stream_id=*/RFC9113::kMaxStreamId31Bit,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError)),
+  });
+
+  CallInitiator initiator = StartCall(TestInitialMetadata());
+  initiator.SpawnGuarded("test-send", [initiator]() mutable {
+    return Seq(
+        initiator.PushMessage(Arena::MakePooled<Message>(
+            SliceBuffer(Slice::FromExternalString("Hello!")), 0)),
+        [initiator = initiator]() mutable { return initiator.FinishSends(); },
+        []() { return absl::OkStatus(); });
+  });
+  initiator.SpawnInfallible("test-wait", [initiator, &on_done]() mutable {
+    return Seq(initiator.PullServerTrailingMetadata(),
+               [&on_done](ServerMetadataHandle metadata) mutable {
+                 on_done.Call();
+                 EXPECT_EQ(
+                     metadata->DebugString(),
+                     ":path: /demo.Service/Step, GrpcStatusFromWire: true");
+                 return Empty{};
+               });
+  });
+
+  step->Wait();
+  event_engine()->Tick();
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step2 = endpoint()->NewStep();
+  CallInitiator initiator2 = StartCall(TestInitialMetadata());
+  initiator2.SpawnGuarded("test-wait-call2", [&on_done, initiator2]() mutable {
+    return Seq(
+        initiator2.PullServerTrailingMetadata(),
+        [&](ServerMetadataHandle metadata) mutable {
+          EXPECT_EQ(
+              metadata->get_pointer(GrpcMessageMetadata())->as_string_view(),
+              "No more stream ids available");
+          EXPECT_EQ(metadata->get(GrpcStatusMetadata()).value(),
+                    GRPC_STATUS_RESOURCE_EXHAUSTED);
+          on_done.Call();
+          return absl::OkStatus();
+        });
+  });
+  step2->Wait();
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step3 = endpoint()->NewStep();
+  step3->ThenPerformRead({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1,
+          /*end_headers=*/true, /*end_stream=*/true),
+  });
+  step3->Wait();
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step4 = endpoint()->NewStep();
+  AddTransportCloseExpectations(step4.get());
+  step4->Wait();
+}
+
+TEST_F(Http2ClientTransportTest,
+       ReadGoawayNonMonotonicSequenceKeepsLowestBound) {
+  // Interleaved sequence 5 -> 9 (ignored) -> 3 (accepted) -> 7 (ignored)
+  // allows stream 3 while bound is 5 and rejects stream 5 once bound drops
+  // to 3.
+  ExecCtx ctx;
+  InitTransport(GetChannelArgs());
+  SpawnTransportLoopsAndExchangeSettings();
+
+  std::string data_payload = "Hello!";
+  StrictMock<MockFunction<void()>> on_done;
+  EXPECT_CALL(on_done, Call()).Times(3);
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+  step->ThenExpectWrite({helper_.SerializedHeaderFrame(
+      std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()))});
+  step->ThenExpectWrite({
+      helper_.SerializedDataFrame(data_payload,
+                                  /*stream_id=*/1,
+                                  /*end_stream=*/true),
+  });
+  step->ThenPerformRead({
+      helper_.SerializedGoawayFrame(
+          "bound5", /*last_stream_id=*/5,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError)),
+      helper_.SerializedGoawayFrame(
+          "inc9", /*last_stream_id=*/9,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError)),
+  });
+
+  CallInitiator initiator1 = StartCall(TestInitialMetadata());
+  initiator1.SpawnGuarded("test-send-1", [initiator1]() mutable {
+    return Seq(
+        initiator1.PushMessage(Arena::MakePooled<Message>(
+            SliceBuffer(Slice::FromExternalString("Hello!")), 0)),
+        [initiator1 = initiator1]() mutable {
+          return initiator1.FinishSends();
+        },
+        []() { return absl::OkStatus(); });
+  });
+  initiator1.SpawnInfallible("test-wait-1", [initiator1, &on_done]() mutable {
+    return Seq(initiator1.PullServerTrailingMetadata(),
+               [&on_done](ServerMetadataHandle metadata) mutable {
+                 on_done.Call();
+                 EXPECT_EQ(
+                     metadata->DebugString(),
+                     ":path: /demo.Service/Step, GrpcStatusFromWire: true");
+                 return Empty{};
+               });
+  });
+
+  step->Wait();
+  event_engine()->Tick();
+
+  // Stream 3 is within bound 5; then GOAWAY(3) lowers the bound to 3 and
+  // GOAWAY(7) is ignored so bound stays at 3.
+  std::shared_ptr<EventSequenceEndpoint::Step> step2 = endpoint()->NewStep();
+  // HPACK dynamic table index 62 (0xbe) encodes ":path: /demo.Service/Step"
+  // indexed by stream 1 above.
+  step2->ThenExpectWrite({helper_.SerializedHeaderFrame(
+      std::string(1, static_cast<char>(0xbe)), /*stream_id=*/3,
+      /*end_headers=*/true, /*end_stream=*/false)});
+  step2->ThenExpectWrite({
+      helper_.SerializedDataFrame(data_payload,
+                                  /*stream_id=*/3,
+                                  /*end_stream=*/true),
+  });
+  step2->ThenPerformRead({
+      helper_.SerializedGoawayFrame(
+          "dec3", /*last_stream_id=*/3,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError)),
+      helper_.SerializedGoawayFrame(
+          "inc7", /*last_stream_id=*/7,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError)),
+  });
+
+  CallInitiator initiator2 = StartCall(TestInitialMetadata());
+  initiator2.SpawnGuarded("test-send-2", [initiator2]() mutable {
+    return Seq(
+        initiator2.PushMessage(Arena::MakePooled<Message>(
+            SliceBuffer(Slice::FromExternalString("Hello!")), 0)),
+        [initiator2 = initiator2]() mutable {
+          return initiator2.FinishSends();
+        },
+        []() { return absl::OkStatus(); });
+  });
+  initiator2.SpawnInfallible("test-wait-2", [initiator2, &on_done]() mutable {
+    return Seq(initiator2.PullServerTrailingMetadata(),
+               [&on_done](ServerMetadataHandle metadata) mutable {
+                 on_done.Call();
+                 EXPECT_EQ(
+                     metadata->DebugString(),
+                     ":path: /demo.Service/Step, GrpcStatusFromWire: true");
+                 return Empty{};
+               });
+  });
+
+  step2->Wait();
+  event_engine()->Tick();
+
+  // Stream 5 exceeds the lowered bound (3) even though GOAWAY(7) followed.
+  std::shared_ptr<EventSequenceEndpoint::Step> step3 = endpoint()->NewStep();
+  CallInitiator initiator3 = StartCall(TestInitialMetadata());
+  initiator3.SpawnGuarded("test-wait-call3", [&on_done, initiator3]() mutable {
+    return Seq(
+        initiator3.PullServerTrailingMetadata(),
+        [&](ServerMetadataHandle metadata) mutable {
+          EXPECT_EQ(
+              metadata->get_pointer(GrpcMessageMetadata())->as_string_view(),
+              "No more stream ids available");
+          EXPECT_EQ(metadata->get(GrpcStatusMetadata()).value(),
+                    GRPC_STATUS_RESOURCE_EXHAUSTED);
+          on_done.Call();
+          return absl::OkStatus();
+        });
+  });
+  step3->Wait();
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step4 = endpoint()->NewStep();
+  step4->ThenPerformRead({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1,
+          /*end_headers=*/true, /*end_stream=*/true),
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/3,
+          /*end_headers=*/true, /*end_stream=*/true),
+  });
+  step4->Wait();
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step5 = endpoint()->NewStep();
+  AddTransportCloseExpectations(step5.get());
+  step5->Wait();
+}
+
+TEST_F(Http2ClientTransportTest,
+       ReadGoawayEqualAndDecreasingLastStreamIdPreserved) {
+  // Valid equal (3 -> 3) and decreasing (3 -> 1) GOAWAY last_stream_id
+  // updates continue to be accepted and enforced identically.
+  ExecCtx ctx;
+  InitTransport(GetChannelArgs());
+  SpawnTransportLoopsAndExchangeSettings();
+
+  std::string data_payload = "Hello!";
+  StrictMock<MockFunction<void()>> on_done;
+  EXPECT_CALL(on_done, Call()).Times(2);
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+  step->ThenExpectWrite({helper_.SerializedHeaderFrame(
+      std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()))});
+  step->ThenExpectWrite({
+      helper_.SerializedDataFrame(data_payload,
+                                  /*stream_id=*/1,
+                                  /*end_stream=*/true),
+  });
+  step->ThenPerformRead({
+      helper_.SerializedGoawayFrame(
+          "bound3", /*last_stream_id=*/3,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError)),
+      helper_.SerializedGoawayFrame(
+          "equal3", /*last_stream_id=*/3,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError)),
+      helper_.SerializedGoawayFrame(
+          "dec1", /*last_stream_id=*/1,
+          /*error_code=*/
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError)),
+  });
+
+  CallInitiator initiator = StartCall(TestInitialMetadata());
+  initiator.SpawnGuarded("test-send", [initiator]() mutable {
+    return Seq(
+        initiator.PushMessage(Arena::MakePooled<Message>(
+            SliceBuffer(Slice::FromExternalString("Hello!")), 0)),
+        [initiator = initiator]() mutable { return initiator.FinishSends(); },
+        []() { return absl::OkStatus(); });
+  });
+  initiator.SpawnInfallible("test-wait", [initiator, &on_done]() mutable {
+    return Seq(initiator.PullServerTrailingMetadata(),
+               [&on_done](ServerMetadataHandle metadata) mutable {
+                 on_done.Call();
+                 EXPECT_EQ(
+                     metadata->DebugString(),
+                     ":path: /demo.Service/Step, GrpcStatusFromWire: true");
+                 return Empty{};
+               });
+  });
+
+  step->Wait();
+  event_engine()->Tick();
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step2 = endpoint()->NewStep();
+  CallInitiator initiator2 = StartCall(TestInitialMetadata());
+  initiator2.SpawnGuarded("test-wait-call2", [&on_done, initiator2]() mutable {
+    return Seq(
+        initiator2.PullServerTrailingMetadata(),
+        [&](ServerMetadataHandle metadata) mutable {
+          EXPECT_EQ(
+              metadata->get_pointer(GrpcMessageMetadata())->as_string_view(),
+              "No more stream ids available");
+          EXPECT_EQ(metadata->get(GrpcStatusMetadata()).value(),
+                    GRPC_STATUS_RESOURCE_EXHAUSTED);
+          on_done.Call();
+          return absl::OkStatus();
+        });
+  });
+  step2->Wait();
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step3 = endpoint()->NewStep();
+  step3->ThenPerformRead({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1,
+          /*end_headers=*/true, /*end_stream=*/true),
+  });
+  step3->Wait();
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step4 = endpoint()->NewStep();
+  AddTransportCloseExpectations(step4.get());
+  step4->Wait();
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Flow Control Test
 
