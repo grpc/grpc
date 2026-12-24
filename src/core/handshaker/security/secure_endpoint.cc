@@ -1116,7 +1116,7 @@ class SecureEndpoint final : public EventEngine::Endpoint,
     }
 
     void Shutdown() {
-      std::unique_ptr<EventEngine::Endpoint> wrapped_ep;
+      std::shared_ptr<EventEngine::Endpoint> wrapped_ep;
       grpc_core::MutexLock write_lock(*frame_protector_->write_mu());
       grpc_core::MutexLock read_lock(*frame_protector_->read_mu());
       wrapped_ep = std::move(wrapped_ep_);
@@ -1197,6 +1197,9 @@ class SecureEndpoint final : public EventEngine::Endpoint,
         }
 
         bool had_source_data = false;
+        bool read_complete = false;
+        std::shared_ptr<EventEngine::Endpoint> wrapped_ep;
+        int min_progress_size = 1;
         {
           grpc_core::MutexLock lock(*frame_protector_->read_mu());
           if (status.ok() && wrapped_ep_ == nullptr) {
@@ -1205,6 +1208,16 @@ class SecureEndpoint final : public EventEngine::Endpoint,
             had_source_data = frame_protector_->source_buffer()->Length() > 0;
             if (had_source_data || is_initial_call) {
               status = frame_protector_->Unprotect(status);
+            }
+            if (status.ok()) {
+              bool coalescing_active = required_read_bytes_ > 0;
+              read_complete = (coalescing_active && read_buffer_->Length() >=
+                                                        required_read_bytes_) ||
+                              (!coalescing_active && had_source_data);
+              if (!read_complete) {
+                wrapped_ep = wrapped_ep_;
+                min_progress_size = frame_protector_->min_progress_size();
+              }
             }
           }
         }
@@ -1235,10 +1248,7 @@ class SecureEndpoint final : public EventEngine::Endpoint,
         //    (i.e. required_read_bytes_ bytes).
         // 2. We are not in coalescing mode, and we have any some data in the
         //    read buffer.
-        bool coalescing_active = required_read_bytes_ > 0;
-        if ((coalescing_active &&
-             read_buffer_->Length() >= required_read_bytes_) ||
-            (!coalescing_active && had_source_data)) {
+        if (read_complete) {
           frame_protector_->TraceOp(
               is_initial_call ? "Read(Imm)" : "Read",
               frame_protector_->source_buffer()->c_slice_buffer());
@@ -1251,14 +1261,15 @@ class SecureEndpoint final : public EventEngine::Endpoint,
 
         // Otherwise, we need to read more data from the underlying endpoint.
         ReadArgs args = read_args_;
-        args.set_read_hint_bytes(frame_protector_->min_progress_size());
-        bool read_completed_immediately = wrapped_ep_->Read(
+        args.set_read_hint_bytes(min_progress_size);
+        bool read_completed_immediately = wrapped_ep->Read(
             [impl = Ref()](absl::Status status) mutable {
               grpc_core::ExecCtx exec_ctx;
               impl->ContinueRead(/*is_initial_call=*/false,
                                  /*status=*/std::move(status));
             },
             frame_protector_->source_buffer(), args);
+        wrapped_ep.reset();
         if (!read_completed_immediately) return false;
       }
     }
@@ -1360,7 +1371,7 @@ class SecureEndpoint final : public EventEngine::Endpoint,
     size_t required_read_bytes_ = 0;
     ReadArgs read_args_;
     absl::AnyInvocable<void(absl::Status)> on_write_;
-    std::unique_ptr<EventEngine::Endpoint> wrapped_ep_;
+    std::shared_ptr<EventEngine::Endpoint> wrapped_ep_;
     std::shared_ptr<EventEngine> event_engine_;
     const size_t large_read_threshold_;
     const size_t large_write_threshold_;
