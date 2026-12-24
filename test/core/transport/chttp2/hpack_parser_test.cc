@@ -409,6 +409,32 @@ INSTANTIATE_TEST_SUITE_P(
                absl::InternalError(
                    "More than two max table size changes in a single frame"),
                kFailureIsConnectionError}}},
+        // RFC 7541 section 6.3: a dynamic table size update must occur at
+        // the beginning of a header block. A literal field first makes the
+        // update that follows it an error.
+        Test{"TableSizeUpdateAfterLiteralField",
+             {},
+             {},
+             {{"040c2f73616d706c652f70617468 20",
+               absl::InternalError(
+                   "More than two max table size changes in a single frame"),
+               kFailureIsConnectionError}}},
+        // The same holds across a HEADERS/CONTINUATION boundary: the first
+        // frame has no END_HEADERS (Boundary::None), so the update at the
+        // start of the continuation frame is still mid-header-block.
+        Test{"TableSizeUpdateInContinuationFrame",
+             {},
+             {},
+             {{"82", ":method: GET\n", 0},
+              {"20",
+               absl::InternalError(
+                   "More than two max table size changes in a single frame"),
+               kEndOfHeaders | kFailureIsConnectionError}}},
+        // An update at the beginning of a header block is fine.
+        Test{"TableSizeUpdateAtStartOfHeaderBlock",
+             {},
+             {},
+             {{"2082", ":method: GET\n", kEndOfHeaders}}},
         Test{
             "FuzzerFoundInterOverflow1",
             {},
