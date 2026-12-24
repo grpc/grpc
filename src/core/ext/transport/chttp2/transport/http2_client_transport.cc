@@ -1786,10 +1786,8 @@ void Http2ClientTransport::SetMaxAllowedStreamId(
   if (GPR_LIKELY(max_allowed_stream_id <= old_max_allowed_stream_id)) {
     max_allowed_stream_id_ = max_allowed_stream_id;
   } else {
-    GRPC_DCHECK_LE(max_allowed_stream_id, old_max_allowed_stream_id);
-    LOG_IF(ERROR, max_allowed_stream_id > old_max_allowed_stream_id)
-        << "Endpoints MUST NOT increase the value they send in the last "
-           "stream identifier";
+    LOG(ERROR) << "Endpoints MUST NOT increase the value they send in the last "
+                  "stream identifier";
   }
 }
 
