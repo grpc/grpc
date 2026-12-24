@@ -485,10 +485,12 @@ def targets():
         CSharpDistribTest("windows", "x64", presubmit=True),
         # Python
         PythonDistribTest("linux", "x64", "bookworm", presubmit=True),
+        PythonDistribTest("linux", "x64", "python315_bookworm", presubmit=True),
         PythonDistribTest("linux", "x86", "bookworm", presubmit=True),
         PythonDistribTest("linux", "x64", "fedora40"),
         PythonDistribTest("linux", "x64", "arch"),
         PythonDistribTest("linux", "x64", "alpine"),
+        PythonDistribTest("linux", "x64", "python311_alpine", presubmit=True),
         PythonDistribTest("linux", "x64", "ubuntu2404"),
         PythonDistribTest(
             "linux", "aarch64", "python310_bookworm", presubmit=True
