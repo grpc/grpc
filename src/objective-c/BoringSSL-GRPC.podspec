@@ -39,7 +39,7 @@
 
 Pod::Spec.new do |s|
   s.name     = 'BoringSSL-GRPC'
-  version = '0.0.44'
+  version = '0.0.45'
   s.version  = version
   s.summary  = 'BoringSSL is a fork of OpenSSL that is designed to meet Google\'s needs.'
   # Adapted from the homepage:
@@ -76,7 +76,7 @@ Pod::Spec.new do |s|
 
   s.source = {
     :git => 'https://github.com/google/boringssl.git',
-    :commit => "427ec40cc8edc545253289232e885708c409e5ea",
+    :commit => "c7106ddc0d6b65b3bfbc82513f521ab7f53dbe94",
   }
 
   s.ios.deployment_target = '15.0'

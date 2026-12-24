@@ -65,6 +65,7 @@ grpc_cc_library(
     srcs = ["filter_test.cc"],
     hdrs = ["filter_test.h"],
     external_deps = [
+        "absl/functional:any_invocable",
         "absl/status",
         "absl/status:statusor",
         "absl/strings",
@@ -200,6 +201,40 @@ grpc_fuzz_test(
         "//src/core:status_flag",
         "//src/core:try_seq",
         "//src/core:useful",
+    ],
+)
+
+grpc_fuzz_test(
+    name = "finalization_filter_test",
+    srcs = ["finalization_filter_test.cc"],
+    external_deps = [
+        "absl/status",
+        "absl/status:statusor",
+        "absl/strings",
+        "fuzztest",
+        "fuzztest_main",
+        "gtest",
+    ],
+    tags = ["finalization_filter_test"],
+    deps = [
+        ":filter_matchers",
+        ":filter_test",
+        "//:gpr",
+        "//:grpc_base",
+        "//:grpc_status",
+        "//:ref_counted_ptr",
+        "//src/core:arena",
+        "//src/core:call_filters",
+        "//src/core:call_final_info",
+        "//src/core:call_spine",
+        "//src/core:channel_args",
+        "//src/core:channelz_property_list",
+        "//src/core:context",
+        "//src/core:experiments",
+        "//src/core:filter_args",
+        "//src/core:metadata",
+        "//src/core:status_flag",
+        "//test/core/call/yodel:yodel_test",
     ],
 )
 
@@ -490,5 +525,33 @@ grpc_cc_test(
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/http/ext_proc/v3:pkg_cc_proto",
         "@envoy_api//envoy/service/ext_proc/v3:pkg_cc_proto",
+    ],
+)
+
+grpc_cc_test(
+    name = "rbac_filter_test",
+    srcs = ["rbac_filter_test.cc"],
+    external_deps = [
+        "absl/status",
+        "absl/status:statusor",
+        "absl/strings",
+        "gtest",
+    ],
+    uses_event_engine = False,
+    uses_polling = False,
+    deps = [
+        ":filter_matchers",
+        ":filter_test_v2",
+        "//:grpc",
+        "//:grpc_base",
+        "//:grpc_security_base",
+        "//:ref_counted_ptr",
+        "//:transport_auth_context",
+        "//src/core:channel_args",
+        "//src/core:connection_context",
+        "//src/core:grpc_matchers",
+        "//src/core:grpc_rbac_engine",
+        "//src/core:grpc_rbac_filter",
+        "//src/core:unique_type_name",
     ],
 )

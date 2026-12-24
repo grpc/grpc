@@ -189,14 +189,14 @@ HeaderMatcher HeaderMatcher::CreateFromStringMatcher(absl::string_view name,
 
 HeaderMatcher::HeaderMatcher(absl::string_view name, Type type,
                              StringMatcher string_matcher, bool invert_match)
-    : name_(name),
+    : name_(absl::AsciiStrToLower(name)),
       type_(type),
       matcher_(std::move(string_matcher)),
       invert_match_(invert_match) {}
 
 HeaderMatcher::HeaderMatcher(absl::string_view name, int64_t range_start,
                              int64_t range_end, bool invert_match)
-    : name_(name),
+    : name_(absl::AsciiStrToLower(name)),
       type_(Type::kRange),
       range_start_(range_start),
       range_end_(range_end),
@@ -204,7 +204,7 @@ HeaderMatcher::HeaderMatcher(absl::string_view name, int64_t range_start,
 
 HeaderMatcher::HeaderMatcher(absl::string_view name, bool present_match,
                              bool invert_match)
-    : name_(name),
+    : name_(absl::AsciiStrToLower(name)),
       type_(Type::kPresent),
       present_match_(present_match),
       invert_match_(invert_match) {}

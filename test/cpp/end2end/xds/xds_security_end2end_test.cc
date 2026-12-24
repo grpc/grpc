@@ -2145,6 +2145,88 @@ TEST_P(XdsRbacTestWithActionPermutations, MethodPostPermissionAnyPrincipal) {
 }
 
 TEST_P(XdsRbacTestWithActionPermutations,
+       MixedCaseHeaderNamePermissionAnyPrincipal) {
+  RBAC rbac;
+  envoy::config::rbac::v3::RBAC* rules = rbac.mutable_rules();
+  rules->set_action(GetParam().rbac_action());
+  Policy policy;
+  envoy::config::route::v3::HeaderMatcher* header =
+      policy.add_permissions()->mutable_header();
+  header->set_name("X-Role");
+  header->set_exact_match("blocked");
+  policy.add_principals()->set_any(true);
+  (*rules->mutable_policies())["policy"] = policy;
+  SetServerRbacPolicy(rbac);
+  StartBackend(0);
+  ASSERT_EQ(backends_[0]->GetNextStatus(), absl::OkStatus());
+  // Client sends lowercase HTTP/2 metadata "x-role: blocked"; mixed-case
+  // matcher "X-Role" must match (DENY rejects, ALLOW permits).
+  SendRpc([this]() { return CreateInsecureChannel(); },
+          RpcOptions().set_wait_for_ready(true).set_metadata(
+              {{"x-role", "blocked"}}),
+          {}, {},
+          /*test_expects_failure=*/GetParam().rbac_action() == RBAC_Action_DENY,
+          grpc::StatusCode::PERMISSION_DENIED, "Unauthorized RPC rejected");
+  // Non-matching value must have the opposite result.
+  SendRpc([this]() { return CreateInsecureChannel(); },
+          RpcOptions().set_wait_for_ready(true).set_metadata(
+              {{"x-role", "allowed"}}),
+          {}, {},
+          /*test_expects_failure=*/GetParam().rbac_action() != RBAC_Action_DENY,
+          grpc::StatusCode::PERMISSION_DENIED, "Unauthorized RPC rejected");
+}
+
+TEST_P(XdsRbacTestWithActionPermutations,
+       MixedCaseKnownHeaderNamePermissionAnyPrincipal) {
+  RBAC rbac;
+  envoy::config::rbac::v3::RBAC* rules = rbac.mutable_rules();
+  rules->set_action(GetParam().rbac_action());
+  Policy policy;
+  envoy::config::route::v3::HeaderMatcher* header =
+      policy.add_permissions()->mutable_header();
+  header->set_name("User-Agent");
+  header->set_present_match(true);
+  policy.add_principals()->set_any(true);
+  (*rules->mutable_policies())["policy"] = policy;
+  SetServerRbacPolicy(rbac);
+  StartBackend(0);
+  ASSERT_EQ(backends_[0]->GetNextStatus(), absl::OkStatus());
+  SendRpc([this]() { return CreateInsecureChannel(); },
+          RpcOptions().set_wait_for_ready(true), {}, {},
+          /*test_expects_failure=*/GetParam().rbac_action() == RBAC_Action_DENY,
+          grpc::StatusCode::PERMISSION_DENIED, "Unauthorized RPC rejected");
+}
+
+TEST_P(XdsRbacTestWithActionPermutations,
+       AnyPermissionMixedCaseHeaderNamePrincipal) {
+  RBAC rbac;
+  envoy::config::rbac::v3::RBAC* rules = rbac.mutable_rules();
+  rules->set_action(GetParam().rbac_action());
+  Policy policy;
+  policy.add_permissions()->set_any(true);
+  envoy::config::route::v3::HeaderMatcher* header =
+      policy.add_principals()->mutable_header();
+  header->set_name("X-Role");
+  header->set_exact_match("blocked");
+  (*rules->mutable_policies())["policy"] = policy;
+  SetServerRbacPolicy(rbac);
+  StartBackend(0);
+  ASSERT_EQ(backends_[0]->GetNextStatus(), absl::OkStatus());
+  SendRpc([this]() { return CreateInsecureChannel(); },
+          RpcOptions().set_wait_for_ready(true).set_metadata(
+              {{"x-role", "blocked"}}),
+          {}, {},
+          /*test_expects_failure=*/GetParam().rbac_action() == RBAC_Action_DENY,
+          grpc::StatusCode::PERMISSION_DENIED, "Unauthorized RPC rejected");
+  SendRpc([this]() { return CreateInsecureChannel(); },
+          RpcOptions().set_wait_for_ready(true).set_metadata(
+              {{"x-role", "allowed"}}),
+          {}, {},
+          /*test_expects_failure=*/GetParam().rbac_action() != RBAC_Action_DENY,
+          grpc::StatusCode::PERMISSION_DENIED, "Unauthorized RPC rejected");
+}
+
+TEST_P(XdsRbacTestWithActionPermutations,
        MethodPostPermissionWithStringMatcherAnyPrincipal) {
   RBAC rbac;
   auto* rules = rbac.mutable_rules();

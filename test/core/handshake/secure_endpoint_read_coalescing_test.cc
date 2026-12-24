@@ -21,11 +21,13 @@
 #include <grpc/event_engine/slice.h>
 #include <grpc/event_engine/slice_buffer.h>
 #include <grpc/grpc.h>
+#include <grpc/slice.h>
 
 #include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "src/core/handshaker/security/secure_endpoint.h"
 #include "src/core/lib/channel/channel_args.h"
@@ -42,6 +44,8 @@
 #include "test/core/test_util/test_config.h"
 #include "test/core/test_util/test_memory_allocator.h"
 #include "gtest/gtest.h"
+#include "absl/functional/any_invocable.h"
+#include "absl/status/status.h"
 #include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
@@ -518,6 +522,96 @@ TEST_F(SecureEndpointReadCoalescingTest, TransportReadError) {
 
   // We should get some kind of error from the NoMoreReads emulation
   EXPECT_FALSE(read_status.ok());
+}
+
+// A wrapped-endpoint controller whose reads always complete inline.
+class InlineReadController final
+    : public grpc_event_engine::experimental::BaseMockEndpointController {
+ public:
+  explicit InlineReadController(std::string data) : data_(std::move(data)) {}
+
+  bool Read(absl::AnyInvocable<void(absl::Status)> /*on_read*/,
+            grpc_event_engine::experimental::SliceBuffer* buffer,
+            EventEngine::Endpoint::ReadArgs /*args*/) override {
+    buffer->Append(
+        grpc_event_engine::experimental::Slice::FromCopiedString(data_));
+    return true;
+  }
+
+  bool Write(absl::AnyInvocable<void(absl::Status)> /*on_writable*/,
+             grpc_event_engine::experimental::SliceBuffer* data,
+             EventEngine::Endpoint::WriteArgs /*args*/) override {
+    data->Clear();
+    return true;
+  }
+
+ private:
+  const std::string data_;
+};
+
+// A frame header that the fake frame protector rejects.
+constexpr std::string_view kInvalidFrame("\0\0\0\0", 4);
+
+TEST_F(SecureEndpointReadCoalescingTest, LeftoverUnprotectErrorIsReported) {
+  ChannelArgs args =
+      ChannelArgs().SetObject(ResourceQuota::Default()).SetObject(engine_);
+  std::shared_ptr<MockEndpointController> ctrl =
+      MockEndpointController::Create(engine_);
+  grpc_slice leftover =
+      grpc_slice_from_copied_buffer(kInvalidFrame.data(), kInvalidFrame.size());
+  auto secure_ep_grpc = grpc_secure_endpoint_create(
+      tsi_create_fake_frame_protector(nullptr), nullptr,
+      OrphanablePtr<grpc_endpoint>(ctrl->TakeCEndpoint()), &leftover, 1, args);
+  grpc_slice_unref(leftover);
+  auto secure_ep =
+      grpc_event_engine::experimental::grpc_take_wrapped_event_engine_endpoint(
+          secure_ep_grpc.release());
+
+  grpc_event_engine::experimental::SliceBuffer read_buffer;
+  absl::Notification read_done;
+  absl::Status read_status;
+  bool immediate = secure_ep->Read(
+      [&](absl::Status s) {
+        read_status = std::move(s);
+        read_done.Notify();
+      },
+      &read_buffer, EventEngine::Endpoint::ReadArgs());
+
+  EXPECT_FALSE(immediate);
+  read_done.WaitForNotification();
+  EXPECT_FALSE(read_status.ok());
+  EXPECT_EQ(read_buffer.Length(), 0u);
+}
+
+TEST_F(SecureEndpointReadCoalescingTest, InlineReadUnprotectErrorIsReported) {
+  ChannelArgs args =
+      ChannelArgs().SetObject(ResourceQuota::Default()).SetObject(engine_);
+  auto secure_ep_grpc = grpc_secure_endpoint_create(
+      tsi_create_fake_frame_protector(nullptr), nullptr,
+      OrphanablePtr<grpc_endpoint>(
+          grpc_event_engine::experimental::grpc_event_engine_endpoint_create(
+              std::make_unique<grpc_event_engine::experimental::MockEndpoint>(
+                  std::make_shared<InlineReadController>(
+                      std::string(kInvalidFrame))))),
+      nullptr, 0, args);
+  auto secure_ep =
+      grpc_event_engine::experimental::grpc_take_wrapped_event_engine_endpoint(
+          secure_ep_grpc.release());
+
+  grpc_event_engine::experimental::SliceBuffer read_buffer;
+  absl::Notification read_done;
+  absl::Status read_status;
+  bool immediate = secure_ep->Read(
+      [&](absl::Status s) {
+        read_status = std::move(s);
+        read_done.Notify();
+      },
+      &read_buffer, EventEngine::Endpoint::ReadArgs());
+
+  EXPECT_FALSE(immediate);
+  read_done.WaitForNotification();
+  EXPECT_FALSE(read_status.ok());
+  EXPECT_EQ(read_buffer.Length(), 0u);
 }
 
 }  // namespace

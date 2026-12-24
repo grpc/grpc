@@ -49,6 +49,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
 #ifndef GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2
 // GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2 is a temporary fix to help
 // some customers who are having severe memory constraints. This macro
@@ -101,6 +102,9 @@ namespace grpc_core {
 using ::grpc_event_engine::experimental::EventEngine;
 
 namespace {
+constexpr absl::string_view kPh2RequiresEventEngineEndpointError =
+    "Closing Transport. PH2 transport requires an EventEngine endpoint";
+
 void NullThenSchedClosure(const DebugLocation& location, grpc_closure** closure,
                           grpc_error_handle error) {
   grpc_closure* c = *closure;
@@ -219,42 +223,50 @@ void OldChttp2Connector::OnHandshakeDone(
           << "OldChttp2Connector::OnHandshakeDone creating PH2 transport";
       // TODO(tjagtap) : [PH2][P2][Client] : Validate this code block thoroughly
       // once the ping pong test is in place.
-      std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
-          event_engine_endpoint = grpc_event_engine::experimental::
-              grpc_take_wrapped_event_engine_endpoint(
-                  (*result)->endpoint.release());
-      if (event_engine_endpoint == nullptr) {
-        LOG(ERROR) << "Failed to take endpoint.";
-        result = GRPC_ERROR_CREATE("Failed to take endpoint.");
+      if (GPR_UNLIKELY(
+              !grpc_event_engine::experimental::grpc_is_event_engine_endpoint(
+                  (*result)->endpoint.get()))) {
+        LOG(ERROR) << kPh2RequiresEventEngineEndpointError;
+        (*result)->endpoint.reset();
+        result_->Reset();
+        NullThenSchedClosure(
+            DEBUG_LOCATION, &notify_,
+            GRPC_ERROR_CREATE(kPh2RequiresEventEngineEndpointError));
+      } else {
+        std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
+            event_engine_endpoint = grpc_event_engine::experimental::
+                grpc_take_wrapped_event_engine_endpoint(
+                    (*result)->endpoint.release());
+        GRPC_DCHECK_NE(event_engine_endpoint, nullptr);
+        // Create the PromiseEndpoint
+        PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
+                                         std::move((*result)->read_buffer));
+        std::shared_ptr<grpc_event_engine::experimental::EventEngine>
+            event_engine_ptr =
+                (*result)
+                    ->args.GetObjectRef<
+                        grpc_event_engine::experimental::EventEngine>();
+        // Http2ClientTransport does not take ownership of the channel args.
+        http2::Http2ClientTransport* client_transport =
+            new http2::Http2ClientTransport(
+                std::move(promise_endpoint), (*result)->args, event_engine_ptr,
+                [self = RefAsSubclass<OldChttp2Connector>()](
+                    absl::StatusOr<uint32_t> max_concurrent_streams) {
+                  self->OnReceiveSettings(max_concurrent_streams);
+                });
+        GRPC_DCHECK_NE(client_transport, nullptr);
+        result_->transport = client_transport;
+        result_->channel_args = std::move((*result)->args);
+        client_transport->SpawnTransportLoops();
+        timer_handle_ = event_engine_->RunAfter(
+            args_.deadline - Timestamp::Now(),
+            [self = RefAsSubclass<OldChttp2Connector>()]() mutable {
+              ExecCtx exec_ctx;
+              self->OnTimeout();
+              // Ensure the OldChttp2Connector is deleted under an ExecCtx.
+              self.reset();
+            });
       }
-      // Create the PromiseEndpoint
-      PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
-                                       std::move((*result)->read_buffer));
-      std::shared_ptr<grpc_event_engine::experimental::EventEngine>
-          event_engine_ptr =
-              (*result)
-                  ->args
-                  .GetObjectRef<grpc_event_engine::experimental::EventEngine>();
-      // Http2ClientTransport does not take ownership of the channel args.
-      http2::Http2ClientTransport* client_transport =
-          new http2::Http2ClientTransport(
-              std::move(promise_endpoint), (*result)->args, event_engine_ptr,
-              [self = RefAsSubclass<OldChttp2Connector>()](
-                  absl::StatusOr<uint32_t> max_concurrent_streams) {
-                self->OnReceiveSettings(max_concurrent_streams);
-              });
-      GRPC_DCHECK_NE(client_transport, nullptr);
-      result_->transport = client_transport;
-      result_->channel_args = std::move((*result)->args);
-      client_transport->SpawnTransportLoops();
-      timer_handle_ = event_engine_->RunAfter(
-          args_.deadline - Timestamp::Now(),
-          [self = RefAsSubclass<OldChttp2Connector>()]() mutable {
-            ExecCtx exec_ctx;
-            self->OnTimeout();
-            // Ensure the OldChttp2Connector is deleted under an ExecCtx.
-            self.reset();
-          });
     }
 #endif  // GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2
   } else {
@@ -425,32 +437,44 @@ void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
           << "Chttp2Connector::OnHandshakeDone creating PH2 transport";
       // TODO(tjagtap) : [PH2][P2][Client] : Validate this code block thoroughly
       // once the ping pong test is in place.
-      std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
-          event_engine_endpoint = grpc_event_engine::experimental::
-              grpc_take_wrapped_event_engine_endpoint(
-                  (*result)->endpoint.release());
-      if (event_engine_endpoint == nullptr) {
-        LOG(ERROR) << "Failed to take endpoint.";
-        result = GRPC_ERROR_CREATE("Failed to take endpoint.");
+      // TODO(tjagtap) : [PH2][P1] : Deal with event_engine dependencies before
+      // Server Pilot in May 2027. For now we just fixed the crash for TAP & TGP
+      if (GPR_UNLIKELY(
+              !grpc_event_engine::experimental::grpc_is_event_engine_endpoint(
+                  (*result)->endpoint.get()))) {
+        // PH2 needs an EventEngine endpoint. A handshaker may have wrapped the
+        // endpoint in a non-EventEngine grpc_endpoint. Check before releasing
+        // ownership so that a non-EventEngine endpoint is destroyed by the
+        // OrphanablePtr instead of leaking.
+        LOG(ERROR) << kPh2RequiresEventEngineEndpointError;
+        (*result)->endpoint.reset();
+        result_->Reset();
+        result = GRPC_ERROR_CREATE(kPh2RequiresEventEngineEndpointError);
+      } else {
+        std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
+            event_engine_endpoint = grpc_event_engine::experimental::
+                grpc_take_wrapped_event_engine_endpoint(
+                    (*result)->endpoint.release());
+        GRPC_DCHECK_NE(event_engine_endpoint, nullptr);
+        // Create the PromiseEndpoint
+        PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
+                                         std::move((*result)->read_buffer));
+        std::shared_ptr<grpc_event_engine::experimental::EventEngine>
+            event_engine_ptr =
+                (*result)
+                    ->args.GetObjectRef<
+                        grpc_event_engine::experimental::EventEngine>();
+        // Http2ClientTransport does not take ownership of the channel args.
+        http2::Http2ClientTransport* client_transport =
+            new http2::Http2ClientTransport(std::move(promise_endpoint),
+                                            (*result)->args, event_engine_ptr,
+                                            /*on_receive_settings=*/nullptr);
+        GRPC_DCHECK_NE(client_transport, nullptr);
+        result_->transport = client_transport;
+        result_->channel_args = (*result)->args.Remove(
+            Http2SettingsHandshakeResult::ChannelArgName());
+        client_transport->SpawnTransportLoops();
       }
-      // Create the PromiseEndpoint
-      PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
-                                       std::move((*result)->read_buffer));
-      std::shared_ptr<grpc_event_engine::experimental::EventEngine>
-          event_engine_ptr =
-              (*result)
-                  ->args
-                  .GetObjectRef<grpc_event_engine::experimental::EventEngine>();
-      // Http2ClientTransport does not take ownership of the channel args.
-      http2::Http2ClientTransport* client_transport =
-          new http2::Http2ClientTransport(std::move(promise_endpoint),
-                                          (*result)->args, event_engine_ptr,
-                                          /*on_receive_settings=*/nullptr);
-      GRPC_DCHECK_NE(client_transport, nullptr);
-      result_->transport = client_transport;
-      result_->channel_args = (*result)->args.Remove(
-          Http2SettingsHandshakeResult::ChannelArgName());
-      client_transport->SpawnTransportLoops();
     }
 #endif  // GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2
   } else {

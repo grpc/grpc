@@ -195,3 +195,37 @@ grpc_cc_test(
         "//test/core/promise:test_wakeup_schedulers",
     ],
 )
+
+grpc_cc_test(
+    name = "inproc_transport_test",
+    srcs = ["inproc_transport_test.cc"],
+    external_deps = [
+        "absl/status",
+        "absl/synchronization",
+        "absl/time",
+        "gtest",
+    ],
+    uses_event_engine = False,
+    uses_polling = False,
+    deps = [
+        "//:config",
+        "//:exec_ctx",
+        "//:grpc",
+        "//:grpc_base",
+        "//:grpc_public_hdrs",
+        "//:iomgr",
+        "//:orphanable",
+        "//:ref_counted_ptr",
+        "//src/core:arena",
+        "//src/core:call_destination",
+        "//src/core:call_spine",
+        "//src/core:channel_args",
+        "//src/core:closure",
+        "//src/core:connectivity_state",
+        "//src/core:error",
+        "//src/core:experiments",
+        "//src/core:grpc_check",
+        "//src/core:grpc_transport_inproc",
+        "//src/core:metadata_batch",
+    ],
+)

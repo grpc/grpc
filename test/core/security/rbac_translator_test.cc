@@ -16,6 +16,7 @@
 
 #include <grpc/grpc_audit_logging.h>
 
+#include <map>
 #include <memory>
 
 #include "src/core/lib/security/authorization/audit_logging.h"
@@ -702,6 +703,77 @@ TEST_F(GenerateRbacPoliciesTest, UnsupportedGrpcHeaders) {
   EXPECT_EQ(rbac_policies.status().code(), absl::StatusCode::kInvalidArgument);
   EXPECT_EQ(rbac_policies.status().message(),
             "deny_rules 0: \"headers\" 0: Unsupported \"key\" grpc-xxx.");
+}
+
+TEST_F(GenerateRbacPoliciesTest, UnsupportedMixedCaseGrpcHeaders) {
+  const char* authz_policy =
+      "{"
+      "  \"name\": \"authz\","
+      "  \"deny_rules\": ["
+      "    {"
+      "      \"name\": \"policy\","
+      "      \"request\": {"
+      "        \"headers\": ["
+      "          {"
+      "            \"key\": \"GRPC-Timeout\","
+      "            \"values\": ["
+      "              \"*\""
+      "            ]"
+      "          }"
+      "        ]"
+      "      }"
+      "    }"
+      "  ]"
+      "}";
+  absl::StatusOr<RbacPolicies> rbac_policies =
+      GenerateRbacPolicies(authz_policy);
+  EXPECT_EQ(rbac_policies.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(rbac_policies.status().message(),
+            "deny_rules 0: \"headers\" 0: Unsupported \"key\" GRPC-Timeout.");
+}
+
+TEST_F(GenerateRbacPoliciesTest, MixedCaseRequestHeaderKeyIsLowercased) {
+  const char* authz_policy =
+      "{"
+      "  \"name\": \"authz\","
+      "  \"deny_rules\": ["
+      "    {"
+      "      \"name\": \"deny_policy\","
+      "      \"request\": {"
+      "        \"headers\": ["
+      "          {"
+      "            \"key\": \"X-Role\","
+      "            \"values\": ["
+      "              \"blocked\""
+      "            ]"
+      "          }"
+      "        ]"
+      "      }"
+      "    }"
+      "  ],"
+      "  \"allow_rules\": ["
+      "    {"
+      "      \"name\": \"allow_policy\""
+      "    }"
+      "  ]"
+      "}";
+  absl::StatusOr<RbacPolicies> rbacs = GenerateRbacPolicies(authz_policy);
+  ASSERT_TRUE(rbacs.ok()) << rbacs.status();
+  ASSERT_TRUE(rbacs->deny_policy.has_value());
+  const std::map<std::string, Rbac::Policy>::const_iterator it =
+      rbacs->deny_policy->policies.find("deny_policy");
+  ASSERT_NE(it, rbacs->deny_policy->policies.end());
+  const Rbac::Permission& request_perm = it->second.permissions;
+  ASSERT_EQ(request_perm.permissions.size(), 1);
+  const Rbac::Permission& headers_and = *request_perm.permissions[0];
+  ASSERT_EQ(headers_and.permissions.size(), 1);
+  const Rbac::Permission& header_or = *headers_and.permissions[0];
+  ASSERT_EQ(header_or.permissions.size(), 1);
+  const Rbac::Permission& header_perm = *header_or.permissions[0];
+  EXPECT_EQ(header_perm.type, Rbac::Permission::RuleType::kHeader);
+  EXPECT_EQ(header_perm.header_matcher.name(), "x-role");
+  EXPECT_EQ(header_perm.header_matcher.type(), HeaderMatcher::Type::kExact);
+  EXPECT_EQ(header_perm.header_matcher.string_matcher(), "blocked");
 }
 
 TEST_F(GenerateRbacPoliciesTest, UnsupportedPseudoHeaders) {

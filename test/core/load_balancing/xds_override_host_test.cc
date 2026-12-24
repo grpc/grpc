@@ -41,6 +41,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
@@ -311,7 +312,12 @@ TEST_F(XdsOverrideHostTest,
   picker =
       WaitForRoundRobinListChange(kAddresses, {kAddresses[0], kAddresses[2]});
   // Picks with the override will be queued.
-  ExpectPickQueued(picker.get(), {address1_attribute});
+  ExpectPickQueued(picker.get(),
+                   absl::StrCat("xds_override_host: subchannel for ",
+                                absl::StripPrefix(kAddresses[1], "ipv4:"),
+                                " was IDLE, connection requested"),
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address1_attribute});
   // The subchannel starts trying to reconnect.
   LOG(INFO) << "### subchannel 1 reporting CONNECTING";
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
@@ -319,7 +325,11 @@ TEST_F(XdsOverrideHostTest,
   ASSERT_NE(picker, nullptr);
   ExpectRoundRobinPicks(picker.get(), {kAddresses[0], kAddresses[2]});
   // Picks with the override will still be queued.
-  ExpectPickQueued(picker.get(), {address1_attribute});
+  ExpectPickQueued(
+      picker.get(),
+      absl::StrCat("xds_override_host: waiting for subchannel ",
+                   absl::StripPrefix(kAddresses[1], "ipv4:"), " to connect"),
+      LoadBalancingPolicy::kDelayTypeConnecting, {address1_attribute});
   // The connection attempt fails.
   LOG(INFO) << "### subchannel 1 reporting TRANSIENT_FAILURE";
   subchannel->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
@@ -394,7 +404,12 @@ TEST_F(XdsOverrideHostTest, DrainingSubchannelIsConnecting) {
   LOG(INFO) << "### closing connection to DRAINING host";
   subchannel->SetConnectivityState(GRPC_CHANNEL_IDLE);
   picker = ExpectState(GRPC_CHANNEL_READY);
-  ExpectPickQueued(picker.get(), {address1_attribute});
+  ExpectPickQueued(picker.get(),
+                   absl::StrCat("xds_override_host: subchannel for ",
+                                absl::StripPrefix(kAddresses[1], "ipv4:"),
+                                " was IDLE, connection requested"),
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address1_attribute});
   ExpectRoundRobinPicks(picker.get(), {kAddresses[0], kAddresses[2]});
   // The subchannel should have been asked to reconnect as a result of the
   // queued pick above.  It will therefore transition into state CONNECTING.
@@ -406,7 +421,11 @@ TEST_F(XdsOverrideHostTest, DrainingSubchannelIsConnecting) {
   ExpectQueueEmpty();
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   picker = ExpectState(GRPC_CHANNEL_READY);
-  ExpectPickQueued(picker.get(), {address1_attribute});
+  ExpectPickQueued(
+      picker.get(),
+      absl::StrCat("xds_override_host: waiting for subchannel ",
+                   absl::StripPrefix(kAddresses[1], "ipv4:"), " to connect"),
+      LoadBalancingPolicy::kDelayTypeConnecting, {address1_attribute});
   ExpectRoundRobinPicks(picker.get(), {kAddresses[0], kAddresses[2]});
   // The subchannel now becomes connected again.
   // Now picks with this override host can be completed again.
@@ -563,7 +582,11 @@ TEST_F(XdsOverrideHostTest, ChildPolicyNeverCreatedSubchannel) {
   // A pick with an override pointing to the draining endpoint should
   // queue the pick and trigger subchannel creation.
   auto* address1_attribute = MakeOverrideHostAttribute(kAddresses[1]);
-  ExpectPickQueued(picker.get(), {address1_attribute});
+  ExpectPickQueued(picker.get(),
+                   absl::StrCat("xds_override_host: creating subchannel for ",
+                                absl::StripPrefix(kAddresses[1], "ipv4:")),
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address1_attribute});
   subchannel2 = FindSubchannel(kAddresses[1]);
   ASSERT_NE(subchannel2, nullptr);
   EXPECT_EQ(subchannel2->NumWatchers(), 1);
@@ -574,7 +597,12 @@ TEST_F(XdsOverrideHostTest, ChildPolicyNeverCreatedSubchannel) {
   ExpectRoundRobinPicks(picker.get(), {kAddresses[0], kAddresses[2]});
   // Trying the pick again with the new picker will trigger a connection
   // attempt on the new subchannel.
-  ExpectPickQueued(picker.get(), {address1_attribute});
+  ExpectPickQueued(picker.get(),
+                   absl::StrCat("xds_override_host: subchannel for ",
+                                absl::StripPrefix(kAddresses[1], "ipv4:"),
+                                " was IDLE, connection requested"),
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address1_attribute});
   EXPECT_TRUE(subchannel2->ConnectionRequested());
   subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // Subchannel state change will trigger returning a new picker.
@@ -584,7 +612,11 @@ TEST_F(XdsOverrideHostTest, ChildPolicyNeverCreatedSubchannel) {
   ExpectRoundRobinPicks(picker.get(), {kAddresses[0], kAddresses[2]});
   // Trying the pick with override again should queue, because the
   // connection attempt is still pending.
-  ExpectPickQueued(picker.get(), {address1_attribute});
+  ExpectPickQueued(
+      picker.get(),
+      absl::StrCat("xds_override_host: waiting for subchannel ",
+                   absl::StripPrefix(kAddresses[1], "ipv4:"), " to connect"),
+      LoadBalancingPolicy::kDelayTypeConnecting, {address1_attribute});
   // Connection attempt succeeds.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_READY);
   // Subchannel state change will trigger returning a new picker.
@@ -745,8 +777,126 @@ TEST_F(XdsOverrideHostTest,
   // A pick with an override pointing to the draining endpoint should
   // queue the pick and trigger subchannel creation, which will fail.
   auto* address1_attribute = MakeOverrideHostAttribute(kAddresses[1]);
-  ExpectPickQueued(picker.get(), {address1_attribute});
+  ExpectPickQueued(picker.get(),
+                   absl::StrCat("xds_override_host: creating subchannel for ",
+                                absl::StripPrefix(kAddresses[1], "ipv4:")),
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address1_attribute});
   EXPECT_EQ(subchannel->NumWatchers(), 0);
+}
+
+// Tests that picking a subchannel reconnected by a child policy after its
+// address has been removed from the address map does not fail when an override
+// host attribute is present.
+TEST_F(XdsOverrideHostTest, RemovedEndpointReconnectsBeforePendingListReady) {
+  const std::array<absl::string_view, 3> kAddresses = {
+      "ipv4:127.0.0.1:441", "ipv4:127.0.0.1:442", "ipv4:127.0.0.1:443"};
+  auto picker = ExpectStartupWithRoundRobin({kAddresses[0], kAddresses[1]});
+  ASSERT_NE(picker, nullptr);
+  auto* subchannel0 = FindSubchannel(kAddresses[0]);
+  ASSERT_NE(subchannel0, nullptr);
+  // Replace endpoints with a new address that stays CONNECTING so round_robin
+  // continues serving from its previous endpoint list.
+  EXPECT_EQ(UpdateXdsOverrideHostPolicy({kAddresses[2]}), absl::OkStatus());
+  auto* subchannel2 = FindSubchannel(kAddresses[2]);
+  ASSERT_NE(subchannel2, nullptr);
+  EXPECT_TRUE(subchannel2->ConnectionRequested());
+  subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  // Disconnect and reconnect subchannel 0 while its address is absent from the
+  // override host map.
+  subchannel0->SetConnectivityState(GRPC_CHANNEL_IDLE);
+  EXPECT_TRUE(subchannel0->ConnectionRequested());
+  ExpectReresolutionRequest();
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  ASSERT_NE(picker, nullptr);
+  subchannel0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  ASSERT_NE(picker, nullptr);
+  subchannel0->SetConnectivityState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  ASSERT_NE(picker, nullptr);
+  // Picks with an empty cookie attribute should succeed across both endpoints;
+  // the reconnected removed endpoint leaves actual_address_list empty.
+  auto* empty_attribute = MakeOverrideHostAttribute("");
+  std::vector<std::string> actual_picks;
+  for (size_t i = 0; i < 2; ++i) {
+    auto address = ExpectPickComplete(picker.get(), {empty_attribute});
+    ASSERT_TRUE(address.has_value());
+    if (*address == kAddresses[0]) {
+      EXPECT_EQ(empty_attribute->actual_address_list(), "");
+    } else {
+      EXPECT_EQ(*address, kAddresses[1]);
+      EXPECT_EQ(empty_attribute->actual_address_list(),
+                absl::StripPrefix(kAddresses[1], "ipv4:"));
+    }
+    actual_picks.push_back(std::move(*address));
+  }
+  EXPECT_TRUE(PicksAreRoundRobin({kAddresses[0], kAddresses[1]}, actual_picks));
+  // Also verify an attribute carrying a removed cookie address clears any
+  // previous actual_address_list when picking the reconnected removed endpoint
+  // (3 round-robin picks over 2 endpoints guarantees a [1] -> [0] transition).
+  auto* removed_attribute = MakeOverrideHostAttribute(kAddresses[0]);
+  for (size_t i = 0; i < 3; ++i) {
+    auto address = ExpectPickComplete(picker.get(), {removed_attribute});
+    ASSERT_TRUE(address.has_value());
+    if (*address == kAddresses[0]) {
+      EXPECT_EQ(removed_attribute->actual_address_list(), "");
+    } else {
+      EXPECT_EQ(*address, kAddresses[1]);
+      EXPECT_EQ(removed_attribute->actual_address_list(),
+                absl::StripPrefix(kAddresses[1], "ipv4:"));
+    }
+  }
+  // Once the replacement endpoint becomes READY, normal override tracking
+  // resumes for the new endpoint.
+  subchannel2->SetConnectivityState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  ASSERT_NE(picker, nullptr);
+  ExpectRoundRobinPicksWithAttribute(picker.get(), empty_attribute,
+                                     {kAddresses[2]});
+}
+
+// Tests the same reconnect path when ChildPolicyHandler keeps a previous child
+// policy active while a replacement child policy is still connecting.
+TEST_F(XdsOverrideHostTest, ChildPolicySwitchReconnectsRemovedEndpoint) {
+  const std::array<absl::string_view, 2> kAddresses = {"ipv4:127.0.0.1:441",
+                                                       "ipv4:127.0.0.1:442"};
+  auto picker = ExpectStartupWithRoundRobin({kAddresses[0]});
+  ASSERT_NE(picker, nullptr);
+  auto* subchannel0 = FindSubchannel(kAddresses[0]);
+  ASSERT_NE(subchannel0, nullptr);
+  // Switch child policy from round_robin to pick_first while replacing the
+  // endpoint with kAddresses[1].
+  EXPECT_EQ(
+      UpdateXdsOverrideHostPolicy({kAddresses[1]}, {"UNKNOWN", "HEALTHY"},
+                                  std::nullopt, "cluster_name", "pick_first"),
+      absl::OkStatus());
+  auto* subchannel1 = FindSubchannel(kAddresses[1]);
+  ASSERT_NE(subchannel1, nullptr);
+  EXPECT_TRUE(subchannel1->ConnectionRequested());
+  subchannel1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  // Reconnect kAddresses[0] while round_robin is still the active child policy.
+  subchannel0->SetConnectivityState(GRPC_CHANNEL_IDLE);
+  EXPECT_TRUE(subchannel0->ConnectionRequested());
+  subchannel0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  subchannel0->SetConnectivityState(GRPC_CHANNEL_READY);
+  WaitForStateUpdate([&](FakeHelper::StateUpdate update) {
+    if (update.state == GRPC_CHANNEL_READY) {
+      picker = std::move(update.picker);
+      return false;
+    }
+    return true;
+  });
+  ASSERT_NE(picker, nullptr);
+  auto* empty_attribute = MakeOverrideHostAttribute("");
+  EXPECT_EQ(ExpectPickComplete(picker.get(), {empty_attribute}), kAddresses[0]);
+  EXPECT_EQ(empty_attribute->actual_address_list(), "");
+  // Once the pending child becomes READY, picks switch to kAddresses[1].
+  subchannel1->SetConnectivityState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  ASSERT_NE(picker, nullptr);
+  ExpectRoundRobinPicksWithAttribute(picker.get(), empty_attribute,
+                                     {kAddresses[1]});
 }
 
 }  // namespace

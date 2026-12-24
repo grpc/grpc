@@ -52,7 +52,7 @@ let package = Package(
 
   dependencies: [
     .package(url: "https://github.com/firebase/abseil-cpp-SwiftPM.git", "0.20260526.0"..<"0.20260527.0"),
-    .package(url: "https://github.com/firebase/boringssl-SwiftPM.git", "0.41.0"..<"0.42.0"),
+    .package(url: "https://github.com/firebase/boringssl-SwiftPM.git", "0.44.0"..<"0.45.0"),
   ],
 
   targets: [
@@ -228,6 +228,8 @@ let package = Package(
         "src/core/client_channel/client_channel_plugin.cc",
         "src/core/client_channel/client_channel_service_config.cc",
         "src/core/client_channel/client_channel_service_config.h",
+        "src/core/client_channel/client_channel_utils.cc",
+        "src/core/client_channel/client_channel_utils.h",
         "src/core/client_channel/config_selector.h",
         "src/core/client_channel/connector.h",
         "src/core/client_channel/direct_channel.cc",
@@ -1975,6 +1977,7 @@ let package = Package(
         "src/core/resolver/fake/fake_resolver.cc",
         "src/core/resolver/fake/fake_resolver.h",
         "src/core/resolver/google_c2p/google_c2p_resolver.cc",
+        "src/core/resolver/google_c2p/google_c2p_resolver.h",
         "src/core/resolver/polling_resolver.cc",
         "src/core/resolver/polling_resolver.h",
         "src/core/resolver/resolver.cc",
@@ -2037,8 +2040,6 @@ let package = Package(
         "src/core/transport/endpoint_transport_client_channel_factory.h",
         "src/core/transport/message_size_service_config.cc",
         "src/core/transport/message_size_service_config.h",
-        "src/core/transport/session_endpoint.cc",
-        "src/core/transport/session_endpoint.h",
         "src/core/tsi/alts/crypt/aes_gcm.cc",
         "src/core/tsi/alts/crypt/gsec.cc",
         "src/core/tsi/alts/crypt/gsec.h",
@@ -2652,7 +2653,6 @@ let package = Package(
         "third_party/bloaty",
       ] + bazelExcludes,
       sources: [
-        "src/core/client_channel/virtual_channel.cc",
         "src/cpp/",
       ],
       resources: [

@@ -74,6 +74,7 @@ if test "$PHP_GRPC" != "no"; then
     src/core/client_channel/client_channel_filter.cc \
     src/core/client_channel/client_channel_plugin.cc \
     src/core/client_channel/client_channel_service_config.cc \
+    src/core/client_channel/client_channel_utils.cc \
     src/core/client_channel/direct_channel.cc \
     src/core/client_channel/dynamic_filters.cc \
     src/core/client_channel/global_subchannel_pool.cc \
@@ -851,7 +852,6 @@ if test "$PHP_GRPC" != "no"; then
     src/core/transport/auth_context.cc \
     src/core/transport/endpoint_transport_client_channel_factory.cc \
     src/core/transport/message_size_service_config.cc \
-    src/core/transport/session_endpoint.cc \
     src/core/tsi/alts/crypt/aes_gcm.cc \
     src/core/tsi/alts/crypt/gsec.cc \
     src/core/tsi/alts/frame_protector/alts_counter.cc \
@@ -1236,6 +1236,7 @@ if test "$PHP_GRPC" != "no"; then
     third_party/boringssl-with-bazel/crypto/cpu_arm_linux.cc \
     third_party/boringssl-with-bazel/crypto/cpu_intel.cc \
     third_party/boringssl-with-bazel/crypto/crypto.cc \
+    third_party/boringssl-with-bazel/crypto/curve25519/cpace.cc \
     third_party/boringssl-with-bazel/crypto/curve25519/curve25519.cc \
     third_party/boringssl-with-bazel/crypto/curve25519/curve25519_64_adx.cc \
     third_party/boringssl-with-bazel/crypto/curve25519/spake25519.cc \
@@ -1243,6 +1244,7 @@ if test "$PHP_GRPC" != "no"; then
     third_party/boringssl-with-bazel/crypto/dh/dh_asn1.cc \
     third_party/boringssl-with-bazel/crypto/dh/params.cc \
     third_party/boringssl-with-bazel/crypto/digest/digest_extra.cc \
+    third_party/boringssl-with-bazel/crypto/digest/p_keccak.cc \
     third_party/boringssl-with-bazel/crypto/dsa/dsa.cc \
     third_party/boringssl-with-bazel/crypto/dsa/dsa_asn1.cc \
     third_party/boringssl-with-bazel/crypto/ec/ec_asn1.cc \
@@ -1265,6 +1267,7 @@ if test "$PHP_GRPC" != "no"; then
     third_party/boringssl-with-bazel/crypto/evp/p_mldsa.cc \
     third_party/boringssl-with-bazel/crypto/evp/p_mlkem.cc \
     third_party/boringssl-with-bazel/crypto/evp/p_rsa.cc \
+    third_party/boringssl-with-bazel/crypto/evp/p_slhdsa.cc \
     third_party/boringssl-with-bazel/crypto/evp/p_x25519.cc \
     third_party/boringssl-with-bazel/crypto/evp/p_xwing.cc \
     third_party/boringssl-with-bazel/crypto/evp/pbkdf.cc \
