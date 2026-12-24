@@ -567,6 +567,151 @@ class InsecureServerInsecureClient(unittest.TestCase, ServerClientMixin):
     def tearDown(self):
         self.tearDownMixin()
 
+    def test_raising_spawner_fails_call_without_phantom(self):
+        DEADLINE = time.time() + 5
+        METHOD = b"twinkies"
+        server_request_tag = object()
+        request_call_result = self.server.request_call(
+            self.server_completion_queue,
+            self.server_completion_queue,
+            server_request_tag,
+        )
+        self.assertEqual(cygrpc.CallError.ok, request_call_result)
+
+        def raising_spawner(callback, args):
+            raise RuntimeError("spawner boom")
+
+        cygrpc.set_async_callback_func(raising_spawner)
+        try:
+            plugin_creds = cygrpc.MetadataPluginCallCredentials(
+                _metadata_plugin, b"raising spawner test"
+            )
+            client_call_tag = object()
+            client_call = self.client_channel.integrated_call(
+                0,
+                METHOD,
+                self.host_argument,
+                DEADLINE,
+                (),
+                plugin_creds,
+                [
+                    (
+                        [
+                            cygrpc.SendInitialMetadataOperation(
+                                (), _EMPTY_FLAGS
+                            ),
+                            cygrpc.SendMessageOperation(
+                                b"request", _EMPTY_FLAGS
+                            ),
+                            cygrpc.SendCloseFromClientOperation(_EMPTY_FLAGS),
+                            cygrpc.ReceiveStatusOnClientOperation(
+                                _EMPTY_FLAGS
+                            ),
+                        ],
+                        client_call_tag,
+                    ),
+                ],
+            )
+            client_event_future = test_utilities.SimpleFuture(
+                self.client_channel.next_call_event
+            )
+            client_event = client_event_future.result()
+        finally:
+            cygrpc.set_async_callback_func(cygrpc._spawn_callback_in_thread)
+
+        status_code = None
+        for client_result in client_event.batch_operations:
+            if (
+                client_result.type()
+                == cygrpc.OperationType.receive_status_on_client
+            ):
+                status_code = client_result.code()
+        # The call must fail instead of running without auth metadata.
+        self.assertEqual(cygrpc.StatusCode.unavailable, status_code)
+        # ... and the server must never have seen the call: no phantom.
+        server_event = self.server_completion_queue.poll(
+            deadline=time.time() + 2
+        )
+        self.assertEqual(
+            cygrpc.CompletionType.queue_timeout,
+            server_event.completion_type,
+        )
+
+        del client_call
+
+    def test_raising_spawner_fails_stream_unary_call_without_phantom(self):
+        DEADLINE = time.time() + 5
+        METHOD = b"twinkies"
+        server_request_tag = object()
+        request_call_result = self.server.request_call(
+            self.server_completion_queue,
+            self.server_completion_queue,
+            server_request_tag,
+        )
+        self.assertEqual(cygrpc.CallError.ok, request_call_result)
+
+        def raising_spawner(callback, args):
+            raise RuntimeError("spawner boom")
+
+        cygrpc.set_async_callback_func(raising_spawner)
+        try:
+            plugin_creds = cygrpc.MetadataPluginCallCredentials(
+                _metadata_plugin, b"raising spawner stream unary test"
+            )
+            client_call_tag = object()
+            # Stream-unary path: the initial batch starts inside
+            # segregated_call, so the spawner fires here — before any
+            # request message is ever sent (the iterator is never
+            # consumed). Before the fix this either raised RuntimeError
+            # out of segregated_call or ran fail-open server-side.
+            client_call = self.client_channel.segregated_call(
+                0,
+                METHOD,
+                self.host_argument,
+                DEADLINE,
+                None,
+                plugin_creds,
+                [
+                    (
+                        [
+                            cygrpc.SendInitialMetadataOperation(
+                                (), _EMPTY_FLAGS
+                            ),
+                            cygrpc.ReceiveStatusOnClientOperation(
+                                _EMPTY_FLAGS
+                            ),
+                        ],
+                        client_call_tag,
+                    ),
+                ],
+            )
+            client_event_future = test_utilities.SimpleFuture(
+                client_call.next_event
+            )
+            client_event = client_event_future.result()
+        finally:
+            cygrpc.set_async_callback_func(cygrpc._spawn_callback_in_thread)
+
+        status_code = None
+        for client_result in client_event.batch_operations:
+            if (
+                client_result.type()
+                == cygrpc.OperationType.receive_status_on_client
+            ):
+                status_code = client_result.code()
+        # The call must fail instead of running without auth metadata.
+        self.assertEqual(cygrpc.StatusCode.unavailable, status_code)
+        # ... and the server must never have seen the call: no phantom.
+        server_event = self.server_completion_queue.poll(
+            deadline=time.time() + 2
+        )
+        self.assertEqual(
+            cygrpc.CompletionType.queue_timeout,
+            server_event.completion_type,
+        )
+
+        del client_call
+
 
 class SecureServerSecureClient(unittest.TestCase, ServerClientMixin):
     def setUp(self):
