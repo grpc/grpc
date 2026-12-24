@@ -701,7 +701,7 @@ TEST(SecurityConnectorTest, IPv6AddressSan) {
   ASSERT_EQ(tsi_construct_peer(1, &peer), TSI_OK);
   for (size_t i = 0; i < GPR_ARRAY_SIZE(addresses); i++) {
     ASSERT_EQ(tsi_construct_string_peer_property_from_cstring(
-                  TSI_X509_SUBJECT_ALTERNATIVE_NAME_PEER_PROPERTY, san_ips[i],
+                  TSI_X509_IP_PEER_PROPERTY, san_ips[i],
                   &peer.properties[0]),
               TSI_OK);
     ASSERT_TRUE(grpc_ssl_host_matches_name(&peer, addresses[i]));
