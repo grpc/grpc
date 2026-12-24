@@ -2071,6 +2071,58 @@ TEST_F(Http2ServerTransportTest,
   teardown_step->Wait();
 }
 
+TEST_F(Http2ServerTransportTest,
+       TransportCloseResetsStreamWithEmptyStreamWindow) {
+  ExecCtx ctx;
+  const Http2GlobalStatsTestHelper stats_helper;
+  InitTransport(GetChannelArgs().Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
+  SpawnTransportLoopsAndExchangeSettings();
+
+  // The server sends response headers, but the client's zero stream window
+  // keeps the response message queued.
+  AddStream([](CallHandler call_handler) {
+    return [call_handler]() mutable {
+      return TrySeq(
+          call_handler.PullClientInitialMetadata(),
+          [call_handler](ClientMetadataHandle /*metadata*/) mutable {
+            return call_handler.PushServerInitialMetadata(
+                ServerMetadataFromStatus(absl::OkStatus()));
+          },
+          [call_handler]() mutable {
+            return call_handler.PushMessage(Arena::MakePooled<Message>(
+                SliceBuffer(Slice::FromExternalString(kString1)), 0u));
+          });
+    };
+  });
+  const std::shared_ptr<EventSequenceEndpoint::Step> send_step =
+      endpoint()->NewStep();
+  send_step->ThenPerformRead({helper_.SerializedSettingsFrame(
+      {{Http2Settings::kInitialWindowSizeWireId, 0u}})});
+  send_step->ThenExpectWrite({helper_.SerializedSettingsFrameAck()});
+  send_step->ThenPerformRead({helper_.SerializedHeaderFrame(
+      std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()))});
+  send_step->ThenExpectWrite({helper_.SerializedHeaderFrame(
+      std::string(kGrpcStatusOK.begin(), kGrpcStatusOK.end()))});
+  send_step->Wait();
+  event_engine()->TickUntilIdleIgnoringTimers();
+  stats_helper.ExpectStreamStalls(1u);
+
+  // Closing the transport must send one RST_STREAM alongside GOAWAY without
+  // waiting for a stream WINDOW_UPDATE or writing the blocked DATA.
+  const std::shared_ptr<EventSequenceEndpoint::Step> close_step =
+      endpoint()->NewStep();
+  close_step->ThenFailRead(absl::UnavailableError(kConnectionClosed));
+  close_step->ThenExpectWrite({
+      helper_.SerializedGoawayFrame(
+          kConnectionClosed, /*last_stream_id=*/1u,
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kInternalError)),
+      helper_.SerializedResetStreamFrame(
+          /*stream_id=*/1u,
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kInternalError)),
+  });
+  close_step->Wait();
+}
+
 TEST_F(Http2ServerTransportTest, TestServerStreamFlowControlWindowUpdate) {
   // Verifies that the server sends stream flow control tokens for a stream when
   // receiving DATA frames, even when keepalives, pings, and server application

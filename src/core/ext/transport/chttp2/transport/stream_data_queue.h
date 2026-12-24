@@ -464,13 +464,10 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
     reset_stream_state_ = ResetStreamState::kQueued;
     reset_stream_error_code_ = error_code;
 
-    // became_non_empty is set to true if the queue is empty because we are not
-    // enqueueing reset stream to the queue. In this case, if the queue is
-    // empty, enqueuing reset stream to StreamDataQueue will make the stream
-    // writable.
+    // Resets sit outside queue_ and do not wait for stream credit.
+    // Pass true to schedule a stalled stream even if DATA is still queued.
     return UpdateWritableStateAndPriorityEnqueueLocked(
-        /*became_non_empty*/ queue_.IsEmpty(),
-        WritableStreamPriority::kStreamClosed);
+        /*became_non_empty=*/true, WritableStreamPriority::kStreamClosed);
   }
 
   //////////////////////////////////////////////////////////////////////////////
@@ -584,6 +581,10 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
     GRPC_STREAM_DATA_QUEUE_DEBUG
         << "Received flow control window update. stream_fc_tokens: "
         << stream_fc_tokens;
+    // Once a reset is queued or dequeued, do not recompute writability.
+    // Rechecking queued DATA could clear is_writable_ or schedule the stream
+    // twice when credit returns.
+    if (IsEnqueueClosed()) return {false, priority_};
     const bool old_writable_state = is_writable_;
     const bool new_writable_state =
         UpdateWritableStateDequeueLocked(stream_fc_tokens);
