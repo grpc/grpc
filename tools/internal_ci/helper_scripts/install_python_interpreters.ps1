@@ -83,23 +83,6 @@ $Python310x64Config = @{
 }
 Install-Python @Python310x64Config
 
-# Python 3.11
-$Python311x86Config = @{
-    PythonVersion = "3.11.0"
-    PythonInstaller = "python-3.11.0rc1"
-    PythonInstallPath = "C:\Python311_32bit"
-    PythonInstallerHash = "d2e5420e53d9e71c82b4a19763dbaa12"
-}
-Install-Python @Python311x86Config
-
-$Python311x64Config = @{
-    PythonVersion = "3.11.0"
-    PythonInstaller = "python-3.11.0rc1-amd64"
-    PythonInstallPath = "C:\Python311"
-    PythonInstallerHash = "5943d8702e40a5ccd62e5a8d4c8852aa"
-}
-Install-Python @Python311x64Config
-
 # Python 3.12
 $Python312x86Config = @{
     PythonVersion = "3.12.0"
@@ -117,57 +100,82 @@ $Python312x64Config = @{
 }
 Install-Python @Python312x64Config
 
-# Python 3.13
-$Python313x86Config = @{
-    PythonVersion = "3.13.0"
-    PythonInstaller = "python-3.13.0rc2"
-    PythonInstallPath = "C:\Python313_32bit"
-    PythonInstallerHash = "647f429b5584d9ee2dd02fdc9c61a38e"
-}
-Install-Python @Python313x86Config
+# Python 3.10 and 3.12 above are enough to build the stable ABI wheels.
+# Basic tests run against every supported version, so they also need
+# Python 3.11 and 3.13-3.15. PREPARE_BUILD_INSTALL_DEPS_PYTHON_BASIC_TESTS is set
+# by tools/internal_ci/windows/grpc_run_tests_matrix.bat and inherited through
+# prepare_build_windows.bat as a regular environment variable.
+Write-Host "PREPARE_BUILD_INSTALL_DEPS_PYTHON_BASIC_TESTS=$env:PREPARE_BUILD_INSTALL_DEPS_PYTHON_BASIC_TESTS"
+if ($env:PREPARE_BUILD_INSTALL_DEPS_PYTHON_BASIC_TESTS -eq 'true') {
+    # Python 3.11
+    $Python311x86Config = @{
+        PythonVersion = "3.11.0"
+        PythonInstaller = "python-3.11.0rc1"
+        PythonInstallPath = "C:\Python311_32bit"
+        PythonInstallerHash = "d2e5420e53d9e71c82b4a19763dbaa12"
+    }
+    Install-Python @Python311x86Config
 
-$Python313x64Config = @{
-    PythonVersion = "3.13.0"
-    PythonInstaller = "python-3.13.0rc2-amd64"
-    PythonInstallPath = "C:\Python313"
-    PythonInstallerHash = "0af5ad8734962267323ef45f384de3aa"
-}
-Install-Python @Python313x64Config
+    $Python311x64Config = @{
+        PythonVersion = "3.11.0"
+        PythonInstaller = "python-3.11.0rc1-amd64"
+        PythonInstallPath = "C:\Python311"
+        PythonInstallerHash = "5943d8702e40a5ccd62e5a8d4c8852aa"
+    }
+    Install-Python @Python311x64Config
 
-# Python 3.14
-$Python314x86Config = @{
-    PythonVersion = "3.14.0"
-    PythonInstaller = "python-3.14.0rc1"
-    PythonInstallPath = "C:\Python314_32bit"
-    PythonInstallerHash = "bad58261535240afd04f6e98510321df"
-}
-Install-Python @Python314x86Config
+    # Python 3.13
+    $Python313x86Config = @{
+        PythonVersion = "3.13.0"
+        PythonInstaller = "python-3.13.0rc2"
+        PythonInstallPath = "C:\Python313_32bit"
+        PythonInstallerHash = "647f429b5584d9ee2dd02fdc9c61a38e"
+    }
+    Install-Python @Python313x86Config
 
-$Python314x64Config = @{
-    PythonVersion = "3.14.0"
-    PythonInstaller = "python-3.14.0rc1-amd64"
-    PythonInstallPath = "C:\Python314"
-    PythonInstallerHash = "b674030fe04f2d5c4c1385237998a10c"
-}
-Install-Python @Python314x64Config
+    $Python313x64Config = @{
+        PythonVersion = "3.13.0"
+        PythonInstaller = "python-3.13.0rc2-amd64"
+        PythonInstallPath = "C:\Python313"
+        PythonInstallerHash = "0af5ad8734962267323ef45f384de3aa"
+    }
+    Install-Python @Python313x64Config
 
-# Python 3.15
-# python.org only publishes SHA-256 (not MD5) for 3.15.0rc1 installers,
-# so these configs override the default hash algorithm.
-$Python315x86Config = @{
-    PythonVersion = "3.15.0"
-    PythonInstaller = "python-3.15.0rc1"
-    PythonInstallPath = "C:\Python315_32bit"
-    PythonInstallerHash = "faddd74cbcfd5b7d8a66fafb49477ad45841fd61c20ff0664e702b0e0b02fa03"
-    PythonInstallerHashAlgorithm = "SHA256"
-}
-Install-Python @Python315x86Config
+    # Python 3.14
+    $Python314x86Config = @{
+        PythonVersion = "3.14.0"
+        PythonInstaller = "python-3.14.0rc1"
+        PythonInstallPath = "C:\Python314_32bit"
+        PythonInstallerHash = "bad58261535240afd04f6e98510321df"
+    }
+    Install-Python @Python314x86Config
 
-$Python315x64Config = @{
-    PythonVersion = "3.15.0"
-    PythonInstaller = "python-3.15.0rc1-amd64"
-    PythonInstallPath = "C:\Python315"
-    PythonInstallerHash = "be7efa348927146eec51e3f8fd8381a92882ff6e4275c7a2fe003624719e6e5e"
-    PythonInstallerHashAlgorithm = "SHA256"
+    $Python314x64Config = @{
+        PythonVersion = "3.14.0"
+        PythonInstaller = "python-3.14.0rc1-amd64"
+        PythonInstallPath = "C:\Python314"
+        PythonInstallerHash = "b674030fe04f2d5c4c1385237998a10c"
+    }
+    Install-Python @Python314x64Config
+
+    # Python 3.15
+    # python.org only publishes SHA-256 (not MD5) for 3.15.0rc1 installers,
+    # so these configs override the default hash algorithm.
+    $Python315x86Config = @{
+        PythonVersion = "3.15.0"
+        PythonInstaller = "python-3.15.0rc1"
+        PythonInstallPath = "C:\Python315_32bit"
+        PythonInstallerHash = "faddd74cbcfd5b7d8a66fafb49477ad45841fd61c20ff0664e702b0e0b02fa03"
+        PythonInstallerHashAlgorithm = "SHA256"
+    }
+    Install-Python @Python315x86Config
+
+    $Python315x64Config = @{
+        PythonVersion = "3.15.0"
+        PythonInstaller = "python-3.15.0rc1-amd64"
+        PythonInstallPath = "C:\Python315"
+        PythonInstallerHash = "be7efa348927146eec51e3f8fd8381a92882ff6e4275c7a2fe003624719e6e5e"
+        PythonInstallerHashAlgorithm = "SHA256"
+    }
+    Install-Python @Python315x64Config
 }
-Install-Python @Python315x64Config

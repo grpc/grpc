@@ -308,14 +308,6 @@ then
       --wheel-dir "${PIP_FIND_LINKS}" \
       gevent
 
-  # Install Python 3.11 if it doesn't exist
-  if [ ! -f "/usr/local/bin/python3.11" ]; then
-    time curl -O https://www.python.org/ftp/python/3.11.0/python-3.11.0rc1-macos11.pkg
-    echo "eec3f817797b1d61f48f29b96ac0443ea19f3170  python-3.11.0rc1-macos11.pkg" > /tmp/python_installer_checksum.sha256
-    shasum -c /tmp/python_installer_checksum.sha256
-    time sudo installer -pkg ./python-3.11.0rc1-macos11.pkg -target /
-  fi
-
   # Install Python 3.12 if it doesn't exist
   if [ ! -f "/usr/local/bin/python3.12" ]; then
     time curl -O https://www.python.org/ftp/python/3.12.0/python-3.12.0rc2-macos11.pkg
@@ -324,28 +316,42 @@ then
     time sudo installer -pkg ./python-3.12.0rc2-macos11.pkg -target /
   fi
 
-  # Install Python 3.13 if it doesn't exist
-  if [ ! -f "/usr/local/bin/python3.13" ]; then
-    time curl -O https://www.python.org/ftp/python/3.13.0/python-3.13.0rc2-macos11.pkg
-    echo "75579065f9ee5c25207353fbe0f79275123ff556  python-3.13.0rc2-macos11.pkg" > /tmp/python_installer_checksum.sha256
-    shasum -c /tmp/python_installer_checksum.sha256
-    time sudo installer -pkg ./python-3.13.0rc2-macos11.pkg -target /
-  fi
+  # Python 3.10 and 3.12 above are enough to build the stable ABI wheels.
+  # Basic tests run against every supported version, so they also need
+  # Python 3.11 and 3.13-3.15 (PREPARE_BUILD_INSTALL_DEPS_PYTHON_BASIC_TESTS is
+  # set by tools/internal_ci/macos/grpc_basictests_python.sh).
+  if [ "${PREPARE_BUILD_INSTALL_DEPS_PYTHON_BASIC_TESTS}" == "true" ]; then
+    # Install Python 3.11 if it doesn't exist
+    if [ ! -f "/usr/local/bin/python3.11" ]; then
+      time curl -O https://www.python.org/ftp/python/3.11.0/python-3.11.0rc1-macos11.pkg
+      echo "eec3f817797b1d61f48f29b96ac0443ea19f3170  python-3.11.0rc1-macos11.pkg" > /tmp/python_installer_checksum.sha256
+      shasum -c /tmp/python_installer_checksum.sha256
+      time sudo installer -pkg ./python-3.11.0rc1-macos11.pkg -target /
+    fi
 
-  # Install Python 3.14 if it doesn't exist
-  if [ ! -f "/usr/local/bin/python3.14" ]; then
-    time curl -O https://www.python.org/ftp/python/3.14.0/python-3.14.0rc1-macos11.pkg
-    echo "05b17ddad5a7c3641d0ecfe5ccf3a97f89c1757e  python-3.14.0rc1-macos11.pkg" > /tmp/python_installer_checksum.sha256
-    shasum -c /tmp/python_installer_checksum.sha256
-    time sudo installer -pkg ./python-3.14.0rc1-macos11.pkg -target /
-  fi
+    # Install Python 3.13 if it doesn't exist
+    if [ ! -f "/usr/local/bin/python3.13" ]; then
+      time curl -O https://www.python.org/ftp/python/3.13.0/python-3.13.0rc2-macos11.pkg
+      echo "75579065f9ee5c25207353fbe0f79275123ff556  python-3.13.0rc2-macos11.pkg" > /tmp/python_installer_checksum.sha256
+      shasum -c /tmp/python_installer_checksum.sha256
+      time sudo installer -pkg ./python-3.13.0rc2-macos11.pkg -target /
+    fi
 
-  # Install Python 3.15 if it doesn't exist
-  if [ ! -f "/usr/local/bin/python3.15" ]; then
-    time curl -O https://www.python.org/ftp/python/3.15.0/python-3.15.0rc1-macos11.pkg
-    echo "57e0b1095f5dda52a8ff8b3b73140a52dfb3b76bdcf9e0284f2dbe10f7ee92ea  python-3.15.0rc1-macos11.pkg" > /tmp/python_installer_checksum.sha256
-    shasum -a 256 -c /tmp/python_installer_checksum.sha256
-    time sudo installer -pkg ./python-3.15.0rc1-macos11.pkg -target /
+    # Install Python 3.14 if it doesn't exist
+    if [ ! -f "/usr/local/bin/python3.14" ]; then
+      time curl -O https://www.python.org/ftp/python/3.14.0/python-3.14.0rc1-macos11.pkg
+      echo "05b17ddad5a7c3641d0ecfe5ccf3a97f89c1757e  python-3.14.0rc1-macos11.pkg" > /tmp/python_installer_checksum.sha256
+      shasum -c /tmp/python_installer_checksum.sha256
+      time sudo installer -pkg ./python-3.14.0rc1-macos11.pkg -target /
+    fi
+
+    # Install Python 3.15 if it doesn't exist
+    if [ ! -f "/usr/local/bin/python3.15" ]; then
+      time curl -O https://www.python.org/ftp/python/3.15.0/python-3.15.0rc1-macos11.pkg
+      echo "57e0b1095f5dda52a8ff8b3b73140a52dfb3b76bdcf9e0284f2dbe10f7ee92ea  python-3.15.0rc1-macos11.pkg" > /tmp/python_installer_checksum.sha256
+      shasum -a 256 -c /tmp/python_installer_checksum.sha256
+      time sudo installer -pkg ./python-3.15.0rc1-macos11.pkg -target /
+    fi
   fi
 fi
 
