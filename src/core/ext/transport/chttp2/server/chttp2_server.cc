@@ -1167,18 +1167,33 @@ void grpc_server_add_channel_from_fd(grpc_server* server, int fd,
   }
 
   if (!is_callv3) {
-    grpc_core::Transport* transport = grpc_create_chttp2_transport(
-        server_args, std::move(server_endpoint), false  // is_client
-    );
-    grpc_error_handle error =
-        core_server->SetupTransport(transport, nullptr, server_args);
-    if (error.ok()) {
-      grpc_chttp2_transport_start_reading(transport, nullptr, nullptr, nullptr,
-                                          nullptr);
+    if (!grpc_core::IsServerConnectionManagementEnabled()) {
+      grpc_core::Transport* transport = grpc_create_chttp2_transport(
+          server_args, std::move(server_endpoint), false  // is_client
+      );
+      grpc_error_handle error =
+          core_server->SetupTransport(transport, nullptr, server_args);
+      if (error.ok()) {
+        grpc_chttp2_transport_start_reading(transport, nullptr, nullptr,
+                                            nullptr, nullptr);
+      } else {
+        LOG(ERROR) << "Failed to create channel: "
+                   << grpc_core::StatusToString(error);
+        transport->Orphan();
+      }
     } else {
-      LOG(ERROR) << "Failed to create channel: "
-                 << grpc_core::StatusToString(error);
-      transport->Orphan();
+      grpc_core::OrphanablePtr<grpc_core::Transport> transport(
+          grpc_create_chttp2_transport(server_args, std::move(server_endpoint),
+                                       /*is_client=*/false));
+      auto transport_ref = transport->Ref();
+      absl::Status status = core_server->LegacyAddConnection(
+          std::move(transport), nullptr, server_args);
+      if (status.ok()) {
+        grpc_chttp2_transport_start_reading(transport_ref.get(), nullptr,
+                                            nullptr, nullptr, nullptr);
+      } else {
+        LOG(ERROR) << "Failed to create channel: " << status;
+      }
     }
   } else {
     std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
@@ -1189,17 +1204,32 @@ void grpc_server_add_channel_from_fd(grpc_server* server, int fd,
           std::move(event_engine_endpoint), grpc_core::SliceBuffer());
       std::shared_ptr<grpc_event_engine::experimental::EventEngine>
           event_engine_ptr = server_args.GetObjectRef<grpc_core::EventEngine>();
-      grpc_core::Transport* transport =
-          new grpc_core::http2::Http2ServerTransport(
-              std::move(promise_endpoint), server_args,
-              std::move(event_engine_ptr), [](absl::StatusOr<uint32_t>) {},
-              /*on_close_callback=*/nullptr);
-      grpc_error_handle error =
-          core_server->SetupTransport(transport, nullptr, server_args);
-      // SetupTransport will spawn the initial transport promises.
-      if (!error.ok()) {
-        LOG(ERROR) << "Failed to create channel: "
-                   << grpc_core::StatusToString(error);
+      if (!grpc_core::IsServerConnectionManagementEnabled()) {
+        grpc_core::Transport* transport =
+            new grpc_core::http2::Http2ServerTransport(
+                std::move(promise_endpoint), server_args,
+                std::move(event_engine_ptr), [](absl::StatusOr<uint32_t>) {},
+                /*on_close_callback=*/nullptr);
+        grpc_error_handle error =
+            core_server->SetupTransport(transport, nullptr, server_args);
+        // SetupTransport will spawn the initial transport promises.
+        if (!error.ok()) {
+          LOG(ERROR) << "Failed to create channel: "
+                     << grpc_core::StatusToString(error);
+          transport->Orphan();
+        }
+      } else {
+        grpc_core::OrphanablePtr<grpc_core::Transport> transport(
+            new grpc_core::http2::Http2ServerTransport(
+                std::move(promise_endpoint), server_args,
+                std::move(event_engine_ptr), [](absl::StatusOr<uint32_t>) {},
+                /*on_close_callback=*/nullptr));
+        // LegacyAddConnection() will spawn the initial transport promises.
+        absl::Status status = core_server->LegacyAddConnection(
+            std::move(transport), nullptr, server_args);
+        if (!status.ok()) {
+          LOG(ERROR) << "Failed to create connection: " << status;
+        }
       }
     } else {
       LOG(ERROR) << "Failed to take endpoint.";
