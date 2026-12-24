@@ -166,6 +166,24 @@ TEST(CallStateTest, ImmediateClientToServerHalfClose) {
   EXPECT_THAT(state.PollPullClientToServerMessageAvailable(), IsReady(false));
 }
 
+TEST(CallStateTest, PushMessageAfterHalfCloseFails) {
+  StrictMock<MockActivity> activity;
+  activity.Activate();
+  CallState state;
+  state.BeginPullClientInitialMetadata();
+  state.FinishPullClientInitialMetadata();
+  state.ClientToServerHalfClose();
+  EXPECT_THAT(state.PollPullClientToServerMessageAvailable(), IsReady(false));
+  state.BeginPushClientToServerMessage();
+  EXPECT_THAT(state.PollPushClientToServerMessage(), IsReady(Failure{}));
+  EXPECT_THAT(state.PollPullClientToServerMessageAvailable(),
+              IsReady(Failure{}));
+  // Further pushes and half-closes must not crash.
+  state.BeginPushClientToServerMessage();
+  EXPECT_THAT(state.PollPushClientToServerMessage(), IsReady(Failure{}));
+  state.ClientToServerHalfClose();
+}
+
 TEST(CallStateTest, ServerToClientMessagesWaitForInitialMetadata) {
   StrictMock<MockActivity> activity;
   activity.Activate();

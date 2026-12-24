@@ -2025,6 +2025,12 @@ class CallFilters {
                [this](StatusFlag r) {
                  if (!IsStatusOk(r)) {
                    push_client_to_server_message_ = nullptr;
+                   // Either the call already has a status, and this does
+                   // nothing, or the client sent a message after half-close,
+                   // e.g. a C++ Write() after WritesDone().
+                   PushServerTrailingMetadata(CancelledServerMetadataFromStatus(
+                       GRPC_STATUS_CANCELLED,
+                       "Message sent after client half-close"));
                  }
                  return r;
                });
