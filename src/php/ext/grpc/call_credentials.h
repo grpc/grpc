@@ -24,6 +24,12 @@
 #include <grpc/credentials.h>
 #include <grpc/grpc_security.h>
 
+/* Only the PHP 8 owner-thread path has been validated; PHP 7 stays legacy. */
+#if defined(ZTS) && PHP_MAJOR_VERSION >= 8
+#define PHP_GRPC_ZTS_PLUGIN 1
+#include <stdint.h>
+#endif
+
 /* Class entry for the CallCredentials PHP class */
 extern zend_class_entry *grpc_ce_call_credentials;
 
@@ -43,7 +49,20 @@ static inline wrapped_grpc_call_credentials
 typedef struct plugin_state {
   zend_fcall_info *fci;
   zend_fcall_info_cache *fci_cache;
+#ifdef PHP_GRPC_ZTS_PLUGIN
+  uint64_t generation;
+#endif
 } plugin_state;
+
+#ifdef PHP_GRPC_ZTS_PLUGIN
+void grpc_php_plugin_init(void);
+void grpc_php_plugin_shutdown(void);
+void grpc_php_plugin_request_shutdown(void);
+void grpc_php_plugin_service(void);
+bool grpc_php_plugin_active(void);
+void grpc_php_plugin_wait_begin(void);
+void grpc_php_plugin_wait_end(void);
+#endif
 
 /* Callback function for plugin creds API */
 int plugin_get_metadata(

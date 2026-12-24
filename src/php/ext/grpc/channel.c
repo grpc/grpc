@@ -560,10 +560,8 @@ PHP_METHOD(Channel, watchConnectivityState) {
                                         (grpc_connectivity_state)last_state,
                                         deadline->wrapped, completion_queue,
                                         NULL);
-  grpc_event event =
-      grpc_completion_queue_pluck(completion_queue, NULL,
-                                  gpr_inf_future(GPR_CLOCK_REALTIME), NULL);
   gpr_mu_unlock(&channel->wrapper->mu);
+  grpc_event event = grpc_php_completion_queue_pluck(NULL);
   RETURN_BOOL(event.success);
 }
 

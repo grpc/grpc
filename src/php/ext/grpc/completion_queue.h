@@ -36,4 +36,6 @@ void grpc_php_init_completion_queue(TSRMLS_D);
 /* Shut down the completion queue */
 void grpc_php_shutdown_completion_queue(TSRMLS_D);
 
+grpc_event grpc_php_completion_queue_pluck(void *tag);
+
 #endif /* GRPC_PHP_GRPC_COMPLETION_QUEUE_H_ */

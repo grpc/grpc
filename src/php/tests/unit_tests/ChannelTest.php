@@ -667,6 +667,20 @@ class ChannelTest extends \PHPUnit\Framework\TestCase
         $this->channel3->close();
     }
 
+    public function testXdsFallbackWithCallCredentialsIsNotShared()
+    {
+        $callCreds = Grpc\CallCredentials::createFromPlugin(function ($context) { return []; });
+        $fallback = Grpc\ChannelCredentials::createComposite(
+            Grpc\ChannelCredentials::createSsl(), $callCreds);
+        $creds = Grpc\ChannelCredentials::createXds($fallback);
+        $this->channel1 = new Grpc\Channel('localhost:50039', ['credentials' => $creds]);
+        $this->channel2 = new Grpc\Channel('localhost:50039', ['credentials' => $creds]);
+
+        $this->channel1->getConnectivityState(true);
+        $this->waitUntilNotIdle($this->channel1);
+        $this->assertEquals(Grpc\CHANNEL_IDLE, $this->channel2->getConnectivityState());
+    }
+
     public function testPersistentChannelForceNew()
     {
         $this->channel1 = new Grpc\Channel('localhost:50028', [
