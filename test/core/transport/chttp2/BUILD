@@ -1645,6 +1645,7 @@ grpc_cc_test(
     deps = [
         ":http2_common_test_inputs",
         "//:chttp2_frame",
+        "//:event_engine_base_hdrs",
         "//:grpc",
         "//src/core:channel_args",
         "//src/core:http2_settings",
@@ -1655,6 +1656,7 @@ grpc_cc_test(
         "//src/core:write_cycle",
         "//src/core:write_size_policy",
         "//test/core/test_util:grpc_test_util",
+        "//test/core/transport/util:mock_promise_endpoint",
     ],
 )
 
