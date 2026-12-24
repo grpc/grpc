@@ -275,7 +275,7 @@ class HPackParser::Input {
       frontier_ = end_;
     } else {
       // Otherwise we zoom through some bytes and continue parsing.
-      frontier_ += skip_bytes_;
+      frontier_ += skip_bytes;
     }
   }
 
