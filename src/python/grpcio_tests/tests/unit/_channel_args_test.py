@@ -58,6 +58,25 @@ class ChannelArgsTest(unittest.TestCase):
                 options=invalid_arg,
             )
 
+    def test_logical_dns_fake_generator_pointer_rejected(self):
+        # A raw __int__ value for
+        # grpc.TEST_ONLY.xds_logical_dns_cluster_fake_resolver_response_generator
+        # used to be taken as a C pointer and dereferenced by the xDS
+        # dependency manager when a LOGICAL_DNS cluster was resolved
+        # (SIGSEGV in FakeResolverResponseGenerator::Ref()). The guard
+        # fires at channel creation, so no xDS server is needed.
+        with self.assertRaises(TypeError):
+            grpc.insecure_channel(
+                "localhost:8080",
+                options=[
+                    (
+                        "grpc.TEST_ONLY.xds_logical_dns_cluster_fake_"
+                        "resolver_response_generator",
+                        TestPointerWrapper(),
+                    )
+                ],
+            )
+
 
 if __name__ == "__main__":
     logging.basicConfig()
