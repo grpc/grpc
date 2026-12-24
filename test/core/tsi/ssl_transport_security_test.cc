@@ -1861,6 +1861,56 @@ TEST(SslTransportSecurityTest, ExtractX509SubjectNames) {
   tsi_peer_destruct(&peer);
 }
 
+TEST(SslTransportSecurityTest, PeerMatchesNameOnlyConsidersDnsAndIpSans) {
+  // The untyped SAN property carries DNS, email, URI and IP values alike.
+  // Hostname verification must only consult DNS SANs (and IP SANs for IP
+  // names), so a peer whose only SANs are email/URI values that happen to
+  // equal the target hostname must not match.
+  tsi_peer peer;
+  ASSERT_EQ(tsi_construct_peer(4, &peer), TSI_OK);
+  ASSERT_EQ(tsi_construct_string_peer_property_from_cstring(
+                TSI_X509_SUBJECT_ALTERNATIVE_NAME_PEER_PROPERTY,
+                "foo.test.domain.com", &peer.properties[0]),
+            TSI_OK);
+  ASSERT_EQ(tsi_construct_string_peer_property_from_cstring(
+                TSI_X509_EMAIL_PEER_PROPERTY, "foo.test.domain.com",
+                &peer.properties[1]),
+            TSI_OK);
+  ASSERT_EQ(tsi_construct_string_peer_property_from_cstring(
+                TSI_X509_SUBJECT_ALTERNATIVE_NAME_PEER_PROPERTY,
+                "bar.test.domain.com", &peer.properties[2]),
+            TSI_OK);
+  ASSERT_EQ(tsi_construct_string_peer_property_from_cstring(
+                TSI_X509_URI_PEER_PROPERTY, "bar.test.domain.com",
+                &peer.properties[3]),
+            TSI_OK);
+  EXPECT_FALSE(tsi_ssl_peer_matches_name(&peer, "foo.test.domain.com"));
+  EXPECT_FALSE(tsi_ssl_peer_matches_name(&peer, "bar.test.domain.com"));
+  tsi_peer_destruct(&peer);
+
+  // DNS and IP SANs still match, including wildcard DNS entries.
+  ASSERT_EQ(tsi_construct_peer(4, &peer), TSI_OK);
+  ASSERT_EQ(tsi_construct_string_peer_property_from_cstring(
+                TSI_X509_SUBJECT_ALTERNATIVE_NAME_PEER_PROPERTY,
+                "*.test.domain.com", &peer.properties[0]),
+            TSI_OK);
+  ASSERT_EQ(tsi_construct_string_peer_property_from_cstring(
+                TSI_X509_DNS_PEER_PROPERTY, "*.test.domain.com",
+                &peer.properties[1]),
+            TSI_OK);
+  ASSERT_EQ(tsi_construct_string_peer_property_from_cstring(
+                TSI_X509_SUBJECT_ALTERNATIVE_NAME_PEER_PROPERTY, "192.168.7.1",
+                &peer.properties[2]),
+            TSI_OK);
+  ASSERT_EQ(tsi_construct_string_peer_property_from_cstring(
+                TSI_X509_IP_PEER_PROPERTY, "192.168.7.1", &peer.properties[3]),
+            TSI_OK);
+  EXPECT_TRUE(tsi_ssl_peer_matches_name(&peer, "foo.test.domain.com"));
+  EXPECT_TRUE(tsi_ssl_peer_matches_name(&peer, "192.168.7.1"));
+  EXPECT_FALSE(tsi_ssl_peer_matches_name(&peer, "192.168.7.2"));
+  tsi_peer_destruct(&peer);
+}
+
 TEST(SslTransportSecurityTest,
      ExtractX509SubjectNamesMalformedIpAddressSanFailsGracefully) {
   // This certificate contains a subjectAltName extension with an iPAddress of

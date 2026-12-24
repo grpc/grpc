@@ -275,7 +275,7 @@ static tsi_peer peer_from_cert_name_test_entry(
   while (nl != nullptr) {
     char* processed = processed_name(nl->name);
     EXPECT_EQ(tsi_construct_string_peer_property(
-                  TSI_X509_SUBJECT_ALTERNATIVE_NAME_PEER_PROPERTY, processed,
+                  TSI_X509_DNS_PEER_PROPERTY, processed,
                   strlen(nl->name), &peer.properties[i++]),
               TSI_OK);
     nl = nl->next;
@@ -286,7 +286,7 @@ static tsi_peer peer_from_cert_name_test_entry(
   while (nl != nullptr) {
     char* processed = processed_name(nl->name);
     EXPECT_EQ(tsi_construct_string_peer_property(
-                  TSI_X509_SUBJECT_ALTERNATIVE_NAME_PEER_PROPERTY, processed,
+                  TSI_X509_IP_PEER_PROPERTY, processed,
                   strlen(nl->name), &peer.properties[i++]),
               TSI_OK);
     nl = nl->next;
