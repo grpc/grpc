@@ -607,6 +607,12 @@ class HPackParser::Parser {
     GRPC_DCHECK(state_.parse_state == ParseState::kTop);
     auto cur = *input_->Next();
     input_->ClearFieldError();
+    // RFC 7541 section 6.3: a dynamic table size update must occur at the
+    // beginning of a header block. Any other field representation (indexed
+    // or literal) ends the window in which updates are allowed.
+    if ((cur & 0xe0) != 0x20) {
+      state_.dynamic_table_updates_allowed = 0;
+    }
     switch (cur >> 4) {
         // Literal header not indexed - First byte format: 0000xxxx
         // Literal header never indexed - First byte format: 0001xxxx
@@ -1145,7 +1151,15 @@ void HPackParser::BeginFrame(
   state_.mitigation_engine = mitigation_engine;
   state_.peer_address = peer_address;
   state_.auth_context = auth_context;
-  state_.dynamic_table_updates_allowed = 2;
+  // Dynamic table size updates are only allowed at the beginning of a
+  // header block (RFC 7541 section 6.3), so only re-arm the allowance when
+  // this frame starts a new block. A frame that does not end the header
+  // block (Boundary::None, e.g. HEADERS without END_HEADERS) is followed
+  // by CONTINUATION frames that are part of the same block.
+  if (next_frame_starts_header_block_) {
+    state_.dynamic_table_updates_allowed = 2;
+  }
+  next_frame_starts_header_block_ = boundary != Boundary::None;
   state_.metadata_early_detection.SetLimits(
       /*soft_limit=*/metadata_size_soft_limit,
       /*hard_limit=*/metadata_size_hard_limit);

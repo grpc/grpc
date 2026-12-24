@@ -72,7 +72,10 @@ class HPackTable {
     // must follow the hpack standard. If that changes, we *must* not rely on
     // reading the core static metadata table here; at that point we'd need our
     // own singleton static metadata in the correct order.
-    if (index <= hpack_constants::kLastStaticEntry) {
+    if (index == 0) {
+      // Index 0 is not a valid HPACK index.
+      return nullptr;
+    } else if (index <= hpack_constants::kLastStaticEntry) {
       return &static_mementos_->memento[index - 1];
     } else {
       return LookupDynamic(index);
