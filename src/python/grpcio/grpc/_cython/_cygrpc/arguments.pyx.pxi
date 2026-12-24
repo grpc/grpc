@@ -26,6 +26,9 @@ cdef tuple _wrap_grpc_arg(grpc_arg arg):
 
 cdef grpc_arg _unwrap_grpc_arg(tuple wrapped_arg):
   cdef _GrpcArgWrapper wrapped = wrapped_arg[1]
+  if wrapped is None or wrapped.arg.key == NULL:
+    raise TypeError(
+        'Invalid _GrpcArgWrapper: wrapped channel argument has no key')
   return wrapped.arg
 
 
@@ -47,6 +50,9 @@ cdef class _ChannelArg:
         references.append(encoded_value)
       self.c_argument.value.string = encoded_value
     elif isinstance(value, _GrpcArgWrapper):
+      if (<_GrpcArgWrapper>value).arg.key == NULL:
+        raise TypeError(
+            'Invalid _GrpcArgWrapper: wrapped channel argument has no key')
       self.c_argument = (<_GrpcArgWrapper>value).arg
     elif isinstance(value, tuple) and len(value) == 2 and value[0] == "grpc.python._cygrpc._GrpcArgWrapper":
       self.c_argument = _unwrap_grpc_arg(value)
