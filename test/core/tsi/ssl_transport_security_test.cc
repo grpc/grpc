@@ -25,6 +25,8 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -2729,6 +2731,99 @@ TEST_P(SslTransportSecurityTest,
 }
 #endif  // defined(OPENSSL_IS_BORINGSSL) || OPENSSL_VERSION_NUMBER >=
         // 0x30500000L
+
+// Regression test: with send_client_ca_list set, the server must actually
+// send the CA names from its trust bundle in the CertificateRequest. The
+// root_names stack used to always be nullptr, so an empty list was sent.
+TEST(SslTransportSecurityTest, SendClientCaListSendsCaNames) {
+  grpc_init();
+  std::string ca_cert = testing::GetFileContents(
+      absl::StrCat(kSslTsiTestCredentialsDir, "ca.pem"));
+  PemKeyCertPair server_pair(
+      testing::GetFileContents(
+          absl::StrCat(kSslTsiTestCredentialsDir, "server0.key")),
+      testing::GetFileContents(
+          absl::StrCat(kSslTsiTestCredentialsDir, "server0.pem")));
+  tsi_ssl_server_handshaker_options options;
+  options.key_cert_pairs_or_selector = PemKeyCertPairList{server_pair};
+  options.root_cert_info = std::make_shared<tsi::RootCertInfo>(ca_cert);
+  options.client_certificate_request =
+      TSI_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY;
+  options.send_client_ca_list = true;
+  tsi_ssl_server_handshaker_factory* factory = nullptr;
+  ASSERT_EQ(tsi_create_ssl_server_handshaker_factory_with_options(&options,
+                                                                  &factory),
+            TSI_OK);
+  tsi_handshaker* server_handshaker = nullptr;
+  ASSERT_EQ(tsi_ssl_server_handshaker_factory_create_handshaker(
+                factory, 0, 0, nullptr, &server_handshaker),
+            TSI_OK);
+  // Raw OpenSSL client with a certificate signed by the same CA.
+  SSL_CTX* client_ctx = SSL_CTX_new(TLS_client_method());
+  ASSERT_NE(client_ctx, nullptr);
+  SSL_CTX_set_verify(client_ctx, SSL_VERIFY_NONE, nullptr);
+  std::string client_cert = testing::GetFileContents(
+      absl::StrCat(kSslTsiTestCredentialsDir, "client.pem"));
+  std::string client_key = testing::GetFileContents(
+      absl::StrCat(kSslTsiTestCredentialsDir, "client.key"));
+  BIO* cert_bio = BIO_new_mem_buf(client_cert.data(),
+                                  static_cast<int>(client_cert.size()));
+  X509* cert = PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr);
+  BIO_free(cert_bio);
+  ASSERT_NE(cert, nullptr);
+  ASSERT_EQ(SSL_CTX_use_certificate(client_ctx, cert), 1);
+  X509_free(cert);
+  BIO* key_bio =
+      BIO_new_mem_buf(client_key.data(), static_cast<int>(client_key.size()));
+  EVP_PKEY* key = PEM_read_bio_PrivateKey(key_bio, nullptr, nullptr, nullptr);
+  BIO_free(key_bio);
+  ASSERT_NE(key, nullptr);
+  ASSERT_EQ(SSL_CTX_use_PrivateKey(client_ctx, key), 1);
+  EVP_PKEY_free(key);
+  SSL* client_ssl = SSL_new(client_ctx);
+  ASSERT_NE(client_ssl, nullptr);
+  BIO* read_bio = BIO_new(BIO_s_mem());
+  BIO* write_bio = BIO_new(BIO_s_mem());
+  SSL_set_bio(client_ssl, read_bio, write_bio);
+  SSL_set_connect_state(client_ssl);
+  bool client_done = false;
+  for (int i = 0; i < 20 && !client_done; i++) {
+    if (SSL_do_handshake(client_ssl) == 1) client_done = true;
+    std::string to_server;
+    char buffer[4096];
+    int read_bytes;
+    while ((read_bytes = BIO_read(write_bio, buffer, sizeof(buffer))) > 0) {
+      to_server.append(buffer, read_bytes);
+    }
+    if (to_server.empty()) break;
+    const unsigned char* bytes_to_send = nullptr;
+    size_t bytes_to_send_size = 0;
+    tsi_handshaker_result* result = nullptr;
+    tsi_handshaker_next(
+        server_handshaker,
+        reinterpret_cast<const unsigned char*>(to_server.data()),
+        to_server.size(), &bytes_to_send, &bytes_to_send_size, &result,
+        nullptr, nullptr);
+    if (bytes_to_send_size > 0) {
+      BIO_write(read_bio, bytes_to_send,
+                static_cast<int>(bytes_to_send_size));
+    }
+    if (result != nullptr) tsi_handshaker_result_destroy(result);
+  }
+  ASSERT_TRUE(client_done);
+  STACK_OF(X509_NAME)* ca_list = SSL_get_client_CA_list(client_ssl);
+  ASSERT_NE(ca_list, nullptr);
+  ASSERT_EQ(sk_X509_NAME_num(ca_list), 1);
+  char* name = X509_NAME_oneline(sk_X509_NAME_value(ca_list, 0), nullptr, 0);
+  ASSERT_NE(name, nullptr);
+  EXPECT_NE(std::string(name).find("testca"), std::string::npos) << name;
+  OPENSSL_free(name);
+  SSL_free(client_ssl);
+  SSL_CTX_free(client_ctx);
+  tsi_handshaker_destroy(server_handshaker);
+  tsi_ssl_server_handshaker_factory_unref(factory);
+  grpc_shutdown();
+}
 
 }  // namespace
 }  // namespace testing
