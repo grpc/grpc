@@ -50,7 +50,6 @@
 #include "src/core/handshaker/endpoint_info/endpoint_info_handshaker.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/event_engine/channel_args_endpoint_config.h"
-#include "src/core/lib/promise/map.h"
 #include "src/core/telemetry/metrics.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/time.h"
@@ -3125,32 +3124,17 @@ FILTER_TEST(
   // the data plane anyway.
   EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage1));
   // The next message is held until the side stream write completes, so it is
-  // not yet forwarded on the data plane. The pull promise must be polled on
-  // the call's party, so each poll goes through BlockingRun().
+  // not yet forwarded on the data plane.
   PushClientMessage(client, NewMessage(kMessage2));
-  auto client_message_pull_promise = backend->PullMessage();
+  auto client_message = StartPullClientMessage(*backend);
   event_engine()->TickUntilIdle();
-  EXPECT_TRUE(BlockingRun(*backend, "poll-client-message", [&]() {
-    return
-        [&]() -> Poll<bool> { return client_message_pull_promise().pending(); };
-  }));
+  EXPECT_TRUE(client_message().pending());
   EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
   side_stream->CompleteSendMessageFromClient();
   EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
               Optional(MatchesRequestBody(kMessage2, !kEndOfStream)));
   // Now the message is forwarded on the data plane.
-  EXPECT_THAT(BlockingRun(*backend, "pull-client-message",
-                          [&]() {
-                            return Map(
-                                [&]() { return client_message_pull_promise(); },
-                                [](ClientToServerNextMessage message) {
-                                  // Release the call state on the party, so
-                                  // that the next pull is not blocked.
-                                  if (!message.progressed()) message.Progress();
-                                  return message;
-                                });
-                          }),
-              IsMessage(kMessage2));
+  EXPECT_THAT(TickUntil(std::move(client_message)), IsMessage(kMessage2));
   side_stream->CompleteSendMessageFromClient();
   WaitForAllPendingWork();
 }
