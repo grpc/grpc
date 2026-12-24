@@ -16,7 +16,7 @@
 
 #endregion
 
-using System.Runtime.InteropServices;  // For NETCORE tests.
+using System.Runtime.InteropServices;
 using Microsoft.Build.Framework;
 using Moq;
 using NUnit.Framework;
@@ -50,7 +50,7 @@ namespace Grpc.Tools.Tests
         [Test]
         public void CpuIsX86()
         {
-            if (RuntimeInformation.OSArchitecture == Architecture.X86)
+            if (RuntimeInformation.ProcessArchitecture == Architecture.X86)
             {
                 _cpuMatched++;
                 Assert.AreEqual("x86", _task.Cpu);
@@ -60,7 +60,7 @@ namespace Grpc.Tools.Tests
         [Test]
         public void CpuIsX64()
         {
-            if (RuntimeInformation.OSArchitecture == Architecture.X64)
+            if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
             {
                 _cpuMatched++;
 
@@ -79,17 +79,12 @@ namespace Grpc.Tools.Tests
         [Test]
         public void CpuIsArm64()
         {
-            if (RuntimeInformation.OSArchitecture == Architecture.Arm64)
+            if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
             {
                 _cpuMatched++;
 
-                // On windows arm64, x86 is used until a native protoc is shipped
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                {
-                    Assert.AreEqual("x86", _task.Cpu);
-                }
                 // On macosx a single universal binary is shipped
-                else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
                 {
                     Assert.AreEqual("universal", _task.Cpu);
                 }
@@ -140,10 +135,12 @@ namespace Grpc.Tools.Tests
         }
 
         [Test, Platform(Include = "64-Bit", Exclude = "MacOSX")]
-        public void CpuIsX64()
+        public void CpuIs64Bit()
         {
             _cpuMatched++;
-            Assert.AreEqual("x64", _task.Cpu);
+            var expected = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                && RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "arm64" : "x64";
+            Assert.AreEqual(expected, _task.Cpu);
         }
 
         // On macosx a single universal binary is shipped
