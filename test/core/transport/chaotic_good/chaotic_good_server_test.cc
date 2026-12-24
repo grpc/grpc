@@ -16,6 +16,7 @@
 
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/grpc.h>
+#include <grpc/grpc_security_constants.h>
 #include <grpc/status.h>
 #include <grpcpp/server.h>
 
@@ -35,6 +36,7 @@
 #include "src/core/lib/experiments/config.h"
 #include "src/core/lib/experiments/experiments.h"
 #include "src/core/server/server.h"
+#include "src/core/transport/auth_context.h"
 #include "src/core/transport/endpoint_transport.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/notification.h"
@@ -196,6 +198,181 @@ INSTANTIATE_TEST_SUITE_P(ChaoticGoodServerTest, ChaoticGoodServerTest,
                          ::testing::Values(CredentialsType::kInsecure,
                                            CredentialsType::kFake));
 
+namespace {
+
+RefCountedPtr<grpc_auth_context> MakeAuthContext(
+    absl::string_view protocol, absl::string_view security_type,
+    absl::string_view security_level, absl::string_view id_prop_name = "",
+    absl::string_view id_value = "", absl::string_view leaf_cert = "") {
+  RefCountedPtr<grpc_auth_context> ctx =
+      MakeRefCounted<grpc_auth_context>(nullptr);
+  if (!protocol.empty()) {
+    ctx->set_protocol(protocol);
+  }
+  if (!security_type.empty()) {
+    grpc_auth_context_add_property(ctx.get(),
+                                   GRPC_TRANSPORT_SECURITY_TYPE_PROPERTY_NAME,
+                                   security_type.data(), security_type.size());
+  }
+  if (!security_level.empty()) {
+    grpc_auth_context_add_property(ctx.get(),
+                                   GRPC_TRANSPORT_SECURITY_LEVEL_PROPERTY_NAME,
+                                   security_level.data(),
+                                   security_level.size());
+  }
+  if (!id_prop_name.empty()) {
+    const std::string prop_name(id_prop_name);
+    grpc_auth_context_add_property(ctx.get(), prop_name.c_str(),
+                                   id_value.data(), id_value.size());
+    GRPC_CHECK_EQ(grpc_auth_context_set_peer_identity_property_name(
+                      ctx.get(), prop_name.c_str()),
+                  1);
+  }
+  if (!leaf_cert.empty()) {
+    grpc_auth_context_add_property(ctx.get(), GRPC_X509_PEM_CERT_PROPERTY_NAME,
+                                   leaf_cert.data(), leaf_cert.size());
+  }
+  return ctx;
+}
+
+absl::Status RunFinishDataConnection(
+    RefCountedPtr<grpc_auth_context> control_ctx,
+    RefCountedPtr<grpc_auth_context> data_ctx) {
+  auto listener =
+      MakeRefCounted<ChaoticGoodServerListener::DataConnectionListener>(
+          []() { return std::string("conn-id"); }, Duration::Seconds(10),
+          grpc_event_engine::experimental::GetDefaultEventEngine());
+  ChannelArgs args;
+  if (control_ctx != nullptr) {
+    args = args.SetObject(std::move(control_ctx));
+  }
+  PendingConnection pending = listener->RequestDataConnection(args);
+  listener->FinishDataConnection(pending.id(), PromiseEndpoint(),
+                                 std::move(data_ctx));
+  auto poll = pending.Await()();
+  GRPC_CHECK(poll.ready());
+  return poll.value().status();
+}
+
+}  // namespace
+
+// Why: Null auth contexts on both endpoints mean no security handshaker ran,
+// whereas a null auth context on only one side is a mismatch (and previously
+// dereferenced null when data_ctx was null).
+// What: Accepts both-null and rejects one-null in either direction.
+TEST(DataConnectionAuthContextTest, NullAuthContexts) {
+  RefCountedPtr<grpc_auth_context> ctx =
+      MakeAuthContext("Insecure", "insecure", "TSI_SECURITY_NONE");
+  EXPECT_TRUE(RunFinishDataConnection(nullptr, nullptr).ok());
+  EXPECT_EQ(RunFinishDataConnection(ctx, nullptr).code(),
+            absl::StatusCode::kUnauthenticated);
+  EXPECT_EQ(RunFinishDataConnection(nullptr, ctx).code(),
+            absl::StatusCode::kUnauthenticated);
+}
+
+// Why: Registered protocol comparators must remain authoritative when present.
+// What: Accepts when registered comparator returns true and rejects when it
+// returns false.
+TEST(DataConnectionAuthContextTest, RegisteredComparatorAuthoritative) {
+  RefCountedPtr<grpc_auth_context> fake1 =
+      MakeAuthContext("Fake", "fake", "TSI_FAKE_SECURITY_LEVEL");
+  RefCountedPtr<grpc_auth_context> fake2 =
+      MakeAuthContext("Fake", "fake", "TSI_FAKE_SECURITY_LEVEL");
+  EXPECT_TRUE(RunFinishDataConnection(fake1, fake2).ok());
+
+  RefCountedPtr<grpc_auth_context> deny1 =
+      MakeAuthContext("FakeDeny", "fake", "TSI_FAKE_SECURITY_LEVEL");
+  RefCountedPtr<grpc_auth_context> deny2 =
+      MakeAuthContext("FakeDeny", "fake", "TSI_FAKE_SECURITY_LEVEL");
+  EXPECT_EQ(RunFinishDataConnection(deny1, deny2).code(),
+            absl::StatusCode::kUnauthenticated);
+}
+
+// Why: Control and data endpoints must use the same security protocol and
+// transport security level; previously protocol mismatch returned std::nullopt
+// and failed open.
+// What: Rejects differing protocols, security types, and security levels.
+TEST(DataConnectionAuthContextTest, RejectsProtocolOrSecurityLevelMismatch) {
+  RefCountedPtr<grpc_auth_context> tls = MakeAuthContext(
+      "Tls", "tls", "TSI_PRIVACY_AND_INTEGRITY",
+      GRPC_X509_SAN_PROPERTY_NAME, "client-a", "PEM_A");
+  RefCountedPtr<grpc_auth_context> insecure =
+      MakeAuthContext("Insecure", "insecure", "TSI_SECURITY_NONE");
+  EXPECT_EQ(RunFinishDataConnection(tls, insecure).code(),
+            absl::StatusCode::kUnauthenticated);
+
+  RefCountedPtr<grpc_auth_context> weaker_level = MakeAuthContext(
+      "Tls", "tls", "TSI_INTEGRITY_ONLY",
+      GRPC_X509_SAN_PROPERTY_NAME, "client-a", "PEM_A");
+  EXPECT_EQ(RunFinishDataConnection(tls, weaker_level).code(),
+            absl::StatusCode::kUnauthenticated);
+}
+
+// Why: Insecure and one-way TLS connections have no authenticated client
+// identity and no registered comparator, so they must still work when both
+// endpoints share the same unauthenticated security properties.
+// What: Accepts matching unauthenticated contexts and rejects mixing
+// authenticated with unauthenticated.
+TEST(DataConnectionAuthContextTest, UnauthenticatedFallback) {
+  RefCountedPtr<grpc_auth_context> insec1 =
+      MakeAuthContext("Insecure", "insecure", "TSI_SECURITY_NONE");
+  RefCountedPtr<grpc_auth_context> insec2 =
+      MakeAuthContext("Insecure", "insecure", "TSI_SECURITY_NONE");
+  EXPECT_TRUE(RunFinishDataConnection(insec1, insec2).ok());
+
+  RefCountedPtr<grpc_auth_context> one_way_tls1 =
+      MakeAuthContext("Tls", "tls", "TSI_PRIVACY_AND_INTEGRITY");
+  RefCountedPtr<grpc_auth_context> one_way_tls2 =
+      MakeAuthContext("Tls", "tls", "TSI_PRIVACY_AND_INTEGRITY");
+  EXPECT_TRUE(RunFinishDataConnection(one_way_tls1, one_way_tls2).ok());
+
+  RefCountedPtr<grpc_auth_context> mtls = MakeAuthContext(
+      "Tls", "tls", "TSI_PRIVACY_AND_INTEGRITY",
+      GRPC_X509_SAN_PROPERTY_NAME, "client-a", "PEM_A");
+  EXPECT_EQ(RunFinishDataConnection(mtls, one_way_tls1).code(),
+            absl::StatusCode::kUnauthenticated);
+}
+
+// Why: Authenticated protocols without a registered comparator (e.g. Tls mTLS,
+// ALTS) previously failed open on std::nullopt.
+// What: Accepts matching peer identities and leaf certs, and rejects differing
+// peer identities or leaf certs.
+TEST(DataConnectionAuthContextTest, AuthenticatedFallbackChecksIdentityAndCert) {
+  RefCountedPtr<grpc_auth_context> peer_a1 = MakeAuthContext(
+      "Alts", "alts", "TSI_PRIVACY_AND_INTEGRITY", "service_account", "svc-a");
+  RefCountedPtr<grpc_auth_context> peer_a2 = MakeAuthContext(
+      "Alts", "alts", "TSI_PRIVACY_AND_INTEGRITY", "service_account", "svc-a");
+  RefCountedPtr<grpc_auth_context> peer_b = MakeAuthContext(
+      "Alts", "alts", "TSI_PRIVACY_AND_INTEGRITY", "service_account", "svc-b");
+  EXPECT_TRUE(RunFinishDataConnection(peer_a1, peer_a2).ok());
+  EXPECT_EQ(RunFinishDataConnection(peer_a1, peer_b).code(),
+            absl::StatusCode::kUnauthenticated);
+
+  // Same SAN but different X.509 leaf certificate must be rejected.
+  RefCountedPtr<grpc_auth_context> cert_a = MakeAuthContext(
+      "Tls", "tls", "TSI_PRIVACY_AND_INTEGRITY",
+      GRPC_X509_SAN_PROPERTY_NAME, "client-a", "PEM_CERT_A");
+  RefCountedPtr<grpc_auth_context> cert_a_same = MakeAuthContext(
+      "Tls", "tls", "TSI_PRIVACY_AND_INTEGRITY",
+      GRPC_X509_SAN_PROPERTY_NAME, "client-a", "PEM_CERT_A");
+  RefCountedPtr<grpc_auth_context> cert_b_same_san = MakeAuthContext(
+      "Tls", "tls", "TSI_PRIVACY_AND_INTEGRITY",
+      GRPC_X509_SAN_PROPERTY_NAME, "client-a", "PEM_CERT_B");
+  EXPECT_TRUE(RunFinishDataConnection(cert_a, cert_a_same).ok());
+  EXPECT_EQ(RunFinishDataConnection(cert_a, cert_b_same_san).code(),
+            absl::StatusCode::kUnauthenticated);
+}
+
+// Why: Unknown or incomplete auth contexts without transport security metadata
+// cannot be verified and must fail closed instead of being accepted.
+// What: Rejects contexts missing security type or security level.
+TEST(DataConnectionAuthContextTest, MissingSecurityMetadataFailsClosed) {
+  RefCountedPtr<grpc_auth_context> empty1 = MakeAuthContext("Unknown", "", "");
+  RefCountedPtr<grpc_auth_context> empty2 = MakeAuthContext("Unknown", "", "");
+  EXPECT_EQ(RunFinishDataConnection(empty1, empty2).code(),
+            absl::StatusCode::kUnauthenticated);
+}
+
 }  // namespace testing
 }  // namespace chaotic_good
 }  // namespace grpc_core
@@ -214,6 +391,13 @@ int main(int argc, char** argv) {
                     const grpc_auth_context* two) -> bool {
                   LOG(ERROR) << "compare";
                   return true;
+                }));
+        builder->auth_context_comparator_registry()->RegisterComparator(
+            std::string("FakeDeny"),
+            std::make_unique<absl::AnyInvocable<bool(
+                const grpc_auth_context*, const grpc_auth_context*)>>(
+                [](const grpc_auth_context*, const grpc_auth_context*) -> bool {
+                  return false;
                 }));
       });
 

@@ -205,6 +205,36 @@ TEST(AuthContextTest, CompareAuthContextUnsetReturnsOptional) {
   ctx2.reset(DEBUG_LOCATION, "test");
 }
 
+// Why: Passing nullptr must fail closed instead of dereferencing null.
+// What: CompareAuthContext(nullptr) returns Optional(false).
+TEST(AuthContextTest, CompareAuthContextNullOtherReturnsFalse) {
+  grpc_core::RefCountedPtr<grpc_auth_context> ctx =
+      grpc_core::MakeRefCounted<grpc_auth_context>(nullptr);
+  ASSERT_NE(ctx, nullptr);
+  ctx->set_protocol(kProtocol);
+  EXPECT_THAT(ctx->CompareAuthContext(nullptr), ::testing::Optional(false));
+  ctx.reset(DEBUG_LOCATION, "test");
+}
+
+// Why: Mismatched protocols must return false rather than std::nullopt so
+// callers do not treat a protocol mismatch as an unsupported comparison.
+// What: CompareAuthContext returns Optional(false) when protocols differ.
+TEST(AuthContextTest, CompareAuthContextDifferentProtocolReturnsFalse) {
+  grpc_core::RefCountedPtr<grpc_auth_context> ctx =
+      grpc_core::MakeRefCounted<grpc_auth_context>(nullptr);
+  ASSERT_NE(ctx, nullptr);
+  grpc_core::RefCountedPtr<grpc_auth_context> ctx2 =
+      grpc_core::MakeRefCounted<grpc_auth_context>(nullptr);
+  ASSERT_NE(ctx2, nullptr);
+  ctx->set_protocol(kProtocol);
+  ctx2->set_protocol("DIFFERENT_PROTOCOL");
+  EXPECT_THAT(ctx->CompareAuthContext(ctx2.get()), ::testing::Optional(false));
+  ctx2->set_protocol("");
+  EXPECT_THAT(ctx->CompareAuthContext(ctx2.get()), ::testing::Optional(false));
+  ctx.reset(DEBUG_LOCATION, "test");
+  ctx2.reset(DEBUG_LOCATION, "test");
+}
+
 int main(int argc, char** argv) {
   grpc::testing::TestEnvironment env(&argc, argv);
   ::testing::InitGoogleTest(&argc, argv);

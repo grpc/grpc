@@ -16,10 +16,12 @@
 
 #include <grpc/event_engine/event_engine.h>
 #include <grpc/grpc.h>
+#include <grpc/grpc_security_constants.h>
 #include <grpc/slice.h>
 #include <grpc/support/port_platform.h>
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <random>
 #include <string>
@@ -82,6 +84,96 @@ namespace chaotic_good {
 
 namespace {
 const Duration kConnectionDeadline = Duration::Seconds(120);
+
+// Compares all auth properties with the given name across two auth contexts.
+// When require_non_empty is true, both contexts must contain at least one
+// property with that name.
+bool AuthPropertyMatches(const grpc_auth_context* const ctx1,
+                         const grpc_auth_context* const ctx2,
+                         const char* const property_name,
+                         const bool require_non_empty = false) {
+  grpc_auth_property_iterator it1 =
+      grpc_auth_context_find_properties_by_name(ctx1, property_name);
+  grpc_auth_property_iterator it2 =
+      grpc_auth_context_find_properties_by_name(ctx2, property_name);
+  bool found_any = false;
+  while (true) {
+    const grpc_auth_property* const prop1 =
+        grpc_auth_property_iterator_next(&it1);
+    const grpc_auth_property* const prop2 =
+        grpc_auth_property_iterator_next(&it2);
+    if (prop1 == nullptr && prop2 == nullptr) {
+      return !require_non_empty || found_any;
+    }
+    if (prop1 == nullptr || prop2 == nullptr) {
+      return false;
+    }
+    if (prop1->value_length != prop2->value_length) {
+      return false;
+    }
+    if (prop1->value_length > 0u &&
+        std::memcmp(prop1->value, prop2->value, prop1->value_length) != 0) {
+      return false;
+    }
+    found_any = true;
+  }
+}
+
+// Verifies that the data endpoint's auth context matches the control
+// endpoint's auth context. Fails closed whenever verification cannot establish
+// equivalence.
+bool VerifyDataConnectionAuthContext(const grpc_auth_context* const control_ctx,
+                                     grpc_auth_context* const data_ctx) {
+  if (control_ctx == nullptr && data_ctx == nullptr) {
+    GRPC_TRACE_LOG(chaotic_good, INFO)
+        << "Control and data endpoint auth contexts are both null, skipping "
+           "auth context comparison";
+    return true;
+  }
+  if (GPR_UNLIKELY(control_ctx == nullptr || data_ctx == nullptr)) {
+    return false;
+  }
+  // Prefer a registered protocol-specific comparator when available.
+  const std::optional<bool> is_same_peer =
+      data_ctx->CompareAuthContext(control_ctx);
+  if (is_same_peer.has_value()) {
+    return *is_same_peer;
+  }
+  // No protocol-specific comparator is registered. Fall back to verifying
+  // transport security metadata and authenticated peer identity directly,
+  // failing closed if required security properties are missing or differ.
+  if (control_ctx->protocol() != data_ctx->protocol()) {
+    return false;
+  }
+  if (!AuthPropertyMatches(control_ctx, data_ctx,
+                           GRPC_TRANSPORT_SECURITY_TYPE_PROPERTY_NAME,
+                           /*require_non_empty=*/true) ||
+      !AuthPropertyMatches(control_ctx, data_ctx,
+                           GRPC_TRANSPORT_SECURITY_LEVEL_PROPERTY_NAME,
+                           /*require_non_empty=*/true)) {
+    return false;
+  }
+  if (control_ctx->is_authenticated() != data_ctx->is_authenticated()) {
+    return false;
+  }
+  if (control_ctx->is_authenticated()) {
+    const char* const control_id_prop =
+        control_ctx->peer_identity_property_name();
+    const char* const data_id_prop = data_ctx->peer_identity_property_name();
+    if (control_id_prop == nullptr || data_id_prop == nullptr ||
+        std::strcmp(control_id_prop, data_id_prop) != 0) {
+      return false;
+    }
+    if (!AuthPropertyMatches(control_ctx, data_ctx, control_id_prop,
+                             /*require_non_empty=*/true)) {
+      return false;
+    }
+  }
+  // If an X.509 leaf certificate is present on either context (e.g. mTLS),
+  // require both connections to present the exact same certificate.
+  return AuthPropertyMatches(control_ctx, data_ctx,
+                             GRPC_X509_PEM_CERT_PROPERTY_NAME);
+}
 
 void LogInitFailure(Server* server, std::string what,
                     std::optional<absl::Status> status) {
@@ -396,22 +488,14 @@ void ChaoticGoodServerListener::DataConnectionListener::FinishDataConnection(
     return;
   }
 
-  if (pending_connection->control_endpoint_auth_context == nullptr) {
-    GRPC_TRACE_LOG(chaotic_good, INFO)
-        << "Control endpoint auth context is null, skipping auth context "
-           "comparison";
-  } else {
-    // Compare the auth context with the one from the control endpoint.
-    // If they are different, drop the connection.
-    std::optional<bool> is_same_peer = auth_context->CompareAuthContext(
-        pending_connection->control_endpoint_auth_context.get());
-    if (is_same_peer.has_value() && !is_same_peer.value()) {
-      GRPC_TRACE_LOG(chaotic_good, ERROR)
-          << "FinishDataConnection: auth context mismatch";
-      pending_connection->latch->Set(
-          absl::UnauthenticatedError("Auth context mismatch"));
-      return;
-    }
+  if (GPR_UNLIKELY(!VerifyDataConnectionAuthContext(
+          pending_connection->control_endpoint_auth_context.get(),
+          auth_context.get()))) {
+    GRPC_TRACE_LOG(chaotic_good, ERROR)
+        << "FinishDataConnection: auth context mismatch";
+    pending_connection->latch->Set(
+        absl::UnauthenticatedError("Auth context mismatch"));
+    return;
   }
 
   pending_connection->latch->Set(std::move(endpoint));

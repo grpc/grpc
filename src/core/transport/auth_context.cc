@@ -251,8 +251,10 @@ grpc_auth_context* grpc_find_auth_context_in_args(
 
 std::optional<bool> grpc_auth_context::CompareAuthContext(
     const grpc_auth_context* other) {
-  if (protocol_.empty() || other->protocol_.empty() ||
-      protocol_ != other->protocol_) {
+  if (other == nullptr || protocol_ != other->protocol_) {
+    return false;
+  }
+  if (protocol_.empty()) {
     return std::nullopt;
   }
   auto* comparator = grpc_core::CoreConfiguration::Get()
