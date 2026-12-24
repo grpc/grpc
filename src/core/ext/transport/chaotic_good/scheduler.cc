@@ -15,6 +15,7 @@
 #include "src/core/ext/transport/chaotic_good/scheduler.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -163,20 +164,46 @@ const Channel* RandomChannel(absl::Span<const Channel> channels, uint64_t bytes,
   if (channels.size() == 0) return nullptr;
   if (channels.size() == 1) return &channels[0];
   double total_weight = 0.0;
+  double max_weight = 0.0;
+  size_t num_inf = 0;
+  const Channel* inf_channel = nullptr;
   for (size_t i = 0; i < channels.size(); ++i) {
     const double weight = weight_fn(&channels[i], bytes);
-    if (weight <= 0.0) continue;
+    if (!(weight > 0.0)) continue;
+    if (std::isinf(weight)) {
+      ++num_inf;
+      if (num_inf == 1 ||
+          absl::Uniform(SharedBitGen(), size_t{0}, num_inf) == 0) {
+        inf_channel = &channels[i];
+      }
+      continue;
+    }
     total_weight += weight;
+    if (weight > max_weight) max_weight = weight;
+  }
+  if (num_inf > 0) return inf_channel;
+  if (!(total_weight > 0.0)) return nullptr;
+  const bool rescale = !std::isfinite(total_weight);
+  if (rescale) {
+    total_weight = 0.0;
+    for (size_t i = 0; i < channels.size(); ++i) {
+      const double weight = weight_fn(&channels[i], bytes);
+      if (!(weight > 0.0)) continue;
+      total_weight += weight / max_weight;
+    }
   }
   double dice_roll = absl::Uniform(SharedBitGen(), 0.0, total_weight);
+  const Channel* last_valid = nullptr;
   for (size_t i = 0; i < channels.size(); ++i) {
     const Channel* c = &channels[i];
-    const double weight = weight_fn(c, bytes);
-    if (weight <= 0.0) continue;
+    double weight = weight_fn(c, bytes);
+    if (!(weight > 0.0)) continue;
+    if (rescale) weight /= max_weight;
+    last_valid = c;
     if (weight >= dice_roll) return c;
     dice_roll -= weight;
   }
-  return nullptr;
+  return last_valid;
 }
 
 // PickBestScheduler is a Comparative Scheduler that chooses the channel with
