@@ -51,6 +51,7 @@
 #include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/lib/surface/call_utils.h"
 #include "src/core/lib/surface/completion_queue.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/telemetry/call_tracer.h"
 #include "src/core/telemetry/metrics.h"
 #include "src/core/telemetry/stats.h"
@@ -449,6 +450,13 @@ void ClientCall::CommitBatch(const grpc_op* ops, size_t nops, void* notify_tag,
               if (call_tracer != nullptr) {
                 call_tracer->RecordEnd(*status);
               }
+              SynchronizedCallFinalInfo* const final_info =
+                  arena()->GetContext<SynchronizedCallFinalInfo>();
+              if (final_info != nullptr) {
+                final_info->SetFinalStatus(
+                    static_cast<grpc_status_code>(status->code()),
+                    status->message());
+              }
             })),
         is_notify_tag_closure, notify_tag, cq_));
   } else {
@@ -475,6 +483,11 @@ void ClientCall::OnReceivedStatus(ServerMetadataHandle server_trailing_metadata,
             server_trailing_metadata->get_pointer(GrpcMessageMetadata())) {
       message_slice = message->Ref();
     }
+  }
+  SynchronizedCallFinalInfo* const final_info =
+      arena()->GetContext<SynchronizedCallFinalInfo>();
+  if (final_info != nullptr) {
+    final_info->SetFinalStatus(status, message_slice.as_string_view());
   }
   *out_status_details = message_slice.TakeCSlice();
   if (out_error_string != nullptr) {

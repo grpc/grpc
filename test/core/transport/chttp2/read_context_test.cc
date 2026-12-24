@@ -34,6 +34,7 @@
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "test/core/transport/chttp2/http2_common_test_inputs.h"
 #include "test/core/transport/util/mock_promise_endpoint.h"
 #include "gmock/gmock.h"
@@ -204,6 +205,61 @@ TEST_P(ReadContextTest, NewHeaderFrameAfterContinuationSequence) {
   readContext->UpdateState(header_frame2, /*is_existing_stream=*/true);
   EXPECT_FALSE(readContext->IsWaitingForContinuationFrame());
   EXPECT_EQ(readContext->GetStreamId(), 11u);
+}
+
+TEST_P(ReadContextTest, IncomingMetadataStatsSingleHeaderAndResetOnTake) {
+  const Http2HeaderFrame header_frame = GenerateHeaderFrame(
+      kString1, /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false);
+  readContext->UpdateState(header_frame, /*is_existing_stream=*/true);
+
+  const grpc_transport_one_way_stats stats =
+      readContext->TakeIncomingMetadataStats();
+  EXPECT_EQ(stats.framing_bytes, kFrameHeaderSize);
+  EXPECT_EQ(stats.data_bytes, 0u);
+  EXPECT_EQ(stats.header_bytes, kString1.size());
+
+  const grpc_transport_one_way_stats empty_stats =
+      readContext->TakeIncomingMetadataStats();
+  EXPECT_EQ(empty_stats.framing_bytes, 0u);
+  EXPECT_EQ(empty_stats.data_bytes, 0u);
+  EXPECT_EQ(empty_stats.header_bytes, 0u);
+}
+
+TEST_P(ReadContextTest, IncomingMetadataStatsAccumulatesContinuations) {
+  const Http2HeaderFrame header_frame = GenerateHeaderFrame(
+      kString1, /*stream_id=*/3u, /*end_headers=*/false, /*end_stream=*/false);
+  readContext->UpdateState(header_frame, /*is_existing_stream=*/true);
+
+  const Http2ContinuationFrame continuation_frame1 = GenerateContinuationFrame(
+      kString2, /*stream_id=*/3u, /*end_headers=*/false);
+  readContext->UpdateState(continuation_frame1, /*is_existing_stream=*/true);
+
+  const Http2ContinuationFrame continuation_frame2 = GenerateContinuationFrame(
+      kString3, /*stream_id=*/3u, /*end_headers=*/true);
+  readContext->UpdateState(continuation_frame2, /*is_existing_stream=*/true);
+
+  const grpc_transport_one_way_stats stats =
+      readContext->TakeIncomingMetadataStats();
+  EXPECT_EQ(stats.framing_bytes, 3u * kFrameHeaderSize);
+  EXPECT_EQ(stats.data_bytes, 0u);
+  EXPECT_EQ(stats.header_bytes,
+            kString1.size() + kString2.size() + kString3.size());
+}
+
+TEST_P(ReadContextTest, IncomingMetadataStatsResetOnNewHeaderFrame) {
+  const Http2HeaderFrame first_header = GenerateHeaderFrame(
+      kString1, /*stream_id=*/5u, /*end_headers=*/true, /*end_stream=*/false);
+  readContext->UpdateState(first_header, /*is_existing_stream=*/true);
+
+  const Http2HeaderFrame second_header = GenerateHeaderFrame(
+      kString3, /*stream_id=*/7u, /*end_headers=*/true, /*end_stream=*/false);
+  readContext->UpdateState(second_header, /*is_existing_stream=*/true);
+
+  const grpc_transport_one_way_stats stats =
+      readContext->TakeIncomingMetadataStats();
+  EXPECT_EQ(stats.framing_bytes, kFrameHeaderSize);
+  EXPECT_EQ(stats.data_bytes, 0u);
+  EXPECT_EQ(stats.header_bytes, kString3.size());
 }
 
 TEST_P(ReadContextTest, DidReceiveDuplicateMetadataChecks) {
