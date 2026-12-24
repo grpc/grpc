@@ -61,6 +61,7 @@
 #include "absl/status/status.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 
 namespace grpc_core {
 namespace http2 {
@@ -373,7 +374,8 @@ TEST_P(SecurityFrameHandlerTest, MaybeAppendSecurityFrameWithPayload) {
                 std::string("existing").length(), prefix);
             // Frame header: 5 bytes length, type=200, flags=0, stream=0
             uint8_t header_buf[9];
-            transport->output_buffer.MoveFirstNBytesIntoBuffer(9, header_buf);
+            transport->output_buffer.MoveFirstNBytesIntoBuffer(
+                absl::MakeSpan(header_buf));
             Http2FrameHeader header = Http2FrameHeader::Parse(header_buf);
             EXPECT_EQ(header.length, 5);
             EXPECT_EQ(header.type, 200);
@@ -433,8 +435,8 @@ TEST_P(SecurityFrameHandlerTest, MaybeAppendSecurityFrameMaxSizeLimit) {
   EXPECT_EQ(transport->output_buffer.Length(),
             kFrameHeaderSize + GrpcErrors::kMaxSecurityFrameSize);
   uint8_t header_buf[kFrameHeaderSize];
-  transport->output_buffer.MoveFirstNBytesIntoBuffer(kFrameHeaderSize,
-                                                     header_buf);
+  transport->output_buffer.MoveFirstNBytesIntoBuffer(
+      absl::MakeSpan(header_buf));
   const Http2FrameHeader header = Http2FrameHeader::Parse(header_buf);
   EXPECT_EQ(header.length, GrpcErrors::kMaxSecurityFrameSize);
 

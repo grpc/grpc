@@ -2111,7 +2111,10 @@ grpc_cc_library(
         "lib/slice/slice_buffer.h",
         "//:include/grpc/slice_buffer.h",
     ],
-    external_deps = ["absl/log:check"],
+    external_deps = [
+        "absl/log:check",
+        "absl/types:span",
+    ],
     deps = [
         "slice",
         "//:gpr",

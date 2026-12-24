@@ -32,6 +32,7 @@
 #include "src/core/util/memory_usage.h"
 #include "absl/log/log.h"
 #include "absl/strings/str_cat.h"
+#include "absl/types/span.h"
 
 using grpc_core::http2::Http2ErrorCode;
 using grpc_core::http2::Http2Status;
@@ -409,8 +410,9 @@ Http2Status StripPadding(const Http2FrameHeader& hdr, SliceBuffer& payload) {
         absl::StrCat(RFC9113::kFrameParserIncorrectPadding, hdr.ToString()));
   }
   const size_t payload_size = payload.Length();
-  uint8_t padding_bytes;
-  payload.MoveFirstNBytesIntoBuffer(1, &padding_bytes);
+  uint8_t padding[1];
+  payload.MoveFirstNBytesIntoBuffer(absl::MakeSpan(padding));
+  const uint8_t padding_bytes = padding[0];
 
   if (GPR_UNLIKELY(payload_size <= padding_bytes)) {
     return Http2Status::Http2ConnectionError(
@@ -483,7 +485,7 @@ ValueOrHttp2Status<Http2Frame> ParseHeaderFrame(const Http2FrameHeader& hdr,
           absl::StrCat(RFC9113::kIncorrectFrame, hdr.ToString()));
     }
     uint8_t trash[5];
-    payload.MoveFirstNBytesIntoBuffer(5, trash);
+    payload.MoveFirstNBytesIntoBuffer(absl::MakeSpan(trash));
   }
 
   return ValueOrHttp2Status<Http2Frame>(Http2HeaderFrame{
@@ -535,7 +537,7 @@ ValueOrHttp2Status<Http2Frame> ParseRstStreamFrame(const Http2FrameHeader& hdr,
   }
 
   uint8_t buffer[4];
-  payload.CopyToBuffer(buffer);
+  payload.CopyFirstNBytesIntoBuffer(absl::MakeSpan(buffer));
 
   return ValueOrHttp2Status<Http2Frame>(
       Http2RstStreamFrame{hdr.stream_id, Read4b(buffer)});
@@ -568,7 +570,7 @@ ValueOrHttp2Status<Http2Frame> ParseSettingsFrame(const Http2FrameHeader& hdr,
   Http2SettingsFrame frame{/*ack=*/false, /*settings=*/{}};
   while (payload.Length() != 0) {
     uint8_t buffer[6];
-    payload.MoveFirstNBytesIntoBuffer(6, buffer);
+    payload.MoveFirstNBytesIntoBuffer(absl::MakeSpan(buffer));
     uint16_t setting_id = Read2b(buffer);
     uint32_t setting_value = Read4b(buffer + 2);
     if (GPR_UNLIKELY(IsUnknownSetting(setting_id))) {
@@ -601,7 +603,7 @@ ValueOrHttp2Status<Http2Frame> ParsePingFrame(const Http2FrameHeader& hdr,
   bool ack = ((hdr.flags & kFlagAck) == kFlagAck);
 
   uint8_t buffer[8];
-  payload.CopyToBuffer(buffer);
+  payload.CopyFirstNBytesIntoBuffer(absl::MakeSpan(buffer));
 
   return ValueOrHttp2Status<Http2Frame>(Http2PingFrame{ack, Read8b(buffer)});
 }
@@ -621,7 +623,7 @@ ValueOrHttp2Status<Http2Frame> ParseGoawayFrame(const Http2FrameHeader& hdr,
   }
 
   uint8_t buffer[8];
-  payload.MoveFirstNBytesIntoBuffer(8, buffer);
+  payload.MoveFirstNBytesIntoBuffer(absl::MakeSpan(buffer));
   return ValueOrHttp2Status<Http2Frame>(Http2GoawayFrame{
       /*Last-Stream-ID (31)*/ Read31bits(buffer),
       /*Error Code (32)*/ Read4b(buffer + 4),
@@ -641,7 +643,7 @@ ValueOrHttp2Status<Http2Frame> ParseWindowUpdateFrame(
         absl::StrCat(RFC9113::kStreamIdMustBeOdd, hdr.ToString()));
   }
   uint8_t buffer[4];
-  payload.CopyToBuffer(buffer);
+  payload.CopyFirstNBytesIntoBuffer(absl::MakeSpan(buffer));
   const uint32_t window_size_increment = Read31bits(buffer);
   if (GPR_UNLIKELY(window_size_increment == 0)) {
     // According to RFC9113, if window_size_increment == 0, and (stream id != 0)
@@ -814,7 +816,7 @@ uint8_t SerializeGrpcMessageFlags(const uint32_t flags) {
 ValueOrHttp2Status<GrpcMessageHeader> ExtractGrpcHeader(SliceBuffer& payload) {
   GRPC_CHECK_GE(payload.Length(), kGrpcHeaderSizeInBytes);
   uint8_t buffer[kGrpcHeaderSizeInBytes];
-  payload.CopyFirstNBytesIntoBuffer(kGrpcHeaderSizeInBytes, buffer);
+  payload.CopyFirstNBytesIntoBuffer(absl::MakeSpan(buffer));
   GrpcMessageHeader header;
   ValueOrHttp2Status<uint32_t> message_flags = ParseGrpcMessageFlags(buffer[0]);
   if (!message_flags.IsOk()) {

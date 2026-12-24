@@ -5138,6 +5138,7 @@ grpc_cc_library(
         "absl/strings:cord",
         "absl/strings:str_format",
         "absl/time",
+        "absl/types:span",
     ],
     visibility = ["//bazel:grpclb"],
     deps = [

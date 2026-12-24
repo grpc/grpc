@@ -19,6 +19,7 @@
 #include <grpc/support/port_platform.h>
 #include <string.h>
 
+#include <array>
 #include <memory>
 #include <utility>
 
@@ -74,6 +75,49 @@ TEST(SliceBufferTest, SliceRefTest) {
   ASSERT_EQ(sb.Count(), 2);
   ASSERT_EQ(sb.Length(), 2 * kNewSliceLength + 1);
   sb.Clear();
+}
+
+TEST(SliceBufferTest, CopyAndMovePrefixAcrossSlices) {
+  SliceBuffer sb;
+  sb.AppendIndexed(Slice::FromCopiedString("ab"));
+  sb.AppendIndexed(Slice());
+  sb.AppendIndexed(Slice::FromCopiedString("cdefghijklmnopqrstuvwxyz"));
+  sb.AppendIndexed(Slice::FromCopiedString("yz"));
+
+  std::array<uint8_t, 5> buffer{};
+  const std::array<uint8_t, 5> expected = {'a', 'b', 'c', 'd', 0};
+  grpc_slice_buffer_copy_first_into_buffer(sb.c_slice_buffer(), 4,
+                                           buffer.data());
+  EXPECT_EQ(buffer, expected);
+  EXPECT_EQ(sb.Count(), 4);
+  EXPECT_EQ(sb.JoinIntoSlice().as_string_view(),
+            "abcdefghijklmnopqrstuvwxyzyz");
+
+  buffer.fill(0);
+  grpc_slice_buffer_move_first_into_buffer(sb.c_slice_buffer(), 4,
+                                           buffer.data());
+  EXPECT_EQ(buffer, expected);
+  EXPECT_EQ(sb.Count(), 2);
+  EXPECT_EQ(sb.JoinIntoSlice().as_string_view(), "efghijklmnopqrstuvwxyzyz");
+}
+
+TEST(SliceBufferTest, MovePrefixAtSliceBoundary) {
+  SliceBuffer sb;
+  sb.AppendIndexed(Slice());
+  sb.AppendIndexed(Slice::FromCopiedString("ab"));
+  sb.AppendIndexed(Slice());
+
+  grpc_slice_buffer_move_first_into_buffer(sb.c_slice_buffer(), 0, nullptr);
+  EXPECT_EQ(sb.Count(), 3);
+
+  std::array<uint8_t, 2> buffer;
+  const std::array<uint8_t, 2> expected = {'a', 'b'};
+  grpc_slice_buffer_move_first_into_buffer(sb.c_slice_buffer(), buffer.size(),
+                                           buffer.data());
+  EXPECT_EQ(buffer, expected);
+  EXPECT_EQ(sb.Length(), 0);
+  ASSERT_EQ(sb.Count(), 1);
+  EXPECT_TRUE(sb[0].empty());
 }
 
 int main(int argc, char** argv) {
