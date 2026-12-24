@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import platform
 import threading
 import time
@@ -60,6 +61,48 @@ class TypeSmokeTest(unittest.TestCase):
             False,
         )
         del server
+
+    def testAioServerRequestCallUnstarted(self):
+        """_request_call() on an unstarted AioServer raises UsageError.
+
+        Without a started-state guard, _request_call() calls
+        grpc_server_request_call() on a never-started Core server and the
+        process segfaults (SIGSEGV, rip_off 0x611c2a on the 1.86.0 wheel).
+        A regression here crashes the test runner rather than failing
+        this test.
+        """
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            server = cygrpc.AioServer(loop, None, [], None, (), None)
+            with self.assertRaises(cygrpc.UsageError):
+                loop.run_until_complete(server._request_call())
+        finally:
+            loop.close()
+            asyncio.set_event_loop(None)
+
+    def testAioServerRequestRegisteredCallUnstarted(self):
+        """_request_registered_call() on an unstarted AioServer raises.
+
+        Same sink as testAioServerRequestCallUnstarted, second trigger:
+        the method is registered (so the KeyError guard passes) and
+        grpc_server_request_registered_call() runs on the never-started
+        Core server (SIGSEGV, rip_off 0x611c2a, byte-identical faulting
+        instruction). A regression here crashes the test runner rather
+        than failing this test.
+        """
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            server = cygrpc.AioServer(loop, None, [], None, (), None)
+            server.add_registered_method_handlers({"/t/M": object()})
+            with self.assertRaises(cygrpc.UsageError):
+                loop.run_until_complete(
+                    server._request_registered_call(b"/t/M")
+                )
+        finally:
+            loop.close()
+            asyncio.set_event_loop(None)
 
     def testChannelUpDown(self):
         channel = cygrpc.Channel(b"[::]:0", None, None)
