@@ -63,6 +63,9 @@ class URI {
 
   static std::string PercentEncodeAuthority(absl::string_view str);
   static std::string PercentEncodePath(absl::string_view str);
+  // Percent-encodes every character other than the RFC 3986 unreserved
+  // characters (ALPHA, DIGIT, '-', '.', '_' and '~').
+  static std::string PercentEncodeAllButUnreserved(absl::string_view str);
 
   static std::string PercentDecode(absl::string_view str);
 

@@ -96,6 +96,7 @@ class FilterTest : public YodelTest {
   absl::Status CreateFilterChain(
       const ChannelArgs& args = ChannelArgs(),
       RefCountedPtr<const FilterConfig> config = nullptr) {
+    is_client_ = !args.GetBool(GRPC_ARG_IS_SERVER_FILTER_STACK).value_or(false);
     InterceptionChainBuilder builder(WithTestChannelArgs(args));
     builder.Add<Filter>(std::move(config));
     return FinishInitChannel(builder);
@@ -182,6 +183,12 @@ class FilterTest : public YodelTest {
   ValueOrFailure<ClientMetadataHandle> PullClientInitialMetadata() {
     return PullClientInitialMetadata(*handler_);
   }
+  // As PullClientInitialMetadata(), but only starts the pull. For filters whose
+  // OnClientInitialMetadata() hook, which the pull triggers, waits for
+  // something that the test has to do first. Returns a promise for the result,
+  // to be passed to TickUntil().
+  absl::AnyInvocable<Poll<ValueOrFailure<ClientMetadataHandle>>()>
+  StartPullClientInitialMetadata(CallHandler handler);
   ClientToServerNextMessage PullClientMessage(CallHandler handler);
   ClientToServerNextMessage PullClientMessage() {
     return PullClientMessage(*handler_);
@@ -301,6 +308,9 @@ class FilterTest : public YodelTest {
   RefCountedPtr<TestCallDestination> destination_ =
       MakeRefCounted<TestCallDestination>();
   RefCountedPtr<UnstartedCallDestination> chain_;
+  // Whether the stack under test is a client stack, per
+  // GRPC_ARG_IS_SERVER_FILTER_STACK.
+  bool is_client_ = true;
   std::optional<CallInitiator> initiator_;
   std::optional<CallHandler> handler_;
 
