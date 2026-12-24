@@ -22,6 +22,7 @@
 #include <grpc/event_engine/event_engine.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -55,6 +56,7 @@
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/promise/try_seq.h"
 #include "src/core/lib/slice/slice.h"
+#include "src/core/telemetry/tcp_tracer.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/sync.h"
 #include "src/core/util/time.h"
@@ -203,6 +205,27 @@ void MaybeAddTransportWindowUpdateFrame(
     chttp2::TransportFlowControl& flow_control, FrameSender& frame_sender);
 
 void MaybeAddStreamWindowUpdateFrame(Stream& stream, FrameSender& frame_sender);
+
+// A sampled stream that has frames in the current write cycle, and the TCP
+// tracer started for it.
+struct TracedStream {
+  RefCountedPtr<Stream> stream;
+  std::shared_ptr<TcpCallTracer> tcp_call_tracer;
+};
+
+// Adds the wire size of the regular frames added since `start_frame_index` to
+// the stream's byte counter. If the RPC is sampled, also starts a TCP trace and
+// adds it to `traced_streams`, at most once per stream per write cycle. Does
+// nothing if no frames were added.
+void RecordStreamWrite(const RefCountedPtr<Stream>& stream,
+                       const WriteCycle& write_cycle, size_t start_frame_index,
+                       std::vector<TracedStream>& traced_streams);
+
+// Returns the tracer of each stream in `traced_streams`, paired with that
+// stream's byte counter, and empties the list. Must be called once per write
+// cycle, after all the regular frames have been added.
+std::vector<TcpCallTracerWithOffset> TakeTcpCallTracers(
+    std::vector<TracedStream>& traced_streams);
 
 // ===========================================================================
 // 3-Stage Transport Shutdown State Machine

@@ -224,7 +224,8 @@ class Http2ServerTransport final : public ServerTransport,
     }
   }
 
-  auto EndpointWrite(SliceBuffer&& output_buf);
+  auto EndpointWrite(SliceBuffer&& output_buf,
+                     PromiseEndpoint::WriteArgs write_args);
 
   // Serialize and write the frames in the write cycle to the endpoint.
   auto SerializeAndWrite();
@@ -820,6 +821,10 @@ class Http2ServerTransport final : public ServerTransport,
   RefCountedPtr<StreamQuota> stream_quota_;
   chttp2::TransportFlowControl flow_control_;
   WritableStreams<RefCountedPtr<Stream>> writable_stream_list_;
+  // Sampled streams that have frames in the current write cycle. Holds refs
+  // because a stream can close while the urgent frames are being written.
+  // Accessed only from the transport party.
+  std::vector<TracedStream> traced_streams_;
 
   RefCountedPtr<SecurityFrameHandler> security_frame_handler_;
   std::shared_ptr<PromiseHttp2ZTraceCollector> ztrace_collector_;
