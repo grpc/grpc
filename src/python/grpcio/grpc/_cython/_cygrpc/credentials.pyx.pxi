@@ -175,6 +175,10 @@ cdef class SSLSessionCacheLRU:
 
   def __cinit__(self, capacity):
     fork_handlers_and_grpc_init()
+    # Record that this object performed grpc_init(): __dealloc__ runs
+    # even when __cinit__ never ran (a bare __new__ fails the arity check
+    # before the body executes), and only this flag tells the two apart.
+    self._grpc_initialized = True
     self._cache = grpc_ssl_session_cache_create_lru(capacity)
 
   def __int__(self):
@@ -183,7 +187,14 @@ cdef class SSLSessionCacheLRU:
   def __dealloc__(self):
     if self._cache != NULL:
         grpc_ssl_session_cache_destroy(self._cache)
-    grpc_shutdown()
+    # __dealloc__ runs even when __cinit__ never ran: a bare
+    # SSLSessionCacheLRU.__new__(SSLSessionCacheLRU) fails the __cinit__
+    # arity check before the body executes, so grpc_init() never ran for
+    # this object, and the grpc_shutdown() below is unbalanced and
+    # segfaults (L987-C1). Only shut down if this object performed the
+    # init.
+    if self._grpc_initialized:
+        grpc_shutdown()
 
 
 cdef class SSLChannelCredentials(ChannelCredentials):
