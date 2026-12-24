@@ -15655,6 +15655,22 @@ targets:
   deps:
   - grpc++_test_config
   - grpc++_test_util
+- name: http2_client_disconnect_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/test_util/fake_udp_and_tcp_server.h
+  src:
+  - test/core/test_util/fake_udp_and_tcp_server.cc
+  - test/core/transport/chttp2/http2_client_disconnect_test.cc
+  deps:
+  - gtest
+  - grpc_test_util
+  platforms:
+  - linux
+  - posix
+  - mac
 - name: http2_client_transport_test
   gtest: true
   build: test

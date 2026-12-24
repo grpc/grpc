@@ -256,12 +256,11 @@ class GRPC_MUST_USE_RESULT Http2Status {
         return "ENHANCE_YOUR_CALM";
       case Http2ErrorCode::kInadequateSecurity:
         return "INADEQUATE_SECURITY";
-      case Http2ErrorCode::kDoNotUse:
+      case Http2ErrorCode::kHTTP11Required:
         return "HTTP_1_1_REQUIRED";
       default:
-        DCHECK(false);
+        return "UNKNOWN";
     }
-    GPR_UNREACHABLE_CODE(return "Invalid");
   }
 
  private:

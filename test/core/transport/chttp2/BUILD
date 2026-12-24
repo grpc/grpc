@@ -1341,6 +1341,25 @@ grpc_cc_test(
 )
 
 grpc_cc_test(
+    name = "http2_client_disconnect_test",
+    srcs = ["http2_client_disconnect_test.cc"],
+    external_deps = [
+        "gtest",
+    ],
+    tags = [
+        "no_windows",
+        "requires-net:loopback",
+    ],
+    deps = [
+        "//:gpr",
+        "//:grpc",
+        "//:grpc_core_credentials_header",
+        "//test/core/test_util:fake_udp_and_tcp_server",
+        "//test/core/test_util:grpc_test_util",
+    ],
+)
+
+grpc_cc_test(
     name = "http2_status_test",
     srcs = [
         "http2_status_test.cc",
@@ -1349,6 +1368,7 @@ grpc_cc_test(
         "absl/log:check",
         "absl/log:log",
         "absl/status",
+        "absl/strings",
         "gtest",
     ],
     deps = [
