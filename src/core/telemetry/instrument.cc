@@ -1007,11 +1007,12 @@ uint64_t HighContentionBackend::Sum(size_t index) {
     if (value > 0) {
       positive_sum += value;
     } else if (value < 0) {
-      negative_sum += -value;
+      negative_sum += uint64_t{0} - static_cast<uint64_t>(value);
     }
   }
-  // Every decrement should have a corresponding increment.
-  GRPC_CHECK(positive_sum >= negative_sum);
+  // Concurrent increments and decrements across shards are not read atomically,
+  // so a snapshot may briefly observe negative_sum > positive_sum.
+  if (positive_sum <= negative_sum) return 0;
   return positive_sum - negative_sum;
 }
 
