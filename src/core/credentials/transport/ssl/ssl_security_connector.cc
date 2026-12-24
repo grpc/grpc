@@ -50,6 +50,7 @@
 #include "src/core/util/host_port.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/sync.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
@@ -208,10 +209,6 @@ class grpc_ssl_server_security_connector
         ->has_cert_config_fetcher();
   }
 
-  const tsi_ssl_server_handshaker_factory* server_handshaker_factory() const {
-    return server_handshaker_factory_;
-  }
-
   // Helper method to initialize the handshaker factory for all handshaker on
   // the server side.
   // - alpn_preferred_protocol_raw_list: an optional string that represents the
@@ -230,6 +227,7 @@ class grpc_ssl_server_security_connector
   // which in turn will affect performance.
   grpc_security_status InitializeHandshakerFactory(
       std::optional<std::string> alpn_preferred_protocol_raw_list) {
+    grpc_core::MutexLock lock(mu_);
     if (has_cert_config_fetcher()) {
       // Load initial credentials from certificate_config_fetcher:
       if (!try_fetch_ssl_server_credentials()) {
@@ -284,6 +282,9 @@ class grpc_ssl_server_security_connector
   void add_handshakers(const grpc_core::ChannelArgs& args,
                        grpc_pollset_set* /*interested_parties*/,
                        grpc_core::HandshakeManager* handshake_mgr) override {
+    // Hold mu_ until the handshaker has taken its own ref on the factory, so
+    // that a concurrent reload cannot free the factory while it is in use.
+    grpc_core::MutexLock lock(mu_);
     // Instantiate TSI handshaker.
     try_fetch_ssl_server_credentials();
     tsi_handshaker* tsi_hs = nullptr;
@@ -326,12 +327,11 @@ class grpc_ssl_server_security_connector
   // available. Current certificate config will continue to be used if the
   // callback returns an error. Returns true if new credentials were
   // successfully loaded.
-  bool try_fetch_ssl_server_credentials() {
+  bool try_fetch_ssl_server_credentials() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     grpc_ssl_server_certificate_config* certificate_config = nullptr;
     bool status;
     if (!has_cert_config_fetcher()) return false;
 
-    grpc_core::MutexLock lock(mu_);
     grpc_ssl_server_credentials* server_creds =
         static_cast<grpc_ssl_server_credentials*>(this->mutable_server_creds());
     grpc_ssl_certificate_config_reload_status cb_result =
@@ -358,7 +358,8 @@ class grpc_ssl_server_security_connector
   // creation fail, the existing factory will not be replaced. Returns true on
   // success (new factory created).
   bool try_replace_server_handshaker_factory(
-      const grpc_ssl_server_certificate_config* config) {
+      const grpc_ssl_server_certificate_config* config)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     if (config == nullptr) {
       LOG(ERROR)
           << "Server certificate config callback returned invalid (NULL) "
@@ -401,7 +402,8 @@ class grpc_ssl_server_security_connector
   }
 
   void set_server_handshaker_factory(
-      tsi_ssl_server_handshaker_factory* new_factory) {
+      tsi_ssl_server_handshaker_factory* new_factory)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     if (server_handshaker_factory_) {
       tsi_ssl_server_handshaker_factory_unref(server_handshaker_factory_);
     }
@@ -409,7 +411,8 @@ class grpc_ssl_server_security_connector
   }
 
   grpc_core::Mutex mu_;
-  tsi_ssl_server_handshaker_factory* server_handshaker_factory_ = nullptr;
+  tsi_ssl_server_handshaker_factory* server_handshaker_factory_
+      ABSL_GUARDED_BY(mu_) = nullptr;
 };
 }  // namespace
 

@@ -25,17 +25,31 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <string>
+#include <thread>
 #include <vector>
 
 #include "src/core/credentials/transport/tls/ssl_utils.h"
+#include "src/core/handshaker/handshaker.h"
+#include "src/core/lib/channel/channel_args.h"
+#include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/tsi/ssl_transport_security.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "test/core/test_util/test_config.h"
+#include "test/core/test_util/tls_utils.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/status/status.h"
 
+using grpc_core::ChannelArgs;
+using grpc_core::ExecCtx;
+using grpc_core::HandshakeManager;
 using grpc_core::MakeRefCounted;
 using grpc_core::RefCountedPtr;
+
+constexpr char kCaCertPath[] = "src/core/tsi/test_creds/ca.pem";
+constexpr char kServerCertPath[] = "src/core/tsi/test_creds/server1.pem";
+constexpr char kServerKeyPath[] = "src/core/tsi/test_creds/server1.key";
 
 TEST(SslCredentialsTest, ConvertGrpcToTsiCertPairs) {
   grpc_ssl_pem_key_cert_pair grpc_pairs[] = {{"private_key1", "cert_chain1"},
@@ -119,6 +133,59 @@ TEST_F(SslLeafHashComparatorTest, IgnoresOtherProperties) {
   grpc_auth_context_add_cstring_property(ctx2_.get(), "other_prop", "val2");
 
   EXPECT_TRUE(SslLeafHashComparator(ctx1_.get(), ctx2_.get()));
+}
+
+struct ServerCertFiles {
+  std::string ca_cert;
+  std::string cert;
+  std::string key;
+};
+
+// Reports a new certificate config for every connection, so that every
+// handshake replaces the connector's handshaker factory.
+grpc_ssl_certificate_config_reload_status AlwaysReloadCertConfig(
+    void* user_data, grpc_ssl_server_certificate_config** config) {
+  const auto* files = static_cast<const ServerCertFiles*>(user_data);
+  grpc_ssl_pem_key_cert_pair key_cert_pair = {files->key.c_str(),
+                                              files->cert.c_str()};
+  *config = grpc_ssl_server_certificate_config_create(files->ca_cert.c_str(),
+                                                      &key_cert_pair, 1);
+  return GRPC_SSL_CERTIFICATE_CONFIG_RELOAD_NEW;
+}
+
+// Regression test for https://github.com/grpc/grpc/issues/36693: a handshaker
+// must not be created from a factory that a concurrent reload already freed.
+TEST(SslServerSecurityConnectorTest, ConcurrentReloadAndHandshakerCreation) {
+  constexpr int kNumThreads = 32;
+  constexpr int kNumHandshakesPerThread = 50;
+  ServerCertFiles files = {grpc_core::testing::GetFileContents(kCaCertPath),
+                           grpc_core::testing::GetFileContents(kServerCertPath),
+                           grpc_core::testing::GetFileContents(kServerKeyPath)};
+  grpc_server_credentials* creds =
+      grpc_ssl_server_credentials_create_with_options(
+          grpc_ssl_server_credentials_create_options_using_config_fetcher(
+              GRPC_SSL_DONT_REQUEST_CLIENT_CERTIFICATE, AlwaysReloadCertConfig,
+              &files));
+  ASSERT_NE(creds, nullptr);
+  RefCountedPtr<grpc_server_security_connector> connector =
+      creds->create_security_connector(ChannelArgs());
+  ASSERT_NE(connector, nullptr);
+  std::vector<std::thread> threads;
+  threads.reserve(kNumThreads);
+  for (int i = 0; i < kNumThreads; ++i) {
+    threads.emplace_back([&connector]() {
+      for (int j = 0; j < kNumHandshakesPerThread; ++j) {
+        ExecCtx exec_ctx;
+        auto handshake_mgr = MakeRefCounted<HandshakeManager>();
+        connector->add_handshakers(
+            ChannelArgs(), /*interested_parties=*/nullptr, handshake_mgr.get());
+        handshake_mgr->Shutdown(absl::OkStatus());
+      }
+    });
+  }
+  for (std::thread& thread : threads) thread.join();
+  connector.reset();
+  grpc_server_credentials_release(creds);
 }
 
 int main(int argc, char** argv) {

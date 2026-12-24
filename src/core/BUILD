@@ -4905,6 +4905,7 @@ grpc_cc_library(
         "credentials/transport/ssl/ssl_security_connector.h",
     ],
     external_deps = [
+        "absl/base:core_headers",
         "absl/log",
         "absl/status",
         "absl/strings",

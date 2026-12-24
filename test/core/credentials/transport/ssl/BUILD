@@ -57,13 +57,24 @@ grpc_fuzz_test(
 grpc_cc_test(
     name = "ssl_credentials_test",
     srcs = ["ssl_credentials_test.cc"],
-    external_deps = ["gtest"],
+    data = [
+        "//src/core/tsi/test_creds:ca.pem",
+        "//src/core/tsi/test_creds:server1.key",
+        "//src/core/tsi/test_creds:server1.pem",
+    ],
+    external_deps = [
+        "absl/status",
+        "gtest",
+    ],
     deps = [
+        "//:exec_ctx",
         "//:gpr",
         "//:grpc",
         "//:grpc_core_credentials_header",
+        "//:handshaker",
         "//:ref_counted_ptr",
         "//:tsi_ssl_credentials",
+        "//src/core:channel_args",
         "//src/core:grpc_ssl_credentials",
         "//test/core/test_util:grpc_test_util",
         "//test/core/test_util:grpc_test_util_base",
