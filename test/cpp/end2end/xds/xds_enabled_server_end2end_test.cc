@@ -802,6 +802,68 @@ TEST_P(XdsServerFilterChainMatchTest,
 }
 
 TEST_P(XdsServerFilterChainMatchTest,
+       FallsBackToAnySourceTypeWhenConnectionSourceTypeHasNoFilterChains) {
+  Listener listener = default_server_listener_;
+  // Add filter chain with the external source type.  The connection comes
+  // from loopback, so this filter chain should not be considered.  It also
+  // has a bad source port, so the RPC would fail if it were selected.  Note
+  // that backends_[0]->port() will never be a match for the source port
+  // because it is already being used by a backend.
+  auto* filter_chain = listener.add_filter_chains();
+  filter_chain->add_filters()->mutable_typed_config()->PackFrom(
+      GetHttpConnectionManager(listener));
+  filter_chain->mutable_filter_chain_match()->set_source_type(
+      FilterChainMatch::EXTERNAL);
+  filter_chain->mutable_filter_chain_match()->add_source_ports(
+      backends_[0]->port());
+  // Add filter chain with the default source type (ANY).  Since there are no
+  // filter chains for the SAME_IP_OR_LOOPBACK source type, this one should be
+  // used.
+  filter_chain = listener.add_filter_chains();
+  filter_chain->add_filters()->mutable_typed_config()->PackFrom(
+      GetHttpConnectionManager(listener));
+  listener.clear_default_filter_chain();
+  balancer_->ads_service()->SetLdsResource(
+      PopulateServerListenerNameAndPort(listener, backends_[0]->port()));
+  StartBackend(0);
+  ASSERT_EQ(backends_[0]->GetNextStatus(), absl::OkStatus());
+  // A successful RPC proves that the filter chain with the ANY source type
+  // was chosen, since there is no default filter chain.
+  CheckRpcSendOk(DEBUG_LOCATION, 1, RpcOptions().set_wait_for_ready(true));
+}
+
+TEST_P(XdsServerFilterChainMatchTest,
+       DoesNotFallBackToAnySourceTypeWhenConnectionSourceTypeDoesNotMatch) {
+  Listener listener = default_server_listener_;
+  // Add filter chain with the local source type but a bad source port.
+  // Note that backends_[0]->port() will never be a match for the source port
+  // because it is already being used by a backend.
+  auto* filter_chain = listener.add_filter_chains();
+  filter_chain->add_filters()->mutable_typed_config()->PackFrom(
+      GetHttpConnectionManager(listener));
+  filter_chain->mutable_filter_chain_match()->set_source_type(
+      FilterChainMatch::SAME_IP_OR_LOOPBACK);
+  filter_chain->mutable_filter_chain_match()->add_source_ports(
+      backends_[0]->port());
+  // Add filter chain with the default source type (ANY).  It should not be
+  // used, since there is a filter chain for the SAME_IP_OR_LOOPBACK source
+  // type.
+  filter_chain = listener.add_filter_chains();
+  filter_chain->add_filters()->mutable_typed_config()->PackFrom(
+      GetHttpConnectionManager(listener));
+  listener.clear_default_filter_chain();
+  balancer_->ads_service()->SetLdsResource(
+      PopulateServerListenerNameAndPort(listener, backends_[0]->port()));
+  StartBackend(0);
+  ASSERT_EQ(backends_[0]->GetNextStatus(), absl::OkStatus());
+  // RPC should fail since no matching filter chain was found and no default
+  // filter chain is configured.
+  CheckRpcSendFailure(DEBUG_LOCATION, StatusCode::UNAVAILABLE,
+                      MakeConnectionFailureRegex(
+                          "connections to all backends failing; last error: "));
+}
+
+TEST_P(XdsServerFilterChainMatchTest,
        FilterChainsWithMoreSpecificSourcePrefixRangesArePreferred) {
   Listener listener = default_server_listener_;
   // Add filter chain with source prefix range (length 16) but with a bad

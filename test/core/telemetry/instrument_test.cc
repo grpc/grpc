@@ -1407,4 +1407,22 @@ TEST_F(CollectionScopeTest, HierarchicalStorageCollection) {
   EXPECT_TRUE(found_s2);
 }
 
+TEST(HighContentionBackendTest, SumClampsToZero) {
+  HighContentionBackend backend(1);
+  EXPECT_EQ(backend.Sum(0), 0);
+  backend.Decrement(0);
+  EXPECT_EQ(backend.Sum(0), 0);
+  backend.Add(0, 3);
+  EXPECT_EQ(backend.Sum(0), 2);
+}
+
+TEST(HighContentionBackendTest, SumHandlesMinInt64) {
+  HighContentionBackend backend(1);
+  constexpr uint64_t kMinInt64Magnitude = uint64_t{1} << 63;
+  backend.Subtract(0, kMinInt64Magnitude);
+  EXPECT_EQ(backend.Sum(0), 0);
+  backend.Add(0, kMinInt64Magnitude);
+  EXPECT_EQ(backend.Sum(0), 0);
+}
+
 }  // namespace grpc_core

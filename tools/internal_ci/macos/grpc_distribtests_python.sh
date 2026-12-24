@@ -38,7 +38,7 @@ for PYTHON_VERSION in "${STABLE_ABI_PYTHON_VERSIONS[@]}"; do
     PIP_EXTRA_ARGS=(--break-system-packages)
   fi
   retry_with_backoff "python${PYTHON_VERSION}" -m pip install --user "${PIP_EXTRA_ARGS[@]}" --upgrade pip
-  retry_with_backoff "python${PYTHON_VERSION}" -m pip install --user "${PIP_EXTRA_ARGS[@]}" setuptools==77.0.1 wheel==0.43.0 build==1.5.0 'cython==3.2.8'
+  retry_with_backoff "python${PYTHON_VERSION}" -m pip install --user "${PIP_EXTRA_ARGS[@]}" setuptools==78.1.1 wheel==0.43.0 build==1.5.0 'cython==3.2.8'
 done
 
 # Build all python macos artifacts (this step actually builds all the binary wheels and source archives)

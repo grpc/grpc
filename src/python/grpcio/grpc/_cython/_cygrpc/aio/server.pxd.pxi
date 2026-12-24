@@ -48,17 +48,41 @@ cdef class _ServicerContext:
     cdef object _loop  # asyncio.AbstractEventLoop
     cdef object _request_deserializer  # Callable[[bytes], Any]
     cdef object _response_serializer  # Callable[[Any], bytes]
+    cdef object __weakref__
 
 
 cdef class _SyncServicerContext:
-    cdef _ServicerContext _context
+    cdef object _context_ref  # weakref.ref of the _ServicerContext
+    cdef object _state_lock  # threading.Lock
     cdef list _callbacks
+    cdef list _setters
+    cdef list _pending_setter_batches
+    cdef bint _metadata_sent
     cdef object _loop  # asyncio.AbstractEventLoop
+
+    cdef _ServicerContext _attached(self)
+    cdef bint _is_finished_locked(self)
+    cdef list _take_callbacks(self)
+    cdef _record_setting(self, object setter, tuple args)
+    cdef list _take_settings(self)
+    cdef _apply_settings(self, list batch=*)
+
+
+cdef class _SyncResponsesWithSettings:
+    cdef object _handler
+    cdef object _request
+    cdef object _iterator
+    cdef _SyncServicerContext _sync_servicer_context
+    cdef _ServicerContext _context
 
 
 cdef class _MessageReceiver:
     cdef _ServicerContext _servicer_context
     cdef object _agen
+
+
+cdef class _WeakMessageReceiver:
+    cdef object _context_ref  # weakref.ref of the _ServicerContext
 
 
 cdef class _MethodResolver:
@@ -95,6 +119,8 @@ cdef class AioServer:
     cdef object _crash_exception  # Exception
     cdef tuple _interceptors
     cdef object _thread_pool  # concurrent.futures.ThreadPoolExecutor
+    cdef set _rpc_tasks
+    cdef object _callback_pool  # Optional[concurrent.futures.ThreadPoolExecutor]
     cdef _ConcurrentRpcLimiter _limiter
 
     cdef thread_pool(self)

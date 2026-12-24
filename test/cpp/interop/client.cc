@@ -20,6 +20,7 @@
 #include <grpc/support/alloc.h>
 #include <grpcpp/channel.h>
 #include <grpcpp/client_context.h>
+#include <grpcpp/google_c2p.h>
 #include <grpcpp/support/channel_arguments.h>
 
 #include <memory>
@@ -30,9 +31,11 @@
 #include "test/core/test_util/test_config.h"
 #include "test/cpp/interop/client_helper.h"
 #include "test/cpp/interop/interop_client.h"
+#include "test/cpp/interop/otel_helper.h"
 #include "test/cpp/util/test_config.h"
 #include "absl/flags/flag.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 
 ABSL_FLAG(bool, use_alts, false,
           "Whether to use alts. Enable alts will disable tls.");
@@ -137,6 +140,9 @@ ABSL_FLAG(
 ABSL_FLAG(std::string, service_config_json, "",
           "Disables service config lookups and sets the provided string as the "
           "default service config");
+ABSL_FLAG(std::string, google_c2p_universe_domain, "",
+          "Universe domain to configure for the google-c2p resolver. Optional; "
+          "when empty, no universe domain is explicitly configured.");
 
 using grpc::testing::CreateChannelForTestCase;
 using grpc::testing::GetServiceAccountJsonKey;
@@ -204,9 +210,20 @@ ParseAdditionalMetadataFlag(const std::string& flag) {
 int main(int argc, char** argv) {
   grpc::testing::TestEnvironment env(&argc, argv);
   grpc::testing::InitTest(&argc, &argv, true);
+  grpc::testing::interop::MaybeRegisterOpenTelemetry();
   LOG(INFO) << "Testing these cases: " << absl::GetFlag(FLAGS_test_case);
   int ret = 0;
 
+  std::string google_c2p_universe_domain =
+      absl::GetFlag(FLAGS_google_c2p_universe_domain);
+  if (!google_c2p_universe_domain.empty()) {
+    absl::Status status =
+        grpc::GoogleC2PSetUniverseDomain(google_c2p_universe_domain);
+    if (!status.ok()) {
+      LOG(ERROR) << "Failed to set google-c2p universe domain: " << status;
+      return 1;
+    }
+  }
   std::string test_case = absl::GetFlag(FLAGS_test_case);
   auto additional_metadata =
       ParseAdditionalMetadataFlag(absl::GetFlag(FLAGS_additional_metadata));
@@ -357,5 +374,6 @@ int main(int argc, char** argv) {
     ret = 1;
   }
 
+  grpc::testing::interop::ForceFlushOpenTelemetry();
   return ret;
 }

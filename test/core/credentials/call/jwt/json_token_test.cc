@@ -407,7 +407,107 @@ TEST(JsonTokenTest, ParseRefreshTokenSuccess) {
   ASSERT_TRUE(refresh_token.refresh_token != nullptr &&
               (strcmp(refresh_token.refresh_token,
                       "1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42") == 0));
+  EXPECT_EQ(refresh_token.universe_domain, nullptr);
   grpc_auth_refresh_token_destruct(&refresh_token);
+}
+
+TEST(JsonTokenTest, ParseRefreshTokenWithDefaultUniverseDomainSuccess) {
+  const char refresh_token_str[] =
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"googleapis.com\","
+      "  \"type\": \"authorized_user\"}";
+  grpc_auth_refresh_token refresh_token =
+      grpc_auth_refresh_token_create_from_string(refresh_token_str);
+  ASSERT_TRUE(grpc_auth_refresh_token_is_valid(&refresh_token));
+  ASSERT_NE(refresh_token.universe_domain, nullptr);
+  EXPECT_STREQ(refresh_token.universe_domain, "googleapis.com");
+  grpc_auth_refresh_token_destruct(&refresh_token);
+}
+
+TEST(JsonTokenTest, ParseRefreshTokenWithNonDefaultUniverseDomainSuccess) {
+  const char refresh_token_str[] =
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"example.com\","
+      "  \"type\": \"authorized_user\"}";
+  grpc_auth_refresh_token refresh_token =
+      grpc_auth_refresh_token_create_from_string(refresh_token_str);
+  ASSERT_TRUE(grpc_auth_refresh_token_is_valid(&refresh_token));
+  ASSERT_NE(refresh_token.universe_domain, nullptr);
+  EXPECT_STREQ(refresh_token.universe_domain, "example.com");
+  grpc_auth_refresh_token_destruct(&refresh_token);
+}
+
+TEST(JsonTokenTest, ParseRefreshTokenFailureEmptyUniverseDomain) {
+  const char refresh_token_str[] =
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"\","
+      "  \"type\": \"authorized_user\"}";
+  grpc_auth_refresh_token refresh_token =
+      grpc_auth_refresh_token_create_from_string(refresh_token_str);
+  ASSERT_FALSE(grpc_auth_refresh_token_is_valid(&refresh_token));
+}
+
+TEST(JsonTokenTest, ParseRefreshTokenFailureNonStringUniverseDomain) {
+  const char* invalid_inputs[] = {
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": 123,"
+      "  \"type\": \"authorized_user\"}",
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": null,"
+      "  \"type\": \"authorized_user\"}",
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": true,"
+      "  \"type\": \"authorized_user\"}",
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": {},"
+      "  \"type\": \"authorized_user\"}",
+  };
+  for (const char* refresh_token_str : invalid_inputs) {
+    SCOPED_TRACE(refresh_token_str);
+    grpc_auth_refresh_token refresh_token =
+        grpc_auth_refresh_token_create_from_string(refresh_token_str);
+    EXPECT_FALSE(grpc_auth_refresh_token_is_valid(&refresh_token));
+  }
+}
+
+TEST(JsonTokenTest, ParseRefreshTokenFailureEmbeddedNulUniverseDomain) {
+  const char* invalid_inputs[] = {
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"googleapis.com\\u0000.example.com\","
+      "  \"type\": \"authorized_user\"}",
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"\\u0000\","
+      "  \"type\": \"authorized_user\"}",
+  };
+  for (const char* refresh_token_str : invalid_inputs) {
+    SCOPED_TRACE(refresh_token_str);
+    grpc_auth_refresh_token refresh_token =
+        grpc_auth_refresh_token_create_from_string(refresh_token_str);
+    EXPECT_FALSE(grpc_auth_refresh_token_is_valid(&refresh_token));
+  }
+}
+
+TEST(JsonTokenTest, RefreshTokenIsValidZeroInitialized) {
+  grpc_auth_refresh_token refresh_token = {};
+  EXPECT_FALSE(grpc_auth_refresh_token_is_valid(&refresh_token));
 }
 
 TEST(JsonTokenTest, ParseRefreshTokenFailureNoType) {

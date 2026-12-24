@@ -840,32 +840,24 @@ const XdsListenerResource::FilterChainData* FindFilterChainDataForSourceType(
             << "\" as socket address: " << source_addr.status();
     return nullptr;
   }
-  // Use kAny only if kSameIporLoopback and kExternal are empty
-  if (source_types_array[static_cast<int>(
-                             XdsListenerResource::FilterChainMap::
-                                 ConnectionSourceType::kSameIpOrLoopback)]
-          .empty() &&
-      source_types_array[static_cast<int>(XdsListenerResource::FilterChainMap::
-                                              ConnectionSourceType::kExternal)]
-          .empty()) {
-    return FindFilterChainDataForSourceIp(
-        source_types_array[static_cast<int>(
-            XdsListenerResource::FilterChainMap::ConnectionSourceType::kAny)],
-        &*source_addr, port);
+  // Use the entry for the connection's source type if it has any filter
+  // chains; otherwise, fall back to the entry for kAny. This matches Envoy's
+  // behavior.
+  using ConnectionSourceType =
+      XdsListenerResource::FilterChainMap::ConnectionSourceType;
+  const ConnectionSourceType connection_source_type =
+      (IsLoopbackIp(&*source_addr) || host == destination_ip)
+          ? ConnectionSourceType::kSameIpOrLoopback
+          : ConnectionSourceType::kExternal;
+  const auto& source_ip_vector =
+      source_types_array[static_cast<int>(connection_source_type)];
+  if (!source_ip_vector.empty()) {
+    return FindFilterChainDataForSourceIp(source_ip_vector, &*source_addr,
+                                          port);
   }
-  if (IsLoopbackIp(&*source_addr) || host == destination_ip) {
-    return FindFilterChainDataForSourceIp(
-        source_types_array[static_cast<int>(
-            XdsListenerResource::FilterChainMap::ConnectionSourceType::
-                kSameIpOrLoopback)],
-        &*source_addr, port);
-  } else {
-    return FindFilterChainDataForSourceIp(
-        source_types_array[static_cast<int>(
-            XdsListenerResource::FilterChainMap::ConnectionSourceType::
-                kExternal)],
-        &*source_addr, port);
-  }
+  return FindFilterChainDataForSourceIp(
+      source_types_array[static_cast<int>(ConnectionSourceType::kAny)],
+      &*source_addr, port);
 }
 
 const XdsListenerResource::FilterChainData* FindFilterChainDataForDestinationIp(
