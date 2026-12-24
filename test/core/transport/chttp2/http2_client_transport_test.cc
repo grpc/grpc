@@ -25,8 +25,10 @@
 #include <grpc/status.h>
 #include <grpc/support/port_platform.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -39,6 +41,7 @@
 #include "src/core/call/metadata_batch.h"
 #include "src/core/channelz/channelz.h"
 #include "src/core/ext/transport/chttp2/transport/frame.h"
+#include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
 #include "src/core/ext/transport/chttp2/transport/read_context.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
@@ -55,6 +58,9 @@
 #include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/orphanable.h"
+#include "src/core/util/ref_counted_ptr.h"
+#include "src/core/util/time.h"
+#include "test/core/test_util/mock_endpoint.h"
 #include "test/core/transport/chttp2/http2_common_test_inputs.h"
 #include "test/core/transport/chttp2/http2_frame_test_helper.h"
 #include "test/core/transport/util/transport_test.h"
@@ -63,6 +69,7 @@
 #include "absl/functional/any_invocable.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 
 namespace grpc_core {
@@ -2038,6 +2045,140 @@ TEST_F(Http2ClientTransportTest,
   step2->Wait();
   event_engine()->Tick();
   EXPECT_TRUE(trailing_metadata_received);
+}
+
+TEST_F(Http2ClientTransportTest, TestHandshakePausedReadLoopThenSettingsAck) {
+  // Verifies that when the server pipelines enough frames before its SETTINGS
+  // ACK to pause ReadLoop, WaitForSettingsTimeout does not fire spuriously
+  // before the already-buffered SETTINGS ACK is processed—even if
+  // settings_sent_time + settings_timeout has already elapsed.
+  ExecCtx ctx;
+  Http2Settings local_settings;
+  InitLocalSettings(local_settings, /*is_client=*/true);
+  ChannelArgs channel_args =
+      GetChannelArgs()
+          .Set(GRPC_ARG_SETTINGS_TIMEOUT, 100)
+          .Set(GRPC_ARG_KEEPALIVE_TIME_MS, std::numeric_limits<int>::max())
+          .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+              local_settings, Http2Settings(),
+              Timestamp::Now() - Duration::Seconds(5)));
+
+  endpoint()->promise_endpoint() = PromiseEndpoint();
+  SliceBuffer initial_read_buffer;
+  // Buffer enough empty SETTINGS frames to hit
+  // GrpcErrors::kDefaultMaxPendingInducedFrames (pausing ReadLoop), followed
+  // by the peer's SETTINGS ACK.
+  constexpr uint32_t kNumSettingsFrames =
+      GrpcErrors::kDefaultMaxPendingInducedFrames;
+  for (uint32_t i = 0; i < kNumSettingsFrames; ++i) {
+    EventEngineSlice empty_settings = helper_.SerializedSettingsFrame({});
+    initial_read_buffer.Append(Slice(empty_settings.TakeCSlice()));
+  }
+  EventEngineSlice ack = helper_.SerializedSettingsFrameAck();
+  initial_read_buffer.Append(Slice(ack.TakeCSlice()));
+
+  PromiseEndpoint promise_endpoint(
+      std::make_unique<grpc_event_engine::experimental::MockEndpoint>(
+          endpoint()),
+      std::move(initial_read_buffer));
+  client_transport_ = MakeOrphanable<Http2ClientTransport>(
+      std::move(promise_endpoint), std::move(channel_args), event_engine(),
+      /*on_receive_settings=*/nullptr);
+
+  // Expect only SETTINGS ACK writes (no GOAWAY). Register the first write
+  // expectation before SpawnTransportLoops().
+  size_t total_ack_bytes = 0;
+  constexpr size_t kExpectedAckBytes = (kNumSettingsFrames + 1) * 9u;
+  auto expect_acks = [&total_ack_bytes](SliceBuffer& buf) {
+    std::string bytes(buf.JoinIntoSlice().as_string_view());
+    EXPECT_EQ(bytes.find(RFC9113::kSettingsTimeout), std::string::npos);
+    ASSERT_EQ(bytes.size() % 9u, 0u);
+    for (size_t offset = 0; offset < bytes.size(); offset += 9u) {
+      Http2FrameHeader hdr = Http2FrameHeader::Parse(
+          reinterpret_cast<const uint8_t*>(bytes.data() + offset));
+      EXPECT_EQ(hdr.type, 4u);   // SETTINGS
+      EXPECT_EQ(hdr.flags, 1u);  // ACK
+      EXPECT_EQ(hdr.length, 0u);
+    }
+    total_ack_bytes += bytes.size();
+  };
+  const std::shared_ptr<EventSequenceEndpoint::Step> first_step =
+      endpoint()->NewStep();
+  first_step->ThenExpectWrite(expect_acks);
+  client_transport_->SpawnTransportLoops();
+  first_step->Wait();
+  while (total_ack_bytes < kExpectedAckBytes) {
+    const std::shared_ptr<EventSequenceEndpoint::Step> step =
+        endpoint()->NewStep();
+    step->ThenExpectWrite(expect_acks);
+    step->Wait();
+  }
+  // Advance past the settings timeout and confirm the connection did not close.
+  event_engine()->TickForDuration(std::chrono::seconds(1));
+  event_engine()->TickUntilIdle();
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> close_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(close_step.get());
+  close_step->Wait();
+  client_transport_.reset();
+  event_engine()->TickUntilIdle();
+}
+
+TEST_F(Http2ClientTransportTest,
+       TestHandshakeBufferedPartialFrameStillTimesOut) {
+  // Verifies that when the handshake read buffer ends in a partial frame
+  // payload without a SETTINGS ACK and settings_sent_time + settings_timeout
+  // has already elapsed, WaitForSettingsTimeout still fires instead of
+  // blocking indefinitely on the network read.
+  ExecCtx ctx;
+  Http2Settings local_settings;
+  InitLocalSettings(local_settings, /*is_client=*/true);
+  ChannelArgs channel_args =
+      GetChannelArgs()
+          .Set(GRPC_ARG_SETTINGS_TIMEOUT, 100)
+          .Set(GRPC_ARG_KEEPALIVE_TIME_MS, std::numeric_limits<int>::max())
+          .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+              local_settings, Http2Settings(),
+              Timestamp::Now() - Duration::Seconds(5)));
+
+  endpoint()->promise_endpoint() = PromiseEndpoint();
+  SliceBuffer initial_read_buffer;
+  // 9-byte SETTINGS frame header claiming length=12, followed by only 6 bytes
+  // of payload (no SETTINGS ACK).
+  std::string partial_frame("\x00\x00\x0c\x04\x00\x00\x00\x00\x00", 9);
+  partial_frame.append(6, '\x00');
+  initial_read_buffer.Append(Slice::FromCopiedString(partial_frame));
+
+  PromiseEndpoint promise_endpoint(
+      std::make_unique<grpc_event_engine::experimental::MockEndpoint>(
+          endpoint()),
+      std::move(initial_read_buffer));
+  client_transport_ = MakeOrphanable<Http2ClientTransport>(
+      std::move(promise_endpoint), std::move(channel_args), event_engine(),
+      /*on_receive_settings=*/nullptr);
+
+  bool saw_goaway = false;
+  auto check_for_goaway = [&saw_goaway](SliceBuffer& buf) {
+    if (absl::StrContains(buf.JoinIntoSlice().as_string_view(),
+                          RFC9113::kSettingsTimeout)) {
+      saw_goaway = true;
+    }
+  };
+  const std::shared_ptr<EventSequenceEndpoint::Step> step =
+      endpoint()->NewStep();
+  step->ThenExpectWrite(check_for_goaway);
+  client_transport_->SpawnTransportLoops();
+  step->Wait();
+  if (!saw_goaway) {
+    const std::shared_ptr<EventSequenceEndpoint::Step> goaway_step =
+        endpoint()->NewStep();
+    goaway_step->ThenExpectWrite(check_for_goaway);
+    goaway_step->Wait();
+  }
+  EXPECT_TRUE(saw_goaway);
+  client_transport_.reset();
+  event_engine()->TickUntilIdle();
 }
 
 // TODO(tjagtap) : [PH2][P4] Write tests similar to
