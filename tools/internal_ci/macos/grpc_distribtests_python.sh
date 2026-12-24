@@ -29,18 +29,17 @@ source tools/internal_ci/helper_scripts/prepare_build_macos_rc
 # pins but with retries on transient PyPI failures. Its own pip installs then
 # find them already satisfied instead of hitting PyPI without retries.
 # Keep the package list in sync with build_artifact_python.sh.
-retry_with_backoff python3.10 -m pip install --user --upgrade pip
-retry_with_backoff python3.10 -m pip install --user setuptools==78.1.1 wheel==0.43.0 build==1.5.0 'cython==3.2.8'
-retry_with_backoff python3.11 -m pip install --user --upgrade pip
-retry_with_backoff python3.11 -m pip install --user setuptools==78.1.1 wheel==0.43.0 build==1.5.0 'cython==3.2.8'
-retry_with_backoff python3.12 -m pip install --user --break-system-packages --upgrade pip
-retry_with_backoff python3.12 -m pip install --user --break-system-packages setuptools==78.1.1 wheel==0.43.0 build==1.5.0 'cython==3.2.8'
-retry_with_backoff python3.13 -m pip install --user --break-system-packages --upgrade pip
-retry_with_backoff python3.13 -m pip install --user --break-system-packages setuptools==78.1.1 wheel==0.43.0 build==1.5.0 'cython==3.2.8'
-retry_with_backoff python3.14 -m pip install --user --break-system-packages --upgrade pip
-retry_with_backoff python3.14 -m pip install --user --break-system-packages setuptools==78.1.1 wheel==0.43.0 build==1.5.0 'cython==3.2.8'
-retry_with_backoff python3.15 -m pip install --user --break-system-packages --upgrade pip
-retry_with_backoff python3.15 -m pip install --user --break-system-packages setuptools==78.1.1 wheel==0.43.0 build==1.5.0 'cython==3.2.8'
+# Only the stable ABI Python versions are needed to build the wheels.
+source tools/internal_ci/helper_scripts/python_versions_rc
+for PYTHON_VERSION in "${STABLE_ABI_PYTHON_VERSIONS[@]}"; do
+  # Python 3.12+ needs --break-system-packages for these --user installs.
+  PIP_EXTRA_ARGS=()
+  if [ "${PYTHON_VERSION#3.}" -ge 12 ]; then
+    PIP_EXTRA_ARGS=(--break-system-packages)
+  fi
+  retry_with_backoff "python${PYTHON_VERSION}" -m pip install --user "${PIP_EXTRA_ARGS[@]}" --upgrade pip
+  retry_with_backoff "python${PYTHON_VERSION}" -m pip install --user "${PIP_EXTRA_ARGS[@]}" setuptools==78.1.1 wheel==0.43.0 build==1.5.0 'cython==3.2.8'
+done
 
 # Build all python macos artifacts (this step actually builds all the binary wheels and source archives)
 tools/run_tests/task_runner.py -f artifact macos python ${TASK_RUNNER_EXTRA_FILTERS} -j 2 -x build_artifacts/sponge_log.xml || FAILED="true"
