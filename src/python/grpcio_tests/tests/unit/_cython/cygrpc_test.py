@@ -84,6 +84,90 @@ class TypeSmokeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Test method anyway!"):
             channel.next_call_event()
 
+    def test_call_handle_with_hostile_int(self):
+        """CallHandle() with an attacker int raises instead of crashing.
+
+        CallHandle() used to pass PyLong_AsVoidPtr(channel) straight to
+        grpc_channel_register_call() with no validation, so any int
+        (0xDEADBEEF, 0, or 1) segfaulted the process inside
+        Channel::RegisterCall. It now only accepts a live Channel or
+        AioChannel object and raises TypeError for anything else. A
+        regression here crashes the test runner rather than failing
+        this test.
+        """
+        with self.assertRaises(TypeError):
+            cygrpc.CallHandle(0xDEADBEEF, b"/test/Method")
+        with self.assertRaises(TypeError):
+            cygrpc.CallHandle(0, b"/test/Method")
+        with self.assertRaises(TypeError):
+            cygrpc.CallHandle(1, b"/test/Method")
+
+    def test_call_handle_with_registered_handle_int(self):
+        """A mapped-memory int as the channel pointer must not hang.
+
+        Passing a live registered-call handle int as the channel
+        pointer used to hang the process: RegisterCall took MutexLock
+        on the mutex bytes at a fixed offset of whatever struct the int
+        pointed at, and __cinit__ holds the GIL throughout. It now
+        raises TypeError immediately. A regression here hangs the test
+        runner rather than failing this test.
+        """
+        channel = cygrpc.Channel(b"[::]:0", None, None)
+        handle = channel.get_registered_call_handle(b"/test/Method")
+        with self.assertRaises(TypeError):
+            cygrpc.CallHandle(handle, b"/test/Method")
+        channel.close(cygrpc.StatusCode.cancelled, "Test method anyway!")
+
+    def test_get_registered_call_handle_after_close(self):
+        """get_registered_call_handle() on a closed channel raises.
+
+        close() frees the C channel and sets the pointer to NULL, but
+        get_registered_call_handle() used to pass it to CallHandle()
+        unchecked and segfaulted in Channel::RegisterCall. It now
+        raises ValueError. A regression here crashes the test runner
+        rather than failing this test.
+        """
+        channel = cygrpc.Channel(b"[::]:0", None, None)
+        channel.close(cygrpc.StatusCode.cancelled, "Test method anyway!")
+        with self.assertRaisesRegex(
+            ValueError, "the channel is closed"
+        ):
+            channel.get_registered_call_handle(b"/test/Method")
+
+    def test_get_registered_call_handle_roundtrip(self):
+        """The legitimate path still registers and reuses a handle."""
+        channel = cygrpc.Channel(b"[::]:0", None, None)
+        handle = channel.get_registered_call_handle(b"/test/Method")
+        self.assertIsInstance(handle, int)
+        self.assertEqual(
+            handle, channel.get_registered_call_handle(b"/test/Method")
+        )
+        channel.close(cygrpc.StatusCode.cancelled, "Test method anyway!")
+
+    def test_call_handle_with_closed_aio_channel(self):
+        """CallHandle() with a closed AioChannel raises, not crashes.
+
+        AioChannel.close() destroys the C channel without NULLing
+        self.channel, so the NULL check in CallHandle.__cinit__ alone
+        would not catch a closed AioChannel: the dangling pointer
+        would reach grpc_channel_register_call() (use-after-free).
+        With the closed() check, ValueError is raised instead. A
+        regression here crashes the test runner rather than failing
+        this test.
+        """
+        import asyncio
+
+        loop = asyncio.new_event_loop()
+        try:
+            aio_channel = cygrpc.AioChannel(b"127.0.0.1:1", (), None, loop)
+            aio_channel.close()
+            with self.assertRaisesRegex(
+                ValueError, "the channel is closed"
+            ):
+                cygrpc.CallHandle(aio_channel, b"/test/Method")
+        finally:
+            loop.close()
+
     def test_metadata_plugin_call_credentials_up_down(self):
         cygrpc.MetadataPluginCallCredentials(
             _metadata_plugin, b"test plugin name!"
