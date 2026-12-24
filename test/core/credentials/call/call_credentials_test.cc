@@ -26,6 +26,7 @@
 #include <grpc/support/string_util.h>
 #include <grpc/support/time.h>
 #include <openssl/rsa.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -376,16 +377,20 @@ class CredentialsTest : public ::testing::Test {
   void SetUp() override {
     saved_universe_domain_ = GetEnv("GOOGLE_CLOUD_UNIVERSE_DOMAIN");
     UnsetEnv("GOOGLE_CLOUD_UNIVERSE_DOMAIN");
+    saved_google_credentials_ = GetEnv(GRPC_GOOGLE_CREDENTIALS_ENV_VAR);
+    UnsetEnv(GRPC_GOOGLE_CREDENTIALS_ENV_VAR);
     grpc_init();
   }
 
   void TearDown() override {
     grpc_shutdown_blocking();
+    SetOrUnsetEnv(GRPC_GOOGLE_CREDENTIALS_ENV_VAR, saved_google_credentials_);
     SetOrUnsetEnv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", saved_universe_domain_);
   }
 
  private:
   std::optional<std::string> saved_universe_domain_;
+  std::optional<std::string> saved_google_credentials_;
 };
 
 TEST_F(CredentialsTest, TestOauth2TokenFetcherCredsParsingOk) {
@@ -1932,8 +1937,8 @@ TEST_F(CredentialsTest, TestJwtCredsSigningFailure) {
   grpc_jwt_encode_and_sign_set_override(nullptr);
 }
 
-void set_google_default_creds_env_var_with_file_contents(
-    const char* file_prefix, const char* contents) {
+std::string write_temp_creds_file(const char* file_prefix,
+                                  const char* contents) {
   size_t contents_len = strlen(contents);
   char* creds_file_name;
   FILE* creds_file = gpr_tmpfile(file_prefix, &creds_file_name);
@@ -1941,8 +1946,15 @@ void set_google_default_creds_env_var_with_file_contents(
   GRPC_CHECK_NE(creds_file, nullptr);
   GRPC_CHECK_EQ(fwrite(contents, 1, contents_len, creds_file), contents_len);
   fclose(creds_file);
-  SetEnv(GRPC_GOOGLE_CREDENTIALS_ENV_VAR, creds_file_name);
+  std::string path(creds_file_name);
   gpr_free(creds_file_name);
+  return path;
+}
+
+void set_google_default_creds_env_var_with_file_contents(
+    const char* file_prefix, const char* contents) {
+  SetEnv(GRPC_GOOGLE_CREDENTIALS_ENV_VAR,
+         write_temp_creds_file(file_prefix, contents));
 }
 
 bool test_gce_tenancy_checker(void) {
@@ -1951,6 +1963,46 @@ bool test_gce_tenancy_checker(void) {
 }
 
 std::string null_well_known_creds_path_getter(void) { return ""; }
+
+const char* g_test_well_known_creds_path = nullptr;
+bool g_test_well_known_creds_path_getter_called = false;
+
+std::string test_well_known_creds_path_getter(void) {
+  g_test_well_known_creds_path_getter_called = true;
+  return g_test_well_known_creds_path != nullptr ? g_test_well_known_creds_path
+                                                 : "";
+}
+
+class ScopedGoogleDefaultCredsEnvFile final {
+ public:
+  ScopedGoogleDefaultCredsEnvFile(const char* file_prefix, const char* contents)
+      : path_(write_temp_creds_file(file_prefix, contents)),
+        env_var_(GRPC_GOOGLE_CREDENTIALS_ENV_VAR, path_.c_str()) {}
+  ~ScopedGoogleDefaultCredsEnvFile() { remove(path_.c_str()); }
+
+ private:
+  std::string path_;
+  testing::ScopedEnvVar env_var_;
+};
+
+class ScopedWellKnownCredsFile final {
+ public:
+  ScopedWellKnownCredsFile(const char* file_prefix, const char* contents)
+      : path_(write_temp_creds_file(file_prefix, contents)) {
+    g_test_well_known_creds_path = path_.c_str();
+    g_test_well_known_creds_path_getter_called = false;
+    grpc_override_well_known_credentials_path_getter(
+        test_well_known_creds_path_getter);
+  }
+  ~ScopedWellKnownCredsFile() {
+    grpc_override_well_known_credentials_path_getter(nullptr);
+    g_test_well_known_creds_path = nullptr;
+    remove(path_.c_str());
+  }
+
+ private:
+  std::string path_;
+};
 
 TEST_F(CredentialsTest, TestGoogleDefaultCredsAuthKey) {
   ExecCtx exec_ctx;
@@ -2194,11 +2246,12 @@ TEST_F(CredentialsTest,
   set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
   g_test_gce_tenancy_checker_called = false;
   g_test_is_on_gce = false;
-  HttpRequest::SetOverride(
-      default_creds_gce_detection_httpcli_get_failure_override,
-      httpcli_post_should_not_be_called, httpcli_put_should_not_be_called);
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
   ScopedErrorLogSink log_sink;
   EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr), nullptr);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
   EXPECT_TRUE(log_sink.HasMessageContaining(
       "Refresh token credentials only support the default universe domain "
       "(googleapis.com), got \"example.com\" in credential JSON"));
@@ -2224,11 +2277,12 @@ TEST_F(CredentialsTest,
   set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
   g_test_gce_tenancy_checker_called = false;
   g_test_is_on_gce = false;
-  HttpRequest::SetOverride(
-      default_creds_gce_detection_httpcli_get_failure_override,
-      httpcli_post_should_not_be_called, httpcli_put_should_not_be_called);
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
   ScopedErrorLogSink log_sink;
   EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr), nullptr);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
   EXPECT_TRUE(log_sink.HasMessageContaining(
       "Invalid universe_domain property in refresh token JSON."));
   SetEnv(GRPC_GOOGLE_CREDENTIALS_ENV_VAR, "");
@@ -2248,17 +2302,543 @@ TEST_F(CredentialsTest,
   set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
   g_test_gce_tenancy_checker_called = false;
   g_test_is_on_gce = false;
-  HttpRequest::SetOverride(
-      default_creds_gce_detection_httpcli_get_failure_override,
-      httpcli_post_should_not_be_called, httpcli_put_should_not_be_called);
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
   ScopedErrorLogSink log_sink;
   EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr), nullptr);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
   EXPECT_TRUE(log_sink.HasMessageContaining(
       "Refresh token credentials only support the default universe domain "
       "(googleapis.com), got \"example.com\" from "
       "GOOGLE_CLOUD_UNIVERSE_DOMAIN"));
   SetEnv(GRPC_GOOGLE_CREDENTIALS_ENV_VAR, "");
   grpc_override_well_known_credentials_path_getter(nullptr);
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsEnvRefreshTokenNonDefaultUniverseDoesNotFallback) {
+  ExecCtx exec_ctx;
+  const char refresh_token_str[] =
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"example.com\","
+      "  \"type\": \"authorized_user\"}";
+  grpc_flush_cached_google_default_credentials();
+  ScopedGoogleDefaultCredsEnvFile env_file(
+      "env_refresh_token_non_default_universe", refresh_token_str);
+  ScopedWellKnownCredsFile well_known_file("well_known_valid_refresh_token",
+                                           test_refresh_token_str);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = true;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr), nullptr);
+  EXPECT_FALSE(g_test_well_known_creds_path_getter_called);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Refresh token credentials only support the default universe domain "
+      "(googleapis.com), got \"example.com\" in credential JSON"));
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsEnvRefreshTokenInvalidUniverseDoesNotFallback) {
+  ExecCtx exec_ctx;
+  const char* invalid_inputs[] = {
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"\","
+      "  \"type\": \"authorized_user\"}",
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": 123,"
+      "  \"type\": \"authorized_user\"}",
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": null,"
+      "  \"type\": \"authorized_user\"}",
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"googleapis.com\\u0000.example.com\","
+      "  \"type\": \"authorized_user\"}",
+  };
+  ScopedWellKnownCredsFile well_known_file("well_known_valid_refresh_token",
+                                           test_refresh_token_str);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_is_on_gce = true;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  ScopedErrorLogSink log_sink;
+  for (const char* refresh_token_str : invalid_inputs) {
+    SCOPED_TRACE(refresh_token_str);
+    grpc_flush_cached_google_default_credentials();
+    ScopedGoogleDefaultCredsEnvFile env_file(
+        "env_refresh_token_invalid_universe", refresh_token_str);
+    g_test_well_known_creds_path_getter_called = false;
+    g_test_gce_tenancy_checker_called = false;
+    log_sink.Clear();
+    EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr),
+              nullptr);
+    EXPECT_FALSE(g_test_well_known_creds_path_getter_called);
+    EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+    EXPECT_TRUE(log_sink.HasMessageContaining(
+        "Invalid universe_domain property in refresh token JSON."));
+  }
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsEnvRefreshTokenEnvUniverseDoesNotFallback) {
+  ExecCtx exec_ctx;
+  testing::ScopedEnvVar universe_env("GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+                                     "example.com");
+  grpc_flush_cached_google_default_credentials();
+  ScopedGoogleDefaultCredsEnvFile env_file("env_refresh_token_env_universe",
+                                           test_refresh_token_str);
+  char* json_key = test_json_key_str();
+  ScopedWellKnownCredsFile well_known_file("well_known_service_account",
+                                           json_key);
+  gpr_free(json_key);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = true;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr), nullptr);
+  EXPECT_FALSE(g_test_well_known_creds_path_getter_called);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Refresh token credentials only support the default universe domain "
+      "(googleapis.com), got \"example.com\" from "
+      "GOOGLE_CLOUD_UNIVERSE_DOMAIN"));
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(
+    CredentialsTest,
+    TestGoogleDefaultCredsWellKnownRefreshTokenNonDefaultUniverseFailsClosed) {
+  ExecCtx exec_ctx;
+  const char refresh_token_str[] =
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"example.com\","
+      "  \"type\": \"authorized_user\"}";
+  grpc_flush_cached_google_default_credentials();
+  ScopedWellKnownCredsFile well_known_file(
+      "well_known_refresh_token_non_default_universe", refresh_token_str);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = true;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr), nullptr);
+  EXPECT_TRUE(g_test_well_known_creds_path_getter_called);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Refresh token credentials only support the default universe domain "
+      "(googleapis.com), got \"example.com\" in credential JSON"));
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsWellKnownRefreshTokenInvalidUniverseFailsClosed) {
+  ExecCtx exec_ctx;
+  const char* invalid_inputs[] = {
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"\","
+      "  \"type\": \"authorized_user\"}",
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": 123,"
+      "  \"type\": \"authorized_user\"}",
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": null,"
+      "  \"type\": \"authorized_user\"}",
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"googleapis.com\\u0000.example.com\","
+      "  \"type\": \"authorized_user\"}",
+  };
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_is_on_gce = true;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  ScopedErrorLogSink log_sink;
+  for (const char* refresh_token_str : invalid_inputs) {
+    SCOPED_TRACE(refresh_token_str);
+    grpc_flush_cached_google_default_credentials();
+    ScopedWellKnownCredsFile well_known_file(
+        "well_known_refresh_token_invalid_universe", refresh_token_str);
+    g_test_gce_tenancy_checker_called = false;
+    log_sink.Clear();
+    EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr),
+              nullptr);
+    EXPECT_TRUE(g_test_well_known_creds_path_getter_called);
+    EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+    EXPECT_TRUE(log_sink.HasMessageContaining(
+        "Invalid universe_domain property in refresh token JSON."));
+  }
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsWellKnownRefreshTokenEnvUniverseFailsClosed) {
+  ExecCtx exec_ctx;
+  testing::ScopedEnvVar universe_env("GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+                                     "example.com");
+  grpc_flush_cached_google_default_credentials();
+  ScopedWellKnownCredsFile well_known_file(
+      "well_known_refresh_token_env_universe", test_refresh_token_str);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = true;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr), nullptr);
+  EXPECT_TRUE(g_test_well_known_creds_path_getter_called);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Refresh token credentials only support the default universe domain "
+      "(googleapis.com), got \"example.com\" from "
+      "GOOGLE_CLOUD_UNIVERSE_DOMAIN"));
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsMissingEnvFileStillFallsBackToWellKnown) {
+  ExecCtx exec_ctx;
+  grpc_flush_cached_google_default_credentials();
+  std::string missing_path = write_temp_creds_file("missing_creds_file", "");
+  ASSERT_EQ(remove(missing_path.c_str()), 0);
+  testing::ScopedEnvVar creds_env(GRPC_GOOGLE_CREDENTIALS_ENV_VAR,
+                                  missing_path.c_str());
+  ScopedWellKnownCredsFile well_known_file("well_known_valid_refresh_token",
+                                           test_refresh_token_str);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = false;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  grpc_channel_credentials* raw_creds =
+      grpc_google_default_credentials_create(nullptr, nullptr);
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+  ASSERT_NE(raw_creds, nullptr);
+  EXPECT_TRUE(g_test_well_known_creds_path_getter_called);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+  grpc_composite_channel_credentials* creds =
+      reinterpret_cast<grpc_composite_channel_credentials*>(raw_creds);
+  const grpc_google_refresh_token_credentials* refresh =
+      reinterpret_cast<const grpc_google_refresh_token_credentials*>(
+          creds->call_creds());
+  EXPECT_STREQ(refresh->refresh_token().client_id,
+               "32555999999.apps.googleusercontent.com");
+  creds->Unref();
+}
+
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsMissingEnvFileStillFallsBackToGce) {
+  ExecCtx exec_ctx;
+  grpc_flush_cached_google_default_credentials();
+  std::string missing_path = write_temp_creds_file("missing_creds_file", "");
+  ASSERT_EQ(remove(missing_path.c_str()), 0);
+  testing::ScopedEnvVar creds_env(GRPC_GOOGLE_CREDENTIALS_ENV_VAR,
+                                  missing_path.c_str());
+  grpc_override_well_known_credentials_path_getter(
+      null_well_known_creds_path_getter);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = true;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  grpc_channel_credentials* raw_creds =
+      grpc_google_default_credentials_create(nullptr, nullptr);
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+  grpc_override_well_known_credentials_path_getter(nullptr);
+  ASSERT_NE(raw_creds, nullptr);
+  EXPECT_TRUE(g_test_gce_tenancy_checker_called);
+  grpc_composite_channel_credentials* creds =
+      reinterpret_cast<grpc_composite_channel_credentials*>(raw_creds);
+  EXPECT_NE(creds->call_creds(), nullptr);
+  if (creds->call_creds() != nullptr) {
+    EXPECT_EQ(creds->call_creds()->type().name(), "ComputeEngine");
+  }
+  creds->Unref();
+}
+
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsMissingEnvFileAndRejectedWellKnownFailsClosed) {
+  ExecCtx exec_ctx;
+  const char refresh_token_str[] =
+      "{ \"client_id\": \"32555999999.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"refresh_token\": \"1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42\","
+      "  \"universe_domain\": \"example.com\","
+      "  \"type\": \"authorized_user\"}";
+  grpc_flush_cached_google_default_credentials();
+  std::string missing_path = write_temp_creds_file("missing_creds_file", "");
+  ASSERT_EQ(remove(missing_path.c_str()), 0);
+  testing::ScopedEnvVar creds_env(GRPC_GOOGLE_CREDENTIALS_ENV_VAR,
+                                  missing_path.c_str());
+  ScopedWellKnownCredsFile well_known_file(
+      "well_known_refresh_token_non_default_universe", refresh_token_str);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = true;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr), nullptr);
+  EXPECT_TRUE(g_test_well_known_creds_path_getter_called);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Refresh token credentials only support the default universe domain "
+      "(googleapis.com), got \"example.com\" in credential JSON"));
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsRefreshTokenMissingFieldStillFallsBack) {
+  ExecCtx exec_ctx;
+  const char missing_field_refresh_token_str[] =
+      "{ \"client_id\": \"env-missing-field.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"type\": \"authorized_user\"}";
+  grpc_flush_cached_google_default_credentials();
+  ScopedGoogleDefaultCredsEnvFile env_file("env_refresh_token_missing_field",
+                                           missing_field_refresh_token_str);
+  ScopedWellKnownCredsFile well_known_file("well_known_valid_refresh_token",
+                                           test_refresh_token_str);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = false;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  grpc_channel_credentials* raw_creds =
+      grpc_google_default_credentials_create(nullptr, nullptr);
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+  ASSERT_NE(raw_creds, nullptr);
+  EXPECT_TRUE(g_test_well_known_creds_path_getter_called);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+  grpc_composite_channel_credentials* creds =
+      reinterpret_cast<grpc_composite_channel_credentials*>(raw_creds);
+  const grpc_google_refresh_token_credentials* refresh =
+      reinterpret_cast<const grpc_google_refresh_token_credentials*>(
+          creds->call_creds());
+  EXPECT_STREQ(refresh->refresh_token().client_id,
+               "32555999999.apps.googleusercontent.com");
+  EXPECT_STREQ(refresh->refresh_token().refresh_token,
+               "1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42");
+  creds->Unref();
+}
+
+TEST_F(
+    CredentialsTest,
+    TestGoogleDefaultCredsIncompleteRefreshTokenDefaultUniverseStillFallsBack) {
+  ExecCtx exec_ctx;
+  testing::ScopedEnvVar universe_env("GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+                                     "googleapis.com");
+  const char missing_field_refresh_token_str[] =
+      "{ \"client_id\": \"env-missing-field.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"universe_domain\": \"googleapis.com\","
+      "  \"type\": \"authorized_user\"}";
+  grpc_flush_cached_google_default_credentials();
+  ScopedGoogleDefaultCredsEnvFile env_file(
+      "env_incomplete_refresh_token_default_universe",
+      missing_field_refresh_token_str);
+  ScopedWellKnownCredsFile well_known_file("well_known_valid_refresh_token",
+                                           test_refresh_token_str);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = false;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  grpc_channel_credentials* raw_creds =
+      grpc_google_default_credentials_create(nullptr, nullptr);
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+  ASSERT_NE(raw_creds, nullptr);
+  EXPECT_TRUE(g_test_well_known_creds_path_getter_called);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+  grpc_composite_channel_credentials* creds =
+      reinterpret_cast<grpc_composite_channel_credentials*>(raw_creds);
+  const grpc_google_refresh_token_credentials* refresh =
+      reinterpret_cast<const grpc_google_refresh_token_credentials*>(
+          creds->call_creds());
+  EXPECT_STREQ(refresh->refresh_token().client_id,
+               "32555999999.apps.googleusercontent.com");
+  EXPECT_STREQ(refresh->refresh_token().refresh_token,
+               "1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42");
+  creds->Unref();
+}
+
+TEST_F(
+    CredentialsTest,
+    TestGoogleDefaultCredsIncompleteRefreshTokenEmptyEnvUniverseStillFallsBack) {
+  ExecCtx exec_ctx;
+  testing::ScopedEnvVar universe_env("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "");
+  const char missing_field_refresh_token_str[] =
+      "{ \"client_id\": \"env-missing-field.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"type\": \"authorized_user\"}";
+  grpc_flush_cached_google_default_credentials();
+  ScopedGoogleDefaultCredsEnvFile env_file(
+      "env_incomplete_refresh_token_empty_env_universe",
+      missing_field_refresh_token_str);
+  ScopedWellKnownCredsFile well_known_file("well_known_valid_refresh_token",
+                                           test_refresh_token_str);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = false;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  grpc_channel_credentials* raw_creds =
+      grpc_google_default_credentials_create(nullptr, nullptr);
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+  ASSERT_NE(raw_creds, nullptr);
+  EXPECT_TRUE(g_test_well_known_creds_path_getter_called);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+  grpc_composite_channel_credentials* creds =
+      reinterpret_cast<grpc_composite_channel_credentials*>(raw_creds);
+  const grpc_google_refresh_token_credentials* refresh =
+      reinterpret_cast<const grpc_google_refresh_token_credentials*>(
+          creds->call_creds());
+  EXPECT_STREQ(refresh->refresh_token().client_id,
+               "32555999999.apps.googleusercontent.com");
+  EXPECT_STREQ(refresh->refresh_token().refresh_token,
+               "1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42");
+  creds->Unref();
+}
+
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsExternalAccountNonDefaultUniverseSucceeds) {
+  ExecCtx exec_ctx;
+  testing::ScopedEnvVar universe_env("GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+                                     "example.com");
+  const char external_account_non_default_universe_str[] =
+      "{\"type\":\"external_account\",\"audience\":\"audience\",\"subject_"
+      "token_type\":\"subject_token_type\",\"service_account_impersonation_"
+      "url\":\"https://sts-xyz.p.example.com:5555/"
+      "service_account_impersonation_url\",\"token_url\":\"https://"
+      "sts-xyz-123.p.example.com:5555/token\",\"token_info_url\":\"https://"
+      "sts-xyz.p.example.com:5555/introspect"
+      "token_info\",\"credential_source\":{\"file\":\"credentials_file_path\"},"
+      "\"quota_project_id\":\"quota_project_id\",\"client_id\":\"client_id\","
+      "\"client_secret\":\"client_secret\",\"universe_domain\":\"example.com\""
+      "}";
+  grpc_flush_cached_google_default_credentials();
+  ScopedGoogleDefaultCredsEnvFile env_file(
+      "env_external_account_non_default_universe",
+      external_account_non_default_universe_str);
+  ScopedWellKnownCredsFile well_known_file("well_known_valid_refresh_token",
+                                           test_refresh_token_str);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = true;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  grpc_channel_credentials* raw_creds =
+      grpc_google_default_credentials_create(nullptr, nullptr);
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+  ASSERT_NE(raw_creds, nullptr);
+  EXPECT_FALSE(g_test_well_known_creds_path_getter_called);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+  grpc_composite_channel_credentials* creds =
+      reinterpret_cast<grpc_composite_channel_credentials*>(raw_creds);
+  ASSERT_NE(creds->call_creds(), nullptr);
+  EXPECT_EQ(creds->call_creds()->type(),
+            FileExternalAccountCredentials::Type());
+  creds->Unref();
+}
+
+TEST_F(
+    CredentialsTest,
+    TestGoogleDefaultCredsIncompleteRefreshTokenNonDefaultUniverseFailsClosed) {
+  ExecCtx exec_ctx;
+  const char incomplete_tpc_refresh_token_str[] =
+      "{ \"client_id\": \"env-missing-field.apps.googleusercontent.com\","
+      "  \"universe_domain\": \"example.com\","
+      "  \"type\": \"authorized_user\"}";
+  grpc_flush_cached_google_default_credentials();
+  ScopedGoogleDefaultCredsEnvFile env_file(
+      "env_incomplete_refresh_token_non_default_universe",
+      incomplete_tpc_refresh_token_str);
+  ScopedWellKnownCredsFile well_known_file("well_known_valid_refresh_token",
+                                           test_refresh_token_str);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = true;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr), nullptr);
+  EXPECT_FALSE(g_test_well_known_creds_path_getter_called);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Unsupported or invalid universe_domain for refresh token credentials."));
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+}
+
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsIncompleteRefreshTokenEnvUniverseFailsClosed) {
+  ExecCtx exec_ctx;
+  testing::ScopedEnvVar universe_env("GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+                                     "example.com");
+  const char incomplete_refresh_token_str[] =
+      "{ \"client_id\": \"env-missing-field.apps.googleusercontent.com\","
+      "  \"type\": \"authorized_user\"}";
+  grpc_flush_cached_google_default_credentials();
+  ScopedGoogleDefaultCredsEnvFile env_file(
+      "env_incomplete_refresh_token_env_universe",
+      incomplete_refresh_token_str);
+  char* json_key = test_json_key_str();
+  ScopedWellKnownCredsFile well_known_file("well_known_service_account",
+                                           json_key);
+  gpr_free(json_key);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = true;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  ScopedErrorLogSink log_sink;
+  EXPECT_EQ(grpc_google_default_credentials_create(nullptr, nullptr), nullptr);
+  EXPECT_FALSE(g_test_well_known_creds_path_getter_called);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+  EXPECT_TRUE(log_sink.HasMessageContaining(
+      "Unsupported or invalid universe_domain for refresh token credentials."));
   HttpRequest::SetOverride(nullptr, nullptr, nullptr);
 }
 
