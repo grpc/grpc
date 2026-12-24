@@ -43,6 +43,7 @@
 #include "src/core/call/call_destination.h"
 #include "src/core/call/metadata.h"
 #include "src/core/lib/event_engine/event_engine_context.h"
+#include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/promise/all_ok.h"
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/promise/try_seq.h"
@@ -109,8 +110,9 @@ grpc_call_error ValidateClientBatch(
 }  // namespace
 
 ClientCall::ClientCall(
-    grpc_call*, uint32_t, grpc_completion_queue* cq, Slice path,
-    std::optional<Slice> authority, bool registered_method, Timestamp deadline,
+    grpc_call* parent_call, uint32_t propagation_mask,
+    grpc_completion_queue* cq, Slice path, std::optional<Slice> authority,
+    bool registered_method, Timestamp deadline,
     grpc_compression_options compression_options, RefCountedPtr<Arena> arena,
     RefCountedPtr<UnstartedCallDestination> destination,
     GlobalStatsPluginRegistry::StatsPluginGroup* const stats_plugin_group)
@@ -120,6 +122,14 @@ ClientCall::ClientCall(
       call_destination_(std::move(destination)),
       compression_options_(compression_options) {
   global_stats().IncrementClientCallsCreated();
+  Call* parent = Call::FromC(parent_call);
+  absl::Status init_error;
+  if (parent != nullptr) {
+    init_error = InitParent(parent, propagation_mask);
+  }
+  // Create tracers after InitParent() populates the arena with the parent's
+  // census_context, because tracer constructors (such as OpenTelemetry) read
+  // that context synchronously to link the child span before overwriting it.
   if (stats_plugin_group != nullptr) {
     stats_plugin_group->AddClientCallTracers(path, registered_method,
                                              this->arena());
@@ -132,11 +142,30 @@ ClientCall::ClientCall(
   send_initial_metadata_->Set(
       GrpcRegisteredMethod(),
       reinterpret_cast<void*>(static_cast<uintptr_t>(registered_method)));
-  if (deadline != Timestamp::InfFuture()) {
-    send_initial_metadata_->Set(GrpcTimeoutMetadata(), deadline);
+  SourceConstructed();
+  // Arm the local timer only for the caller's own deadline, not an inherited
+  // parent deadline; inherited deadlines are sent on the wire and rely on the
+  // parent enforcing its own deadline and propagating cancellation to children.
+  // Skip when init_error is non-OK or the parent already completed so
+  // UNKNOWN/CANCELLED takes precedence over an expired deadline without arming
+  // a timer. Run before PublishToParent() so a concurrent parent cancellation
+  // cannot cancel the call first and leave the newly armed timer dangling.
+  if (init_error.ok() && deadline != Timestamp::InfFuture() &&
+      (parent == nullptr || !parent->Completed())) {
     UpdateDeadline(deadline).IgnoreError();
   }
-  SourceConstructed();
+  // Always publish when parent is non-null, even if init_error is non-OK, so
+  // MaybeUnpublishFromParent() in Orphaned() safely unlinks and drops the
+  // parent ref taken by InitParent().
+  if (parent != nullptr) {
+    PublishToParent(parent);
+  }
+  if (!init_error.ok()) {
+    init_error = grpc_error_add_child(GRPC_ERROR_CREATE("Call creation failed"),
+                                      std::move(init_error));
+    GRPC_LOG_IF_ERROR("call_create", init_error);
+    CancelWithError(std::move(init_error));
+  }
 }
 
 void ClientCall::AddData(channelz::DataSink sink) {
@@ -202,10 +231,12 @@ void ClientCall::CancelWithError(grpc_error_handle error) {
         }
         break;
       case kStarted:
+        ResetDeadline();
         started_call_initiator_.SpawnInfallible(
             "CancelWithError", [self = WeakRefAsSubclass<ClientCall>(),
                                 error = std::move(error)]() mutable {
               self->started_call_initiator_.Cancel(std::move(error));
+              self->ResetDeadline();
             });
         return;
       default:
@@ -279,6 +310,9 @@ Party::WakeupHold ClientCall::StartCall(
               send_initial_metadata_.get());
   PrepareOutgoingInitialMetadata(send_initial_metadata_op,
                                  *send_initial_metadata_);
+  if (send_deadline() != Timestamp::InfFuture()) {
+    send_initial_metadata_->Set(GrpcTimeoutMetadata(), send_deadline());
+  }
   send_initial_metadata_->Set(
       WaitForReady(),
       WaitForReady::ValueType{
