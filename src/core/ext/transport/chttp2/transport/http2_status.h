@@ -256,12 +256,15 @@ class GRPC_MUST_USE_RESULT Http2Status {
         return "ENHANCE_YOUR_CALM";
       case Http2ErrorCode::kInadequateSecurity:
         return "INADEQUATE_SECURITY";
-      case Http2ErrorCode::kDoNotUse:
+      case Http2ErrorCode::kHTTP11Required:
         return "HTTP_1_1_REQUIRED";
-      default:
-        DCHECK(false);
+      case Http2ErrorCode::kDoNotUse:
+        break;
     }
-    GPR_UNREACHABLE_CODE(return "Invalid");
+    // Error codes received from the peer are not validated, so this may be
+    // reached with values outside of the set defined by RFC 9113. Such values
+    // must not crash the process.
+    return "UNKNOWN";
   }
 
  private:
