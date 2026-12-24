@@ -121,6 +121,7 @@ grpc_cc_test(
         "//:gpr",
         "//:grpc",
         "//:grpc_core_credentials_header",
+        "//:tsi_ssl_credentials",
         "//src/core:grpc_tls_credentials",
         "//test/core/test_util:grpc_test_util",
         "//test/core/test_util:grpc_test_util_base",
@@ -156,6 +157,7 @@ grpc_cc_test(
     deps = [
         "//:gpr",
         "//:grpc",
+        "//:tsi_ssl_credentials",
         "//src/core:grpc_check",
         "//src/core:grpc_tls_credentials",
         "//src/core:match",
@@ -191,6 +193,7 @@ grpc_cc_test(
     deps = [
         "//:gpr",
         "//:grpc",
+        "//:tsi_ssl_credentials",
         "//src/core:grpc_check",
         "//src/core:grpc_tls_credentials",
         "//src/core:match",

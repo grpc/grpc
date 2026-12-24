@@ -173,11 +173,13 @@ grpc_cc_test(
     ],
     deps = [
         ":transport_security_test_lib",
+        "//:config_vars",
         "//:gpr",
         "//:grpc",
         "//:grpc_security_base",
         "//:tsi_base",
         "//:tsi_ssl_credentials",
+        "//src/core:experiments",
         "//src/core:histogram",
         "//src/core:instrument",
         "//src/core:tls_telemetry",

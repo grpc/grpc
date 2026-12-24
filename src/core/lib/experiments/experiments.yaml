@@ -384,6 +384,11 @@
   expiry: 2027/01/16
   owner: mattstev@google.com
   test_tags: []
+- name: tsi_share_root_cert_store
+  description: Share parsed X509_STORE across SSL_CTXs for PEM RootCertInfo.
+  expiry: 2027/03/31
+  owner: lindleyf@google.com
+  test_tags: []
 - name: unconstrained_max_quota_buffer_size
   description: Discard the cap on the max free pool size for one memory allocator
   expiry: 2027/01/16

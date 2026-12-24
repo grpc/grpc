@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -38,7 +39,9 @@
 #include <tuple>
 #include <vector>
 
+#include "src/core/config/config_vars.h"
 #include "src/core/credentials/transport/tls/ssl_utils.h"
+#include "src/core/lib/experiments/config.h"
 #include "src/core/telemetry/instrument.h"
 #include "src/core/tsi/tls_telemetry.h"
 #include "src/core/tsi/transport_security.h"
@@ -1477,6 +1480,123 @@ void ssl_tsi_test_handshaker_factory_destructor(
 
 tsi_ssl_handshaker_factory_vtable test_handshaker_factory_vtable = {
     ssl_tsi_test_handshaker_factory_destructor};
+
+TEST(SslTransportSecurityTest, PemRootCertsSharesCachedRootStore) {
+  std::string root_cert =
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "ca.pem"));
+  tsi::PemRootCerts pem_roots(root_cert);
+  const tsi_ssl_root_certs_store* store1 = pem_roots.GetOrCreateRootStore();
+  ASSERT_NE(store1, nullptr);
+  // Repeated calls and copies share the same parsed root store.
+  EXPECT_EQ(pem_roots.GetOrCreateRootStore(), store1);
+  tsi::PemRootCerts copied_roots = pem_roots;
+  EXPECT_EQ(copied_roots.GetOrCreateRootStore(), store1);
+
+  // Empty and invalid PEMs return nullptr.
+  tsi::PemRootCerts empty_roots;
+  EXPECT_EQ(empty_roots.GetOrCreateRootStore(), nullptr);
+  tsi::PemRootCerts invalid_roots("not a valid pem");
+  EXPECT_EQ(invalid_roots.GetOrCreateRootStore(), nullptr);
+}
+
+TEST(SslTransportSecurityTest,
+     MultipleClientHandshakerFactoriesShareRootCertInfo) {
+  ConfigVars::Overrides overrides;
+  overrides.experiments = "tsi_share_root_cert_store";
+  ConfigVars::SetOverrides(overrides);
+  TestOnlyReloadExperimentsFromConfigVariables();
+
+  std::string root_cert =
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "ca.pem"));
+  auto shared_root_info = std::make_shared<tsi::RootCertInfo>(root_cert);
+
+  tsi_ssl_client_handshaker_options options;
+  options.root_cert_info = shared_root_info;
+  tsi_ssl_client_handshaker_factory* factory1 = nullptr;
+  tsi_ssl_client_handshaker_factory* factory2 = nullptr;
+  ASSERT_EQ(tsi_create_ssl_client_handshaker_factory_with_options(&options,
+                                                                  &factory1),
+            TSI_OK);
+  ASSERT_EQ(tsi_create_ssl_client_handshaker_factory_with_options(&options,
+                                                                  &factory2),
+            TSI_OK);
+  ASSERT_NE(factory1, nullptr);
+  ASSERT_NE(factory2, nullptr);
+
+  // Releasing shared_root_info before the factories must be safe because each
+  // SSL_CTX holds its own X509_STORE reference.
+  options.root_cert_info.reset();
+  shared_root_info.reset();
+
+  tsi_ssl_client_handshaker_factory_unref(factory1);
+  tsi_ssl_client_handshaker_factory_unref(factory2);
+
+  ConfigVars::SetOverrides(ConfigVars::Overrides{});
+  TestOnlyReloadExperimentsFromConfigVariables();
+}
+
+TEST(SslTransportSecurityTest,
+     ConcurrentClientHandshakerFactoriesShareRootStore) {
+  ConfigVars::Overrides overrides;
+  overrides.experiments = "tsi_share_root_cert_store";
+  ConfigVars::SetOverrides(overrides);
+  TestOnlyReloadExperimentsFromConfigVariables();
+
+  std::string root_cert =
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "ca.pem"));
+  auto shared_root_info = std::make_shared<tsi::RootCertInfo>(root_cert);
+
+  constexpr int kNumThreads = 8;
+  std::atomic<int> ready{0};
+  std::atomic<bool> go{false};
+  std::vector<const tsi_ssl_root_certs_store*> observed_stores(kNumThreads,
+                                                               nullptr);
+  std::vector<tsi_ssl_client_handshaker_factory*> factories(kNumThreads,
+                                                            nullptr);
+  std::vector<tsi_result> results(kNumThreads, TSI_INTERNAL_ERROR);
+
+  std::vector<std::thread> threads;
+  threads.reserve(kNumThreads);
+  for (int i = 0; i < kNumThreads; ++i) {
+    threads.emplace_back([&, i]() {
+      ready.fetch_add(1, std::memory_order_release);
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      tsi_ssl_client_handshaker_options options;
+      options.root_cert_info = shared_root_info;
+      results[i] = tsi_create_ssl_client_handshaker_factory_with_options(
+          &options, &factories[i]);
+      observed_stores[i] =
+          std::get<tsi::PemRootCerts>(*shared_root_info).GetOrCreateRootStore();
+    });
+  }
+
+  while (ready.load(std::memory_order_acquire) < kNumThreads) {
+    std::this_thread::yield();
+  }
+  go.store(true, std::memory_order_release);
+  for (auto& t : threads) {
+    t.join();
+  }
+
+  ASSERT_NE(observed_stores[0], nullptr);
+  for (int i = 0; i < kNumThreads; ++i) {
+    EXPECT_EQ(results[i], TSI_OK);
+    ASSERT_NE(factories[i], nullptr);
+    EXPECT_EQ(observed_stores[i], observed_stores[0]);
+  }
+
+  // Releasing shared_root_info before the factories must be safe because each
+  // SSL_CTX holds its own X509_STORE reference.
+  shared_root_info.reset();
+  for (auto* factory : factories) {
+    tsi_ssl_client_handshaker_factory_unref(factory);
+  }
+
+  ConfigVars::SetOverrides(ConfigVars::Overrides{});
+  TestOnlyReloadExperimentsFromConfigVariables();
+}
 
 TEST(SslTransportSecurityTest, TestClientHandshakerFactoryRefcounting) {
   int i;

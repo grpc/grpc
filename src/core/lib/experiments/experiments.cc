@@ -235,6 +235,9 @@ const char* const description_tsi_frame_protector_without_locks =
     "Do not hold locks while using the tsi_frame_protector.";
 const char* const additional_constraints_tsi_frame_protector_without_locks =
     "{}";
+const char* const description_tsi_share_root_cert_store =
+    "Share parsed X509_STORE across SSL_CTXs for PEM RootCertInfo.";
+const char* const additional_constraints_tsi_share_root_cert_store = "{}";
 const char* const description_unconstrained_max_quota_buffer_size =
     "Discard the cap on the max free pool size for one memory allocator";
 const char* const additional_constraints_unconstrained_max_quota_buffer_size =
@@ -417,6 +420,8 @@ const ExperimentMetadata g_experiment_metadata[] = {
      description_tsi_frame_protector_without_locks,
      additional_constraints_tsi_frame_protector_without_locks, nullptr, 0,
      false, true},
+    {"tsi_share_root_cert_store", description_tsi_share_root_cert_store,
+     additional_constraints_tsi_share_root_cert_store, nullptr, 0, false, true},
     {"unconstrained_max_quota_buffer_size",
      description_unconstrained_max_quota_buffer_size,
      additional_constraints_unconstrained_max_quota_buffer_size, nullptr, 0,
@@ -651,6 +656,9 @@ const char* const description_tsi_frame_protector_without_locks =
     "Do not hold locks while using the tsi_frame_protector.";
 const char* const additional_constraints_tsi_frame_protector_without_locks =
     "{}";
+const char* const description_tsi_share_root_cert_store =
+    "Share parsed X509_STORE across SSL_CTXs for PEM RootCertInfo.";
+const char* const additional_constraints_tsi_share_root_cert_store = "{}";
 const char* const description_unconstrained_max_quota_buffer_size =
     "Discard the cap on the max free pool size for one memory allocator";
 const char* const additional_constraints_unconstrained_max_quota_buffer_size =
@@ -833,6 +841,8 @@ const ExperimentMetadata g_experiment_metadata[] = {
      description_tsi_frame_protector_without_locks,
      additional_constraints_tsi_frame_protector_without_locks, nullptr, 0,
      false, true},
+    {"tsi_share_root_cert_store", description_tsi_share_root_cert_store,
+     additional_constraints_tsi_share_root_cert_store, nullptr, 0, false, true},
     {"unconstrained_max_quota_buffer_size",
      description_unconstrained_max_quota_buffer_size,
      additional_constraints_unconstrained_max_quota_buffer_size, nullptr, 0,
@@ -1067,6 +1077,9 @@ const char* const description_tsi_frame_protector_without_locks =
     "Do not hold locks while using the tsi_frame_protector.";
 const char* const additional_constraints_tsi_frame_protector_without_locks =
     "{}";
+const char* const description_tsi_share_root_cert_store =
+    "Share parsed X509_STORE across SSL_CTXs for PEM RootCertInfo.";
+const char* const additional_constraints_tsi_share_root_cert_store = "{}";
 const char* const description_unconstrained_max_quota_buffer_size =
     "Discard the cap on the max free pool size for one memory allocator";
 const char* const additional_constraints_unconstrained_max_quota_buffer_size =
@@ -1249,6 +1262,8 @@ const ExperimentMetadata g_experiment_metadata[] = {
      description_tsi_frame_protector_without_locks,
      additional_constraints_tsi_frame_protector_without_locks, nullptr, 0,
      false, true},
+    {"tsi_share_root_cert_store", description_tsi_share_root_cert_store,
+     additional_constraints_tsi_share_root_cert_store, nullptr, 0, false, true},
     {"unconstrained_max_quota_buffer_size",
      description_unconstrained_max_quota_buffer_size,
      additional_constraints_unconstrained_max_quota_buffer_size, nullptr, 0,

@@ -26,6 +26,7 @@
 #include "src/core/config/config_vars.h"
 #include "src/core/credentials/transport/tls/tls_credentials.h"
 #include "src/core/credentials/transport/tls/tls_security_connector.h"
+#include "src/core/tsi/ssl_transport_security.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/tmpfile.h"
 #include "test/core/test_util/test_config.h"
@@ -418,8 +419,9 @@ TEST_F(GrpcTlsCredentialsOptionsTest,
   // Expect to see the credential data.
   EXPECT_NE(tls_connector->ClientHandshakerFactoryForTesting(), nullptr);
   ASSERT_NE(tls_connector->RootCertInfoForTesting(), nullptr);
-  EXPECT_THAT(*tls_connector->RootCertInfoForTesting(),
-              ::testing::VariantWith<std::string>(root_cert_));
+  EXPECT_THAT(
+      *tls_connector->RootCertInfoForTesting(),
+      ::testing::VariantWith<tsi::PemRootCerts>(tsi::PemRootCerts(root_cert_)));
   ASSERT_TRUE(tls_connector->KeyCertPairListForTesting().has_value());
   EXPECT_EQ(tls_connector->KeyCertPairListForTesting(),
             MakeCertKeyPairs(private_key_.c_str(), cert_chain_.c_str()));
@@ -437,7 +439,8 @@ TEST_F(GrpcTlsCredentialsOptionsTest,
   EXPECT_NE(tls_connector->ClientHandshakerFactoryForTesting(), nullptr);
   ASSERT_NE(tls_connector->RootCertInfoForTesting(), nullptr);
   EXPECT_THAT(*tls_connector->RootCertInfoForTesting(),
-              ::testing::VariantWith<std::string>(root_cert_2_));
+              ::testing::VariantWith<tsi::PemRootCerts>(
+                  tsi::PemRootCerts(root_cert_2_)));
   ASSERT_TRUE(tls_connector->KeyCertPairListForTesting().has_value());
   EXPECT_EQ(tls_connector->KeyCertPairListForTesting(),
             MakeCertKeyPairs(private_key_2_.c_str(), cert_chain_2_.c_str()));
@@ -468,8 +471,9 @@ TEST_F(GrpcTlsCredentialsOptionsTest,
   // updates.
   EXPECT_NE(tls_connector->ClientHandshakerFactoryForTesting(), nullptr);
   ASSERT_NE(tls_connector->RootCertInfoForTesting(), nullptr);
-  EXPECT_THAT(*tls_connector->RootCertInfoForTesting(),
-              ::testing::VariantWith<std::string>(root_cert_));
+  EXPECT_THAT(
+      *tls_connector->RootCertInfoForTesting(),
+      ::testing::VariantWith<tsi::PemRootCerts>(tsi::PemRootCerts(root_cert_)));
   ASSERT_TRUE(tls_connector->KeyCertPairListForTesting().has_value());
   EXPECT_EQ(tls_connector->KeyCertPairListForTesting(),
             MakeCertKeyPairs(private_key_.c_str(), cert_chain_.c_str()));
@@ -487,8 +491,9 @@ TEST_F(GrpcTlsCredentialsOptionsTest,
   // The old certs should still being used.
   EXPECT_NE(tls_connector->ClientHandshakerFactoryForTesting(), nullptr);
   ASSERT_NE(tls_connector->RootCertInfoForTesting(), nullptr);
-  EXPECT_THAT(*tls_connector->RootCertInfoForTesting(),
-              ::testing::VariantWith<std::string>(root_cert_));
+  EXPECT_THAT(
+      *tls_connector->RootCertInfoForTesting(),
+      ::testing::VariantWith<tsi::PemRootCerts>(tsi::PemRootCerts(root_cert_)));
   ASSERT_TRUE(tls_connector->KeyCertPairListForTesting().has_value());
   EXPECT_EQ(tls_connector->KeyCertPairListForTesting(),
             MakeCertKeyPairs(private_key_.c_str(), cert_chain_.c_str()));
