@@ -143,9 +143,12 @@ std::vector<RefCountedPtr<const CallCredsConfig>> ParseXdsBootstrapCallCreds(
       if (CoreConfiguration::Get().call_creds_registry().IsSupported(
               creds.type)) {
         ValidationErrors::ScopedField field(errors, ".config");
-        call_creds_configs.push_back(
+        auto call_creds_config =
             CoreConfiguration::Get().call_creds_registry().ParseConfig(
-                creds.type, Json::FromObject(creds.config), args, errors));
+                creds.type, Json::FromObject(creds.config), args, errors);
+        if (call_creds_config != nullptr) {
+          call_creds_configs.push_back(std::move(call_creds_config));
+        }
       }
     }
   }
