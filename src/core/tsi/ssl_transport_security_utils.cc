@@ -228,8 +228,10 @@ tsi_result SslProtectorProtectFlush(size_t& buffer_offset,
   // still_pending_size so the caller continues flushing until both the BIO and
   // the internal buffer are completely drained.
   *still_pending_size = static_cast<size_t>(pending) + buffer_offset;
-  if (*still_pending_size == 0) return TSI_OK;
-
+  if (*still_pending_size == 0) {
+    *protected_output_frames_size = 0;
+    return TSI_OK;
+  }
   GRPC_CHECK_LE(*protected_output_frames_size, static_cast<size_t>(INT_MAX));
   read_from_ssl = BIO_read(network_io, protected_output_frames,
                            static_cast<int>(*protected_output_frames_size));
