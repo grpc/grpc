@@ -44,6 +44,8 @@ TEST(HpackParserTableTest, StaticTable) {
   ExecCtx exec_ctx;
   HPackTable tbl;
 
+  // Index 0 is not a valid HPACK index.
+  EXPECT_EQ(tbl.Lookup(0), nullptr);
   AssertIndex(&tbl, 1, ":authority", "");
   AssertIndex(&tbl, 2, ":method", "GET");
   AssertIndex(&tbl, 3, ":method", "POST");

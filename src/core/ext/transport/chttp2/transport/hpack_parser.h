@@ -253,7 +253,7 @@ class HPackParser {
     // Is the value being parsed binary?
     bool is_binary_header;
     // How many more dynamic table updates are allowed
-    uint8_t dynamic_table_updates_allowed;
+    uint8_t dynamic_table_updates_allowed = 0;
     // Current parse state
     ParseState parse_state = ParseState::kTop;
     MitigationEngine* mitigation_engine = nullptr;
@@ -285,6 +285,10 @@ class HPackParser {
   Priority priority_;
   // Information for logging
   LogInfo log_info_;
+  // Whether the next BeginFrame call starts a new header block, as opposed
+  // to continuing one (CONTINUATION frame). Dynamic table size updates are
+  // only allowed at the start of a header block.
+  bool next_frame_starts_header_block_ = true;
   InterSliceState state_;
 };
 
