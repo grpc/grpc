@@ -19,6 +19,7 @@ package(default_visibility = ["//visibility:public"])
 GRPCIO_TESTS_UNIT_CYTHON = [
     "_cancel_many_calls_test.py",
     "_channel_test.py",
+    "_fork_test.py",
     "_no_messages_server_completion_queue_per_call_test.py",
     "_no_messages_single_server_completion_queue_test.py",
     "_read_some_but_not_all_responses_test.py",
