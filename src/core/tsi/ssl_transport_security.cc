@@ -4049,18 +4049,28 @@ int tsi_ssl_peer_matches_name(const tsi_peer* peer, absl::string_view name) {
   const tsi_peer_property* cn_property = nullptr;
   int like_ip = looks_like_ip_address(name);
 
-  // Check the SAN first.
+  // Check the SAN first. Only DNS SANs can match a hostname and only IP
+  // SANs can match an IP address: the untyped SAN property also carries
+  // email and URI values, which must not satisfy hostname verification.
   for (i = 0; i < peer->property_count; i++) {
     const tsi_peer_property* property = &peer->properties[i];
     if (property->name == nullptr) continue;
     if (strcmp(property->name,
-               TSI_X509_SUBJECT_ALTERNATIVE_NAME_PEER_PROPERTY) == 0) {
+               TSI_X509_SUBJECT_ALTERNATIVE_NAME_PEER_PROPERTY) == 0 ||
+        strcmp(property->name, TSI_X509_DNS_PEER_PROPERTY) == 0 ||
+        strcmp(property->name, TSI_X509_IP_PEER_PROPERTY) == 0 ||
+        strcmp(property->name, TSI_X509_EMAIL_PEER_PROPERTY) == 0 ||
+        strcmp(property->name, TSI_X509_URI_PEER_PROPERTY) == 0) {
       san_count++;
 
       absl::string_view entry(property->value.data, property->value.length);
-      if (!like_ip && does_entry_match_name(entry, name)) {
+      if (!like_ip &&
+          strcmp(property->name, TSI_X509_DNS_PEER_PROPERTY) == 0 &&
+          does_entry_match_name(entry, name)) {
         return 1;
-      } else if (like_ip && name == entry) {
+      } else if (like_ip &&
+                 strcmp(property->name, TSI_X509_IP_PEER_PROPERTY) == 0 &&
+                 name == entry) {
         // IP Addresses are exact matches only.
         return 1;
       }
