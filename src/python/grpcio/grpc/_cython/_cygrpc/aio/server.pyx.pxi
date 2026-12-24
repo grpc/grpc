@@ -1070,21 +1070,29 @@ async def _handle_exceptions(RPCState rpc_state,
                 traceback.print_exc()
 
 
+def _handle_callbacks(RPCState rpc_state,
+                      str method_name,
+                      object unused_task):
+    try:
+        for callback in rpc_state.callbacks:
+            # The _ServicerContext object is bound in add_done_callback.
+            callback()
+    except:
+        _LOGGER.exception('Error in callback for method [%s]', method_name)
+    finally:
+        rpc_state.callbacks = None
+
+
 cdef _add_callback_handler(object rpc_task,
                            RPCState rpc_state,
                            str method_name):
-
-    def handle_callbacks(object unused_task):
-        try:
-            for callback in rpc_state.callbacks:
-                # The _ServicerContext object is bound in add_done_callback.
-                callback()
-        except:
-            _LOGGER.exception('Error in callback for method [%s]', method_name)
-        finally:
-            rpc_state.callbacks = None
-
-    rpc_task.add_done_callback(handle_callbacks)
+    # A module-level function bound with functools.partial, rather than a
+    # closure: when compiled with the Python Limited API, every Cython function
+    # object references itself, so a per-RPC closure (and the `rpc_state` it
+    # captures) could only be freed by the cyclic GC. The `RPCState` must be
+    # released by reference counting as soon as the RPC finishes.
+    rpc_task.add_done_callback(
+        functools.partial(_handle_callbacks, rpc_state, method_name))
 
 
 async def _handle_cancellation_from_core(object rpc_task,
