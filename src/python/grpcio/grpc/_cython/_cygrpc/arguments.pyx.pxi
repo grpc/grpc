@@ -37,6 +37,17 @@ cdef class _ChannelArg:
     if encoded_key is not key:
       references.append(encoded_key)
     self.c_argument.key = encoded_key
+    # A NUL byte in a channel-arg key is truncated by core
+    # (ChannelArgs::FromC -> absl::string_view(const char*)), so a
+    # NUL-suffixed key such as b"grpc.experimental.stats_plugins\x00junk"
+    # misses the exact-match guards in #44115/#44110 while core reads
+    # it as the real key and dereferences the hostile __int__ value
+    # (SIGSEGV). A NUL can never appear in a legitimate key, so reject
+    # it loudly here, before any guard comparison.
+    if b"\x00" in encoded_key:
+      raise TypeError(
+          "Channel-arg keys must not contain NUL bytes: {!r}".format(
+              encoded_key))
     if isinstance(value, int):
       self.c_argument.type = GRPC_ARG_INTEGER
       self.c_argument.value.integer = value
