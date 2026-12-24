@@ -28,6 +28,7 @@
 #endif
 #include <string.h>
 
+#include <cstddef>
 #include <string>
 #include <utility>
 
@@ -56,6 +57,12 @@
 #ifdef GRPC_HAVE_UNIX_SOCKET
 static absl::StatusOr<std::string> grpc_sockaddr_to_uri_unix_if_possible(
     const grpc_resolved_address* resolved_addr) {
+  constexpr size_t kPathOffset = offsetof(struct sockaddr_un, sun_path);
+  if (resolved_addr->len < kPathOffset ||
+      resolved_addr->len > sizeof(struct sockaddr_un)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid UDS address length: ", resolved_addr->len));
+  }
   const grpc_sockaddr* addr =
       reinterpret_cast<const grpc_sockaddr*>(resolved_addr->addr);
   if (addr->sa_family != AF_UNIX) {
@@ -63,14 +70,22 @@ static absl::StatusOr<std::string> grpc_sockaddr_to_uri_unix_if_possible(
         absl::StrCat("Socket family is not AF_UNIX: ", addr->sa_family));
   }
   const auto* unix_addr = reinterpret_cast<const struct sockaddr_un*>(addr);
-  std::string scheme, path;
-  if (unix_addr->sun_path[0] == '\0' && unix_addr->sun_path[1] != '\0') {
-    scheme = "unix-abstract";
-    path = std::string(unix_addr->sun_path + 1,
-                       resolved_addr->len - sizeof(unix_addr->sun_family) - 1);
-  } else {
-    scheme = "unix";
-    path = unix_addr->sun_path;
+  std::string scheme = "unix";
+  std::string path;
+  const size_t path_len = resolved_addr->len - kPathOffset;
+  if (path_len > 0) {
+    if (unix_addr->sun_path[0] == '\0') {
+      if (path_len > 1 && unix_addr->sun_path[1] != '\0') {
+        scheme = "unix-abstract";
+        path = std::string(unix_addr->sun_path + 1, path_len - 1);
+      }
+    } else {
+      const size_t n = strnlen(unix_addr->sun_path, path_len);
+      if (n == path_len) {
+        return absl::InvalidArgumentError("UDS path is not null-terminated");
+      }
+      path = std::string(unix_addr->sun_path, n);
+    }
   }
   absl::StatusOr<grpc_core::URI> uri = grpc_core::URI::Create(
       std::move(scheme), /*user_info=*/"", /*host_port=*/"", std::move(path),
@@ -235,19 +250,24 @@ absl::StatusOr<std::string> grpc_sockaddr_to_string(
 #ifdef GRPC_HAVE_UNIX_SOCKET
   if (addr->sa_family == GRPC_AF_UNIX) {
     const sockaddr_un* addr_un = reinterpret_cast<const sockaddr_un*>(addr);
+    constexpr size_t kPathOffset = offsetof(struct sockaddr_un, sun_path);
+    if (resolved_addr->len > sizeof(struct sockaddr_un)) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Invalid UDS address length: ", resolved_addr->len));
+    }
+    if (resolved_addr->len <= kPathOffset) {
+      return absl::InvalidArgumentError("empty UDS abstract path");
+    }
+    const size_t path_len = resolved_addr->len - kPathOffset;
     bool abstract = addr_un->sun_path[0] == '\0';
     if (abstract) {
-      int len = resolved_addr->len - sizeof(addr->sa_family);
-      if (len <= 0) {
-        return absl::InvalidArgumentError("empty UDS abstract path");
-      }
-      out = std::string(addr_un->sun_path, len);
+      out = std::string(addr_un->sun_path, path_len);
     } else {
-      size_t maxlen = sizeof(addr_un->sun_path);
-      if (strnlen(addr_un->sun_path, maxlen) == maxlen) {
+      const size_t n = strnlen(addr_un->sun_path, path_len);
+      if (n == path_len) {
         return absl::InvalidArgumentError("UDS path is not null-terminated");
       }
-      out = std::string(addr_un->sun_path);
+      out = std::string(addr_un->sun_path, n);
     }
     return out;
   }
@@ -300,6 +320,11 @@ absl::StatusOr<std::string> grpc_sockaddr_to_uri(
     const grpc_resolved_address* resolved_addr) {
   if (resolved_addr->len == 0) {
     return absl::InvalidArgumentError("Empty address");
+  }
+  if (resolved_addr->len <
+      offsetof(grpc_sockaddr, sa_family) + sizeof(grpc_sockaddr::sa_family)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid address length: ", resolved_addr->len));
   }
   grpc_resolved_address addr_normalized;
   if (grpc_sockaddr_is_v4mapped(resolved_addr, &addr_normalized)) {
