@@ -311,13 +311,18 @@ HeaderMatcher ParseXdsHeaderMatcher(
       UpbStringToAbsl(envoy_config_route_v3_HeaderMatcher_name(matcher));
   const bool invert_match =
       envoy_config_route_v3_HeaderMatcher_invert_match(matcher);
+  const bool treat_missing_as_empty =
+      envoy_config_route_v3_HeaderMatcher_treat_missing_header_as_empty(
+          matcher);
   if (envoy_config_route_v3_HeaderMatcher_has_string_match(matcher)) {
     ValidationErrors::ScopedField field(errors, ".string_match");
     auto string_matcher = StringMatcherParse(
         context, envoy_config_route_v3_HeaderMatcher_string_match(matcher),
         errors);
-    return HeaderMatcher::CreateFromStringMatcher(
+    HeaderMatcher header_matcher = HeaderMatcher::CreateFromStringMatcher(
         name, std::move(string_matcher), invert_match);
+    header_matcher.set_treat_missing_as_empty(treat_missing_as_empty);
+    return header_matcher;
   }
   HeaderMatcher::Type type;
   absl::string_view match_string;
@@ -371,6 +376,7 @@ HeaderMatcher ParseXdsHeaderMatcher(
                                   header_matcher.status().message()));
     return HeaderMatcher();
   }
+  header_matcher->set_treat_missing_as_empty(treat_missing_as_empty);
   return std::move(*header_matcher);
 }
 

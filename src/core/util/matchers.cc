@@ -212,7 +212,8 @@ HeaderMatcher::HeaderMatcher(absl::string_view name, bool present_match,
 HeaderMatcher::HeaderMatcher(const HeaderMatcher& other)
     : name_(other.name_),
       type_(other.type_),
-      invert_match_(other.invert_match_) {
+      invert_match_(other.invert_match_),
+      treat_missing_as_empty_(other.treat_missing_as_empty_) {
   switch (type_) {
     case Type::kRange:
       range_start_ = other.range_start_;
@@ -230,6 +231,7 @@ HeaderMatcher& HeaderMatcher::operator=(const HeaderMatcher& other) {
   name_ = other.name_;
   type_ = other.type_;
   invert_match_ = other.invert_match_;
+  treat_missing_as_empty_ = other.treat_missing_as_empty_;
   switch (type_) {
     case Type::kRange:
       range_start_ = other.range_start_;
@@ -247,7 +249,8 @@ HeaderMatcher& HeaderMatcher::operator=(const HeaderMatcher& other) {
 HeaderMatcher::HeaderMatcher(HeaderMatcher&& other) noexcept
     : name_(std::move(other.name_)),
       type_(other.type_),
-      invert_match_(other.invert_match_) {
+      invert_match_(other.invert_match_),
+      treat_missing_as_empty_(other.treat_missing_as_empty_) {
   switch (type_) {
     case Type::kRange:
       range_start_ = other.range_start_;
@@ -265,6 +268,7 @@ HeaderMatcher& HeaderMatcher::operator=(HeaderMatcher&& other) noexcept {
   name_ = std::move(other.name_);
   type_ = other.type_;
   invert_match_ = other.invert_match_;
+  treat_missing_as_empty_ = other.treat_missing_as_empty_;
   switch (type_) {
     case Type::kRange:
       range_start_ = other.range_start_;
@@ -283,6 +287,7 @@ bool HeaderMatcher::operator==(const HeaderMatcher& other) const {
   if (name_ != other.name_) return false;
   if (type_ != other.type_) return false;
   if (invert_match_ != other.invert_match_) return false;
+  if (treat_missing_as_empty_ != other.treat_missing_as_empty_) return false;
   switch (type_) {
     case Type::kRange:
       return range_start_ == other.range_start_ &&
@@ -297,16 +302,19 @@ bool HeaderMatcher::operator==(const HeaderMatcher& other) const {
 bool HeaderMatcher::Match(const std::optional<absl::string_view>& value) const {
   bool match;
   if (type_ == Type::kPresent) {
-    match = value.has_value() == present_match_;
-  } else if (!value.has_value()) {
+    match = (value.has_value() || treat_missing_as_empty_) == present_match_;
+  } else if (!value.has_value() && !treat_missing_as_empty_) {
     // All other types fail to match if field is not present.
     return false;
-  } else if (type_ == Type::kRange) {
-    int64_t int_value;
-    match = absl::SimpleAtoi(value.value(), &int_value) &&
-            int_value >= range_start_ && int_value < range_end_;
   } else {
-    match = matcher_.Match(value.value());
+    const absl::string_view header_value = value.value_or("");
+    if (type_ == Type::kRange) {
+      int64_t int_value;
+      match = absl::SimpleAtoi(header_value, &int_value) &&
+              int_value >= range_start_ && int_value < range_end_;
+    } else {
+      match = matcher_.Match(header_value);
+    }
   }
   return match != invert_match_;
 }
@@ -314,20 +322,24 @@ bool HeaderMatcher::Match(const std::optional<absl::string_view>& value) const {
 std::string HeaderMatcher::ToString() const {
   switch (type_) {
     case Type::kRange:
-      return absl::StrFormat("HeaderMatcher{%s %srange=[%d, %d]}", name_,
-                             invert_match_ ? "not " : "", range_start_,
-                             range_end_);
+      return absl::StrFormat(
+          "HeaderMatcher{%s %srange=[%d, %d]%s}", name_,
+          invert_match_ ? "not " : "", range_start_, range_end_,
+          treat_missing_as_empty_ ? ", treat_missing_as_empty" : "");
     case Type::kPresent:
-      return absl::StrFormat("HeaderMatcher{%s %spresent=%s}", name_,
-                             invert_match_ ? "not " : "",
-                             present_match_ ? "true" : "false");
+      return absl::StrFormat(
+          "HeaderMatcher{%s %spresent=%s%s}", name_,
+          invert_match_ ? "not " : "", present_match_ ? "true" : "false",
+          treat_missing_as_empty_ ? ", treat_missing_as_empty" : "");
     case Type::kExact:
     case Type::kPrefix:
     case Type::kSuffix:
     case Type::kSafeRegex:
     case Type::kContains:
-      return absl::StrFormat("HeaderMatcher{%s %s%s}", name_,
-                             invert_match_ ? "not " : "", matcher_.ToString());
+      return absl::StrFormat(
+          "HeaderMatcher{%s %s%s%s}", name_, invert_match_ ? "not " : "",
+          matcher_.ToString(),
+          treat_missing_as_empty_ ? ", treat_missing_as_empty" : "");
     default:
       return "";
   }
