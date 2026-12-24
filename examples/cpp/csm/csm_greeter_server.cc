@@ -25,7 +25,9 @@
 
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include "opentelemetry/exporters/prometheus/exporter_factory.h"
 #include "opentelemetry/exporters/prometheus/exporter_options.h"
@@ -75,15 +77,14 @@ class GreeterServiceImpl final : public Greeter::CallbackService {
   const std::string my_name;
 };
 
-void RunServer(const char* hostname) {
+void RunServer(std::string hostname) {
   grpc::EnableDefaultHealthCheckService(true);
   grpc::reflection::InitProtoReflectionServerBuilderPlugin();
   int port = absl::GetFlag(FLAGS_port);
   grpc::XdsServerBuilder xds_builder;
   std::unique_ptr<Server> xds_enabled_server;
 
-  std::string my_hostname(hostname);
-  GreeterServiceImpl service(my_hostname);
+  GreeterServiceImpl service(hostname);
   // Register "service" as the instance through which we'll communicate with
   // clients. In this case it corresponds to an *synchronous* service.
   xds_builder.RegisterService(&service);
@@ -119,11 +120,11 @@ int main(int argc, char** argv) {
               << observability.status().ToString() << std::endl;
     return static_cast<int>(observability.status().code());
   }
-  const char* hostname = grpc_gethostname();
-  if (hostname == nullptr) {
+  std::optional<std::string> hostname = grpc_core::GetHostname();
+  if (!hostname.has_value()) {
     std::cout << "Failed to get hostname, terminating" << std::endl;
     return 1;
   }
-  RunServer(hostname);
+  RunServer(std::move(*hostname));
   return 0;
 }
