@@ -1024,6 +1024,89 @@ TEST_F(GenerateRbacPoliciesTest, ParseRulesArraySuccess) {
                                        Rbac::Principal::RuleType::kAny))))));
 }
 
+TEST_F(GenerateRbacPoliciesTest, DuplicateDenyRuleName) {
+  const char* authz_policy =
+      "{"
+      "  \"name\": \"authz\","
+      "  \"deny_rules\": ["
+      "    {"
+      "      \"name\": \"deny_policy\","
+      "      \"request\": {"
+      "        \"paths\": [\"/admin/*\"]"
+      "      }"
+      "    },"
+      "    {"
+      "      \"name\": \"deny_policy\","
+      "      \"request\": {"
+      "        \"paths\": [\"/debug/*\"]"
+      "      }"
+      "    }"
+      "  ],"
+      "  \"allow_rules\": ["
+      "    {"
+      "      \"name\": \"allow_policy\""
+      "    }"
+      "  ]"
+      "}";
+  auto rbac_policies = GenerateRbacPolicies(authz_policy);
+  EXPECT_EQ(rbac_policies.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(rbac_policies.status().message(),
+            "deny_rules 1: duplicate \"name\" \"deny_policy\".");
+}
+
+TEST_F(GenerateRbacPoliciesTest, DuplicateAllowRuleName) {
+  const char* authz_policy =
+      "{"
+      "  \"name\": \"authz\","
+      "  \"allow_rules\": ["
+      "    {"
+      "      \"name\": \"allow_policy\","
+      "      \"request\": {"
+      "        \"paths\": [\"/foo/*\"]"
+      "      }"
+      "    },"
+      "    {"
+      "      \"name\": \"allow_policy\","
+      "      \"request\": {"
+      "        \"paths\": [\"/bar/*\"]"
+      "      }"
+      "    }"
+      "  ]"
+      "}";
+  auto rbac_policies = GenerateRbacPolicies(authz_policy);
+  EXPECT_EQ(rbac_policies.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(rbac_policies.status().message(),
+            "allow_rules 1: duplicate \"name\" \"allow_policy\".");
+}
+
+// Allow and deny rules are separate lists, so they may use the same name.
+TEST_F(GenerateRbacPoliciesTest, SameRuleNameInAllowAndDenyRules) {
+  const char* authz_policy =
+      "{"
+      "  \"name\": \"authz\","
+      "  \"deny_rules\": ["
+      "    {"
+      "      \"name\": \"policy\","
+      "      \"request\": {"
+      "        \"paths\": [\"/admin/*\"]"
+      "      }"
+      "    }"
+      "  ],"
+      "  \"allow_rules\": ["
+      "    {"
+      "      \"name\": \"policy\""
+      "    }"
+      "  ]"
+      "}";
+  auto rbac_policies = GenerateRbacPolicies(authz_policy);
+  ASSERT_TRUE(rbac_policies.ok()) << rbac_policies.status();
+  ASSERT_TRUE(rbac_policies->deny_policy.has_value());
+  EXPECT_THAT(rbac_policies->deny_policy->policies,
+              ::testing::ElementsAre(::testing::Key("policy")));
+  EXPECT_THAT(rbac_policies->allow_policy.policies,
+              ::testing::ElementsAre(::testing::Key("policy")));
+}
+
 TEST_F(GenerateRbacPoliciesTest, UnknownFieldInTopLayer) {
   const char* authz_policy =
       "{"
