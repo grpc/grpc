@@ -326,6 +326,37 @@ grpc_fuzz_test(
 )
 
 grpc_fuzz_test(
+    name = "server_auth_filter_test",
+    srcs = ["server_auth_filter_test.cc"],
+    external_deps = [
+        "absl/status",
+        "absl/strings",
+        "fuzztest",
+        "fuzztest_main",
+        "gtest",
+    ],
+    deps = [
+        ":filter_matchers",
+        ":filter_test",
+        "//:gpr",
+        "//:grpc",
+        "//:grpc_core_credentials_header",
+        "//:grpc_security_base",
+        "//:grpc_status",
+        "//:ref_counted_ptr",
+        "//:transport_auth_context",
+        "//src/core:call_spine",
+        "//src/core:channel_args",
+        "//src/core:grpc_fake_credentials",
+        "//src/core:map",
+        "//src/core:metadata",
+        "//src/core:poll",
+        "//src/core:status_flag",
+        "//test/core/call/yodel:yodel_test",
+    ],
+)
+
+grpc_fuzz_test(
     name = "message_size_filter_test",
     srcs = ["message_size_filter_test.cc"],
     external_deps = [
