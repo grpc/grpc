@@ -136,6 +136,18 @@ static void test_grpc_parse_ipv4(const char* uri_text, const char* host,
   ASSERT_EQ(grpc_ntohs(addr_in->sin_port), port);
 }
 
+// Test parsing ipv4 addresses with a port that is not a valid port number.
+static void test_grpc_parse_ipv4_invalid(const char* uri_text) {
+  grpc_core::ExecCtx exec_ctx;
+  absl::StatusOr<grpc_core::URI> uri = grpc_core::URI::Parse(uri_text);
+  if (!uri.ok()) {
+    LOG(ERROR) << uri.status();
+    ASSERT_TRUE(uri.ok());
+  }
+  grpc_resolved_address addr;
+  ASSERT_FALSE(grpc_parse_ipv4(*uri, &addr));
+}
+
 static void test_grpc_parse_ipv6(const char* uri_text, const char* host,
                                  unsigned short port, uint32_t scope_id) {
   grpc_core::ExecCtx exec_ctx;
@@ -177,6 +189,13 @@ TEST(ParseAddressTest, MainTest) {
   test_grpc_parse_ipv4("ipv4:192.0.2.1:12345", "192.0.2.1", 12345);
   test_grpc_parse_ipv6("ipv6:[2001:db8::1]:12345", "2001:db8::1", 12345, 0);
   test_grpc_parse_ipv6("ipv6:[2001:db8::1%252]:12345", "2001:db8::1", 12345, 2);
+
+  // A port that is out of range or has trailing junk must be rejected, not
+  // silently narrowed or parsed up to the first bad character.
+  test_grpc_parse_ipv4_invalid("ipv4:192.0.2.1:4294967376");
+  test_grpc_parse_ipv4_invalid("ipv4:192.0.2.1:12345bogus");
+  test_grpc_parse_ipv6_invalid("ipv6:[2001:db8::1]:4294967376");
+  test_grpc_parse_ipv6_invalid("ipv6:[2001:db8::1]:12345bogus");
 
   // Address length greater than GRPC_INET6_ADDRSTRLEN
   test_grpc_parse_ipv6_invalid(

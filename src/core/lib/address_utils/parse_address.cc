@@ -50,6 +50,7 @@
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/strip.h"
 
@@ -236,8 +237,7 @@ bool grpc_parse_ipv4_hostport(absl::string_view hostport,
     goto done;
   }
   int port_num;
-  if (sscanf(port.c_str(), "%d", &port_num) != 1 || port_num < 0 ||
-      port_num > 65535) {
+  if (!absl::SimpleAtoi(port, &port_num) || port_num < 0 || port_num > 65535) {
     if (log_errors) LOG(ERROR) << "invalid ipv4 port: '" << port << "'";
     goto done;
   }
@@ -325,8 +325,7 @@ bool grpc_parse_ipv6_hostport(absl::string_view hostport,
     goto done;
   }
   int port_num;
-  if (sscanf(port.c_str(), "%d", &port_num) != 1 || port_num < 0 ||
-      port_num > 65535) {
+  if (!absl::SimpleAtoi(port, &port_num) || port_num < 0 || port_num > 65535) {
     if (log_errors) LOG(ERROR) << "invalid ipv6 port: '" << port << "'";
     goto done;
   }
