@@ -61,6 +61,20 @@ class TestContextPeer(AioTestBase):
 
         await server.stop(None)
 
+    async def test_peer_without_active_rpc_raises(self):
+        # Regression test for L947-C3: _ServicerContext.peer() on an
+        # RPCState whose call is NULL used to pass NULL to
+        # grpc_call_get_peer and crash the process (SIGSEGV). It must
+        # now raise instead of reaching core.
+        from grpc._cython import cygrpc
+
+        loop = asyncio.get_running_loop()
+        server = cygrpc.AioServer(loop, None, [], (), (), None)
+        rpc_state = cygrpc.RPCState(server)
+        context = cygrpc._ServicerContext(rpc_state, None, None, loop)
+        with self.assertRaises(ValueError):
+            context.peer()
+
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.DEBUG)
