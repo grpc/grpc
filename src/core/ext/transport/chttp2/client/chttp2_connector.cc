@@ -57,6 +57,7 @@
 // the usage of this MACRO for any other purpose. We expect to delete this
 // MACRO within 8-15 months.
 #include "src/core/ext/transport/chttp2/transport/http2_client_transport.h"
+#include "src/core/ext/transport/chttp2/transport/http2_transport.h"
 #endif
 #include "src/core/handshaker/handshaker.h"
 #include "src/core/handshaker/handshaker_registry.h"
@@ -223,21 +224,14 @@ void OldChttp2Connector::OnHandshakeDone(
           << "OldChttp2Connector::OnHandshakeDone creating PH2 transport";
       // TODO(tjagtap) : [PH2][P2][Client] : Validate this code block thoroughly
       // once the ping pong test is in place.
-      if (GPR_UNLIKELY(
-              !grpc_event_engine::experimental::grpc_is_event_engine_endpoint(
-                  (*result)->endpoint.get()))) {
-        LOG(ERROR) << kPh2RequiresEventEngineEndpointError;
-        (*result)->endpoint.reset();
+      std::unique_ptr<EventEngine::Endpoint> event_engine_endpoint =
+          http2::TakeEventEngineEndpoint(std::move((*result)->endpoint));
+      if (GPR_UNLIKELY(event_engine_endpoint == nullptr)) {
         result_->Reset();
         NullThenSchedClosure(
             DEBUG_LOCATION, &notify_,
             GRPC_ERROR_CREATE(kPh2RequiresEventEngineEndpointError));
       } else {
-        std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
-            event_engine_endpoint = grpc_event_engine::experimental::
-                grpc_take_wrapped_event_engine_endpoint(
-                    (*result)->endpoint.release());
-        GRPC_DCHECK_NE(event_engine_endpoint, nullptr);
         // Create the PromiseEndpoint
         PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
                                          std::move((*result)->read_buffer));
@@ -439,23 +433,12 @@ void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
       // once the ping pong test is in place.
       // TODO(tjagtap) : [PH2][P1] : Deal with event_engine dependencies before
       // Server Pilot in May 2027. For now we just fixed the crash for TAP & TGP
-      if (GPR_UNLIKELY(
-              !grpc_event_engine::experimental::grpc_is_event_engine_endpoint(
-                  (*result)->endpoint.get()))) {
-        // PH2 needs an EventEngine endpoint. A handshaker may have wrapped the
-        // endpoint in a non-EventEngine grpc_endpoint. Check before releasing
-        // ownership so that a non-EventEngine endpoint is destroyed by the
-        // OrphanablePtr instead of leaking.
-        LOG(ERROR) << kPh2RequiresEventEngineEndpointError;
-        (*result)->endpoint.reset();
+      std::unique_ptr<EventEngine::Endpoint> event_engine_endpoint =
+          http2::TakeEventEngineEndpoint(std::move((*result)->endpoint));
+      if (GPR_UNLIKELY(event_engine_endpoint == nullptr)) {
         result_->Reset();
         result = GRPC_ERROR_CREATE(kPh2RequiresEventEngineEndpointError);
       } else {
-        std::unique_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
-            event_engine_endpoint = grpc_event_engine::experimental::
-                grpc_take_wrapped_event_engine_endpoint(
-                    (*result)->endpoint.release());
-        GRPC_DCHECK_NE(event_engine_endpoint, nullptr);
         // Create the PromiseEndpoint
         PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
                                          std::move((*result)->read_buffer));
