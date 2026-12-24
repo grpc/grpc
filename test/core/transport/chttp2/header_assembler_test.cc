@@ -19,6 +19,7 @@
 #include "src/core/ext/transport/chttp2/transport/header_assembler.h"
 
 #include <grpc/grpc.h>
+#include <grpc/slice.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -29,6 +30,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "src/core/call/metadata_batch.h"
 #include "src/core/ext/transport/chttp2/transport/frame.h"
@@ -758,6 +760,160 @@ TEST(HeaderAssemblerTest, ReadMetadataRecordsMetadataSizesAnnotation) {
   run_case(/*is_sampled=*/true, /*expected_count=*/1u);
   // Step 2: Unsampled CallSpan records zero MetadataSizesAnnotations.
   run_case(/*is_sampled=*/false, /*expected_count=*/0u);
+}
+
+TEST(HeaderAssemblerTest, CoalescesSmallHeaderAndContinuationFrames) {
+  // Verifies that HeaderAssembler coalesces small non-inlined HEADERS and
+  // CONTINUATION frames into inline slices while keeping large HEADERS and
+  // CONTINUATION frames zero-copy.
+  const auto mark_destroyed = [](void* const user_data) {
+    *static_cast<bool*>(user_data) = true;
+  };
+  constexpr uint32_t kStreamId = 1u;
+  const Http2Settings default_settings;
+
+  // Step 1: Split kSimpleRequestEncoded (190B) into a 1-byte HEADERS frame and
+  // 189 1-byte CONTINUATION frames separated by 9-byte HTTP/2 header gaps in
+  // one refcounted wire buffer so slices are non-contiguous as on the wire.
+  {
+    std::string backing_data;
+    backing_data.reserve(kSimpleRequestEncoded.size() *
+                         (kFrameHeaderSize + 1u));
+    for (const char ch : kSimpleRequestEncoded) {
+      backing_data.append(kFrameHeaderSize, '\0');
+      backing_data.push_back(ch);
+    }
+    bool destroyed = false;
+    SliceBuffer wire_buf;
+    wire_buf.Append(Slice(grpc_slice_new_with_user_data(
+        backing_data.data(), backing_data.size(), mark_destroyed, &destroyed)));
+
+    std::vector<SliceBuffer> frame_payloads;
+    frame_payloads.reserve(kSimpleRequestEncoded.size());
+    for (size_t i = 0u; i < kSimpleRequestEncoded.size(); ++i) {
+      SliceBuffer header_gap;
+      grpc_slice_buffer_move_first_no_inline(wire_buf.c_slice_buffer(),
+                                             kFrameHeaderSize,
+                                             header_gap.c_slice_buffer());
+      SliceBuffer payload;
+      grpc_slice_buffer_move_first_no_inline(wire_buf.c_slice_buffer(), 1u,
+                                             payload.c_slice_buffer());
+      ASSERT_EQ(payload.Count(), 1u);
+      ASSERT_NE(payload.c_slice_at(0u).refcount, nullptr);
+      frame_payloads.push_back(std::move(payload));
+    }
+    wire_buf.Clear();
+    ASSERT_FALSE(destroyed);
+
+    HeaderAssembler assembler(/*is_client=*/false);
+    assembler.SetStreamId(kStreamId);
+    Http2HeaderFrame header_frame{kStreamId, /*end_headers=*/false,
+                                  /*end_stream=*/false,
+                                  std::move(frame_payloads[0u])};
+    EXPECT_TRUE(assembler.AppendFrame(header_frame).IsOk());
+    EXPECT_EQ(header_frame.payload.Length(), 0u);
+    for (size_t i = 1u; i < frame_payloads.size(); ++i) {
+      const bool is_last = (i + 1u == frame_payloads.size());
+      Http2ContinuationFrame continuation_frame{
+          kStreamId, /*end_headers=*/is_last, std::move(frame_payloads[i])};
+      EXPECT_TRUE(assembler.AppendFrame(continuation_frame).IsOk());
+      EXPECT_EQ(continuation_frame.payload.Length(), 0u);
+    }
+
+    // All 1-byte frames must have been copied inline, freeing the backing
+    // buffer before ReadMetadata() even runs.
+    EXPECT_TRUE(destroyed);
+    EXPECT_TRUE(assembler.IsReady());
+    EXPECT_EQ(assembler.GetBufferedHeadersLength(), kSimpleRequestEncodedLen);
+
+    HPackParser parser;
+    ValueOrHttp2Status<Arena::PoolPtr<grpc_metadata_batch>> result =
+        assembler.ReadMetadata(parser, /*is_initial_metadata=*/true,
+                               default_settings.max_header_list_size(),
+                               default_settings.max_header_list_size(),
+                               /*call_tracer=*/nullptr);
+    ASSERT_TRUE(result.IsOk());
+    Arena::PoolPtr<grpc_metadata_batch> metadata = TakeValue(std::move(result));
+    EXPECT_TRUE(ValidateMetadataContents(metadata.get()));
+  }
+
+  // Step 2: Large HEADERS and CONTINUATION frames (>= GRPC_SLICE_INLINED_SIZE)
+  // backed by separate tracked buffers both stay zero-copy until ReadMetadata()
+  // consumes and clears the buffer.
+  {
+    std::string headers_backing(kSimpleRequestEncodedPart1);
+    bool headers_destroyed = false;
+    std::string continuation_backing;
+    continuation_backing.reserve(kSimpleRequestEncodedPart2.size() +
+                                 kFrameHeaderSize +
+                                 kSimpleRequestEncodedPart3.size());
+    continuation_backing.append(kSimpleRequestEncodedPart2.data(),
+                                kSimpleRequestEncodedPart2.size());
+    continuation_backing.append(kFrameHeaderSize, '\0');
+    continuation_backing.append(kSimpleRequestEncodedPart3.data(),
+                                kSimpleRequestEncodedPart3.size());
+    bool continuation_destroyed = false;
+
+    SliceBuffer headers_payload;
+    headers_payload.Append(Slice(grpc_slice_new_with_user_data(
+        headers_backing.data(), headers_backing.size(), mark_destroyed,
+        &headers_destroyed)));
+
+    SliceBuffer continuation_wire_buf;
+    continuation_wire_buf.Append(Slice(grpc_slice_new_with_user_data(
+        continuation_backing.data(), continuation_backing.size(),
+        mark_destroyed, &continuation_destroyed)));
+    SliceBuffer part2_payload;
+    SliceBuffer gap;
+    SliceBuffer part3_payload;
+    grpc_slice_buffer_move_first_no_inline(
+        continuation_wire_buf.c_slice_buffer(),
+        kSimpleRequestEncodedPart2.size(), part2_payload.c_slice_buffer());
+    grpc_slice_buffer_move_first_no_inline(
+        continuation_wire_buf.c_slice_buffer(), kFrameHeaderSize,
+        gap.c_slice_buffer());
+    grpc_slice_buffer_move_first_no_inline(
+        continuation_wire_buf.c_slice_buffer(),
+        kSimpleRequestEncodedPart3.size(), part3_payload.c_slice_buffer());
+    continuation_wire_buf.Clear();
+    gap.Clear();
+
+    HeaderAssembler assembler(/*is_client=*/false);
+    assembler.SetStreamId(kStreamId);
+    Http2HeaderFrame header_frame{kStreamId, /*end_headers=*/false,
+                                  /*end_stream=*/false,
+                                  std::move(headers_payload)};
+    EXPECT_TRUE(assembler.AppendFrame(header_frame).IsOk());
+    EXPECT_EQ(header_frame.payload.Length(), 0u);
+
+    Http2ContinuationFrame continuation_frame1{kStreamId, /*end_headers=*/false,
+                                               std::move(part2_payload)};
+    EXPECT_TRUE(assembler.AppendFrame(continuation_frame1).IsOk());
+    EXPECT_EQ(continuation_frame1.payload.Length(), 0u);
+
+    Http2ContinuationFrame continuation_frame2{kStreamId, /*end_headers=*/true,
+                                               std::move(part3_payload)};
+    EXPECT_TRUE(assembler.AppendFrame(continuation_frame2).IsOk());
+    EXPECT_EQ(continuation_frame2.payload.Length(), 0u);
+
+    EXPECT_FALSE(headers_destroyed);
+    EXPECT_FALSE(continuation_destroyed);
+
+    HPackParser parser;
+    ValueOrHttp2Status<Arena::PoolPtr<grpc_metadata_batch>> result =
+        assembler.ReadMetadata(parser, /*is_initial_metadata=*/true,
+                               default_settings.max_header_list_size(),
+                               default_settings.max_header_list_size(),
+                               /*call_tracer=*/nullptr);
+    ASSERT_TRUE(result.IsOk());
+    EXPECT_EQ(assembler.GetBufferedHeadersLength(), 0u);
+    // ReadMetadata() clears HeaderAssembler::buffer_ and HPackParser copies
+    // decoded values out of the wire slices, releasing both backing buffers.
+    EXPECT_TRUE(headers_destroyed);
+    EXPECT_TRUE(continuation_destroyed);
+    Arena::PoolPtr<grpc_metadata_batch> metadata = TakeValue(std::move(result));
+    EXPECT_TRUE(ValidateMetadataContents(metadata.get()));
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(HeaderAssemblerTest, HeaderAssemblerDisassemblerTest,

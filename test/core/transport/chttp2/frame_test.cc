@@ -14,6 +14,8 @@
 
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 
+#include <grpc/slice.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -1281,6 +1283,149 @@ TEST(Frame, GrpcHeaderTest) {
               Http2StatusIs(Http2Status::Http2ErrorType::kStreamError,
                             Http2ErrorCode::kInternalError,
                             "Invalid gRPC header flags: 2"));
+}
+
+void MarkBufferDestroyed(void* const user_data) {
+  *static_cast<bool*>(user_data) = true;
+}
+
+TEST(Frame, AppendFramePayloadToSliceBufferCoalescesSmallPayloads) {
+  // Verifies that small non-inlined payloads (< GRPC_SLICE_INLINED_SIZE) with
+  // distinct bytes across a 9-byte header gap coalesce into one inline slice
+  // and release the backing buffer only once the last slice is moved.
+  std::string backing_data =
+      absl::StrCat("abc", std::string(kFrameHeaderSize, '.'), "defg");
+  bool destroyed = false;
+  SliceBuffer wire_buf;
+  wire_buf.Append(Slice(
+      grpc_slice_new_with_user_data(backing_data.data(), backing_data.size(),
+                                    MarkBufferDestroyed, &destroyed)));
+
+  SliceBuffer small_frame1;
+  SliceBuffer small_frame2;
+  SliceBuffer gap;
+  grpc_slice_buffer_move_first_no_inline(wire_buf.c_slice_buffer(), 3u,
+                                         small_frame1.c_slice_buffer());
+  grpc_slice_buffer_move_first_no_inline(
+      wire_buf.c_slice_buffer(), kFrameHeaderSize, gap.c_slice_buffer());
+  grpc_slice_buffer_move_first_no_inline(wire_buf.c_slice_buffer(), 4u,
+                                         small_frame2.c_slice_buffer());
+  wire_buf.Clear();
+  gap.Clear();
+  ASSERT_FALSE(destroyed);
+
+  SliceBuffer dst;
+  AppendFramePayloadToSliceBuffer(dst, small_frame1);
+  EXPECT_EQ(small_frame1.Length(), 0u);
+  EXPECT_FALSE(destroyed);
+
+  AppendFramePayloadToSliceBuffer(dst, small_frame2);
+  EXPECT_EQ(small_frame2.Length(), 0u);
+  EXPECT_TRUE(destroyed);
+  EXPECT_EQ(dst.Length(), 7u);
+  ASSERT_EQ(dst.Count(), 1u);
+  EXPECT_EQ(dst.c_slice_at(0u).refcount, nullptr);
+  EXPECT_EQ(dst.JoinIntoString(), "abcdefg");
+}
+
+TEST(Frame, AppendFramePayloadToSliceBufferRollsOverAtInlinedSizeBoundary) {
+  // Verifies that the upper small-payload boundary (GRPC_SLICE_INLINED_SIZE -
+  // 1) copies inline and a subsequent 2-byte payload rolls over into a second
+  // inline slice, releasing the backing buffer.
+  constexpr size_t kMaxSmallPayloadSize = GRPC_SLICE_INLINED_SIZE - 1u;
+  const std::string first_bytes(kMaxSmallPayloadSize, 'm');
+  const std::string second_bytes = "xy";
+  std::string backing_data = absl::StrCat(
+      first_bytes, std::string(kFrameHeaderSize, '.'), second_bytes);
+  bool destroyed = false;
+  SliceBuffer wire_buf;
+  wire_buf.Append(Slice(
+      grpc_slice_new_with_user_data(backing_data.data(), backing_data.size(),
+                                    MarkBufferDestroyed, &destroyed)));
+
+  SliceBuffer frame1;
+  SliceBuffer frame2;
+  SliceBuffer gap;
+  grpc_slice_buffer_move_first_no_inline(
+      wire_buf.c_slice_buffer(), kMaxSmallPayloadSize, frame1.c_slice_buffer());
+  grpc_slice_buffer_move_first_no_inline(
+      wire_buf.c_slice_buffer(), kFrameHeaderSize, gap.c_slice_buffer());
+  grpc_slice_buffer_move_first_no_inline(
+      wire_buf.c_slice_buffer(), second_bytes.size(), frame2.c_slice_buffer());
+  wire_buf.Clear();
+  gap.Clear();
+  ASSERT_FALSE(destroyed);
+
+  SliceBuffer dst;
+  AppendFramePayloadToSliceBuffer(dst, frame1);
+  AppendFramePayloadToSliceBuffer(dst, frame2);
+  EXPECT_EQ(frame1.Length(), 0u);
+  EXPECT_EQ(frame2.Length(), 0u);
+  EXPECT_TRUE(destroyed);
+  ASSERT_EQ(dst.Count(), 2u);
+  EXPECT_EQ(dst.c_slice_at(0u).refcount, nullptr);
+  EXPECT_EQ(dst.c_slice_at(1u).refcount, nullptr);
+  EXPECT_EQ(dst.JoinIntoString(), absl::StrCat(first_bytes, second_bytes));
+}
+
+TEST(Frame, AppendFramePayloadToSliceBufferCoalescesMultiSliceSmallPayload) {
+  // Verifies that a small payload spanning two separate backing buffers copies
+  // into one inline slice and releases both backing buffers.
+  std::string backing1 = "pq";
+  bool destroyed1 = false;
+  std::string backing2 = "rs";
+  bool destroyed2 = false;
+  SliceBuffer multi_slice_frame;
+  multi_slice_frame.Append(Slice(grpc_slice_new_with_user_data(
+      backing1.data(), backing1.size(), MarkBufferDestroyed, &destroyed1)));
+  multi_slice_frame.Append(Slice(grpc_slice_new_with_user_data(
+      backing2.data(), backing2.size(), MarkBufferDestroyed, &destroyed2)));
+  ASSERT_EQ(multi_slice_frame.Count(), 2u);
+  ASSERT_FALSE(destroyed1);
+  ASSERT_FALSE(destroyed2);
+
+  SliceBuffer dst;
+  AppendFramePayloadToSliceBuffer(dst, multi_slice_frame);
+  EXPECT_EQ(multi_slice_frame.Length(), 0u);
+  EXPECT_TRUE(destroyed1);
+  EXPECT_TRUE(destroyed2);
+  ASSERT_EQ(dst.Count(), 1u);
+  EXPECT_EQ(dst.c_slice_at(0u).refcount, nullptr);
+  EXPECT_EQ(dst.JoinIntoString(), "pqrs");
+}
+
+TEST(Frame, AppendFramePayloadToSliceBufferLargeZeroCopyAndEmpty) {
+  // Verifies that:
+  // 1) Appending an empty payload into an empty dst is a no-op.
+  // 2) A payload at GRPC_SLICE_INLINED_SIZE stays zero-copy (refcounted).
+  // 3) A trailing empty payload after a refcounted slice does not allocate a
+  //    0-byte inline slice.
+  std::string backing_data(GRPC_SLICE_INLINED_SIZE, 'b');
+  bool destroyed = false;
+  SliceBuffer dst;
+
+  SliceBuffer empty_initial;
+  AppendFramePayloadToSliceBuffer(dst, empty_initial);
+  EXPECT_EQ(dst.Length(), 0u);
+  EXPECT_EQ(dst.Count(), 0u);
+
+  SliceBuffer large_frame;
+  large_frame.Append(Slice(
+      grpc_slice_new_with_user_data(backing_data.data(), backing_data.size(),
+                                    MarkBufferDestroyed, &destroyed)));
+  AppendFramePayloadToSliceBuffer(dst, large_frame);
+  EXPECT_EQ(large_frame.Length(), 0u);
+  EXPECT_FALSE(destroyed);
+  ASSERT_EQ(dst.Count(), 1u);
+  EXPECT_NE(dst.c_slice_at(0u).refcount, nullptr);
+
+  SliceBuffer empty_trailing;
+  AppendFramePayloadToSliceBuffer(dst, empty_trailing);
+  EXPECT_EQ(dst.Count(), 1u);
+  EXPECT_EQ(dst.JoinIntoString(), backing_data);
+
+  dst.Clear();
+  EXPECT_TRUE(destroyed);
 }
 
 TEST(Frame, ErrorCodeConversions) {

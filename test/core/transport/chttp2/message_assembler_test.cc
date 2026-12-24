@@ -18,10 +18,14 @@
 
 #include "src/core/ext/transport/chttp2/transport/message_assembler.h"
 
+#include <grpc/slice.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "src/core/call/message.h"
 #include "src/core/ext/transport/chttp2/transport/frame.h"
@@ -81,15 +85,22 @@ void ExpectMessagePayload(ValueOrHttp2Status<MessageHandle>&& result,
   EXPECT_EQ(message->flags(), flags);
 }
 
-void ExpectMessagePayload(ValueOrHttp2Status<MessageHandle>&& result,
-                          const size_t expect_length, const uint32_t flags,
-                          absl::string_view str) {
+MessageHandle ExpectMessagePayload(ValueOrHttp2Status<MessageHandle>&& result,
+                                   const size_t expect_length,
+                                   const uint32_t flags,
+                                   absl::string_view str) {
   EXPECT_TRUE(result.IsOk());
+  if (!result.IsOk()) {
+    return nullptr;
+  }
   MessageHandle message = TakeValue(std::move(result));
-  EXPECT_EQ(message->payload()->Length(), expect_length);
-  EXPECT_EQ(message->flags(), flags);
-  EXPECT_STREQ(message->payload()->JoinIntoString().c_str(),
-               std::string(str).c_str());
+  EXPECT_NE(message, nullptr);
+  if (message != nullptr) {
+    EXPECT_EQ(message->payload()->Length(), expect_length);
+    EXPECT_EQ(message->flags(), flags);
+    EXPECT_EQ(message->payload()->JoinIntoString(), str);
+  }
+  return message;
 }
 
 void ExpectStreamError(const ValueOrHttp2Status<MessageHandle>& result,
@@ -99,6 +110,53 @@ void ExpectStreamError(const ValueOrHttp2Status<MessageHandle>& result,
   ASSERT_EQ(result.GetErrorType(), Http2Status::Http2ErrorType::kStreamError);
   EXPECT_EQ(result.GetStreamErrorCode(), expected_code);
   EXPECT_EQ(result.GetAbslStreamError().message(), expected_message);
+}
+
+// Builds non-inlined DATA frame payloads from `raw_payloads` backed by
+// `backing_data` with `kFrameHeaderSize`-byte gaps
+// between payloads, mirroring PromiseEndpoint::Read via move_first_no_inline.
+// Callers must declare `backing_data` and `destroyed` before returned frames
+// and assemblers so backing storage outlives all slice references.
+std::vector<SliceBuffer> MakeTrackedNonInlinedDataFrames(
+    const std::vector<std::string>& raw_payloads, std::string& backing_data,
+    bool& destroyed) {
+  const auto mark_destroyed = [](void* const user_data) {
+    *static_cast<bool*>(user_data) = true;
+  };
+  size_t total_wire_bytes = 0u;
+  for (const std::string& payload : raw_payloads) {
+    total_wire_bytes += kFrameHeaderSize + payload.size();
+  }
+  backing_data.clear();
+  backing_data.reserve(total_wire_bytes);
+  for (const std::string& payload : raw_payloads) {
+    backing_data.append(kFrameHeaderSize, '\0');
+    backing_data.append(payload);
+  }
+
+  destroyed = false;
+  SliceBuffer wire_buffer;
+  wire_buffer.Append(Slice(grpc_slice_new_with_user_data(
+      backing_data.data(), backing_data.size(), mark_destroyed, &destroyed)));
+
+  std::vector<SliceBuffer> frames;
+  frames.reserve(raw_payloads.size());
+  for (const std::string& payload : raw_payloads) {
+    SliceBuffer header_gap;
+    grpc_slice_buffer_move_first_no_inline(wire_buffer.c_slice_buffer(),
+                                           kFrameHeaderSize,
+                                           header_gap.c_slice_buffer());
+    SliceBuffer frame_payload;
+    grpc_slice_buffer_move_first_no_inline(wire_buffer.c_slice_buffer(),
+                                           payload.size(),
+                                           frame_payload.c_slice_buffer());
+    EXPECT_EQ(frame_payload.Count(), 1u);
+    if (frame_payload.Count() == 1u) {
+      EXPECT_NE(frame_payload.c_slice_at(0u).refcount, nullptr);
+    }
+    frames.push_back(std::move(frame_payload));
+  }
+  return frames;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -410,6 +468,131 @@ TEST(GrpcMessageAssemblerTest, ValidateGrpcMessageHeaderFlags) {
     ValueOrHttp2Status<MessageHandle> message = assembler.ExtractMessage();
     ExpectStreamError(message, Http2ErrorCode::kInternalError,
                       "Invalid gRPC header flags: 5");
+  }
+}
+
+TEST(GrpcMessageAssemblerTest, CoalescesManySmallDataFrames) {
+  // Verifies that 1-byte non-inlined DATA frames coalesce into inline slices
+  // from the first frame, eagerly releasing the backing wire buffer while the
+  // message is still incomplete.
+  constexpr size_t kNumPayloadFrames = 200u;
+
+  // Step 1: Build a tracked backing buffer holding the 5-byte gRPC header plus
+  // the first 199 1-byte payload frames, and a second tracked buffer for the
+  // final 1-byte payload frame.
+  SliceBuffer header_bytes_buf;
+  AppendGrpcHeaderToSliceBuffer(header_bytes_buf, kFlags0,
+                                static_cast<uint32_t>(kNumPayloadFrames));
+  std::vector<std::string> chunk1_raw;
+  chunk1_raw.reserve(kNumPayloadFrames);
+  chunk1_raw.push_back(header_bytes_buf.JoinIntoString());
+
+  std::string expected_payload;
+  expected_payload.reserve(kNumPayloadFrames);
+  for (size_t i = 0u; i < kNumPayloadFrames - 1u; ++i) {
+    const char ch = static_cast<char>('a' + (i % 26u));
+    expected_payload.push_back(ch);
+    chunk1_raw.emplace_back(1u, ch);
+  }
+  const char last_ch =
+      static_cast<char>('a' + ((kNumPayloadFrames - 1u) % 26u));
+  expected_payload.push_back(last_ch);
+  const std::vector<std::string> chunk2_raw = {std::string(1u, last_ch)};
+
+  std::string chunk1_backing;
+  bool chunk1_destroyed = false;
+  std::string chunk2_backing;
+  bool chunk2_destroyed = false;
+  std::vector<SliceBuffer> chunk1_frames = MakeTrackedNonInlinedDataFrames(
+      chunk1_raw, chunk1_backing, chunk1_destroyed);
+  std::vector<SliceBuffer> chunk2_frames = MakeTrackedNonInlinedDataFrames(
+      chunk2_raw, chunk2_backing, chunk2_destroyed);
+  ASSERT_FALSE(chunk1_destroyed);
+  ASSERT_FALSE(chunk2_destroyed);
+
+  // Step 2: Feed all frames from chunk 1. The message is still incomplete, so
+  // chunk 1's backing buffer must already be released before ExtractMessage().
+  GrpcMessageAssembler assembler;
+  for (size_t i = 0u; i < chunk1_frames.size(); ++i) {
+    EXPECT_TRUE(
+        assembler.AppendNewDataFrame(chunk1_frames[i], kNotEndStream).IsOk());
+    EXPECT_EQ(chunk1_frames[i].Length(), 0u);
+    ExpectMessageNull(assembler.ExtractMessage());
+  }
+  EXPECT_TRUE(chunk1_destroyed);
+
+  // Step 3: Feed the final 1-byte frame, verify chunk 2 is released before
+  // ExtractMessage(), and verify the exact coalesced slice layout.
+  EXPECT_TRUE(
+      assembler.AppendNewDataFrame(chunk2_frames[0u], kEndStream).IsOk());
+  EXPECT_EQ(chunk2_frames[0u].Length(), 0u);
+  EXPECT_TRUE(chunk2_destroyed);
+
+  MessageHandle message = ExpectMessagePayload(
+      assembler.ExtractMessage(), kNumPayloadFrames, kFlags0, expected_payload);
+  ASSERT_NE(message, nullptr);
+
+  // Frame 0 (5B header) and all 1B payload frames pack sequentially into
+  // GRPC_SLICE_INLINED_SIZE inline slices; stripping the 5B header leaves the
+  // remainder of the first inline slice plus all subsequent inline slices.
+  constexpr size_t kExpectedSliceCount =
+      (kGrpcHeaderSizeInBytes + kNumPayloadFrames + GRPC_SLICE_INLINED_SIZE -
+       1u) /
+      GRPC_SLICE_INLINED_SIZE;
+  ASSERT_EQ(message->payload()->Count(), kExpectedSliceCount);
+  for (size_t i = 0u; i < message->payload()->Count(); ++i) {
+    EXPECT_EQ(message->payload()->c_slice_at(i).refcount, nullptr);
+  }
+  ExpectMessageNull(assembler.ExtractMessage());
+}
+
+TEST(GrpcMessageAssemblerTest, CoalescesSmallTailFramesAfterLargeFrame) {
+  // Verifies that a large leading frame stays zero-copy (refcounted) while
+  // subsequent small frames coalesce into new inline slices after it and
+  // eagerly release their backing buffer before ExtractMessage().
+  constexpr size_t kLargeChunkBytes = 4096u;
+  constexpr size_t kNumSmallFrames = 30u;
+  const std::string large_chunk(kLargeChunkBytes, 'x');
+  std::vector<std::string> small_raw;
+  small_raw.reserve(kNumSmallFrames);
+  std::string small_payload;
+  small_payload.reserve(kNumSmallFrames);
+  for (size_t i = 0u; i < kNumSmallFrames; ++i) {
+    const char ch = static_cast<char>('a' + (i % 26u));
+    small_payload.push_back(ch);
+    small_raw.emplace_back(1u, ch);
+  }
+
+  std::string small_backing;
+  bool small_destroyed = false;
+  std::vector<SliceBuffer> small_frames = MakeTrackedNonInlinedDataFrames(
+      small_raw, small_backing, small_destroyed);
+  ASSERT_FALSE(small_destroyed);
+
+  GrpcMessageAssembler assembler;
+  SliceBuffer first_frame;
+  AppendHeaderAndPartialMessage(
+      first_frame, kFlags0,
+      static_cast<uint32_t>(kLargeChunkBytes + kNumSmallFrames), large_chunk);
+  EXPECT_TRUE(assembler.AppendNewDataFrame(first_frame, kNotEndStream).IsOk());
+  for (size_t i = 0u; i < kNumSmallFrames; ++i) {
+    const bool is_last = (i + 1u == kNumSmallFrames);
+    EXPECT_TRUE(assembler.AppendNewDataFrame(small_frames[i], is_last).IsOk());
+    EXPECT_EQ(small_frames[i].Length(), 0u);
+  }
+  EXPECT_TRUE(small_destroyed);
+
+  MessageHandle message = ExpectMessagePayload(
+      assembler.ExtractMessage(), kLargeChunkBytes + kNumSmallFrames, kFlags0,
+      absl::StrCat(large_chunk, small_payload));
+  ASSERT_NE(message, nullptr);
+  constexpr size_t kExpectedInlineTailSlices =
+      (kNumSmallFrames + GRPC_SLICE_INLINED_SIZE - 1u) /
+      GRPC_SLICE_INLINED_SIZE;
+  ASSERT_EQ(message->payload()->Count(), 1u + kExpectedInlineTailSlices);
+  EXPECT_NE(message->payload()->c_slice_at(0u).refcount, nullptr);
+  for (size_t i = 1u; i < message->payload()->Count(); ++i) {
+    EXPECT_EQ(message->payload()->c_slice_at(i).refcount, nullptr);
   }
 }
 

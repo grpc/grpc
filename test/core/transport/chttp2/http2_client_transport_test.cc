@@ -22,6 +22,7 @@
 #include <grpc/event_engine/slice.h>
 #include <grpc/grpc.h>
 #include <grpc/impl/channel_arg_names.h>
+#include <grpc/slice.h>
 #include <grpc/status.h>
 #include <grpc/support/port_platform.h>
 
@@ -2038,6 +2039,80 @@ TEST_F(Http2ClientTransportTest,
   step2->Wait();
   event_engine()->Tick();
   EXPECT_TRUE(trailing_metadata_received);
+}
+
+TEST_F(Http2ClientTransportTest, CoalescesManySmallDataFrames) {
+  // Verifies end-to-end that many 1-byte DATA frames read from a single
+  // contiguous socket buffer coalesce in GrpcMessageAssembler, preserving the
+  // payload in compact inline slices.
+  ExecCtx ctx;
+  // Step 1: Initialize transport (BDP disabled for deterministic writes) and
+  // exchange initial settings.
+  InitTransport(GetChannelArgs().Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
+  SpawnTransportLoopsAndExchangeSettings();
+
+  // Step 2: Script client request writes and a contiguous refcounted server
+  // response containing initial HEADERS, 200 1-byte DATA frames, and trailing
+  // HEADERS.
+  constexpr size_t kNumPayloadFrames = 200u;
+  std::string expected_payload;
+  const std::shared_ptr<EventSequenceEndpoint::Step> step =
+      endpoint()->NewStep();
+  step->ThenExpectWrite({
+      helper_.SerializedHeaderFrame(std::string(kPathDemoServiceStep.begin(),
+                                                kPathDemoServiceStep.end())),
+  });
+  step->ThenExpectWrite({
+      helper_.SerializedEmptyDataFrame(/*stream_id=*/1u,
+                                       /*end_stream=*/true),
+  });
+  step->ThenPerformRead({SerializedSmallDataFramesStream(
+      /*stream_id=*/1u, kNumPayloadFrames,
+      /*include_trailing_headers=*/true, expected_payload)});
+
+  // Step 3: Start the call and verify the pulled message is coalesced.
+  CallInitiator initiator = StartCall(TestInitialMetadata());
+  initiator.SpawnGuarded("test-send", [initiator]() mutable {
+    return Seq(
+        [initiator = initiator]() mutable { return initiator.FinishSends(); },
+        []() { return absl::OkStatus(); });
+  });
+
+  StrictMock<MockFunction<void()>> on_done;
+  EXPECT_CALL(on_done, Call());
+
+  initiator.SpawnInfallible(
+      "test-wait", [initiator, &on_done, expected_payload]() mutable {
+        return Seq(
+            initiator.PullServerInitialMetadata(),
+            [](std::optional<ServerMetadataHandle> header) {
+              EXPECT_TRUE(header.has_value());
+            },
+            initiator.PullMessage(),
+            [expected_payload](ServerToClientNextMessage message) {
+              EXPECT_TRUE(message.ok());
+              EXPECT_TRUE(message.has_value());
+              if (message.ok() && message.has_value()) {
+                ExpectCoalescedSmallDataPayload(*message.value().payload(),
+                                                expected_payload);
+              }
+            },
+            initiator.PullServerTrailingMetadata(),
+            [&on_done](std::optional<ServerMetadataHandle> header) {
+              EXPECT_TRUE(header.has_value());
+              on_done.Call();
+              return Empty{};
+            });
+      });
+
+  step->Wait();
+  event_engine()->Tick();
+
+  // Step 4: Tear down the transport.
+  const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get());
+  teardown_step->Wait();
 }
 
 // TODO(tjagtap) : [PH2][P4] Write tests similar to

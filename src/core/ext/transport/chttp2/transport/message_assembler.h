@@ -21,6 +21,7 @@
 
 #include <grpc/support/port_platform.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
@@ -70,8 +71,7 @@ class GrpcMessageAssembler {
             "Stream Error: SliceBuffer overflow for 32 bit platforms.");
       }
     }
-    payload.MoveFirstNBytesIntoSliceBuffer(payload.Length(), message_buffer_);
-    GRPC_DCHECK_EQ(payload.Length(), 0u);
+    AppendFramePayloadToSliceBuffer(message_buffer_, payload);
     return Http2Status::Ok();
   }
 
