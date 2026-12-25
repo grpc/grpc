@@ -29,6 +29,15 @@ bool grpc_tls_certificate_distributor::CertificateInfo::AreRootsEmpty() {
   return tsi::IsRootCertInfoEmpty(roots.get());
 }
 
+std::pair<bool, bool> grpc_tls_certificate_distributor::CurrentWatchStatus(
+    const std::string& cert_name) {
+  grpc_core::MutexLock lock(mu_);
+  const auto it = certificate_info_map_.find(cert_name);
+  if (it == certificate_info_map_.end()) return {false, false};
+  return {!it->second.root_cert_watchers.empty(),
+          !it->second.identity_cert_watchers.empty()};
+}
+
 void grpc_tls_certificate_distributor::SetKeyMaterials(
     const std::string& cert_name, std::shared_ptr<tsi::RootCertInfo> roots,
     std::optional<grpc_core::KeyCertPairsOrSelector>
@@ -181,9 +190,7 @@ void grpc_tls_certificate_distributor::WatchTlsCertificates(
     std::optional<std::string> root_cert_name,
     std::optional<std::string> identity_cert_name) {
   bool start_watching_root_cert = false;
-  bool already_watching_identity_for_root_cert = false;
   bool start_watching_identity_cert = false;
-  bool already_watching_root_for_identity_cert = false;
   GRPC_CHECK(root_cert_name.has_value() || identity_cert_name.has_value());
   TlsCertificatesWatcherInterface* watcher_ptr = watcher.get();
   GRPC_CHECK_NE(watcher_ptr, nullptr);
@@ -204,8 +211,6 @@ void grpc_tls_certificate_distributor::WatchTlsCertificates(
     if (root_cert_name.has_value()) {
       CertificateInfo& cert_info = certificate_info_map_[*root_cert_name];
       start_watching_root_cert = cert_info.root_cert_watchers.empty();
-      already_watching_identity_for_root_cert =
-          !cert_info.identity_cert_watchers.empty();
       cert_info.root_cert_watchers.insert(watcher_ptr);
       root_error = cert_info.root_cert_error;
       // Empty credentials will be treated as no updates.
@@ -216,8 +221,6 @@ void grpc_tls_certificate_distributor::WatchTlsCertificates(
     if (identity_cert_name.has_value()) {
       CertificateInfo& cert_info = certificate_info_map_[*identity_cert_name];
       start_watching_identity_cert = cert_info.identity_cert_watchers.empty();
-      already_watching_root_for_identity_cert =
-          !cert_info.root_cert_watchers.empty();
       cert_info.identity_cert_watchers.insert(watcher_ptr);
       identity_error = cert_info.identity_cert_error;
       // Empty credentials will be treated as no updates.
@@ -249,16 +252,19 @@ void grpc_tls_certificate_distributor::WatchTlsCertificates(
     if (watch_status_callback_ != nullptr) {
       if (root_cert_name == identity_cert_name &&
           (start_watching_root_cert || start_watching_identity_cert)) {
-        watch_status_callback_(*root_cert_name, start_watching_root_cert,
-                               start_watching_identity_cert);
+        const auto watch_status = CurrentWatchStatus(*root_cert_name);
+        watch_status_callback_(*root_cert_name, watch_status.first,
+                               watch_status.second);
       } else {
         if (start_watching_root_cert) {
-          watch_status_callback_(*root_cert_name, true,
-                                 already_watching_identity_for_root_cert);
+          const auto watch_status = CurrentWatchStatus(*root_cert_name);
+          watch_status_callback_(*root_cert_name, watch_status.first,
+                                 watch_status.second);
         }
         if (start_watching_identity_cert) {
-          watch_status_callback_(*identity_cert_name,
-                                 already_watching_root_for_identity_cert, true);
+          const auto watch_status = CurrentWatchStatus(*identity_cert_name);
+          watch_status_callback_(*identity_cert_name, watch_status.first,
+                                 watch_status.second);
         }
       }
     }
@@ -314,17 +320,19 @@ void grpc_tls_certificate_distributor::CancelTlsCertificatesWatch(
     if (watch_status_callback_ != nullptr) {
       if (root_cert_name == identity_cert_name &&
           (stop_watching_root_cert || stop_watching_identity_cert)) {
-        watch_status_callback_(*root_cert_name, !stop_watching_root_cert,
-                               !stop_watching_identity_cert);
+        const auto watch_status = CurrentWatchStatus(*root_cert_name);
+        watch_status_callback_(*root_cert_name, watch_status.first,
+                               watch_status.second);
       } else {
         if (stop_watching_root_cert) {
-          watch_status_callback_(*root_cert_name, false,
-                                 already_watching_identity_for_root_cert);
+          const auto watch_status = CurrentWatchStatus(*root_cert_name);
+          watch_status_callback_(*root_cert_name, watch_status.first,
+                                 watch_status.second);
         }
         if (stop_watching_identity_cert) {
-          watch_status_callback_(*identity_cert_name,
-                                 already_watching_root_for_identity_cert,
-                                 false);
+          const auto watch_status = CurrentWatchStatus(*identity_cert_name);
+          watch_status_callback_(*identity_cert_name, watch_status.first,
+                                 watch_status.second);
         }
       }
     }
