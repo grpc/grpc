@@ -87,7 +87,9 @@ descriptor database.
 
     ```Python
     service_desc = desc_pool.FindServiceByName("helloworld.Greeter")
-    method_desc = service_desc.FindMethodByName("helloworld.Greeter.SayHello")
+    method_desc = service_desc.FindMethodByName("SayHello")
+    # Or look up the method by its fully-qualified name:
+    method_desc = desc_pool.FindMethodByName("helloworld.Greeter.SayHello")
     ```
 
   * Get message type descriptors and create messages dynamically.
