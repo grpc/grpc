@@ -307,6 +307,14 @@
   owner: tjagtap@google.com
   test_tags: []
   allow_in_fuzzing_config: true
+- name: resource_quota_per_cpu_cache
+  description:
+    Cache MemoryQuota free bytes in per-CPU shards on BasicMemoryQuota instead
+    of per-MemoryAllocator caches, bounding cached quota credit to O(cores) and
+    eliminating per-connection allocator registry mutexes.
+  expiry: 2027/06/01
+  owner: snohria@google.com
+  test_tags: [resource_quota_test]
 - name: retry_in_callv3
   description: Support retries with call-v3
   expiry: 2027/02/01

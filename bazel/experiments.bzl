@@ -60,6 +60,7 @@ EXPERIMENT_ENABLES = {
     "promise_filter_client_half_close": "promise_filter_client_half_close",
     "recv_message_filter_bypass_fix": "recv_message_filter_bypass_fix",
     "replace_auth_filter": "replace_auth_filter",
+    "resource_quota_per_cpu_cache": "resource_quota_per_cpu_cache",
     "retry_in_callv3": "retry_in_callv3",
     "return_preexisting_errors": "return_preexisting_errors",
     "ring_hash_update_cleanup": "ring_hash_update_cleanup",
@@ -179,6 +180,7 @@ EXPERIMENTS = {
             ],
             "resource_quota_test": [
                 "free_large_allocator",
+                "resource_quota_per_cpu_cache",
                 "unconstrained_max_quota_buffer_size",
             ],
             "secure_endpoint_test": [
