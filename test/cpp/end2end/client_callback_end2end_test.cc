@@ -797,6 +797,132 @@ TEST_P(ClientCallbackEnd2endTest, RequestStreamServerCancelAfterReads) {
   }
 }
 
+// Notifies when the client has received the status of the RPC.
+class StatusReceivedInterceptor : public experimental::Interceptor {
+ public:
+  explicit StatusReceivedInterceptor(absl::Notification* status_received)
+      : status_received_(status_received) {}
+
+  void Intercept(experimental::InterceptorBatchMethods* methods) override {
+    if (methods->QueryInterceptionHookPoint(
+            experimental::InterceptionHookPoints::POST_RECV_STATUS)) {
+      status_received_->Notify();
+    }
+    methods->Proceed();
+  }
+
+ private:
+  absl::Notification* const status_received_;
+};
+
+class StatusReceivedInterceptorFactory
+    : public experimental::ClientInterceptorFactoryInterface {
+ public:
+  explicit StatusReceivedInterceptorFactory(absl::Notification* status_received)
+      : status_received_(status_received) {}
+
+  experimental::Interceptor* CreateClientInterceptor(
+      experimental::ClientRpcInfo* /*info*/) override {
+    return new StatusReceivedInterceptor(status_received_);
+  }
+
+ private:
+  absl::Notification* const status_received_;
+};
+
+// The server finishes the RPC after the first message. A write that the client
+// starts after it has received the status must fail, on every transport. A
+// write reactor has no reaction for the status while a hold is in place, so an
+// interceptor tells the test when the status has arrived.
+TEST_P(ClientCallbackEnd2endTest, RequestStreamWriteAfterServerFinish) {
+  if (GetParam().use_virtual_rpcs) {
+    GTEST_SKIP() << "This test creates its own channel";
+  }
+  absl::Notification status_received;
+  ChannelArguments args;
+  ApplyCommonChannelArguments(args);
+  std::vector<std::unique_ptr<experimental::ClientInterceptorFactoryInterface>>
+      creators;
+  creators.push_back(
+      std::make_unique<StatusReceivedInterceptorFactory>(&status_received));
+  std::shared_ptr<Channel> channel;
+  if (GetParam().protocol == Protocol::TCP) {
+    channel = experimental::CreateCustomChannelWithInterceptors(
+        server_address_.str(),
+        GetCredentialsProvider()->GetChannelCredentials(
+            GetParam().credentials_type, &args),
+        args, std::move(creators));
+  } else {
+    channel = server_->experimental().InProcessChannelWithInterceptors(
+        args, std::move(creators));
+  }
+  auto stub = grpc::testing::EchoTestService::NewStub(channel);
+
+  class Client : public grpc::ClientWriteReactor<EchoRequest> {
+   public:
+    explicit Client(grpc::testing::EchoTestService::Stub* stub) {
+      context_.AddMetadata(kServerFinishAfterNReads, "1");
+      request_.set_message("Hello server.");
+      stub->async()->RequestStream(&context_, &response_, this);
+      AddHold();
+      StartWrite(&request_);
+      StartCall();
+    }
+    // Waits for the next OnWriteDone and returns its ok value.
+    bool WaitForWriteDone() {
+      std::unique_lock<std::mutex> l(mu_);
+      while (!write_done_) {
+        cv_.wait(l);
+      }
+      write_done_ = false;
+      return write_ok_;
+    }
+    void StartLateWrite() { StartWrite(&request_); }
+    void RemoveHoldUnderLock() {
+      std::unique_lock<std::mutex> l(mu_);
+      RemoveHold();
+    }
+    Status Await() {
+      std::unique_lock<std::mutex> l(mu_);
+      while (!done_) {
+        cv_.wait(l);
+      }
+      return status_;
+    }
+
+   private:
+    void OnWriteDone(bool ok) override {
+      std::unique_lock<std::mutex> l(mu_);
+      write_ok_ = ok;
+      write_done_ = true;
+      cv_.notify_all();
+    }
+    void OnDone(const Status& s) override {
+      std::unique_lock<std::mutex> l(mu_);
+      status_ = s;
+      done_ = true;
+      cv_.notify_all();
+    }
+
+    EchoRequest request_;
+    EchoResponse response_;
+    ClientContext context_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool write_ok_ = false;
+    bool write_done_ = false;
+    bool done_ = false;
+    Status status_;
+  } client{stub.get()};
+
+  EXPECT_TRUE(client.WaitForWriteDone());
+  status_received.WaitForNotification();
+  client.StartLateWrite();
+  EXPECT_FALSE(client.WaitForWriteDone());
+  client.RemoveHoldUnderLock();
+  EXPECT_TRUE(client.Await().ok());
+}
+
 TEST_P(ClientCallbackEnd2endTest, UnaryReactor) {
   ResetStub();
   class UnaryClient : public grpc::ClientUnaryReactor {

@@ -380,13 +380,17 @@ ServerReadReactor<EchoRequest>* CallbackTestServiceImpl::RequestStream(
     return nullptr;
   }
 
+  int server_finish_after_n_reads = internal::GetIntValueFromMetadata(
+      kServerFinishAfterNReads, context->client_metadata(), 0);
+
   class Reactor : public grpc::ServerReadReactor<EchoRequest> {
    public:
     Reactor(CallbackServerContext* ctx, EchoResponse* response,
-            int server_try_cancel)
+            int server_try_cancel, int server_finish_after_n_reads)
         : ctx_(ctx),
           response_(response),
-          server_try_cancel_(server_try_cancel) {
+          server_try_cancel_(server_try_cancel),
+          server_finish_after_n_reads_(server_finish_after_n_reads) {
       EXPECT_NE(server_try_cancel, CANCEL_BEFORE_PROCESSING);
       response->set_message("");
 
@@ -407,6 +411,10 @@ ServerReadReactor<EchoRequest>* CallbackTestServiceImpl::RequestStream(
       if (ok) {
         response_->mutable_message()->append(request_.message());
         num_msgs_read_++;
+        if (num_msgs_read_ == server_finish_after_n_reads_) {
+          FinishOnce(Status::OK);
+          return;
+        }
         StartRead(&request_);
       } else {
         LOG(INFO) << "Read: " << num_msgs_read_ << " messages";
@@ -437,12 +445,14 @@ ServerReadReactor<EchoRequest>* CallbackTestServiceImpl::RequestStream(
     EchoRequest request_;
     int num_msgs_read_{0};
     int server_try_cancel_;
+    int server_finish_after_n_reads_;
     std::mutex finish_mu_;
     bool finished_{false};
     bool setup_done_{false};
   };
 
-  return new Reactor(context, response, server_try_cancel);
+  return new Reactor(context, response, server_try_cancel,
+                     server_finish_after_n_reads);
 }
 
 // Return 'kNumResponseStreamMsgs' messages.
