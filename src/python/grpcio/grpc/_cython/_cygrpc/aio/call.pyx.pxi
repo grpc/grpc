@@ -326,13 +326,23 @@ cdef class _AioCall(GrpcCallWrapper):
 
         return False
 
-    def set_internal_error(self, str error_str):
+    def set_internal_error(
+        self, str error_str='', str details='Internal error from Core'
+    ):
+        cdef bytes details_bytes = str_to_bytes(details)
         self._set_status(AioRpcStatus(
             StatusCode.internal,
-            'Internal error from Core',
+            details,
             (),
             error_str,
         ))
+        # Cancels the RPC in Core. Required for streaming-request calls where
+        # the call has already started (initial metadata sent and receive
+        # batches pending) so the peer and pending operations don't hang. For
+        # unstarted unary-request calls, this simply cleans up the Core call
+        # earlier than __dealloc__. No-op if Core already has a final status.
+        grpc_call_cancel_with_status(
+            self.call, StatusCode.internal, <char *>details_bytes, NULL)
 
     async def unary_unary(self,
                           bytes request,
@@ -391,8 +401,8 @@ cdef class _AioCall(GrpcCallWrapper):
         cdef tuple ops = (op,)
         await execute_batch(self, ops, self._loop)
 
-        # Halts if the RPC is locally cancelled
-        if self._is_locally_cancelled:
+        # Halts if the RPC is locally cancelled or already finished
+        if self._is_locally_cancelled or self.done():
             return
 
         self._set_status(AioRpcStatus(
@@ -518,6 +528,9 @@ cdef class _AioCall(GrpcCallWrapper):
         await execute_batch(self,
                             inbound_ops,
                             self._loop)
+
+        if self.done():
+            return None
 
         cdef grpc_status_code code
         code = receive_status_on_client_op.code()
