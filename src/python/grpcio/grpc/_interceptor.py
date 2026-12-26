@@ -26,6 +26,22 @@ from ._typing import MetadataType
 from ._typing import RequestIterableType
 from ._typing import SerializingFunction
 
+_UNARY_OUTCOME_REPR_FORMAT = (
+    "<{} of RPC that terminated with:\n"
+    "\tstatus = {}\n"
+    '\tdetails = "{}"\n'
+    "\tresponse_type = {}\n"
+    ">"
+)
+
+_FAILURE_OUTCOME_REPR_FORMAT = (
+    "<{} of RPC that terminated with:\n"
+    "\tstatus = {}\n"
+    '\tdetails = "{}"\n'
+    "\texception = {!r}\n"
+    ">"
+)
+
 
 class _ServicePipeline:
     interceptors: Tuple[grpc.ServerInterceptor]
@@ -194,6 +210,20 @@ class _FailureOutcome(
     def next(self):
         return self.__next__()
 
+    def _repr(self) -> str:
+        return _FAILURE_OUTCOME_REPR_FORMAT.format(
+            self.__class__.__name__,
+            self.code(),
+            self.details(),
+            self._exception,
+        )
+
+    def __repr__(self) -> str:
+        return self._repr()
+
+    def __str__(self) -> str:
+        return self._repr()
+
 
 class _UnaryOutcome(grpc.Call, grpc.Future):
     _response: Any
@@ -247,6 +277,29 @@ class _UnaryOutcome(grpc.Call, grpc.Future):
 
     def add_done_callback(self, fn: DoneCallbackType) -> None:
         fn(self)
+
+    def _repr(self) -> str:
+        try:
+            code = self._call.code()
+            details = self._call.details()
+        except Exception:  # pylint: disable=broad-except
+            # A repr must never raise; fall back to a minimal form if the
+            # wrapped call object misbehaves.
+            return "<{} object>".format(self.__class__.__name__)
+        if code is None:
+            return "<{} object>".format(self.__class__.__name__)
+        return _UNARY_OUTCOME_REPR_FORMAT.format(
+            self.__class__.__name__,
+            code,
+            details,
+            type(self._response).__name__,
+        )
+
+    def __repr__(self) -> str:
+        return self._repr()
+
+    def __str__(self) -> str:
+        return self._repr()
 
 
 class _UnaryUnaryMultiCallable(grpc.UnaryUnaryMultiCallable):
