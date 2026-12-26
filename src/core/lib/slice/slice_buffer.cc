@@ -29,7 +29,42 @@
 #include "src/core/lib/slice/slice_internal.h"
 #include "absl/log/check.h"
 
+namespace {
+
+inline void CopyInlineSlices(grpc_slice* dst, const grpc_slice* src, size_t n) {
+  if (n == 0) return;
+  for (size_t i = 0; i < GRPC_SLICE_BUFFER_INLINE_ELEMENTS; ++i) {
+    dst[i] = src[i];
+    if (i + 1 == n) return;
+  }
+}
+
+}  // namespace
+
 namespace grpc_core {
+
+SliceBuffer::SliceBuffer(SliceBuffer&& other) noexcept {
+  auto& dst = slice_buffer_;
+  auto& src = other.slice_buffer_;
+  const size_t offset = static_cast<size_t>(src.slices - src.base_slices);
+  const size_t count = src.count;
+  if (GPR_LIKELY(src.base_slices == src.inlined)) {
+    dst.base_slices = dst.inlined;
+    dst.capacity = GRPC_SLICE_BUFFER_INLINE_ELEMENTS;
+    CopyInlineSlices(dst.base_slices + offset, src.slices, count);
+  } else {
+    dst.base_slices = src.base_slices;
+    dst.capacity = src.capacity;
+    src.base_slices = src.inlined;
+    src.capacity = GRPC_SLICE_BUFFER_INLINE_ELEMENTS;
+  }
+  dst.slices = dst.base_slices + offset;
+  dst.count = count;
+  dst.length = src.length;
+  src.slices = src.inlined;
+  src.count = 0;
+  src.length = 0;
+}
 
 void SliceBuffer::Append(Slice slice) {
   grpc_slice_buffer_add(&slice_buffer_, slice.TakeCSlice());
@@ -264,30 +299,35 @@ void grpc_slice_buffer_reset_and_unref(grpc_slice_buffer* sb) {
 }
 
 void grpc_slice_buffer_swap(grpc_slice_buffer* a, grpc_slice_buffer* b) {
-  size_t a_offset = static_cast<size_t>(a->slices - a->base_slices);
-  size_t b_offset = static_cast<size_t>(b->slices - b->base_slices);
-
-  size_t a_count = a->count + a_offset;
-  size_t b_count = b->count + b_offset;
+  const size_t a_offset = static_cast<size_t>(a->slices - a->base_slices);
+  const size_t b_offset = static_cast<size_t>(b->slices - b->base_slices);
+  const size_t a_count = a->count;
+  const size_t b_count = b->count;
 
   if (a->base_slices == a->inlined) {
     if (b->base_slices == b->inlined) {
       // swap contents of inlined buffer
-      grpc_slice temp[GRPC_SLICE_BUFFER_INLINE_ELEMENTS];
-      memcpy(temp, a->base_slices, a_count * sizeof(grpc_slice));
-      memcpy(a->base_slices, b->base_slices, b_count * sizeof(grpc_slice));
-      memcpy(b->base_slices, temp, a_count * sizeof(grpc_slice));
+      if (a_count == 0) {
+        CopyInlineSlices(a->base_slices + b_offset, b->slices, b_count);
+      } else if (b_count == 0) {
+        CopyInlineSlices(b->base_slices + a_offset, a->slices, a_count);
+      } else {
+        grpc_slice temp[GRPC_SLICE_BUFFER_INLINE_ELEMENTS];
+        CopyInlineSlices(temp, a->slices, a_count);
+        CopyInlineSlices(a->base_slices + b_offset, b->slices, b_count);
+        CopyInlineSlices(b->base_slices + a_offset, temp, a_count);
+      }
     } else {
       // a is inlined, b is not - copy a inlined into b, fix pointers
       a->base_slices = b->base_slices;
       b->base_slices = b->inlined;
-      memcpy(b->base_slices, a->inlined, a_count * sizeof(grpc_slice));
+      CopyInlineSlices(b->base_slices + a_offset, a->slices, a_count);
     }
   } else if (b->base_slices == b->inlined) {
     // b is inlined, a is not - copy b inlined int a, fix pointers
     b->base_slices = a->base_slices;
     a->base_slices = a->inlined;
-    memcpy(a->base_slices, b->inlined, b_count * sizeof(grpc_slice));
+    CopyInlineSlices(a->base_slices + b_offset, b->slices, b_count);
   } else {
     // no inlining: easy swap
     std::swap(a->base_slices, b->base_slices);

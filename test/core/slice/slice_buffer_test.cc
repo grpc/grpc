@@ -76,6 +76,54 @@ TEST(SliceBufferTest, SliceRefTest) {
   sb.Clear();
 }
 
+TEST(SliceBufferTest, MoveConstructAndAssignEdgeCases) {
+  // Move-construct empty inlined buffer.
+  {
+    SliceBuffer empty;
+    SliceBuffer moved(std::move(empty));
+    EXPECT_EQ(moved.Count(), 0);
+    EXPECT_EQ(moved.Length(), 0);
+    EXPECT_EQ(empty.Count(), 0);   // NOLINT(bugprone-use-after-move)
+    EXPECT_EQ(empty.Length(), 0);  // NOLINT(bugprone-use-after-move)
+  }
+  // Move-construct inlined buffers of
+  // counts 1..GRPC_SLICE_BUFFER_INLINE_ELEMENTS and heap-allocated buffers,
+  // both with zero and non-zero take_first offset.
+  for (size_t n :
+       {size_t{1}, size_t{2}, size_t{GRPC_SLICE_BUFFER_INLINE_ELEMENTS},
+        size_t{GRPC_SLICE_BUFFER_INLINE_ELEMENTS + 2}}) {
+    for (bool pop_first : {false, true}) {
+      SliceBuffer src;
+      for (size_t i = 0; i < n; ++i) {
+        src.AppendIndexed(MakeSlice(kNewSliceLength + i));
+      }
+      Slice popped;
+      if (pop_first) {
+        popped = src.TakeFirst();
+      }
+      const size_t expected_count = src.Count();
+      const size_t expected_len = src.Length();
+      SliceBuffer dst(std::move(src));
+      EXPECT_EQ(src.Count(), 0);   // NOLINT(bugprone-use-after-move)
+      EXPECT_EQ(src.Length(), 0);  // NOLINT(bugprone-use-after-move)
+      EXPECT_EQ(dst.Count(), expected_count);
+      EXPECT_EQ(dst.Length(), expected_len);
+      if (pop_first) {
+        dst.Prepend(std::move(popped));
+        EXPECT_EQ(dst.Count(), n);
+      }
+      // Verify moved-from buffer remains reusable.
+      src.AppendIndexed(
+          MakeSlice(kNewSliceLength));  // NOLINT(bugprone-use-after-move)
+      EXPECT_EQ(src.Count(), 1);        // NOLINT(bugprone-use-after-move)
+      // Verify self-move-assignment is safe.
+      auto& self_ref = dst;
+      dst = std::move(self_ref);
+      EXPECT_EQ(dst.Count(), n);
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
