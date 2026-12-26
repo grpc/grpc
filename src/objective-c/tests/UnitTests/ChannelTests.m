@@ -112,4 +112,54 @@ static NSString *kPhonyPath = @"/phony/path";
   (void)wrappedCall2;
 }
 
+- (void)testPreconnectCreatesAndExpiresChannel {
+  const NSTimeInterval kDestroyDelay = 1.0;
+  GRPCCallOptions *options = [[GRPCCallOptions alloc] init];
+  GRPCChannelConfiguration *config = [[GRPCChannelConfiguration alloc] initWithHost:kPhonyHost
+                                                                        callOptions:options];
+  GRPCPooledChannel *channel =
+      [[GRPCPooledChannel alloc] initWithChannelConfiguration:config destroyDelay:kDestroyDelay];
+  XCTAssertNil(channel.wrappedChannel);
+
+  [channel preconnect];
+  XCTAssertNotNil(channel.wrappedChannel);
+
+  sleep(kDestroyDelay + 1);
+  XCTAssertNil(channel.wrappedChannel);
+}
+
+- (void)testPreconnectReusesChannelForSubsequentCall {
+  const NSTimeInterval kDestroyDelay = 2.0;
+  GRPCCallOptions *options = [[GRPCCallOptions alloc] init];
+  GRPCChannelConfiguration *config = [[GRPCChannelConfiguration alloc] initWithHost:kPhonyHost
+                                                                        callOptions:options];
+  GRPCPooledChannel *channel =
+      [[GRPCPooledChannel alloc] initWithChannelConfiguration:config destroyDelay:kDestroyDelay];
+
+  [channel preconnect];
+  GRPCChannel *preconnectedChannel = channel.wrappedChannel;
+  XCTAssertNotNil(preconnectedChannel);
+
+  GRPCCompletionQueue *cq = [GRPCCompletionQueue completionQueue];
+  GRPCWrappedCall *wrappedCall = [channel wrappedCallWithPath:kPhonyPath
+                                              completionQueue:cq
+                                                  callOptions:options];
+  XCTAssertEqual(channel.wrappedChannel, preconnectedChannel);
+  sleep(kDestroyDelay + 1);
+  // Active call keeps the preconnected channel alive past the initial preconnect destroy delay.
+  XCTAssertEqual(channel.wrappedChannel, preconnectedChannel);
+  // Calling preconnect while a call is active does not schedule premature teardown.
+  [channel preconnect];
+  sleep(kDestroyDelay + 1);
+  XCTAssertEqual(channel.wrappedChannel, preconnectedChannel);
+  (void)wrappedCall;
+}
+
+- (void)testGRPCCall2PreconnectEmptyHostAndNilOptions {
+  // Empty host is a safe no-op.
+  [GRPCCall2 preconnectWithHost:@"" callOptions:nil];
+  // Non-empty host with nil callOptions uses default options without crashing.
+  [GRPCCall2 preconnectWithHost:kPhonyHost callOptions:nil];
+}
+
 @end
