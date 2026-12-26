@@ -203,6 +203,13 @@ c-ares before building gRPC. On the other hand, if you set
 `gRPC_CARES_PROVIDER=package`, then CMake will search for a copy of c-ares
 that's already installed on your system and use it to build gRPC.
 
+With `-DgRPC_SSL_PROVIDER=package`, gRPC uses OpenSSL by default. To use an
+installed LibreSSL CMake package, also set `-DgRPC_SSL_PACKAGE=LibreSSL`.
+If LibreSSL is installed in a custom prefix, add that prefix to
+`CMAKE_PREFIX_PATH` when configuring gRPC and when configuring projects that
+use the installed gRPC package. LibreSSL uses its own TLS signature algorithm
+defaults and does not support configuring a custom list through gRPC.
+
 ### Install after build
 
 Perform the following steps to install gRPC using CMake.

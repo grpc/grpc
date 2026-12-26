@@ -636,6 +636,13 @@ tsi_result SetKeyExchangeGroups(
 tsi_result SetSignatureAlgorithms(
     [[maybe_unused]] SSL_CTX* context,
     const std::vector<grpc_tls_signature_algorithm>& signature_algorithms) {
+#if defined(LIBRESSL_VERSION_NUMBER)
+  // LibreSSL has no API to override its default signature algorithms.
+  if (!signature_algorithms.empty()) {
+    LOG(ERROR) << "Setting TLS signature algorithms is not supported by LibreSSL.";
+    return TSI_FAILED_PRECONDITION;
+  }
+#else
   if (!signature_algorithms.empty()) {
     std::vector<absl::string_view> algorithm_names;
     algorithm_names.reserve(signature_algorithms.size());
@@ -674,6 +681,7 @@ tsi_result SetSignatureAlgorithms(
     }
 #endif
   }
+#endif  // defined(LIBRESSL_VERSION_NUMBER)
   return TSI_OK;
 }
 }  // namespace
