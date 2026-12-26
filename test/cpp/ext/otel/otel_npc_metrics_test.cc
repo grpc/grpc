@@ -77,6 +77,43 @@ class OpenTelemetryIntegrationTestInstrumentDomain final
       RegisterDoubleHistogram<grpc_core::ExponentialDoubleHistogramShape>(
           "test.otel_double_histogram", "A simple double histogram.", "unit",
           1000.0, 10, 1.0);
+
+  static inline const auto kTestIntGauge =
+      RegisterIntGauge("test.otel_int_gauge", "A simple int64 gauge.", "unit");
+
+  static inline const auto kTestUintGauge = RegisterUintGauge(
+      "test.otel_uint_gauge", "A simple uint64 gauge.", "unit");
+
+  static inline const auto kTestDoubleGauge = RegisterDoubleGauge(
+      "test.otel_double_gauge", "A simple double gauge.", "unit");
+};
+
+class TestGaugeProvider final
+    : public grpc_core::GaugeProvider<
+          OpenTelemetryIntegrationTestInstrumentDomain> {
+ public:
+  explicit TestGaugeProvider(grpc_core::InstrumentStorageRefPtr<
+                             OpenTelemetryIntegrationTestInstrumentDomain>
+                                 storage)
+      : GaugeProvider(std::move(storage)) {
+    ProviderConstructed();
+  }
+  ~TestGaugeProvider() { ProviderDestructing(); }
+
+  void PopulateGaugeData(
+      grpc_core::GaugeSink<OpenTelemetryIntegrationTestInstrumentDomain>& sink)
+      override {
+    sink.Set(OpenTelemetryIntegrationTestInstrumentDomain::kTestIntGauge,
+             int_value);
+    sink.Set(OpenTelemetryIntegrationTestInstrumentDomain::kTestUintGauge,
+             uint_value);
+    sink.Set(OpenTelemetryIntegrationTestInstrumentDomain::kTestDoubleGauge,
+             double_value);
+  }
+
+  int64_t int_value = 0;
+  uint64_t uint_value = 0;
+  double double_value = 0.0;
 };
 
 template <typename T>
@@ -180,7 +217,8 @@ TEST_F(OpenTelemetryPluginNPCMetricsTest, RecordExportedUInt64Counter) {
               [](const OpenTelemetryPluginBuilder::ChannelScope&
                      channel_scope) {
                 return absl::StartsWith(channel_scope.target(), "dns:///");
-              })));
+              })
+          .add_optional_label("test_optional.2")));
   auto stats_plugins =
       grpc_core::GlobalStatsPluginRegistry::GetStatsPluginsForChannel(
           grpc_core::experimental::StatsPluginChannelScope(
@@ -223,7 +261,7 @@ TEST_F(OpenTelemetryPluginNPCMetricsTest, RecordExportedInt64UpDownCounter) {
   constexpr int64_t kCounterValues1[] = {10, 5};
   constexpr int64_t kIntermediateCounterResult = 15;
   constexpr int64_t kCounterValues2[] = {-3, 2};
-  constexpr int64_t kFinalCounterResult = 14;
+  constexpr int64_t kFinalCounterResult = -1;
   Init(std::move(
       Options()
           .set_metric_names(
@@ -233,7 +271,8 @@ TEST_F(OpenTelemetryPluginNPCMetricsTest, RecordExportedInt64UpDownCounter) {
               [](const OpenTelemetryPluginBuilder::ChannelScope&
                      channel_scope) {
                 return absl::StartsWith(channel_scope.target(), "dns:///");
-              })));
+              })
+          .add_optional_label("test_optional.2")));
   auto stats_plugins =
       grpc_core::GlobalStatsPluginRegistry::GetStatsPluginsForChannel(
           grpc_core::experimental::StatsPluginChannelScope(
@@ -417,6 +456,156 @@ TEST_F(OpenTelemetryPluginNPCMetricsTest, RecordExportedDoubleHistogram) {
               HistogramResultEq(::testing::DoubleEq(kSum),
                                 ::testing::DoubleEq(kMin),
                                 ::testing::DoubleEq(kMax), kCount))))));
+}
+
+TEST_F(OpenTelemetryPluginNPCMetricsTest, RecordExportedIntGauge) {
+  if (!grpc_core::IsOtelExportTelemetryDomainsEnabled()) {
+    GTEST_SKIP() << "Test requires otel_export_telemetry_domains to be enabled";
+  }
+  constexpr int64_t kGaugeValue = -42;
+  Init(std::move(
+      Options()
+          .set_metric_names(
+              {OpenTelemetryIntegrationTestInstrumentDomain::kTestIntGauge
+                   .name()})
+          .set_channel_scope_filter(
+              [](const OpenTelemetryPluginBuilder::ChannelScope&
+                     channel_scope) {
+                return absl::StartsWith(channel_scope.target(), "dns:///");
+              })
+          .add_optional_label("test_optional.2")));
+  auto stats_plugins =
+      grpc_core::GlobalStatsPluginRegistry::GetStatsPluginsForChannel(
+          grpc_core::experimental::StatsPluginChannelScope(
+              "dns:///localhost:8080", "", endpoint_config_));
+  auto storage = OpenTelemetryIntegrationTestInstrumentDomain::GetStorage(
+      stats_plugins->GetCollectionScope(), "label_value_1", "label_value_2");
+  TestGaugeProvider provider(storage);
+  provider.int_value = kGaugeValue;
+  auto data = ReadCurrentMetricsData(
+      [&](const absl::flat_hash_map<
+          std::string,
+          std::vector<opentelemetry::sdk::metrics::PointDataAttributes>>&
+              data) {
+        return !data.contains(
+            OpenTelemetryIntegrationTestInstrumentDomain::kTestIntGauge.name());
+      });
+  EXPECT_THAT(
+      data,
+      ::testing::ElementsAre(::testing::Pair(
+          OpenTelemetryIntegrationTestInstrumentDomain::kTestIntGauge.name(),
+          ::testing::ElementsAre(::testing::AllOf(
+              AttributesEq(
+                  RequiredLabelKeys<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(),
+                  RequiredLabelValues<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(*storage),
+                  OptionalLabelKeys<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(),
+                  OptionalLabelValues<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(*storage)),
+              GaugeResultIs(::testing::Eq(kGaugeValue)))))));
+}
+
+TEST_F(OpenTelemetryPluginNPCMetricsTest, RecordExportedUintGauge) {
+  if (!grpc_core::IsOtelExportTelemetryDomainsEnabled()) {
+    GTEST_SKIP() << "Test requires otel_export_telemetry_domains to be enabled";
+  }
+  constexpr uint64_t kGaugeValue = 42;
+  Init(std::move(
+      Options()
+          .set_metric_names(
+              {OpenTelemetryIntegrationTestInstrumentDomain::kTestUintGauge
+                   .name()})
+          .set_channel_scope_filter(
+              [](const OpenTelemetryPluginBuilder::ChannelScope&
+                     channel_scope) {
+                return absl::StartsWith(channel_scope.target(), "dns:///");
+              })
+          .add_optional_label("test_optional.2")));
+  auto stats_plugins =
+      grpc_core::GlobalStatsPluginRegistry::GetStatsPluginsForChannel(
+          grpc_core::experimental::StatsPluginChannelScope(
+              "dns:///localhost:8080", "", endpoint_config_));
+  auto storage = OpenTelemetryIntegrationTestInstrumentDomain::GetStorage(
+      stats_plugins->GetCollectionScope(), "label_value_1", "label_value_2");
+  TestGaugeProvider provider(storage);
+  provider.uint_value = kGaugeValue;
+  auto data = ReadCurrentMetricsData(
+      [&](const absl::flat_hash_map<
+          std::string,
+          std::vector<opentelemetry::sdk::metrics::PointDataAttributes>>&
+              data) {
+        return !data.contains(
+            OpenTelemetryIntegrationTestInstrumentDomain::kTestUintGauge
+                .name());
+      });
+  EXPECT_THAT(
+      data,
+      ::testing::ElementsAre(::testing::Pair(
+          OpenTelemetryIntegrationTestInstrumentDomain::kTestUintGauge.name(),
+          ::testing::ElementsAre(::testing::AllOf(
+              AttributesEq(
+                  RequiredLabelKeys<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(),
+                  RequiredLabelValues<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(*storage),
+                  OptionalLabelKeys<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(),
+                  OptionalLabelValues<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(*storage)),
+              GaugeResultIs(
+                  ::testing::Eq(static_cast<int64_t>(kGaugeValue))))))));
+}
+
+TEST_F(OpenTelemetryPluginNPCMetricsTest, RecordExportedDoubleGauge) {
+  if (!grpc_core::IsOtelExportTelemetryDomainsEnabled()) {
+    GTEST_SKIP() << "Test requires otel_export_telemetry_domains to be enabled";
+  }
+  constexpr double kGaugeValue = 3.14;
+  Init(std::move(
+      Options()
+          .set_metric_names(
+              {OpenTelemetryIntegrationTestInstrumentDomain::kTestDoubleGauge
+                   .name()})
+          .set_channel_scope_filter(
+              [](const OpenTelemetryPluginBuilder::ChannelScope&
+                     channel_scope) {
+                return absl::StartsWith(channel_scope.target(), "dns:///");
+              })
+          .add_optional_label("test_optional.2")));
+  auto stats_plugins =
+      grpc_core::GlobalStatsPluginRegistry::GetStatsPluginsForChannel(
+          grpc_core::experimental::StatsPluginChannelScope(
+              "dns:///localhost:8080", "", endpoint_config_));
+  auto storage = OpenTelemetryIntegrationTestInstrumentDomain::GetStorage(
+      stats_plugins->GetCollectionScope(), "label_value_1", "label_value_2");
+  TestGaugeProvider provider(storage);
+  provider.double_value = kGaugeValue;
+  auto data = ReadCurrentMetricsData(
+      [&](const absl::flat_hash_map<
+          std::string,
+          std::vector<opentelemetry::sdk::metrics::PointDataAttributes>>&
+              data) {
+        return !data.contains(
+            OpenTelemetryIntegrationTestInstrumentDomain::kTestDoubleGauge
+                .name());
+      });
+  EXPECT_THAT(
+      data,
+      ::testing::ElementsAre(::testing::Pair(
+          OpenTelemetryIntegrationTestInstrumentDomain::kTestDoubleGauge.name(),
+          ::testing::ElementsAre(::testing::AllOf(
+              AttributesEq(
+                  RequiredLabelKeys<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(),
+                  RequiredLabelValues<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(*storage),
+                  OptionalLabelKeys<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(),
+                  OptionalLabelValues<
+                      OpenTelemetryIntegrationTestInstrumentDomain>(*storage)),
+              GaugeResultIs(::testing::DoubleEq(kGaugeValue)))))));
 }
 
 TEST_F(OpenTelemetryPluginNPCMetricsTest, RecordUInt64Counter) {

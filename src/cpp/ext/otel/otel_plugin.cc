@@ -64,7 +64,8 @@ bool IsOpenTelemetryLabelOptional(absl::string_view label_key) {
   // TODO(ctiller): register other optional labels here with
   // `if (label_key =="xyz") return true;` checks.
   if (label_key == grpc_core::kMetricLabelLocality ||
-      label_key == grpc_core::kMetricLabelBackendService) {
+      label_key == grpc_core::kMetricLabelBackendService ||
+      label_key == grpc_core::kMetricLabelTelemetry) {
     return true;
   }
   return absl::StartsWith(label_key, "test_optional.");
@@ -582,6 +583,104 @@ class OpenTelemetryPluginImpl::CounterExporter final {
   const grpc_core::InstrumentMetadata::Description* const md_;
 };
 
+class OpenTelemetryPluginImpl::GaugeExporter final {
+ public:
+  explicit GaugeExporter(OpenTelemetryPluginImpl* impl,
+                         const grpc_core::InstrumentMetadata::Description* md)
+      : impl_(impl), md_(md) {}
+
+  void Export(opentelemetry::metrics::ObserverResult result) {
+    Sink sink(std::move(result), md_->shape);
+    impl_->QueryMetrics({md_->name}, sink);
+  }
+
+ private:
+  class Sink final : public grpc_core::MetricsSink {
+   public:
+    explicit Sink(opentelemetry::metrics::ObserverResult result,
+                  grpc_core::InstrumentMetadata::Shape shape)
+        : result_(std::move(result)), shape_(shape) {}
+    void Counter(grpc_core::InstrumentLabelList, absl::Span<const std::string>,
+                 absl::string_view, uint64_t) override {
+      LOG(FATAL) << "Expected a gauge, got a counter";
+    }
+    void UpDownCounter(grpc_core::InstrumentLabelList,
+                       absl::Span<const std::string>, absl::string_view,
+                       uint64_t) override {
+      LOG(FATAL) << "Expected a gauge, got an up-down counter";
+    }
+    void Int64Histogram(grpc_core::InstrumentLabelList,
+                        absl::Span<const std::string>, absl::string_view,
+                        grpc_core::Int64HistogramBuckets,
+                        absl::Span<const uint64_t>) override {
+      LOG(FATAL) << "Expected a gauge, got a histogram";
+    }
+    void DoubleHistogram(grpc_core::InstrumentLabelList,
+                         absl::Span<const std::string>, absl::string_view,
+                         grpc_core::DoubleHistogramBuckets,
+                         absl::Span<const uint64_t>) override {
+      LOG(FATAL) << "Expected a gauge, got a double histogram";
+    }
+    void DoubleGauge(grpc_core::InstrumentLabelList label_keys,
+                     absl::Span<const std::string> label_values,
+                     absl::string_view, double value) override {
+      GRPC_DCHECK(std::holds_alternative<
+                  grpc_core::InstrumentMetadata::DoubleGaugeShape>(shape_));
+      std::vector<std::string> label_key_strings;
+      label_key_strings.reserve(label_keys.size());
+      for (const auto& label : label_keys) {
+        label_key_strings.push_back(std::string(label.label()));
+      }
+      ExportedMetricKeyValueIterable labels_iterable(label_key_strings,
+                                                     label_values);
+      opentelemetry::nostd::get<opentelemetry::nostd::shared_ptr<
+          opentelemetry::metrics::ObserverResultT<double>>>(result_)
+          ->Observe(value, labels_iterable);
+    }
+    void IntGauge(grpc_core::InstrumentLabelList label_keys,
+                  absl::Span<const std::string> label_values, absl::string_view,
+                  int64_t value) override {
+      GRPC_DCHECK(
+          std::holds_alternative<grpc_core::InstrumentMetadata::IntGaugeShape>(
+              shape_));
+      std::vector<std::string> label_key_strings;
+      label_key_strings.reserve(label_keys.size());
+      for (const auto& label : label_keys) {
+        label_key_strings.push_back(std::string(label.label()));
+      }
+      ExportedMetricKeyValueIterable labels_iterable(label_key_strings,
+                                                     label_values);
+      opentelemetry::nostd::get<opentelemetry::nostd::shared_ptr<
+          opentelemetry::metrics::ObserverResultT<int64_t>>>(result_)
+          ->Observe(value, labels_iterable);
+    }
+    void UintGauge(grpc_core::InstrumentLabelList label_keys,
+                   absl::Span<const std::string> label_values,
+                   absl::string_view, uint64_t value) override {
+      GRPC_DCHECK(
+          std::holds_alternative<grpc_core::InstrumentMetadata::UintGaugeShape>(
+              shape_));
+      std::vector<std::string> label_key_strings;
+      label_key_strings.reserve(label_keys.size());
+      for (const auto& label : label_keys) {
+        label_key_strings.push_back(std::string(label.label()));
+      }
+      ExportedMetricKeyValueIterable labels_iterable(label_key_strings,
+                                                     label_values);
+      opentelemetry::nostd::get<opentelemetry::nostd::shared_ptr<
+          opentelemetry::metrics::ObserverResultT<int64_t>>>(result_)
+          ->Observe(static_cast<int64_t>(value), labels_iterable);
+    }
+
+   private:
+    const opentelemetry::metrics::ObserverResult result_;
+    const grpc_core::InstrumentMetadata::Shape shape_;
+  };
+
+  OpenTelemetryPluginImpl* const impl_;
+  const grpc_core::InstrumentMetadata::Description* const md_;
+};
+
 void OpenTelemetryPluginImpl::QueryMetrics(
     absl::Span<const absl::string_view> metrics, grpc_core::MetricsSink& sink) {
   grpc_core::MetricsQuery()
@@ -750,9 +849,12 @@ OpenTelemetryPluginImpl::OpenTelemetryPluginImpl(
     if (grpc_core::IsOtelExportTelemetryDomainsEnabled()) {
       // gRPC metrics.
       absl::flat_hash_set<std::string> labels;
+      std::vector<const grpc_core::InstrumentMetadata::Description*>
+          enabled_metrics;
       grpc_core::InstrumentMetadata::ForEachInstrument(
           [&](const grpc_core::InstrumentMetadata::Description* description) {
             if (!metrics.contains(description->name)) return;
+            enabled_metrics.push_back(description);
             for (const auto& label : description->domain->label_names()) {
               if (!internal::IsOpenTelemetryLabelOptional(label.label()) ||
                   optional_label_keys.find(label.label()) !=
@@ -760,55 +862,75 @@ OpenTelemetryPluginImpl::OpenTelemetryPluginImpl(
                 labels.insert(std::string(label.label()));
               }
             }
-            grpc_core::Match(
-                description->shape,
-                [&](grpc_core::InstrumentMetadata::CounterShape) {
-                  auto instrument = meter->CreateInt64ObservableCounter(
-                      std::string(description->name),
-                      std::string(description->description),
-                      std::string(description->unit));
-                  exporter_callbacks_.push_back(
-                      std::make_unique<ExporterCallbackImpl<CounterExporter>>(
-                          instrument, this, description));
-                },
-                [&](grpc_core::InstrumentMetadata::UpDownCounterShape) {
-                  auto instrument = meter->CreateInt64ObservableUpDownCounter(
-                      std::string(description->name),
-                      std::string(description->description),
-                      std::string(description->unit));
-                  exporter_callbacks_.push_back(
-                      std::make_unique<ExporterCallbackImpl<CounterExporter>>(
-                          instrument, this, description));
-                },
-                [&](grpc_core::InstrumentMetadata::DoubleGaugeShape) {
-                  LOG(FATAL) << "Double gauge shape is not supported yet";
-                },
-                [&](grpc_core::InstrumentMetadata::IntGaugeShape) {
-                  LOG(FATAL) << "Int gauge shape is not supported yet";
-                },
-                [&](grpc_core::InstrumentMetadata::UintGaugeShape) {
-                  LOG(FATAL) << "Uint gauge shape is not supported yet";
-                },
-                [&](grpc_core::InstrumentMetadata::Int64HistogramShape) {
-                  uint64_histograms_.emplace(
-                      description, meter->CreateUInt64Histogram(
-                                       std::string(description->name),
-                                       std::string(description->description),
-                                       std::string(description->unit)));
-                },
-                [&](grpc_core::InstrumentMetadata::DoubleHistogramShape) {
-                  double_histograms_.emplace(
-                      description, meter->CreateDoubleHistogram(
-                                       std::string(description->name),
-                                       std::string(description->description),
-                                       std::string(description->unit)));
-                });
           });
       grpc_core::InstrumentLabelSet label_set;
       for (const auto& label : labels) {
         label_set.Set(grpc_core::InstrumentLabel(label));
       }
       collection_scope_ = grpc_core::CreateCollectionScope({}, label_set);
+      for (const auto* description : enabled_metrics) {
+        grpc_core::Match(
+            description->shape,
+            [&](grpc_core::InstrumentMetadata::CounterShape) {
+              auto instrument = meter->CreateInt64ObservableCounter(
+                  std::string(description->name),
+                  std::string(description->description),
+                  std::string(description->unit));
+              exporter_callbacks_.push_back(
+                  std::make_unique<ExporterCallbackImpl<CounterExporter>>(
+                      instrument, this, description));
+            },
+            [&](grpc_core::InstrumentMetadata::UpDownCounterShape) {
+              auto instrument = meter->CreateInt64ObservableUpDownCounter(
+                  std::string(description->name),
+                  std::string(description->description),
+                  std::string(description->unit));
+              exporter_callbacks_.push_back(
+                  std::make_unique<ExporterCallbackImpl<CounterExporter>>(
+                      instrument, this, description));
+            },
+            [&](grpc_core::InstrumentMetadata::DoubleGaugeShape) {
+              auto instrument = meter->CreateDoubleObservableGauge(
+                  std::string(description->name),
+                  std::string(description->description),
+                  std::string(description->unit));
+              exporter_callbacks_.push_back(
+                  std::make_unique<ExporterCallbackImpl<GaugeExporter>>(
+                      std::move(instrument), this, description));
+            },
+            [&](grpc_core::InstrumentMetadata::IntGaugeShape) {
+              auto instrument = meter->CreateInt64ObservableGauge(
+                  std::string(description->name),
+                  std::string(description->description),
+                  std::string(description->unit));
+              exporter_callbacks_.push_back(
+                  std::make_unique<ExporterCallbackImpl<GaugeExporter>>(
+                      std::move(instrument), this, description));
+            },
+            [&](grpc_core::InstrumentMetadata::UintGaugeShape) {
+              auto instrument = meter->CreateInt64ObservableGauge(
+                  std::string(description->name),
+                  std::string(description->description),
+                  std::string(description->unit));
+              exporter_callbacks_.push_back(
+                  std::make_unique<ExporterCallbackImpl<GaugeExporter>>(
+                      std::move(instrument), this, description));
+            },
+            [&](grpc_core::InstrumentMetadata::Int64HistogramShape) {
+              uint64_histograms_.emplace(
+                  description, meter->CreateUInt64Histogram(
+                                   std::string(description->name),
+                                   std::string(description->description),
+                                   std::string(description->unit)));
+            },
+            [&](grpc_core::InstrumentMetadata::DoubleHistogramShape) {
+              double_histograms_.emplace(
+                  description, meter->CreateDoubleHistogram(
+                                   std::string(description->name),
+                                   std::string(description->description),
+                                   std::string(description->unit)));
+            });
+      }
     }
     // Non-per-call metrics.
     grpc_core::GlobalInstrumentsRegistry::ForEach(
@@ -920,6 +1042,7 @@ OpenTelemetryPluginImpl::OpenTelemetryPluginImpl(
 }
 
 OpenTelemetryPluginImpl::~OpenTelemetryPluginImpl() {
+  exporter_callbacks_.clear();
   for (const auto& instrument_data : instruments_data_) {
     grpc_core::Match(
         instrument_data.instrument, [](const Disabled&) {},

@@ -274,6 +274,7 @@ class OpenTelemetryPluginImpl
   template <class Exporter>
   class ExporterCallbackImpl;
   class CounterExporter;
+  class GaugeExporter;
   class ExportedMetricKeyValueIterable;
 
   // Creates a convenience wrapper to help iterate over only those plugin
@@ -609,7 +610,6 @@ class OpenTelemetryPluginImpl
   absl::AnyInvocable<bool(
       const OpenTelemetryPluginBuilder::ChannelScope& /*scope*/) const>
       channel_scope_filter_;
-  std::vector<std::unique_ptr<ExporterCallback>> exporter_callbacks_;
   absl::flat_hash_map<
       const grpc_core::InstrumentMetadata::Description*,
       std::unique_ptr<opentelemetry::metrics::Histogram<uint64_t>>>
@@ -619,6 +619,7 @@ class OpenTelemetryPluginImpl
       std::unique_ptr<opentelemetry::metrics::Histogram<double>>>
       double_histograms_;
   grpc_core::RefCountedPtr<grpc_core::CollectionScope> collection_scope_;
+  std::vector<std::unique_ptr<ExporterCallback>> exporter_callbacks_;
 };
 
 class GrpcTextMapCarrier
