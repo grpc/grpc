@@ -20,10 +20,10 @@
 #include <grpc/credentials.h>
 #include <grpc/grpc.h>
 #include <grpc/grpc_security.h>
-#include <grpc/support/alloc.h>
 #include <grpc/support/port_platform.h>
 #include <stddef.h>
 
+#include <atomic>
 #include <memory>
 #include <utility>
 
@@ -34,7 +34,9 @@
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/ref_counted_ptr.h"
+#include "src/core/util/sync.h"
 #include "src/core/util/useful.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/strings/string_view.h"
 
 // --- grpc_auth_context ---
@@ -42,12 +44,6 @@
 // High level authentication context object. Can optionally be chained.
 
 // Property names are always NULL terminated.
-
-struct grpc_auth_property_array {
-  grpc_auth_property* array = nullptr;
-  size_t count = 0;
-  size_t capacity = 0;
-};
 
 void grpc_auth_property_reset(grpc_auth_property* property);
 
@@ -81,20 +77,13 @@ struct grpc_auth_context
                 : nullptr),
         chained_(std::move(chained)) {
     if (chained_ != nullptr) {
-      peer_identity_property_name_ = chained_->peer_identity_property_name_;
+      peer_identity_property_name_.store(
+          chained_->peer_identity_property_name(), std::memory_order_relaxed);
     }
     connection_context_ = grpc_core::ConnectionContext::Create();
   }
 
-  ~grpc_auth_context() {
-    chained_.reset(DEBUG_LOCATION, "chained");
-    if (properties_.array != nullptr) {
-      for (size_t i = 0; i < properties_.count; i++) {
-        grpc_auth_property_reset(&properties_.array[i]);
-      }
-      gpr_free(properties_.array);
-    }
-  }
+  ~grpc_auth_context();
 
   static absl::string_view ChannelArgName() { return GRPC_AUTH_CONTEXT_ARG; }
   static int ChannelArgsCompare(const grpc_auth_context* a,
@@ -103,26 +92,29 @@ struct grpc_auth_context
   }
 
   const grpc_auth_context* chained() const { return chained_.get(); }
-  const grpc_auth_property_array& properties() const { return properties_; }
 
   grpc_core::ConnectionContext* connection_context() const {
     return connection_context_.get();
   }
 
   bool is_authenticated() const {
-    return peer_identity_property_name_ != nullptr;
+    return peer_identity_property_name() != nullptr;
   }
   const char* peer_identity_property_name() const {
-    return peer_identity_property_name_;
+    return peer_identity_property_name_.load(std::memory_order_acquire);
   }
   void set_peer_identity_property_name(const char* name) {
-    peer_identity_property_name_ = name;
+    peer_identity_property_name_.store(name, std::memory_order_release);
   }
   void set_extension(std::unique_ptr<Extension> extension) {
     extension_ = std::move(extension);
   }
 
-  void ensure_capacity();
+  // Returns the next property at or after global position `*index` (filtering
+  // by `name` if non-null), advancing `*index` past every examined property
+  // whether or not it matches.
+  const grpc_auth_property* next_property(size_t* index,
+                                          const char* name) const;
   void add_property(const char* name, const char* value, size_t value_length);
   void add_cstring_property(const char* name, const char* value);
   absl::string_view protocol() const { return protocol_; }
@@ -131,9 +123,14 @@ struct grpc_auth_context
   std::optional<bool> CompareAuthContext(const grpc_auth_context* other);
 
  private:
+  struct PropertyChunk;
+
   grpc_core::RefCountedPtr<grpc_auth_context> chained_;
-  grpc_auth_property_array properties_;
-  const char* peer_identity_property_name_ = nullptr;
+  // Serializes add_property() writers; readers traverse head_ lock-free.
+  grpc_core::Mutex mu_;
+  std::atomic<PropertyChunk*> head_{nullptr};
+  PropertyChunk* tail_ ABSL_GUARDED_BY(mu_) = nullptr;
+  std::atomic<const char*> peer_identity_property_name_{nullptr};
   std::unique_ptr<Extension> extension_;
   grpc_core::OrphanablePtr<grpc_core::ConnectionContext> connection_context_;
   std::string protocol_;
