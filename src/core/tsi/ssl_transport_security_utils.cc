@@ -19,6 +19,7 @@
 #include "src/core/tsi/ssl_transport_security_utils.h"
 
 #include <grpc/support/port_platform.h>
+#include <limits.h>
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
 #include <openssl/ec.h>
@@ -43,6 +44,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 
 namespace tsi {
 
@@ -410,12 +412,24 @@ absl::StatusOr<std::string> AkidFromCrl(X509_CRL* crl) {
   return ret;
 }
 
+absl::StatusOr<int> PemLengthToBioInt(size_t size, absl::string_view label) {
+  if (size > static_cast<size_t>(INT_MAX)) {
+    return absl::InvalidArgumentError(absl::StrCat(label, " is too large."));
+  }
+  return static_cast<int>(size);
+}
+
 absl::StatusOr<std::vector<X509*>> ParsePemCertificateChain(
     absl::string_view cert_chain_pem) {
   if (cert_chain_pem.empty()) {
     return absl::InvalidArgumentError("Cert chain PEM is empty.");
   }
-  BIO* in = BIO_new_mem_buf(cert_chain_pem.data(), cert_chain_pem.size());
+  absl::StatusOr<int> pem_size =
+      PemLengthToBioInt(cert_chain_pem.size(), "Cert chain PEM");
+  if (!pem_size.ok()) {
+    return pem_size.status();
+  }
+  BIO* in = BIO_new_mem_buf(cert_chain_pem.data(), *pem_size);
   if (in == nullptr) {
     return absl::InternalError("BIO_new_mem_buf failed.");
   }
@@ -448,7 +462,12 @@ absl::StatusOr<std::vector<X509*>> ParsePemCertificateChain(
 
 absl::StatusOr<EVP_PKEY*> ParsePemPrivateKey(
     absl::string_view private_key_pem) {
-  BIO* in = BIO_new_mem_buf(private_key_pem.data(), private_key_pem.size());
+  absl::StatusOr<int> pem_size =
+      PemLengthToBioInt(private_key_pem.size(), "Private key PEM");
+  if (!pem_size.ok()) {
+    return pem_size.status();
+  }
+  BIO* in = BIO_new_mem_buf(private_key_pem.data(), *pem_size);
   if (in == nullptr) {
     return absl::InvalidArgumentError("Private key PEM is empty.");
   }

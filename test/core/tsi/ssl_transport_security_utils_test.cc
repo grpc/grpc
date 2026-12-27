@@ -24,6 +24,7 @@
 #include <openssl/x509.h>
 
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -829,6 +830,30 @@ TEST_F(CrlUtils, CrlAkidNullptr) {
 TEST(ParsePemCertificateChainTest, EmptyPem) {
   EXPECT_EQ(ParsePemCertificateChain(/*cert_chain_pem=*/"").status(),
             absl::InvalidArgumentError("Cert chain PEM is empty."));
+}
+
+TEST(PemLengthToBioIntTest, AcceptsSizesUpToIntMax) {
+  auto zero = tsi::PemLengthToBioInt(0, "Cert chain PEM");
+  ASSERT_TRUE(zero.ok());
+  EXPECT_EQ(*zero, 0);
+  auto one = tsi::PemLengthToBioInt(1, "Private key PEM");
+  ASSERT_TRUE(one.ok());
+  EXPECT_EQ(*one, 1);
+  auto int_max =
+      tsi::PemLengthToBioInt(static_cast<size_t>(INT_MAX), "Cert chain PEM");
+  ASSERT_TRUE(int_max.ok());
+  EXPECT_EQ(*int_max, INT_MAX);
+}
+
+TEST(PemLengthToBioIntTest, RejectsSizesAboveIntMax) {
+  EXPECT_EQ(
+      tsi::PemLengthToBioInt(static_cast<size_t>(INT_MAX) + 1, "Cert chain PEM")
+          .status(),
+      absl::InvalidArgumentError("Cert chain PEM is too large."));
+  EXPECT_EQ(
+      tsi::PemLengthToBioInt(static_cast<size_t>(UINT_MAX), "Private key PEM")
+          .status(),
+      absl::InvalidArgumentError("Private key PEM is too large."));
 }
 
 TEST(ParsePemCertificateChainTest, InvalidPem) {
