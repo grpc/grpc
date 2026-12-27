@@ -268,6 +268,20 @@ TEST_F(AuthorizationMatchersTest, HeaderAuthorizationMatcherFailedMatch) {
   EXPECT_FALSE(matcher.Matches(args));
 }
 
+TEST_F(AuthorizationMatchersTest, HeaderAuthorizationMatcherBinaryHeader) {
+  args_.AddPairToMetadata("key-bin", "admins");
+  EvaluateArgs args = args_.MakeEvaluateArgs();
+  auto matches = [&](HeaderMatcher::Type type, absl::string_view value) {
+    return HeaderAuthorizationMatcher(
+               HeaderMatcher::Create(/*name=*/"key-bin", type, value).value())
+        .Matches(args);
+  };
+  // Binary headers are matched in their base64-encoded form.
+  EXPECT_TRUE(matches(HeaderMatcher::Type::kExact, "YWRtaW5z"));
+  EXPECT_TRUE(matches(HeaderMatcher::Type::kPrefix, "YWRt"));
+  EXPECT_FALSE(matches(HeaderMatcher::Type::kExact, "admins"));
+}
+
 TEST_F(AuthorizationMatchersTest, HeaderAuthorizationMatcherMethodSuccess) {
   args_.AddPairToMetadata(":method", "GET");
   EvaluateArgs args = args_.MakeEvaluateArgs();

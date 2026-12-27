@@ -83,6 +83,43 @@ TEST_F(EvaluateArgsTest, GetHeaderValueSuccess) {
   EXPECT_EQ(value.value(), "value123");
 }
 
+TEST_F(EvaluateArgsTest, GetHeaderValueBinaryHeader) {
+  util_.AddPairToMetadata("key-bin", "admins");
+  util_.AddPairToMetadata("padding-bin", "admin");
+  util_.AddPairToMetadata("bytes-bin", "\xff\x01\x02");
+  util_.AddPairToMetadata("empty-bin", "");
+  util_.AddPairToMetadata("not-binary", "admins");
+  EvaluateArgs args = util_.MakeEvaluateArgs();
+  std::string concatenated_value;
+  EXPECT_EQ(args.GetHeaderValue("key-bin", &concatenated_value), "YWRtaW5z");
+  // Without padding.
+  EXPECT_EQ(args.GetHeaderValue("padding-bin", &concatenated_value), "YWRtaW4");
+  EXPECT_EQ(args.GetHeaderValue("bytes-bin", &concatenated_value), "/wEC");
+  EXPECT_EQ(args.GetHeaderValue("empty-bin", &concatenated_value), "");
+  EXPECT_EQ(args.GetHeaderValue("not-binary", &concatenated_value), "admins");
+  EXPECT_EQ(args.GetHeaderValue("absent-bin", &concatenated_value),
+            std::nullopt);
+}
+
+TEST_F(EvaluateArgsTest, GetHeaderValueRepeatedBinaryHeader) {
+  util_.AddPairToMetadata("key-bin", "admin");
+  util_.AddPairToMetadata("other-bin", "other");
+  util_.AddPairToMetadata("key-bin", "a,b");
+  EvaluateArgs args = util_.MakeEvaluateArgs();
+  std::string concatenated_value;
+  // Every value is encoded on its own.
+  EXPECT_EQ(args.GetHeaderValue("key-bin", &concatenated_value),
+            "YWRtaW4,YSxi");
+}
+
+TEST_F(EvaluateArgsTest, GetHeaderValueBinaryHeaderWithTrait) {
+  util_.AddPairToMetadata("grpc-trace-bin", "admins");
+  EvaluateArgs args = util_.MakeEvaluateArgs();
+  std::string concatenated_value;
+  EXPECT_EQ(args.GetHeaderValue("grpc-trace-bin", &concatenated_value),
+            "YWRtaW5z");
+}
+
 TEST_F(EvaluateArgsTest, GetHeaderValueAliasesHost) {
   util_.AddPairToMetadata(":authority", "test.google.com");
   EvaluateArgs args = util_.MakeEvaluateArgs();
