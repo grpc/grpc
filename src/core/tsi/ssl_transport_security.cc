@@ -3609,7 +3609,10 @@ tsi_result tsi_create_ssl_client_handshaker_factory_with_options(
 
   result = tsi_set_min_and_max_tls_versions(
       ssl_context, options->min_tls_version, options->max_tls_version);
-  if (result != TSI_OK) return result;
+  if (result != TSI_OK) {
+    SSL_CTX_free(ssl_context);
+    return result;
+  }
 
   impl = new tsi_ssl_client_handshaker_factory();
   tsi_ssl_handshaker_factory_init(&impl->base);
