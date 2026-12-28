@@ -3006,6 +3006,146 @@ TEST_F(ServerConnectionManagementTest,
   EXPECT_EQ(legacy_orphan_count, 1);
 }
 
+TEST_F(ServerConnectionManagementTest,
+       StartAfterShutdownSkipsStoppedListenersAndLegacyListener) {
+  // Plain TCP listener: ShutdownAndNotify() before Start() sets kStopped and
+  // schedules async FinishStop(). A subsequent Start() must not start the
+  // listener, clobber kStopped, or install legacy_listener_state_.
+  {
+    auto server = MakeOrphanable<Server>(args_);
+    int start_count = 0;
+    int orphan_count = 0;
+    server->AddListener(
+        MakeOrphanable<FakeListener>(&start_count, &orphan_count));
+    grpc_completion_queue* cq = grpc_completion_queue_create_for_next(nullptr);
+    server->RegisterCompletionQueue(cq);
+    {
+      ExecCtx exec_ctx;
+      server->ShutdownAndNotify(cq, reinterpret_cast<void*>(1));
+      // FinishStop() has not run yet (still in EventEngine run queue).
+      EXPECT_EQ(orphan_count, 0);
+      server->Start();
+    }
+    EXPECT_EQ(start_count, 0);
+    // LegacyAddConnection() must fail because legacy_listener_state_ was not
+    // installed after shutdown.
+    auto transport = MakeOrphanable<FakeServerTransport>();
+    auto transport_ref = transport->RefAsSubclass<FakeServerTransport>();
+    {
+      ExecCtx exec_ctx;
+      absl::Status status =
+          server->LegacyAddConnection(std::move(transport), nullptr, args_);
+      EXPECT_EQ(status.code(), absl::StatusCode::kUnavailable);
+    }
+    EXPECT_TRUE(transport_ref->orphaned());
+
+    event_engine_->DrainRunQueue();
+    EXPECT_EQ(orphan_count, 1);
+    EXPECT_TRUE(ServerTestPeer(server.get()).IsShutdownPublished());
+    grpc_event ev = grpc_completion_queue_next(
+        cq, gpr_inf_past(GPR_CLOCK_MONOTONIC), nullptr);
+    ASSERT_EQ(ev.type, GRPC_OP_COMPLETE);
+    EXPECT_EQ(ev.tag, reinterpret_cast<void*>(1));
+    EXPECT_TRUE(ev.success);
+    {
+      ExecCtx exec_ctx;
+      server.reset();
+    }
+    grpc_completion_queue_destroy(cq);
+  }
+
+  // xDS config-fetcher listener: ShutdownAndNotify() before Start() must not
+  // start a config watch or clobber kStopped.
+  {
+    auto config_fetcher = MakeRefCounted<FakeConfigFetcher>();
+    auto server = MakeOrphanable<Server>(
+        args_.SetObject<ServerConfigFetcher>(config_fetcher));
+    int start_count = 0;
+    int orphan_count = 0;
+    server->AddListener(
+        MakeOrphanable<FakeListener>(&start_count, &orphan_count));
+    grpc_completion_queue* cq = grpc_completion_queue_create_for_next(nullptr);
+    server->RegisterCompletionQueue(cq);
+    {
+      ExecCtx exec_ctx;
+      server->ShutdownAndNotify(cq, reinterpret_cast<void*>(2));
+      server->Start();
+    }
+    EXPECT_EQ(start_count, 0);
+    EXPECT_EQ(config_fetcher->watcher(), nullptr);
+    EXPECT_EQ(config_fetcher->cancel_watch_count(), 0);
+
+    event_engine_->DrainRunQueue();
+    EXPECT_EQ(orphan_count, 1);
+    EXPECT_EQ(config_fetcher->cancel_watch_count(), 0);
+    EXPECT_TRUE(ServerTestPeer(server.get()).IsShutdownPublished());
+    grpc_event ev = grpc_completion_queue_next(
+        cq, gpr_inf_past(GPR_CLOCK_MONOTONIC), nullptr);
+    ASSERT_EQ(ev.type, GRPC_OP_COMPLETE);
+    EXPECT_EQ(ev.tag, reinterpret_cast<void*>(2));
+    EXPECT_TRUE(ev.success);
+    {
+      ExecCtx exec_ctx;
+      server.reset();
+    }
+    grpc_completion_queue_destroy(cq);
+  }
+}
+
+TEST_F(ServerConnectionManagementTest,
+       DrainConnectionsOrphansHandshakingAsynchronously) {
+  // Verifies that DrainConnectionsLocked() orphans handshaking connections
+  // asynchronously outside Server::mu_global_, so an Orphan() implementation
+  // that synchronously calls ListenerState::OnHandshakeDone() cannot deadlock.
+  class ReenteringHandshakingConnection final : public Orphanable {
+   public:
+    ReenteringHandshakingConnection(Server::ListenerState* listener_state,
+                                    ChannelArgs args, bool* orphaned)
+        : listener_state_(listener_state),
+          args_(std::move(args)),
+          orphaned_(orphaned) {}
+
+    void Orphan() override {
+      *orphaned_ = true;
+      listener_state_->OnHandshakeDone(this, /*transport=*/nullptr, nullptr,
+                                       args_);
+      delete this;
+    }
+
+   private:
+    Server::ListenerState* listener_state_;
+    ChannelArgs args_;
+    bool* orphaned_;
+  };
+
+  ServerTestPeer peer(server_.get());
+  ASSERT_TRUE(listener_state_->connection_quota()->AllowIncomingConnection(
+      listener_state_->memory_quota(), "peer"));
+  bool orphaned = false;
+  auto hs = MakeOrphanable<ReenteringHandshakingConnection>(listener_state_,
+                                                            args_, &orphaned);
+  ASSERT_TRUE(
+      listener_state_->AddHandshakingConnection(std::move(hs), args_, nullptr)
+          .has_value());
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      1);
+
+  peer.DrainConnections(listener_state_, "config update",
+                        Duration::Seconds(10));
+  // Orphan() must NOT run synchronously while mu_global_ is held.
+  EXPECT_FALSE(orphaned);
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      1);
+
+  event_engine_->DrainRunQueue();
+  EXPECT_TRUE(orphaned);
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      0);
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace grpc_core

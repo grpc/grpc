@@ -248,27 +248,42 @@ Server::ListenerState::ListenerState(RefCountedPtr<Server> server,
 void Server::ListenerState::Start() {
   GRPC_TRACE_LOG(server, INFO) << "[server " << server_.get()
                                << " listener_state " << this << "] Start()";
-  if (listener_ != nullptr && server_->config_fetcher() != nullptr) {
-    if (IsServerConnectionManagementEnabled()) {
-      MutexLock lock(server_->mu_global_);
-      GRPC_DCHECK(state_ == State::kInit);
-      state_ = State::kAwaitingInitialConfig;
+  if (!IsServerConnectionManagementEnabled()) {
+    if (listener_ != nullptr && server_->config_fetcher() != nullptr) {
+      auto watcher = std::make_unique<ConfigFetcherWatcher>(this);
+      config_fetcher_watcher_ = watcher.get();
+      server_->config_fetcher()->StartWatch(
+          grpc_sockaddr_to_string(listener_->resolved_address(), false).value(),
+          std::move(watcher));
+    } else {
+      {
+        MutexLock lock(mu_);
+        started_ = true;
+        is_serving_ = true;
+      }
+      if (listener_ != nullptr) listener_->Start();
     }
-    auto watcher = std::make_unique<ConfigFetcherWatcher>(this);
-    config_fetcher_watcher_ = watcher.get();
+    return;
+  }
+  std::unique_ptr<ConfigFetcherWatcher> watcher;
+  {
+    MutexLock lock(server_->mu_global_);
+    if (state_ == State::kStopped) return;
+    GRPC_DCHECK(state_ == State::kInit);
+    if (listener_ != nullptr && server_->config_fetcher() != nullptr) {
+      state_ = State::kAwaitingInitialConfig;
+      watcher = std::make_unique<ConfigFetcherWatcher>(this);
+      config_fetcher_watcher_ = watcher.get();
+    } else {
+      state_ = State::kStarted;
+    }
+  }
+  if (watcher != nullptr) {
     server_->config_fetcher()->StartWatch(
         grpc_sockaddr_to_string(listener_->resolved_address(), false).value(),
         std::move(watcher));
-  } else {
-    if (IsServerConnectionManagementEnabled()) {
-      MutexLock lock(server_->mu_global_);
-      state_ = State::kStarted;
-    } else {
-      MutexLock lock(mu_);
-      started_ = true;
-      is_serving_ = true;
-    }
-    if (listener_ != nullptr) listener_->Start();
+  } else if (listener_ != nullptr) {
+    listener_->Start();
   }
 }
 
@@ -698,8 +713,16 @@ void Server::ListenerState::DrainConnectionsLocked(absl::string_view reason,
       << " active connections";
   const Timestamp deadline = Timestamp::Now() + grace_period;
   last_drain_deadline_ = deadline;
-  // For handshaking connections, orphan them immediately.
-  handshaking_connections_.clear();
+  // For handshaking connections, orphan them asynchronously outside mu_global_
+  // so an inline Orphan() cannot re-enter mu_global_ or invert locks.
+  if (!handshaking_connections_.empty()) {
+    server_->event_engine_->Run([handshaking_connections = std::move(
+                                     handshaking_connections_)]() mutable {
+      ExecCtx exec_ctx;
+      handshaking_connections.clear();  // While ExecCtx is in scope.
+    });
+    handshaking_connections_.clear();
+  }
   // If there are any active connections, start draining them.
   if (active_connections_.empty()) return;
   server_->StartDrainingConnectionsLocked(std::move(active_connections_),
@@ -1998,7 +2021,9 @@ void Server::Start() {
   }
   {
     MutexLock lock(mu_global_);
-    legacy_listener_state_ = std::move(legacy_listener_state);
+    if (IsServerConnectionManagementEnabled() && !ShutdownCalled()) {
+      legacy_listener_state_ = std::move(legacy_listener_state);
+    }
     starting_ = true;
   }
   // Register the interested parties from the config fetcher to the cq pollsets
