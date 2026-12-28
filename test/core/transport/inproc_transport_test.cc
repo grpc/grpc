@@ -532,6 +532,179 @@ TEST_F(LegacyInprocTransportTest,
 }
 
 TEST_F(LegacyInprocTransportTest,
+       CloseDefersShutdownStateUntilInFlightAcceptStreamReturns) {
+  class AtomicShutdownWatcher final : public ConnectivityStateWatcherInterface {
+   public:
+    explicit AtomicShutdownWatcher(std::atomic<int>* shutdown_count)
+        : shutdown_count_(shutdown_count) {}
+
+    void Notify(grpc_connectivity_state new_state,
+                const absl::Status& /*status*/) override {
+      if (new_state == GRPC_CHANNEL_SHUTDOWN) {
+        shutdown_count_->fetch_add(1, std::memory_order_acq_rel);
+      }
+    }
+
+   private:
+    std::atomic<int>* shutdown_count_;
+  };
+
+  // Subtest 1: Server-side close (GOAWAY + disconnect) with two concurrent
+  // in-flight accept_stream_cb calls must defer GRPC_CHANNEL_SHUTDOWN until
+  // both callbacks have returned.
+  {
+    auto pair = MakeLegacyInProcessTransportPair();
+    auto* client = pair.first->filter_stack_transport();
+    auto* server = pair.second->filter_stack_transport();
+    ASSERT_NE(client, nullptr);
+    ASSERT_NE(server, nullptr);
+
+    struct MultiAcceptContext {
+      FilterStackTransport* server;
+      std::atomic<int> next_slot{0};
+      std::atomic<int> exited_count{0};
+      absl::Notification entered[2];
+      absl::Notification release[2];
+      absl::Notification first_exited;
+      std::unique_ptr<TestLegacyStream> server_streams[2];
+    };
+    MultiAcceptContext ctx{server};
+    std::atomic<int> shutdown_count{0};
+
+    {
+      ExecCtx exec_ctx;
+      grpc_transport_op* watch_op = grpc_make_transport_op(nullptr);
+      watch_op->start_connectivity_watch_state = GRPC_CHANNEL_READY;
+      watch_op->start_connectivity_watch =
+          MakeOrphanable<AtomicShutdownWatcher>(&shutdown_count);
+      server->PerformOp(watch_op);
+
+      grpc_transport_op* accept_op = grpc_make_transport_op(nullptr);
+      accept_op->set_accept_stream = true;
+      accept_op->set_accept_stream_fn = [](void* user_data, Transport*,
+                                           const void* server_data) {
+        auto* ctx = static_cast<MultiAcceptContext*>(user_data);
+        int slot = ctx->next_slot.fetch_add(1, std::memory_order_acq_rel);
+        ctx->entered[slot].Notify();
+        ctx->release[slot].WaitForNotification();
+        ctx->server_streams[slot] =
+            std::make_unique<TestLegacyStream>(ctx->server, server_data);
+      };
+      accept_op->set_accept_stream_user_data = &ctx;
+      server->PerformOp(accept_op);
+    }
+
+    auto start_client_stream = [&]() {
+      ExecCtx exec_ctx;
+      TestLegacyStream client_stream(client, /*server_data=*/nullptr);
+      if (ctx.exited_count.fetch_add(1, std::memory_order_acq_rel) == 0) {
+        ctx.first_exited.Notify();
+      }
+      EXPECT_EQ(client_stream.RecvInitialMetadata().code(),
+                absl::StatusCode::kUnavailable);
+    };
+    std::thread t0(start_client_stream);
+    std::thread t1(start_client_stream);
+
+    ctx.entered[0].WaitForNotification();
+    ctx.entered[1].WaitForNotification();
+
+    // Close the server transport while both accept_stream_cb calls are active.
+    {
+      ExecCtx exec_ctx;
+      grpc_transport_op* goaway_op = grpc_make_transport_op(nullptr);
+      goaway_op->goaway_error = absl::UnavailableError("server shutdown");
+      server->PerformOp(goaway_op);
+
+      grpc_transport_op* disconnect_op = grpc_make_transport_op(nullptr);
+      disconnect_op->disconnect_with_error =
+          absl::UnavailableError("cancel all calls");
+      server->PerformOp(disconnect_op);
+    }
+    EXPECT_EQ(shutdown_count.load(std::memory_order_acquire), 0);
+
+    // Releasing only the first callback must still keep SHUTDOWN deferred.
+    ctx.release[0].Notify();
+    ctx.first_exited.WaitForNotification();
+    EXPECT_EQ(shutdown_count.load(std::memory_order_acquire), 0);
+
+    // Releasing the last callback publishes GRPC_CHANNEL_SHUTDOWN exactly once.
+    ctx.release[1].Notify();
+    t0.join();
+    t1.join();
+    EXPECT_EQ(shutdown_count.load(std::memory_order_acquire), 1);
+
+    {
+      ExecCtx exec_ctx;
+      ctx.server_streams[0].reset();
+      ctx.server_streams[1].reset();
+    }
+  }
+
+  // Subtest 2: Client-side Orphan() while accept_stream_cb is in flight must
+  // also defer server GRPC_CHANNEL_SHUTDOWN until accept_stream_cb returns.
+  {
+    auto pair = MakeLegacyInProcessTransportPair();
+    auto* client = pair.first->filter_stack_transport();
+    auto* server = pair.second->filter_stack_transport();
+    ASSERT_NE(client, nullptr);
+    ASSERT_NE(server, nullptr);
+
+    struct ClientOrphanContext {
+      FilterStackTransport* server;
+      absl::Notification entered;
+      absl::Notification client_orphaned;
+      std::atomic<int>* shutdown_count;
+      std::unique_ptr<TestLegacyStream> server_stream;
+    };
+    std::atomic<int> shutdown_count{0};
+    ClientOrphanContext ctx{server, {}, {}, &shutdown_count, nullptr};
+
+    {
+      ExecCtx exec_ctx;
+      grpc_transport_op* watch_op = grpc_make_transport_op(nullptr);
+      watch_op->start_connectivity_watch_state = GRPC_CHANNEL_READY;
+      watch_op->start_connectivity_watch =
+          MakeOrphanable<AtomicShutdownWatcher>(&shutdown_count);
+      server->PerformOp(watch_op);
+
+      grpc_transport_op* accept_op = grpc_make_transport_op(nullptr);
+      accept_op->set_accept_stream = true;
+      accept_op->set_accept_stream_fn = [](void* user_data, Transport*,
+                                           const void* server_data) {
+        auto* ctx = static_cast<ClientOrphanContext*>(user_data);
+        ctx->entered.Notify();
+        ctx->client_orphaned.WaitForNotification();
+        EXPECT_EQ(ctx->shutdown_count->load(std::memory_order_acquire), 0);
+        ctx->server_stream =
+            std::make_unique<TestLegacyStream>(ctx->server, server_data);
+      };
+      accept_op->set_accept_stream_user_data = &ctx;
+      server->PerformOp(accept_op);
+    }
+
+    std::thread orphan_thread([&]() {
+      ctx.entered.WaitForNotification();
+      {
+        ExecCtx exec_ctx;
+        pair.first.reset();
+      }
+      ctx.client_orphaned.Notify();
+    });
+
+    {
+      ExecCtx exec_ctx;
+      TestLegacyStream client_stream(client, /*server_data=*/nullptr);
+      EXPECT_EQ(shutdown_count.load(std::memory_order_acquire), 1);
+      EXPECT_EQ(client_stream.RecvInitialMetadata().code(),
+                absl::StatusCode::kUnavailable);
+      ctx.server_stream.reset();
+    }
+    orphan_thread.join();
+  }
+}
+
+TEST_F(LegacyInprocTransportTest,
        ClientOrphanAndDisconnectTransitionServerToShutdown) {
   // Verify client Orphan() transitions server transport to SHUTDOWN.
   {
