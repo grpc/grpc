@@ -30,6 +30,16 @@ cdef void _store_c_metadata(
     c_count[0] = 0
     c_metadata[0] = NULL
   else:
+    # Materialize the sequence exactly once before taking its length:
+    # a hostile sequence may report a len() that disagrees with what its
+    # iterator yields. Sizing the gpr_malloc below from len() while
+    # filling the array from the iterator overflows the buffer when len()
+    # under-reports (heap overflow, e.g. a metadata plugin returning
+    # len()==1 but yielding 5 pairs) and leaves uninitialized entries
+    # for core to read when len() over-reports (e.g. len()==1000 with
+    # only 2 real pairs). Taking len() of the materialized tuple makes
+    # the allocation and the iteration agree by construction.
+    metadata = tuple(metadata)
     metadatum_count = len(metadata)
     if metadatum_count == 0:
       c_count[0] = 0
