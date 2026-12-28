@@ -79,6 +79,21 @@ class ObservabilityPlugin(
     Any future methods added to this interface cannot have the
     @abc.abstractmethod annotation.
 
+    Trust boundary: an observability plugin is TRUSTED code that runs with
+    the full privilege of the hosting process. `create_client_call_tracer`
+    must return a PyCapsule created by the grpc_observability factory
+    wrapping a live `grpc_core::ClientCallTracerInterface` object (and
+    `create_server_call_tracer_factory` must return one wrapping a live
+    `grpc_core::ServerCallTracerFactory`). cygrpc validates ONLY the
+    capsule NAME via PyCapsule_GetPointer — it cannot validate the wrapped
+    pointer itself. A capsule wrapping any other pointer (for example the
+    address of an unrelated Python object) is undefined behavior: core
+    stores the pointer and virtual-calls through it when the call
+    completes, which segfaults the process. There is no safe way to check
+    an arbitrary C++ pointer from this layer, so a plugin that returns
+    anything other than a factory-created capsule is a programming error
+    with process-crash consequences, not a recoverable error.
+
     Attributes:
       _stats_enabled: A bool indicates whether tracing is enabled.
       _tracing_enabled: A bool indicates whether stats(metrics) is enabled.
@@ -101,6 +116,16 @@ class ObservabilityPlugin(
 
         The ClientCallTracer is an object which implements `grpc_core::ClientCallTracer`
         interface and wrapped in a PyCapsule using `client_call_tracer` as name.
+
+        The returned capsule MUST be one created by the grpc_observability
+        factory wrapping a live `grpc_core::ClientCallTracerInterface`
+        object. cygrpc checks only the capsule name, not the pointer: a
+        capsule wrapping any other pointer is handed to core unchecked and
+        virtual-called when the call completes, which segfaults the process
+        (see the trust-boundary note on the ObservabilityPlugin class). A
+        capsule wrapping a NULL pointer is rejected with ValueError at
+        call-creation time on the sync path (logged and skipped on the aio
+        path); any other invalid pointer cannot be detected at this layer.
 
         Args:
           method_name: The method name of the call in byte format.
@@ -147,6 +172,12 @@ class ObservabilityPlugin(
         The ServerCallTracerFactory is an object which implements
         `grpc_core::ServerCallTracerFactory` interface and wrapped in a PyCapsule
         using `server_call_tracer_factory` as name.
+
+        The same trust boundary as `create_client_call_tracer` applies:
+        the returned capsule MUST wrap a live
+        `grpc_core::ServerCallTracerFactory` created by the
+        grpc_observability factory. Only the capsule name is checked; a
+        capsule wrapping any other pointer is handed to core unchecked.
 
         Args:
           xds: Whether the server is xds server.

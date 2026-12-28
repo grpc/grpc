@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
 import platform
 import threading
 import time
 import unittest
 
+from grpc import _observability
 from grpc._cython import cygrpc
 
 from tests.unit import resources
@@ -40,6 +42,43 @@ def _metadata_plugin(context, callback):
         cygrpc.StatusCode.ok,
         b"",
     )
+
+
+class _WrongNameCallTracerPlugin(_observability.ObservabilityPlugin):
+    """Observability plugin returning a wrongly-named tracer capsule.
+
+    Regression helper for L969-C4: create_client_call_tracer returns a
+    PyCapsule named "not_a_tracer" (not "client_call_tracer"). The
+    wrapped pointer is a live bytes-object address that is never
+    dereferenced: PyCapsule_GetPointer must reject the capsule on its
+    name before _set_call_tracer is ever reached.
+    """
+
+    def __init__(self):
+        self._tracing_enabled = True
+        self._stats_enabled = True
+
+    def create_client_call_tracer(self, method_name, target):
+        ctypes.pythonapi.PyCapsule_New.restype = ctypes.py_object
+        ctypes.pythonapi.PyCapsule_New.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+        ]
+        return ctypes.pythonapi.PyCapsule_New(
+            ctypes.c_void_p(id(b"not-a-tracer")),
+            b"not_a_tracer",
+            None,
+        )
+
+    def save_trace_context(self, trace_id, span_id, is_sampled):
+        pass
+
+    def create_server_call_tracer_factory(self, xds=False):
+        return None
+
+    def record_rpc_latency(self, method, target, rpc_latency, status_code):
+        pass
 
 
 class TypeSmokeTest(unittest.TestCase):
@@ -88,6 +127,55 @@ class TypeSmokeTest(unittest.TestCase):
         cygrpc.MetadataPluginCallCredentials(
             _metadata_plugin, b"test plugin name!"
         )
+
+    def test_wrong_name_client_call_tracer_capsule_raises(self):
+        """A wrongly-named client_call_tracer capsule fails loudly at call creation.
+
+        Guard test for L969-C4: the capsule NAME is the only provenance
+        cygrpc can check on the tracer capsule (see the trust-boundary
+        note on ObservabilityPlugin in grpc/_observability.py), and
+        PyCapsule_GetPointer enforces it. A plugin returning a capsule
+        under any other name must raise ValueError from integrated_call()
+        (sync path propagates) instead of reaching _set_call_tracer().
+        This pins the name-only validation boundary: it passes pre-fix
+        too (GetPointer already enforces the name), so it is a guard,
+        not a proof of the fix. The garbage-pointer face itself (lane
+        L969 leg K69b, rc=-11 x2 — right name, wrong pointer) has no
+        runnable reproducer: it aborts the test runner rather than
+        failing a test, and no pointer-value check at this layer can
+        detect it.
+        """
+        channel = cygrpc.Channel(b"[::]:0", (), None)
+        try:
+            _observability.set_plugin(_WrongNameCallTracerPlugin())
+            try:
+                with self.assertRaisesRegex(ValueError, "incorrect name"):
+                    channel.integrated_call(
+                        0,
+                        b"/t/M",
+                        None,
+                        time.time() + 30,
+                        None,
+                        None,
+                        [
+                            (
+                                [
+                                    cygrpc.SendInitialMetadataOperation(
+                                        (), _EMPTY_FLAGS
+                                    ),
+                                    cygrpc.ReceiveStatusOnClientOperation(
+                                        _EMPTY_FLAGS
+                                    ),
+                                ],
+                                "t",
+                            )
+                        ],
+                        None,
+                    )
+            finally:
+                _observability.set_plugin(None)
+        finally:
+            channel.close(cygrpc.StatusCode.ok, "test being torn down!")
 
     def testServerStartNoExplicitShutdown(self):
         server = cygrpc.Server(
