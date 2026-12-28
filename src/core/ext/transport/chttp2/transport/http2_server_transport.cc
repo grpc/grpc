@@ -846,8 +846,9 @@ auto Http2ServerTransport::ReadAndProcessOneFrame() {
 }
 
 void Http2ServerTransport::OnHandshakeReadBufferDrained() {
-  settings_->NotifyHandshakeReadBufferDrained();
-  MaybeSpawnWaitForSettingsTimeout();
+  if (settings_->NotifyHandshakeReadBufferDrained()) {
+    MaybeSpawnWaitForSettingsTimeout();
+  }
 }
 
 auto Http2ServerTransport::DrainHandshakeReadBuffer(
@@ -883,13 +884,18 @@ auto Http2ServerTransport::DrainHandshakeReadBuffer(
                       }));
             },
             [this, &remaining]() -> Poll<absl::Status> {
-              if (remaining < kFrameHeaderSize ||
+              Poll<absl::Status> poll_result =
+                  read_context_.MaybePauseReadLoop();
+              if (poll_result.pending() || remaining < kFrameHeaderSize ||
                   settings_->IsHandshakeReadBufferDrained()) {
+                // Either we finished draining the initial handshake buffer,
+                // processed the handshake SETTINGS ACK, or ReadLoop is about to
+                // pause waiting on EndpointWrite(). Arm the handshake settings
+                // timeout before blocking on network I/O so write backpressure
+                // cannot defer the timeout indefinitely.
                 remaining = 0;
                 OnHandshakeReadBufferDrained();
               }
-              Poll<absl::Status> poll_result =
-                  read_context_.MaybePauseReadLoop();
               if (poll_result.pending()) {
                 TriggerWriteCycleOrHandleError();
               }
