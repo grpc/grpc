@@ -138,6 +138,8 @@ cdef class Server:
 
   def register_completion_queue(
       self, CompletionQueue queue not None):
+    if self.c_server == NULL:
+      raise ValueError("the server has been destroyed")
     if self.is_started:
       raise ValueError("cannot register completion queues after start")
     with nogil:

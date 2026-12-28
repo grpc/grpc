@@ -84,6 +84,37 @@ class TypeSmokeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Test method anyway!"):
             channel.next_call_event()
 
+    def test_register_completion_queue_after_destroy(self):
+        """register_completion_queue() on a destroyed server raises instead
+        of crashing.
+
+        destroy() frees the C server and sets c_server to NULL. Without the
+        NULL check in register_completion_queue(), that pointer would be
+        passed to grpc_server_register_completion_queue() and segfault the
+        process. With it, ValueError is raised. A regression here crashes
+        the test runner rather than failing this test.
+        """
+        server = cygrpc.Server((), False)
+        server.destroy()
+        completion_queue = cygrpc.CompletionQueue()
+        with self.assertRaisesRegex(ValueError, "destroyed"):
+            server.register_completion_queue(completion_queue)
+
+    def test_start_backup_queue_after_destroy(self):
+        """start(backup_queue=True) on a destroyed server raises instead of
+        crashing.
+
+        start() registers its backup shutdown queue through
+        register_completion_queue(), so the same NULL dereference is reached
+        through start(). With the NULL check in register_completion_queue(),
+        ValueError is raised. A regression here crashes the test runner
+        rather than failing this test.
+        """
+        server = cygrpc.Server((), False)
+        server.destroy()
+        with self.assertRaisesRegex(ValueError, "destroyed"):
+            server.start(backup_queue=True)
+
     def test_metadata_plugin_call_credentials_up_down(self):
         cygrpc.MetadataPluginCallCredentials(
             _metadata_plugin, b"test plugin name!"
