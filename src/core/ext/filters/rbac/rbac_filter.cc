@@ -29,6 +29,7 @@
 #include "src/core/lib/transport/transport.h"
 #include "src/core/transport/auth_context.h"
 #include "src/core/util/latent_see.h"
+#include "src/core/util/ref_counted_ptr.h"
 #include "absl/status/status.h"
 
 namespace grpc_core {
@@ -49,7 +50,7 @@ const grpc_channel_filter RbacFilter::kFilterVtable =
 
 absl::StatusOr<std::unique_ptr<RbacFilter>> RbacFilter::Create(
     const ChannelArgs& args, ChannelFilter::Args filter_args) {
-  auto* auth_context = args.GetObject<grpc_auth_context>();
+  auto auth_context = args.GetObjectRef<grpc_auth_context>();
   if (auth_context == nullptr) {
     return GRPC_ERROR_CREATE("No auth context found");
   }
@@ -69,12 +70,14 @@ absl::StatusOr<std::unique_ptr<RbacFilter>> RbacFilter::Create(
   }
   return std::make_unique<RbacFilter>(
       DownCast<const Config&>(*filter_args.config()).rbac,
-      EvaluateArgs::PerChannelArgs(auth_context, args));
+      std::move(auth_context), args);
 }
 
 RbacFilter::RbacFilter(const Rbac& rbac,
-                       EvaluateArgs::PerChannelArgs per_channel_evaluate_args)
+                       RefCountedPtr<grpc_auth_context> auth_context,
+                       const ChannelArgs& args)
     : authorization_engine_(rbac),
-      per_channel_evaluate_args_(std::move(per_channel_evaluate_args)) {}
+      auth_context_(std::move(auth_context)),
+      per_channel_evaluate_args_(auth_context_.get(), args) {}
 
 }  // namespace grpc_core

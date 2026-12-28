@@ -93,19 +93,11 @@ void RegisterBuiltins(CoreConfiguration::Builder* builder) {
           ->RegisterFilter(GRPC_SERVER_CHANNEL, &Server::kServerTopFilter)
           .SkipV3();
 
-  auto& top_filter_server_virtual_reg =
-      builder->channel_init()
-          ->RegisterFilter(GRPC_SERVER_VIRTUAL_CHANNEL,
-                           &Server::kServerTopFilter)
-          .SkipV3();
-
   if (IsFixV3FilterStackServerSideOrderingEnabled()) {
     top_filter_server_reg.SinkToBottom().After(
         {LegacyMaxAgeFilter::kFilter.name});
-    top_filter_server_virtual_reg.SinkToBottom();
   } else {
     top_filter_server_reg.BeforeAll();
-    top_filter_server_virtual_reg.BeforeAll();
   }
 
   auto& server_config_selector_interceptor_reg =

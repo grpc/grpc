@@ -30,18 +30,22 @@
 #include <grpc/status.h>
 #include <grpc/support/metrics.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "envoy/service/ext_proc/v3/external_processor.pb.h"
 #include "src/core/call/call_spine.h"
 #include "src/core/call/metadata.h"
 #include "src/core/client_channel/client_channel_args.h"
+#include "src/core/filter/ext_proc/ext_proc_messages.h"
 #include "src/core/filter/filter_args.h"
 #include "src/core/handshaker/endpoint_info/endpoint_info_handshaker.h"
 #include "src/core/lib/channel/channel_args.h"
@@ -132,6 +136,44 @@ MATCHER(HasOneSampleOfAtLeastTwoSeconds,
   *result_listener << "has " << total << " sample(s), " << below_two_seconds
                    << " of them below 2 seconds";
   return below_two_seconds == 0 && total == 1;
+}
+
+// Matches a ProcessingRequest that carries flow_control_init with the initial
+// window size for all four windows.
+MATCHER(HasFlowControlInit, "has flow_control_init with the initial windows") {
+  if (!arg.has_flow_control_init()) {
+    *result_listener << "has no flow_control_init";
+    return false;
+  }
+  const auto& init = arg.flow_control_init();
+  return ::testing::ExplainMatchResult(
+      ElementsAre(kExtProcInitialWindowSize, kExtProcInitialWindowSize,
+                  kExtProcInitialWindowSize, kExtProcInitialWindowSize),
+      std::vector<int64_t>{init.initial_window_downstream_to_sidestream(),
+                           init.initial_window_sidestream_to_upstream(),
+                           init.initial_window_upstream_to_sidestream(),
+                           init.initial_window_sidestream_to_downstream()},
+      result_listener);
+}
+
+// Matches a ProcessingRequest that carries client_window_update with the given
+// increments.
+MATCHER_P2(HasClientWindowUpdate, sidestream_to_upstream,
+           sidestream_to_downstream,
+           "has client_window_update with the given increments") {
+  if (!arg.has_client_window_update()) {
+    *result_listener << "has no client_window_update";
+    return false;
+  }
+  const auto& update = arg.client_window_update();
+  *result_listener << "sidestream_to_upstream="
+                   << update.window_increment_sidestream_to_upstream()
+                   << ", sidestream_to_downstream="
+                   << update.window_increment_sidestream_to_downstream();
+  return update.window_increment_sidestream_to_upstream() ==
+             sidestream_to_upstream &&
+         update.window_increment_sidestream_to_downstream() ==
+             sidestream_to_downstream;
 }
 
 //
@@ -230,8 +272,11 @@ class ExtProcFilterTest : public FilterTest {
   }
 
   // Builds the chain [ExtProcFilter] -> backend, with the filter's side
-  // stream going to a fake transport.
-  void Init(ConfigBuilder builder, ChannelArgs args = ChannelArgs()) {
+  // stream going to a fake transport. If `auto_complete_side_stream_writes` is
+  // false, a write on the side stream completes only when the test calls
+  // CompleteSendMessageFromClient() on it.
+  void Init(ConfigBuilder builder, ChannelArgs args = ChannelArgs(),
+            bool auto_complete_side_stream_writes = true) {
     transport_factory_ = MakeRefCounted<FakeXdsTransportFactory>(
         [] {
           ADD_FAILURE() << "too many pending reads on ext_proc side stream";
@@ -239,6 +284,8 @@ class ExtProcFilterTest : public FilterTest {
         event_engine());
     // A failed call may leave requests the test never reads.
     transport_factory_->SetAbortOnUndrainedMessages(false);
+    transport_factory_->SetAutoCompleteMessagesFromClient(
+        auto_complete_side_stream_writes);
     absl::Status status;
     auto transport = transport_factory_->GetTransport(target_, &status);
     ASSERT_TRUE(status.ok()) << status;
@@ -2869,6 +2916,624 @@ FILTER_TEST(ExtProcFilterTest, ClientSideRequestAttributes) {
   PushServerTrailingMetadata(*backend,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
   EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
+}
+
+//
+// Flow control tests
+//
+
+FILTER_TEST(ExtProcFilterTest, FlowControlInitSentWithRequestHeaders) {
+  Init(ConfigBuilder().SetRequestHeaderMode(true).SetResponseHeaderMode(false));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(AllOf(MatchesRequestHeaders(_), HasFlowControlInit())));
+  side_stream->SendMessageToClient(
+      MakeRequestHeadersMutationResponse({}).SerializeAsString());
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  PushClientHalfClose(client);
+  EXPECT_THAT(PullClientMessage(*backend), IsEndOfStream());
+  PushServerInitialMetadata(*backend, NewServerMetadata());
+  EXPECT_TRUE(PullServerInitialMetadata(client).ok());
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
+}
+
+FILTER_TEST(ExtProcFilterTest, FlowControlInitSentWithRequestBody) {
+  Init(ConfigBuilder()
+           .SetRequestHeaderMode(false)
+           .SetResponseHeaderMode(false)
+           .SetRequestBodyMode(true));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  PushClientMessage(client, NewMessage(kMessage1));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(AllOf(MatchesRequestBody(kMessage1, !kEndOfStream),
+                             HasFlowControlInit())));
+  side_stream->SendMessageToClient(
+      MakeRequestBodyMutationResponse(kMessage1).SerializeAsString());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage1));
+  // Later requests do not carry flow_control_init.
+  PushClientMessage(client, NewMessage(kMessage2));
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(AllOf(MatchesRequestBody(kMessage2, !kEndOfStream),
+                             Not(HasFlowControlInit()))));
+  side_stream->SendMessageToClient(
+      MakeRequestBodyMutationResponse(kMessage2).SerializeAsString());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage2));
+  PushClientHalfClose(client);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(AllOf(MatchesRequestBody(kEmptyBody, kEndOfStream),
+                             Not(HasFlowControlInit()))));
+  side_stream->SendMessageToClient(
+      MakeRequestHalfCloseResponse().SerializeAsString());
+  EXPECT_THAT(PullClientMessage(*backend), IsEndOfStream());
+  PushServerInitialMetadata(*backend, NewServerMetadata());
+  EXPECT_TRUE(PullServerInitialMetadata(client).ok());
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
+}
+
+FILTER_TEST(ExtProcFilterTest, FlowControlInitSentWithResponseHeaders) {
+  Init(ConfigBuilder().SetRequestHeaderMode(false).SetResponseHeaderMode(true));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  PushServerInitialMetadata(*backend, NewServerMetadata());
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(AllOf(MatchesResponseHeaders(_), HasFlowControlInit())));
+  side_stream->SendMessageToClient(
+      MakeResponseHeadersMutationResponse({}).SerializeAsString());
+  EXPECT_TRUE(PullServerInitialMetadata(client).ok());
+  PushClientHalfClose(client);
+  EXPECT_THAT(PullClientMessage(*backend), IsEndOfStream());
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
+}
+
+FILTER_TEST(ExtProcFilterTest, FlowControlInitSentWithResponseBody) {
+  Init(ConfigBuilder()
+           .SetRequestHeaderMode(false)
+           .SetResponseHeaderMode(false)
+           .SetResponseBodyMode(true));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  PushServerInitialMetadata(*backend, NewServerMetadata());
+  EXPECT_TRUE(PullServerInitialMetadata(client).ok());
+  PushServerMessage(*backend, NewMessage(kMessage1));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(AllOf(MatchesResponseBody(kMessage1, !kEndOfStream),
+                             HasFlowControlInit())));
+  side_stream->SendMessageToClient(
+      MakeResponseBodyMutationResponse(kMessage1).SerializeAsString());
+  EXPECT_THAT(PullServerMessage(client), IsMessage(kMessage1));
+  PushClientHalfClose(client);
+  EXPECT_THAT(PullClientMessage(*backend), IsEndOfStream());
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
+}
+
+FILTER_TEST(ExtProcFilterTest, FlowControlInitSentWithResponseTrailers) {
+  Init(ConfigBuilder()
+           .SetRequestHeaderMode(false)
+           .SetResponseHeaderMode(false)
+           .SetResponseTrailerMode(true));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  PushServerInitialMetadata(*backend, NewServerMetadata());
+  EXPECT_TRUE(PullServerInitialMetadata(client).ok());
+  PushClientHalfClose(client);
+  EXPECT_THAT(PullClientMessage(*backend), IsEndOfStream());
+  PushServerTrailingMetadata(*backend,
+                             ServerMetadataFromStatus(GRPC_STATUS_OK));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(
+      GetNextSideStreamRequest(*side_stream),
+      Optional(AllOf(MatchesResponseTrailers(_), HasFlowControlInit())));
+  side_stream->SendMessageToClient(
+      MakeResponseTrailersMutationResponse({}).SerializeAsString());
+  EXPECT_EQ(PullServerTrailingStatus(client), absl::OkStatus());
+  WaitForAllPendingWork();
+}
+
+// In observability mode there is no ext_proc-level flow control: no flow
+// control fields are sent, and messages are not held when the window runs out.
+FILTER_TEST(ExtProcFilterTest, FlowControlNotUsedInObservabilityMode) {
+  Init(ConfigBuilder()
+           .SetObservabilityMode(true)
+           .SetRequestHeaderMode(true)
+           .SetResponseHeaderMode(false)
+           .SetRequestBodyMode(true));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  auto request = GetNextSideStreamRequest(*side_stream);
+  ASSERT_THAT(request, Optional(MatchesRequestHeaders(_)));
+  EXPECT_TRUE(request->observability_mode());
+  EXPECT_FALSE(request->has_flow_control_init());
+  EXPECT_FALSE(request->has_client_window_update());
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  // A message larger than the initial window would drive the window negative
+  // and hold the next message, if flow control applied.
+  const std::string large_message(kExtProcInitialWindowSize + 1000, 'x');
+  PushClientMessage(client, NewMessage(large_message));
+  request = GetNextSideStreamRequest(*side_stream);
+  ASSERT_THAT(request,
+              Optional(MatchesRequestBody(large_message, !kEndOfStream)));
+  EXPECT_FALSE(request->has_client_window_update());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(large_message));
+  PushClientMessage(client, NewMessage(kMessage2));
+  request = GetNextSideStreamRequest(*side_stream);
+  ASSERT_THAT(request, Optional(MatchesRequestBody(kMessage2, !kEndOfStream)));
+  EXPECT_FALSE(request->has_client_window_update());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage2));
+  WaitForAllPendingWork();
+}
+
+// In observability mode, a message is written to the side stream and forwarded
+// on the data plane in parallel, but the next message is not read until both
+// writes have completed, so that push-back on the side stream reaches the
+// sender.
+FILTER_TEST(
+    ExtProcFilterTest,
+    FlowControlObservabilityModeWritesToSideStreamAndDataPlaneInParallel) {
+  Init(ConfigBuilder()
+           .SetObservabilityMode(true)
+           .SetRequestHeaderMode(false)
+           .SetResponseHeaderMode(false)
+           .SetRequestBodyMode(true),
+       ChannelArgs(), /*auto_complete_side_stream_writes=*/false);
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  PushClientMessage(client, NewMessage(kMessage1));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesRequestBody(kMessage1, !kEndOfStream)));
+  // The side stream write has not completed, but the message is forwarded on
+  // the data plane anyway.
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage1));
+  // The next message is held until the side stream write completes, so it is
+  // not yet forwarded on the data plane.
+  PushClientMessage(client, NewMessage(kMessage2));
+  auto client_message = StartPullClientMessage(*backend);
+  event_engine()->TickUntilIdle();
+  EXPECT_TRUE(client_message().pending());
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  side_stream->CompleteSendMessageFromClient();
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesRequestBody(kMessage2, !kEndOfStream)));
+  // Now the message is forwarded on the data plane.
+  EXPECT_THAT(TickUntil(std::move(client_message)), IsMessage(kMessage2));
+  side_stream->CompleteSendMessageFromClient();
+  WaitForAllPendingWork();
+}
+
+// Window updates may be negative and must be applied immediately, which may
+// drive the available window negative.
+FILTER_TEST(ExtProcFilterTest, FlowControlNegativeServerWindowUpdate) {
+  Init(ConfigBuilder()
+           .SetRequestHeaderMode(false)
+           .SetResponseHeaderMode(false)
+           .SetRequestBodyMode(true)
+           .SetResponseBodyMode(true));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  PushClientMessage(client, NewMessage(kMessage1));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesRequestBody(kMessage1, !kEndOfStream)));
+  // Echo the message back along with a negative window update that drives
+  // the downstream_to_sidestream window negative.
+  ProcessingResponse response = MakeRequestBodyMutationResponse(kMessage1);
+  response.mutable_server_window_update()
+      ->set_window_increment_downstream_to_sidestream(
+          -kExtProcInitialWindowSize);
+  side_stream->SendMessageToClient(response.SerializeAsString());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage1));
+  // The window is now negative, so the next message is held. The window for
+  // the echoed message is below the update threshold, so it is not returned
+  // in a standalone update either.
+  PushClientMessage(client, NewMessage(kMessage2));
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  // The server-to-client direction has its own window, so server messages
+  // still flow while the client message is held. The window for the echoed
+  // client message is piggybacked on the server message.
+  PushServerInitialMetadata(*backend, NewServerMetadata());
+  EXPECT_TRUE(PullServerInitialMetadata(client).ok());
+  PushServerMessage(*backend, NewMessage(kMessage1));
+  EXPECT_THAT(
+      GetNextSideStreamRequest(*side_stream),
+      Optional(AllOf(MatchesResponseBody(kMessage1, !kEndOfStream),
+                     HasClientWindowUpdate(
+                         static_cast<int64_t>(std::strlen(kMessage1)), 0))));
+  side_stream->SendMessageToClient(
+      MakeResponseBodyMutationResponse(kMessage1).SerializeAsString());
+  EXPECT_THAT(PullServerMessage(client), IsMessage(kMessage1));
+  // The client message is still held.
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  // A positive update makes the window positive again and releases the
+  // message. The window for the echoed server message is piggybacked on it.
+  ProcessingResponse window_update;
+  window_update.mutable_server_window_update()
+      ->set_window_increment_downstream_to_sidestream(
+          kExtProcInitialWindowSize);
+  side_stream->SendMessageToClient(window_update.SerializeAsString());
+  EXPECT_THAT(
+      GetNextSideStreamRequest(*side_stream),
+      Optional(AllOf(MatchesRequestBody(kMessage2, !kEndOfStream),
+                     HasClientWindowUpdate(
+                         0, static_cast<int64_t>(std::strlen(kMessage1))))));
+  side_stream->SendMessageToClient(
+      MakeRequestBodyMutationResponse(kMessage2).SerializeAsString());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage2));
+  WaitForAllPendingWork();
+}
+
+// The filter returns window to the ext_proc server for a request message
+// received on the side stream once the message has been forwarded upstream.
+// A pending increment below kExtProcWindowUpdateThreshold is piggybacked on
+// the next request sent on the side stream; otherwise, it is sent right away
+// in a standalone ClientWindowUpdate request.
+FILTER_TEST(ExtProcFilterTest, FlowControlClientWindowUpdateForRequests) {
+  Init(ConfigBuilder()
+           .SetRequestHeaderMode(false)
+           .SetResponseHeaderMode(false)
+           .SetRequestBodyMode(true));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  // The window for a small message is not returned right away.
+  PushClientMessage(client, NewMessage(kMessage1));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  auto request = GetNextSideStreamRequest(*side_stream);
+  ASSERT_THAT(request, Optional(MatchesRequestBody(kMessage1, !kEndOfStream)));
+  EXPECT_FALSE(request->has_client_window_update());
+  side_stream->SendMessageToClient(
+      MakeRequestBodyMutationResponse(kMessage1).SerializeAsString());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage1));
+  // It is piggybacked on the next request.
+  const std::string large_message(kExtProcWindowUpdateThreshold + 1000, 'x');
+  PushClientMessage(client, NewMessage(large_message));
+  EXPECT_THAT(
+      GetNextSideStreamRequest(*side_stream),
+      Optional(AllOf(MatchesRequestBody(large_message, !kEndOfStream),
+                     HasClientWindowUpdate(
+                         static_cast<int64_t>(std::strlen(kMessage1)), 0))));
+  // The window for a large message is returned in a standalone update, but
+  // only once the message has been forwarded upstream.
+  side_stream->SendMessageToClient(
+      MakeRequestBodyMutationResponse(large_message).SerializeAsString());
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(large_message));
+  request = GetNextSideStreamRequest(*side_stream);
+  ASSERT_TRUE(request.has_value());
+  EXPECT_FALSE(request->has_request_body());
+  EXPECT_THAT(*request, HasClientWindowUpdate(
+                            static_cast<int64_t>(large_message.size()), 0));
+  // Nothing is left to return.
+  PushClientHalfClose(client);
+  request = GetNextSideStreamRequest(*side_stream);
+  ASSERT_THAT(request, Optional(MatchesRequestBody(kEmptyBody, kEndOfStream)));
+  EXPECT_FALSE(request->has_client_window_update());
+  side_stream->SendMessageToClient(
+      MakeRequestHalfCloseResponse().SerializeAsString());
+  EXPECT_THAT(PullClientMessage(*backend), IsEndOfStream());
+  WaitForAllPendingWork();
+}
+
+// Same as above, but for response messages, which use an independent window.
+// The window for a message is returned once it has been forwarded downstream.
+FILTER_TEST(ExtProcFilterTest, FlowControlClientWindowUpdateForResponses) {
+  Init(ConfigBuilder()
+           .SetRequestHeaderMode(false)
+           .SetResponseHeaderMode(false)
+           .SetResponseBodyMode(true));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  PushServerInitialMetadata(*backend, NewServerMetadata());
+  EXPECT_TRUE(PullServerInitialMetadata(client).ok());
+  // The window for a small message is not returned right away.
+  PushServerMessage(*backend, NewMessage(kMessage1));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  auto request = GetNextSideStreamRequest(*side_stream);
+  ASSERT_THAT(request, Optional(MatchesResponseBody(kMessage1, !kEndOfStream)));
+  EXPECT_FALSE(request->has_client_window_update());
+  side_stream->SendMessageToClient(
+      MakeResponseBodyMutationResponse(kMessage1).SerializeAsString());
+  EXPECT_THAT(PullServerMessage(client), IsMessage(kMessage1));
+  // It is piggybacked on the next request.
+  const std::string large_message(kExtProcWindowUpdateThreshold + 1000, 'x');
+  PushServerMessage(*backend, NewMessage(large_message));
+  EXPECT_THAT(
+      GetNextSideStreamRequest(*side_stream),
+      Optional(AllOf(MatchesResponseBody(large_message, !kEndOfStream),
+                     HasClientWindowUpdate(
+                         0, static_cast<int64_t>(std::strlen(kMessage1))))));
+  // The window for a large message is returned in a standalone update, but
+  // only once the message has been forwarded downstream.
+  side_stream->SendMessageToClient(
+      MakeResponseBodyMutationResponse(large_message).SerializeAsString());
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  EXPECT_THAT(PullServerMessage(client), IsMessage(large_message));
+  request = GetNextSideStreamRequest(*side_stream);
+  ASSERT_TRUE(request.has_value());
+  EXPECT_FALSE(request->has_response_body());
+  EXPECT_THAT(*request, HasClientWindowUpdate(
+                            0, static_cast<int64_t>(large_message.size())));
+  WaitForAllPendingWork();
+}
+
+// In GRPC body send mode a message may be sent whenever the window is
+// positive, even if the message is larger than the window. The window then
+// goes negative and the next message must wait for a window update.
+FILTER_TEST(ExtProcFilterTest,
+            FlowControlClientMessageLargerThanInitialWindow) {
+  Init(ConfigBuilder()
+           .SetRequestHeaderMode(false)
+           .SetResponseHeaderMode(false)
+           .SetRequestBodyMode(true));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  const std::string large_message(kExtProcInitialWindowSize + 1000, 'x');
+  PushClientMessage(client, NewMessage(large_message));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesRequestBody(large_message, !kEndOfStream)));
+  // Echo the message back without granting any window.
+  side_stream->SendMessageToClient(
+      MakeRequestBodyMutationResponse(large_message).SerializeAsString());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(large_message));
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(HasClientWindowUpdate(
+                  static_cast<int64_t>(large_message.size()), 0)));
+  // The downstream_to_sidestream window is now negative, so the next message
+  // is held until the ext_proc server grants more window.
+  PushClientMessage(client, NewMessage(kMessage2));
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  ProcessingResponse window_update;
+  window_update.mutable_server_window_update()
+      ->set_window_increment_downstream_to_sidestream(
+          kExtProcInitialWindowSize);
+  side_stream->SendMessageToClient(window_update.SerializeAsString());
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesRequestBody(kMessage2, !kEndOfStream)));
+  side_stream->SendMessageToClient(
+      MakeRequestBodyMutationResponse(kMessage2).SerializeAsString());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage2));
+  WaitForAllPendingWork();
+}
+
+// If the ext_proc server half-closes the request stream while a client message
+// is held by flow control, the held message is not left waiting for window
+// that the ext_proc server will never grant; the call fails, just as it does
+// for a client message that arrives after the half-close.
+FILTER_TEST(ExtProcFilterTest,
+            FlowControlExtProcHalfCloseWhileClientMessageHeld) {
+  Init(ConfigBuilder()
+           .SetRequestHeaderMode(false)
+           .SetResponseHeaderMode(false)
+           .SetRequestBodyMode(true));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  // Exhaust the downstream_to_sidestream window.
+  const std::string large_message(kExtProcInitialWindowSize + 1000, 'x');
+  PushClientMessage(client, NewMessage(large_message));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesRequestBody(large_message, !kEndOfStream)));
+  // The window is now negative, so the next message is held.
+  PushClientMessage(client, NewMessage(kMessage2));
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  // The ext_proc server half-closes the request stream along with the echoed
+  // message, without granting any window. The held message can't be
+  // delivered, so the call fails.
+  side_stream->SendMessageToClient(
+      MakeRequestBodyMutationResponse(large_message, kEndOfStream)
+          .SerializeAsString());
+  EXPECT_EQ(PullServerTrailingStatus(client),
+            absl::InternalError(
+                "Client tried to send a message but external processor "
+                "server has already force sent half close to the "
+                "server"));
+  WaitForAllPendingWork();
+}
+
+// Same as above, but for server messages and the upstream_to_sidestream
+// window.
+FILTER_TEST(ExtProcFilterTest,
+            FlowControlServerMessageLargerThanInitialWindow) {
+  Init(ConfigBuilder()
+           .SetRequestHeaderMode(false)
+           .SetResponseHeaderMode(false)
+           .SetRequestBodyMode(true)
+           .SetResponseBodyMode(true));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  PushServerInitialMetadata(*backend, NewServerMetadata());
+  EXPECT_TRUE(PullServerInitialMetadata(client).ok());
+  const std::string large_message(kExtProcInitialWindowSize + 1000, 'x');
+  PushServerMessage(*backend, NewMessage(large_message));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesResponseBody(large_message, !kEndOfStream)));
+  // Echo the message back without granting any window.
+  side_stream->SendMessageToClient(
+      MakeResponseBodyMutationResponse(large_message).SerializeAsString());
+  EXPECT_THAT(PullServerMessage(client), IsMessage(large_message));
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(HasClientWindowUpdate(
+                  0, static_cast<int64_t>(large_message.size()))));
+  // The upstream_to_sidestream window is now negative, so the next message is
+  // held until the ext_proc server grants more window.
+  PushServerMessage(*backend, NewMessage(kMessage2));
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  // The client-to-server direction has its own window, so client messages
+  // still flow while the server message is held.
+  PushClientMessage(client, NewMessage(kMessage1));
+  auto request = GetNextSideStreamRequest(*side_stream);
+  ASSERT_THAT(request, Optional(MatchesRequestBody(kMessage1, !kEndOfStream)));
+  EXPECT_FALSE(request->has_client_window_update());
+  side_stream->SendMessageToClient(
+      MakeRequestBodyMutationResponse(kMessage1).SerializeAsString());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage1));
+  // The server message is still held.
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  // A positive update releases the server message. The window for the echoed
+  // client message is piggybacked on it.
+  ProcessingResponse window_update;
+  window_update.mutable_server_window_update()
+      ->set_window_increment_upstream_to_sidestream(kExtProcInitialWindowSize);
+  side_stream->SendMessageToClient(window_update.SerializeAsString());
+  EXPECT_THAT(
+      GetNextSideStreamRequest(*side_stream),
+      Optional(AllOf(MatchesResponseBody(kMessage2, !kEndOfStream),
+                     HasClientWindowUpdate(
+                         static_cast<int64_t>(std::strlen(kMessage1)), 0))));
+  side_stream->SendMessageToClient(
+      MakeResponseBodyMutationResponse(kMessage2).SerializeAsString());
+  EXPECT_THAT(PullServerMessage(client), IsMessage(kMessage2));
+  WaitForAllPendingWork();
+}
+
+// The ext_proc server echoes back only the messages it receives before
+// drain_complete. A client message that is held by flow control when a request
+// drain starts must therefore not be sent to the ext_proc server after
+// drain_complete; instead, it is forwarded upstream once the drain completes.
+FILTER_TEST(ExtProcFilterTest, FlowControlDrainRequestsWhileClientMessageHeld) {
+  Init(ConfigBuilder()
+           .SetRequestHeaderMode(false)
+           .SetResponseHeaderMode(false)
+           .SetRequestBodyMode(true));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  // Exhaust the downstream_to_sidestream window.
+  const std::string large_message(kExtProcInitialWindowSize + 1000, 'x');
+  PushClientMessage(client, NewMessage(large_message));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesRequestBody(large_message, !kEndOfStream)));
+  side_stream->SendMessageToClient(
+      MakeRequestBodyMutationResponse(large_message).SerializeAsString());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(large_message));
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(HasClientWindowUpdate(
+                  static_cast<int64_t>(large_message.size()), 0)));
+  // The window is now negative, so the next message is held.
+  PushClientMessage(client, NewMessage(kMessage2));
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  // Start a request drain. The filter sends drain_complete, and the held
+  // message must not follow it.
+  side_stream->SendMessageToClient(SetRequestDrains(ProcessingResponse(),
+                                                    /*drain_requests=*/true,
+                                                    /*drain_responses=*/false)
+                                       .SerializeAsString());
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesRequestBodyDrainComplete()));
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  // Once the drain completes, the held message proceeds upstream.
+  side_stream->SendMessageToClient(
+      MakeRequestBodyDrainCompleteResponse().SerializeAsString());
+  EXPECT_THAT(PullClientMessage(*backend), IsMessage(kMessage2));
+  PushClientHalfClose(client);
+  EXPECT_THAT(PullClientMessage(*backend), IsEndOfStream());
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  WaitForAllPendingWork();
+}
+
+// Same as above, but for a server message held by flow control when a response
+// drain starts.
+FILTER_TEST(ExtProcFilterTest,
+            FlowControlDrainResponsesWhileServerMessageHeld) {
+  Init(ConfigBuilder()
+           .SetRequestHeaderMode(false)
+           .SetResponseHeaderMode(false)
+           .SetResponseBodyMode(true));
+  CallInitiator client = StartCall(NewClientMetadata({}, kPath));
+  std::optional<CallHandler> backend = GetNextHandler();
+  ASSERT_TRUE(backend.has_value());
+  EXPECT_TRUE(PullClientInitialMetadata(*backend).ok());
+  PushServerInitialMetadata(*backend, NewServerMetadata());
+  EXPECT_TRUE(PullServerInitialMetadata(client).ok());
+  // Exhaust the upstream_to_sidestream window.
+  const std::string large_message(kExtProcInitialWindowSize + 1000, 'x');
+  PushServerMessage(*backend, NewMessage(large_message));
+  auto side_stream = transport_factory_->WaitForStream(target_, kExtProcMethod);
+  ASSERT_NE(side_stream, nullptr);
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesResponseBody(large_message, !kEndOfStream)));
+  side_stream->SendMessageToClient(
+      MakeResponseBodyMutationResponse(large_message).SerializeAsString());
+  EXPECT_THAT(PullServerMessage(client), IsMessage(large_message));
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(HasClientWindowUpdate(
+                  0, static_cast<int64_t>(large_message.size()))));
+  // The window is now negative, so the next message is held.
+  PushServerMessage(*backend, NewMessage(kMessage2));
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  // Start a response drain. The filter sends drain_complete, and the held
+  // message must not follow it.
+  side_stream->SendMessageToClient(SetRequestDrains(ProcessingResponse(),
+                                                    /*drain_requests=*/false,
+                                                    /*drain_responses=*/true)
+                                       .SerializeAsString());
+  EXPECT_THAT(GetNextSideStreamRequest(*side_stream),
+              Optional(MatchesResponseBodyDrainComplete()));
+  EXPECT_EQ(GetNextSideStreamRequest(*side_stream), std::nullopt);
+  // Once the drain completes, the held message proceeds downstream.
+  side_stream->SendMessageToClient(
+      MakeResponseBodyDrainCompleteResponse().SerializeAsString());
+  EXPECT_THAT(PullServerMessage(client), IsMessage(kMessage2));
   WaitForAllPendingWork();
 }
 

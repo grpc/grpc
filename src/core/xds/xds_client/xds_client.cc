@@ -331,6 +331,9 @@ class XdsClient::XdsChannel::AdsCall final
     Timestamp update_time = Timestamp::Now();
     RefCountedPtr<ReadDelayHandle> read_delay_handle;
   };
+  void MarkResourceSeen(const XdsResourceType* type,
+                        const XdsResourceName& name)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(&XdsClient::mu_);
   void ParseResource(size_t idx, absl::string_view type_url,
                      absl::string_view resource_name,
                      absl::string_view serialized_resource,
@@ -957,6 +960,17 @@ void XdsClient::XdsChannel::AdsCall::OnRequestSent(bool ok) {
   }
 }
 
+void XdsClient::XdsChannel::AdsCall::MarkResourceSeen(
+    const XdsResourceType* type, const XdsResourceName& name) {
+  auto type_it = state_map_.find(type);
+  if (type_it == state_map_.end()) return;
+  auto authority_it = type_it->second.subscribed_resources.find(name.authority);
+  if (authority_it == type_it->second.subscribed_resources.end()) return;
+  auto res_it = authority_it->second.find(name.key);
+  if (res_it == authority_it->second.end()) return;
+  res_it->second->MarkSeen();
+}
+
 void XdsClient::XdsChannel::AdsCall::ParseResource(
     size_t idx, absl::string_view type_url, absl::string_view resource_name,
     absl::string_view serialized_resource, DecodeContext* context) {
@@ -1008,19 +1022,6 @@ void XdsClient::XdsChannel::AdsCall::ParseResource(
     ++context->num_invalid_resources;
     return;
   }
-  // Cancel resource-does-not-exist timer, if needed.
-  if (auto it = state_map_.find(context->type); it != state_map_.end()) {
-    auto& resource_type_state = it->second;
-    auto authority_it = resource_type_state.subscribed_resources.find(
-        parsed_resource_name->authority);
-    if (authority_it != resource_type_state.subscribed_resources.end()) {
-      auto& resource_map = authority_it->second;
-      auto res_it = resource_map.find(parsed_resource_name->key);
-      if (res_it != resource_map.end()) {
-        res_it->second->MarkSeen();
-      }
-    }
-  }
   // Lookup the authority in the cache.
   auto authority_it =
       xds_client()->authority_state_map_.find(parsed_resource_name->authority);
@@ -1043,6 +1044,8 @@ void XdsClient::XdsChannel::AdsCall::ParseResource(
     return;  // Skip resource -- we don't have a subscription for it.
   }
   ResourceState& resource_state = res_it->second;
+  // Cancel resource-does-not-exist timer, if needed.
+  MarkResourceSeen(context->type, *parsed_resource_name);
   // If needed, record that we've seen this resource.
   if (context->type->AllResourcesRequiredInSotW()) {
     context->resources_seen[parsed_resource_name->authority].insert(
@@ -1123,18 +1126,6 @@ void XdsClient::XdsChannel::AdsCall::HandleServerReportedResourceError(
     ++context->num_invalid_resources;
     return;
   }
-  // Cancel resource-does-not-exist timer, if needed.
-  auto timer_it = state_map_.find(context->type);
-  if (timer_it != state_map_.end()) {
-    auto it = timer_it->second.subscribed_resources.find(
-        parsed_resource_name->authority);
-    if (it != timer_it->second.subscribed_resources.end()) {
-      auto res_it = it->second.find(parsed_resource_name->key);
-      if (res_it != it->second.end()) {
-        res_it->second->MarkSeen();
-      }
-    }
-  }
   // Lookup the authority in the cache.
   auto authority_it =
       xds_client()->authority_state_map_.find(parsed_resource_name->authority);
@@ -1157,6 +1148,8 @@ void XdsClient::XdsChannel::AdsCall::HandleServerReportedResourceError(
     return;  // Skip resource -- we don't have a subscription for it.
   }
   ResourceState& resource_state = it->second;
+  // Cancel resource-does-not-exist timer, if needed.
+  MarkResourceSeen(context->type, *parsed_resource_name);
   // If needed, record that we've seen this resource.
   if (context->type->AllResourcesRequiredInSotW()) {
     context->resources_seen[parsed_resource_name->authority].insert(

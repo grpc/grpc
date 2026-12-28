@@ -111,13 +111,12 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
     return state_ == SettingsState::kReady;
   }
 
-  void InitFromHandshake(const Http2Settings& local_settings_sent,
-                         const Http2Settings& peer_initial_settings,
+  void InitFromHandshake(const Http2SettingsManager& settings,
                          Timestamp settings_sent_time) {
+    GRPC_DCHECK(settings.IsAwaitingAck());
     GRPC_DCHECK_NE(settings_sent_time, Timestamp::InfFuture());
-    settings_.InitFromHandshake(local_settings_sent, peer_initial_settings);
+    settings_ = settings;
     state_ = SettingsState::kReady;
-    should_spawn_security_frame_loop_ = true;
     ++num_acks_to_send_;
     WillSendSettings();
     did_previous_settings_promise_resolve_ = false;
@@ -269,6 +268,13 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
   http2::Http2ErrorCode MaybeReportAndApplyBufferedPeerSettings(
       grpc_event_engine::experimental::EventEngine* event_engine,
       ApplySettingsResult& apply_settings_result) {
+    if (state_ == SettingsState::kWaitingForFirstPeerSettings) {
+      GRPC_DCHECK(pending_peer_settings_.empty());
+      return http2::Http2ErrorCode::kNoError;
+    }
+    if (state_ == SettingsState::kReady && pending_peer_settings_.empty()) {
+      return http2::Http2ErrorCode::kNoError;
+    }
     const uint32_t old_setting = settings_.peer().max_concurrent_streams();
     std::vector<Http2SettingsFrame::Setting> settings_to_apply;
     settings_to_apply.reserve(pending_peer_settings_.size());
@@ -291,10 +297,6 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
     if (state_ == SettingsState::kFirstPeerSettingsReceived) {
       MaybeReportInitialSettings(event_engine);
       state_ = SettingsState::kReady;
-      apply_settings_result.should_spawn_security_frame_loop =
-          IsSecurityFrameExpected();
-    } else if (should_spawn_security_frame_loop_) {
-      should_spawn_security_frame_loop_ = false;
       apply_settings_result.should_spawn_security_frame_loop =
           IsSecurityFrameExpected();
     }
@@ -514,7 +516,6 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
     kReady,
   };
   SettingsState state_;
-  bool should_spawn_security_frame_loop_ = false;
   // False while draining bytes already buffered during the HTTP/2 settings
   // handshake so WaitForSettingsTimeout() does not fire before a buffered
   // SETTINGS ACK is processed. Placed after `state_` to occupy existing

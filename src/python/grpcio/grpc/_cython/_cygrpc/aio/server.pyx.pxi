@@ -16,11 +16,18 @@
 import inspect
 import traceback
 import functools
+import weakref
 
 
 cdef int _EMPTY_FLAG = 0
 cdef str _RPC_FINISHED_DETAILS = 'RPC already finished.'
 cdef str _SERVER_STOPPED_DETAILS = 'Server already stopped.'
+cdef str _COMPRESSION_TOO_LATE_DETAILS = 'Compression setting must be specified before sending initial metadata'
+cdef str _METADATA_ALREADY_SENT_DETAILS = 'Send initial metadata failed: already sent'
+cdef int _SYNC_CALLBACK_POOL_MAX_WORKERS = 10
+# How long server shutdown waits for cancelled RPC tasks to unwind (their
+# `finally:` blocks and sync callbacks) after Core has shut down.
+_RPC_TASKS_UNWIND_TIMEOUT_S = 1.0
 
 cdef _augment_metadata(tuple metadata, object compression):
     if compression is None:
@@ -104,11 +111,25 @@ cdef class RPCState:
             return op
 
     def __dealloc__(self):
-        """Cleans the Core objects."""
-        grpc_call_details_destroy(&self.details)
-        grpc_metadata_array_destroy(&self.request_metadata)
-        if self.call:
-            grpc_call_unref(self.call)
+        """Cleans the Core objects.
+
+        This is the only place where the Core call is unref'ed. The unref
+        completes the server call tracer (per-RPC metrics and the trace
+        span), so the call is released first.
+
+        The release happens when this object is freed, not at a fixed point
+        of the RPC. Normally that is right when the RPC ends. Anything that
+        keeps the servicer context alive longer (an async handler storing it,
+        or a retained traceback of a handler error) delays the unref and the
+        tracer completion with it.
+        """
+        cdef grpc_call* call = self.call
+        self.call = NULL
+        with nogil:
+            if call != NULL:
+                grpc_call_unref(call)
+            grpc_call_details_destroy(&self.details)
+            grpc_metadata_array_destroy(&self.request_metadata)
         shutdown_grpc_aio()
 
 
@@ -140,26 +161,44 @@ cdef class _ServicerContext:
     async def write(self, object message):
         self._rpc_state.raise_for_termination()
 
-        await _send_message(self._rpc_state,
-                            serialize(self._response_serializer, message),
-                            self._rpc_state.create_send_initial_metadata_op_if_not_sent(),
-                            self._rpc_state.get_write_flag(),
-                            self._loop)
+        serialized_message = serialize(self._response_serializer, message)
+        send_initial_metadata_op = (
+            self._rpc_state.create_send_initial_metadata_op_if_not_sent()
+        )
+        write_flag = self._rpc_state.get_write_flag()
         self._rpc_state.metadata_sent = True
+
+        await _send_message(self._rpc_state,
+                            serialized_message,
+                            send_initial_metadata_op,
+                            write_flag,
+                            self._loop)
 
     async def send_initial_metadata(self, object metadata):
         self._rpc_state.raise_for_termination()
 
         if self._rpc_state.metadata_sent:
-            raise UsageError('Send initial metadata failed: already sent')
+            raise UsageError(_METADATA_ALREADY_SENT_DETAILS)
         else:
-            await _send_initial_metadata(
-                self._rpc_state,
-                _augment_metadata(tuple(metadata), self._rpc_state.compression_algorithm),
-                _EMPTY_FLAG,
-                self._loop
+            augmented_metadata = _augment_metadata(
+                tuple(metadata), self._rpc_state.compression_algorithm
             )
             self._rpc_state.metadata_sent = True
+            try:
+                await _send_initial_metadata(
+                    self._rpc_state,
+                    augmented_metadata,
+                    _EMPTY_FLAG,
+                    self._loop
+                )
+            except ExecuteBatchError:
+                # an ExecuteBatchError may happen after Core accepted
+                # the SendInitialMetadataOperation.
+                raise
+            except Exception:
+                # The batch did not reach Core. A later attempt is still ok.
+                self._rpc_state.metadata_sent = False
+                raise
 
     async def abort(self,
               object code,
@@ -167,11 +206,17 @@ cdef class _ServicerContext:
               tuple trailing_metadata=_IMMUTABLE_EMPTY_METADATA):
         if self._rpc_state.abort_exception is not None:
             raise UsageError('Abort already called!')
+        elif self._rpc_state.status_sent or self._rpc_state.client_closed:
+            # The final status already went out (the handler returned, or the
+            # RPC was aborted or cancelled). A late abort must not start another
+            # batch on the finished call.
+            raise UsageError(_RPC_FINISHED_DETAILS)
         else:
             # Keeps track of the exception object. After abort happen, the RPC
             # should stop execution. However, if users decided to suppress it, it
             # could lead to undefined behavior.
-            self._rpc_state.abort_exception = AbortError('Locally aborted.')
+            abort_exception = AbortError('Locally aborted.')
+            self._rpc_state.abort_exception = abort_exception
 
             if trailing_metadata == _IMMUTABLE_EMPTY_METADATA and self._rpc_state.trailing_metadata:
                 trailing_metadata = self._rpc_state.trailing_metadata
@@ -198,7 +243,7 @@ cdef class _ServicerContext:
                 self._loop
             )
 
-            raise self._rpc_state.abort_exception
+            raise abort_exception
 
     async def abort_with_status(self, object status):
         await self.abort(status.code, status.details, status.trailing_metadata)
@@ -228,7 +273,7 @@ cdef class _ServicerContext:
 
     def set_compression(self, object compression):
         if self._rpc_state.metadata_sent:
-            raise RuntimeError('Compression setting must be specified before sending initial metadata')
+            raise RuntimeError(_COMPRESSION_TOO_LATE_DETAILS)
         else:
             self._rpc_state.compression_algorithm = compression
 
@@ -279,6 +324,10 @@ cdef class _ServicerContext:
             return max(_time_from_timespec(self._rpc_state.details.deadline) - time.time(), 0)
 
     def add_done_callback(self, callback):
+        if self._rpc_state.callbacks is None:
+            # The RPC already finished and its callbacks have run. Keeping
+            # this one would tie `RPCState` and the context into a cycle.
+            return
         cb = functools.partial(callback, self)
         self._rpc_state.callbacks.append(cb)
 
@@ -290,65 +339,250 @@ cdef class _ServicerContext:
 
 
 cdef class _SyncServicerContext:
-    """Sync servicer context for sync handler compatibility."""
+    """Sync servicer context for sync handler compatibility.
+
+    Created on the loop's owning thread. Its methods run on the handler's
+    threads. The setters only record their calls, postponing real execution
+    until the loop's owning thread takes over.
+    """
 
     def __cinit__(self,
                   _ServicerContext context):
-        self._context = context
+        self._context_ref = weakref.ref(context)
+        self._state_lock = threading.Lock()
         self._callbacks = []
+        self._setters = []
+        self._pending_setter_batches = []
+        self._metadata_sent = False
         self._loop = context._loop
 
     def abort(self,
               object code,
               str details='',
               tuple trailing_metadata=_IMMUTABLE_EMPTY_METADATA):
-        future = asyncio.run_coroutine_threadsafe(
-            self._context.abort(code, details, trailing_metadata),
+        with self._state_lock:
+            if self._is_finished_locked():
+                raise UsageError(_RPC_FINISHED_DETAILS)
+        # Raises an AbortError
+        _run_coro_threadsafe_and_wait(
+            _abort_after_settings(self, code, details, trailing_metadata),
             self._loop)
-        # Abort should raise an AbortError
-        future.result()
 
     def send_initial_metadata(self, object metadata):
-        future = asyncio.run_coroutine_threadsafe(
-            self._context.send_initial_metadata(metadata),
+        with self._state_lock:
+            if self._is_finished_locked():
+                raise UsageError(_RPC_FINISHED_DETAILS)
+            if self._metadata_sent:
+                raise UsageError(_METADATA_ALREADY_SENT_DETAILS)
+            self._metadata_sent = True
+        _run_coro_threadsafe_and_wait(
+            _send_initial_metadata_after_settings(self, metadata),
             self._loop)
-        future.result()
 
     def set_trailing_metadata(self, object metadata):
-        self._context.set_trailing_metadata(metadata)
+        raise_if_not_valid_trailing_metadata(metadata)
+        self._record_setting(
+            _ServicerContext.set_trailing_metadata, (tuple(metadata),)
+        )
 
     def invocation_metadata(self):
-        return self._context.invocation_metadata()
+        return self._attached().invocation_metadata()
 
     def set_code(self, object code):
-        self._context.set_code(code)
+        # Convert on the worker thread so that an error raised while reading
+        # `code.value` surfaces in the handler. Unknown codes do not raise:
+        # `get_status_code()` maps them to `StatusCode.unknown`.
+        get_status_code(code)
+        self._record_setting(_ServicerContext.set_code, (code,))
 
     def set_details(self, str details):
-        self._context.set_details(details)
+        self._record_setting(_ServicerContext.set_details, (details,))
 
     def set_compression(self, object compression):
-        self._context.set_compression(compression)
+        with self._state_lock:
+            if self._is_finished_locked() or self._metadata_sent:
+                raise RuntimeError(_COMPRESSION_TOO_LATE_DETAILS)
+            self._setters.append(
+                (_ServicerContext.set_compression, (compression,))
+            )
 
     def disable_next_message_compression(self):
-        self._context.disable_next_message_compression()
+        self._record_setting(
+            _ServicerContext.disable_next_message_compression, ()
+        )
+
+    cdef _ServicerContext _attached(self):
+        cdef _ServicerContext context = self._context_ref()
+        if context is None:
+            raise UsageError(_RPC_FINISHED_DETAILS)
+        return context
+
+    cdef bint _is_finished_locked(self):
+        # Caller must hold the state lock. The callbacks list is replaced with
+        # `None` once the RPC is finished.
+        return self._callbacks is None
+
+    cdef _record_setting(self, object setter, tuple args):
+        # Runs on a worker thread. `setter` is a function of `_ServicerContext`,
+        # not a method bound to the context of this RPC. This prevents keeping
+        # `RPCState` alive on free-threading builds.
+        with self._state_lock:
+            if self._is_finished_locked():
+                return
+            self._setters.append((setter, args))
+
+    cdef list _take_callbacks(self):
+        # Runs on the loop owning thread. Hands over the registered callbacks
+        # and marks the RPC finished: later callbacks and settings are no
+        # longer accepted.
+        with self._state_lock:
+            callbacks = self._callbacks
+            self._callbacks = None
+        return callbacks
 
     def add_callback(self, object callback):
-        self._callbacks.append(callback)
+        # Runs on a worker thread
+        with self._state_lock:
+            if self._is_finished_locked():
+                # The RPC already finished
+                return False
+            self._callbacks.append(callback)
+            return True
+
+    cdef list _take_settings(self):
+        # Runs on a worker thread, when the handler has yielded a response.
+        with self._state_lock:
+            self._metadata_sent = True
+            if self._setters:
+                batch = [self._setters]
+                self._setters = []
+                self._pending_setter_batches.append(batch)
+            else:
+                batch = []
+        return batch
+
+    cdef _apply_settings(self, list batch=None):
+        # Runs on the loop owning thread.
+        cdef list setters = []
+        with self._state_lock:
+            if batch is not None:
+                if batch:
+                    setters = batch[0]
+                    try:
+                        self._pending_setter_batches.remove(batch)
+                    except ValueError:
+                        pass
+                    batch.clear()
+            else:
+                for pending in self._pending_setter_batches:
+                    if pending:
+                        setters.extend(pending[0])
+                        pending.clear()
+                self._pending_setter_batches = []
+                if self._setters:
+                    setters.extend(self._setters)
+                    self._setters = []
+        if not setters:
+            return
+        context = self._attached()
+        for func, args in setters:
+            try:
+                func(context, *args)
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.exception('Error in sync-stack setters')
 
     def peer(self):
-        return self._context.peer()
+        return self._attached().peer()
 
     def peer_identities(self):
-        return self._context.peer_identities()
+        return self._attached().peer_identities()
 
     def peer_identity_key(self):
-        return self._context.peer_identity_key()
+        return self._attached().peer_identity_key()
 
     def auth_context(self):
-        return self._context.auth_context()
+        return self._attached().auth_context()
 
     def time_remaining(self):
-        return self._context.time_remaining()
+        return self._attached().time_remaining()
+
+
+cdef class _SyncResponsesWithSettings:
+    def __cinit__(
+        self,
+        object handler,
+        object request,
+        _SyncServicerContext sync_servicer_context,
+    ):
+        self._handler = handler
+        self._request = request
+        self._iterator = None
+        self._sync_servicer_context = sync_servicer_context
+        self._context = None
+
+    def __iter__(self):
+        # Runs on a worker thread, which calls the handler and starts to
+        # iterate its responses. They never get to the loop owning thread.
+        # Keeps the RPC until the handler is done with its responses.
+        try:
+            self._context = self._sync_servicer_context._attached()
+            self._iterator = iter(
+                self._handler(self._request, self._sync_servicer_context)
+            )
+        except BaseException:
+            self._context = None
+            raise
+        finally:
+            self._handler = None
+            self._request = None
+        return self
+
+    def __next__(self):
+        try:
+            response = next(self._iterator)
+        except BaseException:
+            # The handler is done: it has returned, or raised
+            self._context = None
+            raise
+        return self._sync_servicer_context._take_settings(), response
+
+    def close(self):
+        try:
+            close = getattr(self._iterator, 'close', None)
+            if close is not None:
+                close()
+        finally:
+            self._context = None
+
+
+# this free function exists to prevent exposing new coroutine to the users as a
+# part of `_SyncServicerContext` API
+async def _abort_after_settings(_SyncServicerContext sync_context,
+                                object code,
+                                str details,
+                                tuple trailing_metadata):
+    with sync_context._state_lock:
+        if sync_context._is_finished_locked():
+            raise UsageError(_RPC_FINISHED_DETAILS)
+    sync_context._apply_settings()
+    await sync_context._attached().abort(code, details, trailing_metadata)
+
+
+# this free function exists to prevent exposing new coroutine to the users as a
+# part of `_SyncServicerContext` API
+async def _send_initial_metadata_after_settings(
+        _SyncServicerContext sync_context, object metadata):
+    with sync_context._state_lock:
+        if sync_context._is_finished_locked():
+            raise UsageError(_RPC_FINISHED_DETAILS)
+    sync_context._apply_settings()
+    cdef _ServicerContext context = sync_context._attached()
+    try:
+        await context.send_initial_metadata(metadata)
+    finally:
+        if not context._rpc_state.metadata_sent:
+            with sync_context._state_lock:
+                sync_context._metadata_sent = False
 
 
 async def _run_interceptor(object interceptors, object query_handler,
@@ -404,6 +638,26 @@ async def _find_method_handler(str method, tuple metadata,
         return query_handlers(handler_call_details)
 
 
+def _call_sync_handler(object handler,
+                       object request,
+                       _SyncServicerContext sync_servicer_context):
+    # Runs on a worker thread.
+    cdef _ServicerContext context = sync_servicer_context._attached()
+    try:
+        return handler(request, sync_servicer_context)
+    finally:
+        context = None
+
+
+def _invoke_sync_callbacks(list callbacks):
+    # Runs on a thread of the callback pool.
+    for callback in callbacks:
+        try:
+            callback()
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.exception('Error in sync-stack callback')
+
+
 async def _finish_handler_with_unary_response(RPCState rpc_state,
                                               object unary_handler,
                                               object request,
@@ -430,15 +684,18 @@ async def _finish_handler_with_unary_response(RPCState rpc_state,
     else:
         # Run sync method handlers in the thread pool
         sync_servicer_context = _SyncServicerContext(servicer_context)
-        response_message = await loop.run_in_executor(
-            rpc_state.server.thread_pool(),
-            unary_handler,
-            request,
-            sync_servicer_context,
-        )
-        # Support sync-stack callback
-        for callback in sync_servicer_context._callbacks:
-            callback()
+        try:
+            response_message = await loop.run_in_executor(
+                rpc_state.server.thread_pool(),
+                _call_sync_handler,
+                unary_handler,
+                request,
+                sync_servicer_context,
+            )
+        finally:
+            callbacks = sync_servicer_context._take_callbacks()
+            sync_servicer_context._apply_settings()
+            await rpc_state.server.run_sync_callbacks(callbacks)
 
     # Raises exception if aborted
     rpc_state.raise_for_termination()
@@ -475,6 +732,31 @@ async def _finish_handler_with_unary_response(RPCState rpc_state,
     uninstall_context()
 
 
+async def _send_stream_responses(RPCState rpc_state,
+                                 _ServicerContext servicer_context,
+                                 object async_response_generator,
+                                 _SyncServicerContext sync_servicer_context):
+    # Consumes messages from the generator
+    try:
+        async for item in async_response_generator:
+            if sync_servicer_context is None:
+                response_message = item
+            else:
+                settings, response_message = item
+                sync_servicer_context._apply_settings(settings)
+            # Raises exception if aborted
+            rpc_state.raise_for_termination()
+
+            await servicer_context.write(response_message)
+    finally:
+        # Close the generator now. An aborted or cancelled RPC releases
+        # the thread pool worker and the generator immediately
+        try:
+            await async_response_generator.aclose()
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.exception('Error closing the response generator')
+
+
 async def _finish_handler_with_stream_responses(RPCState rpc_state,
                                                 object stream_handler,
                                                 object request,
@@ -487,7 +769,7 @@ async def _finish_handler_with_stream_responses(RPCState rpc_state,
     stream-stream handlers.
     """
     cdef object async_response_generator
-    cdef object response_message
+    cdef _SyncServicerContext sync_servicer_context
     install_context_from_request_call_event_aio(rpc_state)
 
     if inspect.iscoroutinefunction(stream_handler):
@@ -497,30 +779,40 @@ async def _finish_handler_with_stream_responses(RPCState rpc_state,
             request,
             servicer_context,
         )
+    elif inspect.isasyncgenfunction(stream_handler):
+        # Case 2: Async handler - async generator
+        # The handler uses async generator API
+        async_response_generator = stream_handler(
+            request,
+            servicer_context,
+        )
+        await _send_stream_responses(
+            rpc_state, servicer_context, async_response_generator, None
+        )
     else:
-        if inspect.isasyncgenfunction(stream_handler):
-            # Case 2: Async handler - async generator
-            # The handler uses async generator API
-            async_response_generator = stream_handler(
-                request,
-                servicer_context,
+        # Case 3: Sync handler - normal generator
+        # NOTE(lidiz) Streaming handler in sync stack is either a generator
+        # function or a function that returns a generator. Either way a worker
+        # thread calls it, iterates its responses and closes them.
+        sync_servicer_context = _SyncServicerContext(servicer_context)
+        try:
+            async_response_generator = generator_to_async_generator(
+                _SyncResponsesWithSettings(
+                    stream_handler, request, sync_servicer_context
+                ),
+                loop,
+                rpc_state.server.thread_pool()
             )
-        else:
-            # Case 3: Sync handler - normal generator
-            # NOTE(lidiz) Streaming handler in sync stack is either a generator
-            # function or a function returns a generator.
-            sync_servicer_context = _SyncServicerContext(servicer_context)
-            gen = stream_handler(request, sync_servicer_context)
-            async_response_generator = generator_to_async_generator(gen,
-                                                                    loop,
-                                                                    rpc_state.server.thread_pool())
-
-        # Consumes messages from the generator
-        async for response_message in async_response_generator:
-            # Raises exception if aborted
-            rpc_state.raise_for_termination()
-
-            await servicer_context.write(response_message)
+            await _send_stream_responses(
+                rpc_state,
+                servicer_context,
+                async_response_generator,
+                sync_servicer_context,
+            )
+        finally:
+            callbacks = sync_servicer_context._take_callbacks()
+            sync_servicer_context._apply_settings()
+            await rpc_state.server.run_sync_callbacks(callbacks)
 
     # Raises exception if aborted
     rpc_state.raise_for_termination()
@@ -611,6 +903,16 @@ async def _handle_unary_stream_rpc(object method_handler,
     )
 
 
+async def _receive_messages(_ServicerContext servicer_context):
+    """An async generator that receives messages."""
+    cdef object message
+    while True:
+        message = await servicer_context.read()
+        if message is not EOF:
+            yield message
+        else:
+            break
+
 cdef class _MessageReceiver:
     """Bridge between the async generator API and the reader-writer API."""
 
@@ -618,24 +920,26 @@ cdef class _MessageReceiver:
         self._servicer_context = servicer_context
         self._agen = None
 
-    async def _async_message_receiver(self):
-        """An async generator that receives messages."""
-        cdef object message
-        while True:
-            message = await self._servicer_context.read()
-            if message is not EOF:
-                yield message
-            else:
-                break
 
     def __aiter__(self):
         # Prevents never awaited warning if application never used the async generator
         if self._agen is None:
-            self._agen = self._async_message_receiver()
+            self._agen = _receive_messages(self._servicer_context)
         return self._agen
 
     async def __anext__(self):
         return await self.__aiter__().__anext__()
+
+
+cdef class _WeakMessageReceiver:
+    def __cinit__(self, _ServicerContext servicer_context):
+        self._context_ref = weakref.ref(servicer_context)
+
+    async def __anext__(self):
+        cdef _ServicerContext context = self._context_ref()
+        if context is None:
+            return EOF
+        return await context.read()
 
 
 async def _handle_stream_unary_rpc(object method_handler,
@@ -655,8 +959,8 @@ async def _handle_stream_unary_rpc(object method_handler,
         request_iterator = _MessageReceiver(servicer_context)
     else:
         request_iterator = async_generator_to_generator(
-            _MessageReceiver(servicer_context),
-            loop
+            _WeakMessageReceiver(servicer_context),
+            loop,
         )
 
     # Finishes the application handler
@@ -687,8 +991,8 @@ async def _handle_stream_stream_rpc(object method_handler,
         request_iterator = _MessageReceiver(servicer_context)
     else:
         request_iterator = async_generator_to_generator(
-            _MessageReceiver(servicer_context),
-            loop
+            _WeakMessageReceiver(servicer_context),
+            loop,
         )
 
     # Finishes the application handler
@@ -734,11 +1038,17 @@ async def _handle_exceptions(RPCState rpc_state,
                 method_name))
             return
     except Exception as e:
+        if (rpc_state.client_closed and not rpc_state.status_sent
+                and isinstance(e, UsageError)):
+            # The handler used its context after the client was gone
+            _LOGGER.debug('RPC cancelled for servicer method [%s]', method_name)
+            return
         _LOGGER.exception('Unexpected [%s] raised by servicer method [%s]' % (
             type(e).__name__,
             method_name,
         ))
-        if not rpc_state.status_sent and rpc_state.server._status != AIO_SERVER_STATUS_STOPPED:
+        if (not rpc_state.status_sent and not rpc_state.client_closed
+                and rpc_state.server._status != AIO_SERVER_STATUS_STOPPED):
             # Allows users to raise other types of exception with specified status code
             if rpc_state.status_code == StatusCode.ok:
                 status_code = StatusCode.unknown
@@ -771,6 +1081,8 @@ cdef _add_callback_handler(object rpc_task,
                 callback()
         except:
             _LOGGER.exception('Error in callback for method [%s]', method_name)
+        finally:
+            rpc_state.callbacks = None
 
     rpc_task.add_done_callback(handle_callbacks)
 
@@ -816,13 +1128,10 @@ async def _schedule_rpc_coro(object rpc_coro,
         ))
         traceback.print_exc()
     finally:
-        # All batches (both OK and NOK paths) are complete at this point. Explicitly
-        # release the call so that the server call tracer records completion metrics
-        # (duration, bytes) immediately rather than waiting for non-deterministic
-        # garbage collection of RPCState object
-        if rpc_state.call:
-            grpc_call_unref(rpc_state.call)
-            rpc_state.call = NULL
+        # All batches (both OK and NOK paths) are complete at this point.
+        # The `abort_exception` keeps a traceback whose frames hold the
+        # `_ServicerContext`, which holds `RPCState`. Break the cycle here.
+        rpc_state.abort_exception = None
 
 
 async def _handle_rpc(str method_name,
@@ -969,6 +1278,8 @@ cdef class AioServer:
             self._interceptors = ()
 
         self._thread_pool = thread_pool
+        self._rpc_tasks = set()
+        self._callback_pool = None
         if maximum_concurrent_rpcs is not None:
             self._limiter = _ConcurrentRpcLimiter(maximum_concurrent_rpcs)
 
@@ -1057,15 +1368,86 @@ cdef class AioServer:
         else:
             return self._loop.create_task(self._request_call())
 
-
-    async def _server_main_loop(self,
-                                object server_started):
+    async def _process_events(self,
+                              object pending_futures,
+                              object rpc_tasks,
+                              _MethodResolver method_resolver):
         cdef RPCState rpc_state
         cdef str method_name
 
+        done, _ = await asyncio.wait(
+            pending_futures.keys(),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+
+        for completed in done:
+            method_bytes = pending_futures.pop(completed)
+            try:
+                rpc_state = completed.result()
+            except _RequestCallError:
+                # Only _RequestCallError (the async failure) is caught
+                # here. A synchronous error from re-issuing the call
+                # (InternalError / KeyError) is persistent - re-arming
+                # it would busy-loop. So it is left to propagate to the
+                # serving task's crash handler (fail loud) instead.
+                if self._status == AIO_SERVER_STATUS_RUNNING:
+                    new_fut = self._make_request_call_future(method_bytes)
+                    pending_futures[new_fut] = method_bytes
+                continue
+
+            concurrency_exceeded = False
+            if self._limiter is not None:
+                self._limiter.check_before_request_call()
+                concurrency_exceeded = self._limiter.limiter_concurrency_exceeded
+
+            if method_bytes is not None:
+                method_name = method_bytes.decode('utf-8', 'replace')
+            else:
+                method_name = rpc_state.method().decode('utf-8', 'replace')
+
+            # Creates the dedicated RPC coroutine. If we schedule it right now,
+            # there is no guarantee if the cancellation listening coroutine is
+            # ready or not. So, we should control the ordering by scheduling
+            # the coroutine onto event loop inside of the cancellation
+            # coroutine.
+            rpc_coro = _handle_rpc(method_name,
+                                    method_resolver,
+                                    self._interceptors,
+                                    rpc_state,
+                                    self._loop,
+                                    concurrency_exceeded)
+
+            # Fires off a task that listens on the cancellation from client.
+            rpc_task = self._loop.create_task(
+                _schedule_rpc_coro(
+                    rpc_coro,
+                    rpc_state,
+                    self._loop,
+                    method_name,
+                ),
+                name="rpc_task",
+            )
+
+            # loop.create_task only holds a weakref to the task.
+            # Maintain reference to tasks to avoid garbage collection.
+            rpc_tasks.add(rpc_task)
+            rpc_task.add_done_callback(rpc_tasks.discard)
+
+            if self._limiter is not None and not concurrency_exceeded:
+                self._limiter.decrease_once_finished(rpc_task)
+
+            if self._status == AIO_SERVER_STATUS_RUNNING:
+                # Unconditionally re-arm the call request future even when concurrency_exceeded
+                # is True. This enables application-layer load shedding (fast RESOURCE_EXHAUSTED
+                # rejection in _handle_rpc) without blocking Core completion queues.
+                new_fut = self._make_request_call_future(method_bytes)
+                pending_futures[new_fut] = method_bytes
+
+    async def _server_main_loop(self,
+                                object server_started):
         self._server.start(backup_queue=False)
         server_started.set_result(True)
-        rpc_tasks = set()
+        rpc_tasks = self._rpc_tasks
 
         method_resolver = _MethodResolver(
             self._generic_handlers,
@@ -1076,85 +1458,18 @@ cdef class AioServer:
 
         for method in self._registered_method_handlers:
             method_bytes = str_to_bytes(method)
-            fut = self._make_request_call_future(method_bytes)
-            pending_futures[fut] = method_bytes
+            pending_futures[self._make_request_call_future(method_bytes)] = method_bytes
 
-        generic_fut = self._make_request_call_future(None)
-        pending_futures[generic_fut] = None
+        pending_futures[self._make_request_call_future(None)] = None
 
         try:
-            while True:
-                # When shutdown begins, no more new connections.
-                if self._status != AIO_SERVER_STATUS_RUNNING:
-                    break
-
-                done, _ = await asyncio.wait(
-                    pending_futures.keys(),
-                    return_when=asyncio.FIRST_COMPLETED,
+            # When shutdown begins, no more new connections.
+            while self._status == AIO_SERVER_STATUS_RUNNING:
+                await self._process_events(
+                    pending_futures,
+                    rpc_tasks,
+                    method_resolver,
                 )
-
-                for completed in done:
-                    method_bytes = pending_futures.pop(completed)
-                    try:
-                        rpc_state = completed.result()
-                    except _RequestCallError:
-                        # Only _RequestCallError (the async failure) is caught
-                        # here. A synchronous error from re-issuing the call
-                        # (InternalError / KeyError) is persistent - re-arming
-                        # it would busy-loop. So it is left to propagate to the
-                        # serving task's crash handler (fail loud) instead.
-                        if self._status == AIO_SERVER_STATUS_RUNNING:
-                            new_fut = self._make_request_call_future(method_bytes)
-                            pending_futures[new_fut] = method_bytes
-                        continue
-
-                    concurrency_exceeded = False
-                    if self._limiter is not None:
-                        self._limiter.check_before_request_call()
-                        concurrency_exceeded = self._limiter.limiter_concurrency_exceeded
-
-                    if method_bytes is not None:
-                        method_name = method_bytes.decode('utf-8', 'replace')
-                    else:
-                        method_name = rpc_state.method().decode('utf-8', 'replace')
-
-                    # Creates the dedicated RPC coroutine. If we schedule it right now,
-                    # there is no guarantee if the cancellation listening coroutine is
-                    # ready or not. So, we should control the ordering by scheduling
-                    # the coroutine onto event loop inside of the cancellation
-                    # coroutine.
-                    rpc_coro = _handle_rpc(method_name,
-                                           method_resolver,
-                                           self._interceptors,
-                                           rpc_state,
-                                           self._loop,
-                                           concurrency_exceeded)
-
-                    # Fires off a task that listens on the cancellation from client.
-                    rpc_task = self._loop.create_task(
-                        _schedule_rpc_coro(
-                            rpc_coro,
-                            rpc_state,
-                            self._loop,
-                            method_name,
-                        ),
-                        name="rpc_task",
-                    )
-
-                    # loop.create_task only holds a weakref to the task.
-                    # Maintain reference to tasks to avoid garbage collection.
-                    rpc_tasks.add(rpc_task)
-                    rpc_task.add_done_callback(rpc_tasks.discard)
-
-                    if self._limiter is not None and not concurrency_exceeded:
-                        self._limiter.decrease_once_finished(rpc_task)
-
-                    if self._status == AIO_SERVER_STATUS_RUNNING:
-                        # Unconditionally re-arm the call request future even when concurrency_exceeded
-                        # is True. This enables application-layer load shedding (fast RESOURCE_EXHAUSTED
-                        # rejection in _handle_rpc) without blocking Core completion queues.
-                        new_fut = self._make_request_call_future(method_bytes)
-                        pending_futures[new_fut] = method_bytes
         finally:
             for fut in pending_futures:
                 if not fut.done():
@@ -1243,12 +1558,22 @@ cdef class AioServer:
                 grpc_server_cancel_all_calls(self._server.c_server)
                 await self._shutdown_completed
 
+        if self._rpc_tasks:
+            # Let cancelled RPC tasks unwind `finally:` and submit/complete
+            # sync callbacks while the callback thread pool is still alive.
+            await asyncio.wait(
+                list(self._rpc_tasks), timeout=_RPC_TASKS_UNWIND_TIMEOUT_S
+            )
+
         async with self._shutdown_lock:
             if self._status == AIO_SERVER_STATUS_STOPPING:
                 grpc_server_destroy(self._server.c_server)
                 self._server.c_server = NULL
                 self._server.is_shutdown = True
                 self._status = AIO_SERVER_STATUS_STOPPED
+                if self._callback_pool is not None:
+                    self._callback_pool.shutdown(wait=False)
+                    self._callback_pool = None
 
     async def wait_for_termination(self, object timeout):
         if timeout is None:
@@ -1267,21 +1592,68 @@ cdef class AioServer:
             raise self._crash_exception
         return False
 
+    def __del__(self):
+        """Finalizes Python resources safely before `tp_clear` / `tp_dealloc`."""
+        try:
+            if self._status != AIO_SERVER_STATUS_STOPPED:
+                _LOGGER.debug(
+                    '__del__ called on running server 0x%x with status %d',
+                    id(self),
+                    self._status
+                )
+        except Exception:  # pylint: disable=broad-except
+            pass
+        try:
+            if self._callback_pool is not None:
+                self._callback_pool.shutdown(wait=False)
+                self._callback_pool = None
+        except Exception:  # pylint: disable=broad-except
+            pass
+
     def __dealloc__(self):
         """Deallocation of Core objects are ensured by Python layer."""
         # TODO(lidiz) if users create server, and then dealloc it immediately.
         # There is a potential memory leak of created Core server.
-        if self._status != AIO_SERVER_STATUS_STOPPED:
-            _LOGGER.debug(
-                '__dealloc__ called on running server %s with status %d',
-                self,
-                self._status
-            )
         shutdown_grpc_aio()
 
     cdef thread_pool(self):
         """Access the thread pool instance."""
         return self._thread_pool
+
+    async def run_sync_callbacks(self, list callbacks):
+        """Calls the callbacks of a sync handler on a thread of their own.
+
+        They are user code: on the event loop they could block every RPC, and
+        the threads of the handlers may all be waiting for a callback.
+        """
+        if not callbacks:
+            return
+        if self._callback_pool is None:
+            if self._status == AIO_SERVER_STATUS_STOPPED:
+                _LOGGER.warning('Sync-stack callbacks were not called')
+                return
+            self._callback_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_SYNC_CALLBACK_POOL_MAX_WORKERS,
+                thread_name_prefix='grpc-aio-sync-callback',
+            )
+        try:
+            future = self._loop.run_in_executor(
+                self._callback_pool, _invoke_sync_callbacks, callbacks
+            )
+        except RuntimeError:
+            # No thread takes them: the loop is closed or the interpreter is
+            # shutting down
+            _LOGGER.warning('Sync-stack callbacks were not called')
+            return
+        cancelled = None
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError as exc:
+                # A cancelled RPC is over when its callbacks are done, too
+                cancelled = exc
+        if cancelled is not None:
+            raise cancelled
 
     def is_running(self):
         return self._status == AIO_SERVER_STATUS_RUNNING

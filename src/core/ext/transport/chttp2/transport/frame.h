@@ -205,6 +205,11 @@ using Http2Frame =
 // No validation on the header is done during parsing - the fields should be
 // instead interpreted by the frame type parser.
 struct Http2FrameHeader {
+  Http2FrameHeader() = delete;
+  constexpr Http2FrameHeader(uint32_t length, uint8_t type, uint8_t flags,
+                             uint32_t stream_id)
+      : length(length), type(type), flags(flags), stream_id(stream_id) {}
+
   uint32_t length;
   uint8_t type;
   uint8_t flags;
@@ -294,6 +299,12 @@ struct Http2FrameCountTracker {
 
 http2::Http2Status ValidateSettingsValues(
     std::vector<Http2SettingsFrame::Setting>& list);
+
+// Validates the 9-byte header of an initial SETTINGS frame before its payload
+// is read.
+http2::Http2Status ValidateInitialSettingsFrameHeader(
+    const Http2FrameHeader& hdr, uint32_t max_frame_size_setting,
+    bool is_client);
 
 // The checks in this function MUST be done before the frame payload is read.
 http2::Http2Status ValidateFrameHeader(

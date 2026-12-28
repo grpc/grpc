@@ -40,6 +40,7 @@
 #include "src/core/config/core_configuration.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/channel/channel_args_preconditioning.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/closure.h"
 #include "src/core/lib/iomgr/endpoint.h"
 #include "src/core/lib/iomgr/error.h"
@@ -67,8 +68,8 @@
 
 namespace {
 struct inproc_stream;
+void close_other_side_locked(inproc_stream* s, const char* reason);
 bool cancel_stream_locked(inproc_stream* s, grpc_error_handle error);
-bool cancel_stream(inproc_stream* s, grpc_error_handle error);
 void maybe_process_ops_locked(inproc_stream* s, grpc_error_handle error);
 void op_state_machine_locked(inproc_stream* s, grpc_error_handle error);
 void log_metadata(const grpc_metadata_batch* md_batch, bool is_client,
@@ -105,6 +106,8 @@ struct inproc_transport final : public grpc_core::FilterStackTransport {
   }
 
   ~inproc_transport() override {
+    GRPC_DCHECK_EQ(in_flight_accept_streams, 0u);
+    GRPC_DCHECK(grpc_closure_list_empty(on_accept_stream_cleared));
     if (gpr_unref(&mu->refs)) {
       mu->~shared_mu();
       gpr_free(mu);
@@ -165,11 +168,13 @@ struct inproc_transport final : public grpc_core::FilterStackTransport {
   bool is_client;
   grpc_core::ConnectivityStateTracker state_tracker;
   void (*accept_stream_cb)(void* user_data, grpc_core::Transport* transport,
-                           const void* server_data);
+                           const void* server_data) = nullptr;
   void (*registered_method_matcher_cb)(
       void* user_data, grpc_core::ServerMetadata* metadata) = nullptr;
-  void* accept_stream_data;
+  void* accept_stream_data = nullptr;
   bool is_closed = false;
+  uint32_t in_flight_accept_streams = 0;
+  grpc_closure_list on_accept_stream_cleared = GRPC_CLOSURE_LIST_INIT;
   struct inproc_transport* other_side;
   struct inproc_stream* stream_list = nullptr;
 };
@@ -189,57 +194,105 @@ struct inproc_stream {
       t->stream_list->stream_list_prev = this;
     }
     t->stream_list = this;
-    gpr_mu_unlock(&t->mu->mu);
 
     if (!server_data) {
       t->ref();
       other_side = nullptr;  // will get filled in soon
       inproc_transport* st = t->other_side;
-      if (st->accept_stream_cb == nullptr) {
-        cancel_stream(this, absl::UnavailableError("inproc server closed"));
+      if (grpc_core::IsServerConnectionManagementEnabled()) {
+        if (t->is_closed || st->is_closed || st->accept_stream_cb == nullptr) {
+          cancel_stream_locked(this,
+                               absl::UnavailableError("inproc server closed"));
+          gpr_mu_unlock(&t->mu->mu);
+        } else {
+          auto accept_stream_cb = st->accept_stream_cb;
+          void* accept_stream_data = st->accept_stream_data;
+          ++st->in_flight_accept_streams;
+          // Keep st alive until we decrement in_flight_accept_streams after
+          // accept_stream_cb returns.
+          st->ref();
+          // Pass the client-side stream address to the server-side for a ref
+          ref("inproc_init_stream:clt");  // ref it now on behalf of server
+                                          // side to avoid destruction
+          gpr_mu_unlock(&t->mu->mu);
+          GRPC_TRACE_LOG(inproc, INFO)
+              << "calling accept stream cb " << accept_stream_cb << " "
+              << accept_stream_data;
+          (*accept_stream_cb)(accept_stream_data, t, this);
+          gpr_mu_lock(&st->mu->mu);
+          GRPC_CHECK_GT(st->in_flight_accept_streams, 0u);
+          --st->in_flight_accept_streams;
+          if (st->in_flight_accept_streams == 0) {
+            grpc_core::ExecCtx::RunList(DEBUG_LOCATION,
+                                        &st->on_accept_stream_cleared);
+          }
+          gpr_mu_unlock(&st->mu->mu);
+          st->unref();
+        }
       } else {
-        st->ref();
-        // Pass the client-side stream address to the server-side for a ref
-        ref("inproc_init_stream:clt");  // ref it now on behalf of server
-                                        // side to avoid destruction
-        GRPC_TRACE_LOG(inproc, INFO)
-            << "calling accept stream cb " << st->accept_stream_cb << " "
-            << st->accept_stream_data;
-        (*st->accept_stream_cb)(st->accept_stream_data, t, this);
+        gpr_mu_unlock(&t->mu->mu);
+        if (st->accept_stream_cb == nullptr) {
+          gpr_mu_lock(&t->mu->mu);
+          cancel_stream_locked(this,
+                               absl::UnavailableError("inproc server closed"));
+          gpr_mu_unlock(&t->mu->mu);
+        } else {
+          st->ref();
+          // Pass the client-side stream address to the server-side for a ref
+          ref("inproc_init_stream:clt");  // ref it now on behalf of server
+                                          // side to avoid destruction
+          GRPC_TRACE_LOG(inproc, INFO)
+              << "calling accept stream cb " << st->accept_stream_cb << " "
+              << st->accept_stream_data;
+          (*st->accept_stream_cb)(st->accept_stream_data, t, this);
+        }
       }
     } else {
       // This is the server-side and is being called through accept_stream_cb
       inproc_stream* cs = const_cast<inproc_stream*>(
           static_cast<const inproc_stream*>(server_data));
       other_side = cs;
-      // Ref the server-side stream on behalf of the client now
-      ref("inproc_init_stream:srv");
-
-      // Now we are about to affect the other side, so lock the transport
-      // to make sure that it doesn't get destroyed
-      gpr_mu_lock(&t->mu->mu);
-      cs->other_side = this;
-      // Now transfer from the other side's write_buffer if any to the to_read
-      // buffer
-      if (cs->write_buffer_initial_md_filled) {
-        fill_in_metadata(this, &cs->write_buffer_initial_md,
-                         &to_read_initial_md, &to_read_initial_md_filled);
-        deadline = std::min(deadline, cs->write_buffer_deadline);
-        cs->write_buffer_initial_md.Clear();
-        cs->write_buffer_initial_md_filled = false;
+      if (grpc_core::IsServerConnectionManagementEnabled()) {
+        t->ref();
       }
-      if (cs->write_buffer_trailing_md_filled) {
-        fill_in_metadata(this, &cs->write_buffer_trailing_md,
-                         &to_read_trailing_md, &to_read_trailing_md_filled);
-        cs->write_buffer_trailing_md.Clear();
-        cs->write_buffer_trailing_md_filled = false;
+      if (grpc_core::IsServerConnectionManagementEnabled() && t->is_closed) {
+        cancel_stream_locked(cs, absl::UnavailableError("Transport closed"));
+        close_other_side_locked(this, "inproc_init_stream:closed");
+        cancel_stream_locked(this, absl::UnavailableError("Transport closed"));
+      } else if (grpc_core::IsServerConnectionManagementEnabled() &&
+                 cs->write_buffer_other_side_closed) {
+        grpc_error_handle err =
+            cs->write_buffer_cancel_error.ok()
+                ? absl::UnavailableError("Client stream closed")
+                : std::exchange(cs->write_buffer_cancel_error,
+                                absl::OkStatus());
+        close_other_side_locked(this, "inproc_init_stream:other_closed");
+        cancel_stream_locked(this, std::move(err));
+      } else {
+        // Ref the server-side stream on behalf of the client now
+        ref("inproc_init_stream:srv");
+        cs->other_side = this;
+        // Now transfer from the other side's write_buffer if any to the to_read
+        // buffer
+        if (cs->write_buffer_initial_md_filled) {
+          fill_in_metadata(this, &cs->write_buffer_initial_md,
+                           &to_read_initial_md, &to_read_initial_md_filled);
+          deadline = std::min(deadline, cs->write_buffer_deadline);
+          cs->write_buffer_initial_md.Clear();
+          cs->write_buffer_initial_md_filled = false;
+        }
+        if (cs->write_buffer_trailing_md_filled) {
+          fill_in_metadata(this, &cs->write_buffer_trailing_md,
+                           &to_read_trailing_md, &to_read_trailing_md_filled);
+          cs->write_buffer_trailing_md.Clear();
+          cs->write_buffer_trailing_md_filled = false;
+        }
+        if (!cs->write_buffer_cancel_error.ok()) {
+          cancel_other_error = cs->write_buffer_cancel_error;
+          cs->write_buffer_cancel_error = absl::OkStatus();
+          maybe_process_ops_locked(this, cancel_other_error);
+        }
       }
-      if (!cs->write_buffer_cancel_error.ok()) {
-        cancel_other_error = cs->write_buffer_cancel_error;
-        cs->write_buffer_cancel_error = absl::OkStatus();
-        maybe_process_ops_locked(this, cancel_other_error);
-      }
-
       gpr_mu_unlock(&t->mu->mu);
     }
   }
@@ -952,14 +1005,6 @@ bool cancel_stream_locked(inproc_stream* s, grpc_error_handle error) {
   return ret;
 }
 
-bool cancel_stream(inproc_stream* s, grpc_error_handle error) {
-  inproc_transport* t = s->t;
-  gpr_mu_lock(&t->mu->mu);
-  bool ret = cancel_stream_locked(s, std::move(error));
-  gpr_mu_unlock(&t->mu->mu);
-  return ret;
-}
-
 void inproc_transport::PerformStreamOp(grpc_stream* gs,
                                        grpc_transport_stream_op_batch* op) {
   GRPC_TRACE_LOG(inproc, INFO)
@@ -1145,7 +1190,21 @@ void close_transport_locked(inproc_transport* t) {
 
   t->state_tracker.SetState(GRPC_CHANNEL_SHUTDOWN, absl::Status(),
                             "close transport");
-  if (!t->is_closed) {
+  if (grpc_core::IsServerConnectionManagementEnabled()) {
+    t->is_closed = true;
+    t->accept_stream_cb = nullptr;
+    t->registered_method_matcher_cb = nullptr;
+    t->accept_stream_data = nullptr;
+    // Also end all streams on this transport.
+    while (t->stream_list != nullptr) {
+      // cancel_stream_locked also adjusts stream list
+      cancel_stream_locked(t->stream_list,
+                           absl::UnavailableError("Transport closed"));
+    }
+    if (t->is_client) {
+      close_transport_locked(t->other_side);
+    }
+  } else if (!t->is_closed) {
     t->is_closed = true;
     // Also end all streams on this transport
     while (t->stream_list != nullptr) {
@@ -1166,13 +1225,21 @@ void inproc_transport::PerformOp(grpc_transport_op* op) {
   if (op->stop_connectivity_watch != nullptr) {
     state_tracker.RemoveWatcher(op->stop_connectivity_watch);
   }
+  bool defer_on_consumed = false;
   if (op->set_accept_stream) {
-    accept_stream_cb = op->set_accept_stream_fn;
-    registered_method_matcher_cb = op->set_registered_method_matcher_fn;
-    accept_stream_data = op->set_accept_stream_user_data;
-  }
-  if (op->on_consumed) {
-    grpc_core::ExecCtx::Run(DEBUG_LOCATION, op->on_consumed, absl::OkStatus());
+    if (grpc_core::IsServerConnectionManagementEnabled() &&
+        (is_closed || op->set_accept_stream_fn == nullptr)) {
+      accept_stream_cb = nullptr;
+      registered_method_matcher_cb = nullptr;
+      accept_stream_data = nullptr;
+      if (in_flight_accept_streams > 0) {
+        defer_on_consumed = true;
+      }
+    } else {
+      accept_stream_cb = op->set_accept_stream_fn;
+      registered_method_matcher_cb = op->set_registered_method_matcher_fn;
+      accept_stream_data = op->set_accept_stream_user_data;
+    }
   }
 
   bool do_close = false;
@@ -1185,6 +1252,19 @@ void inproc_transport::PerformOp(grpc_transport_op* op) {
 
   if (do_close) {
     close_transport_locked(this);
+    if (grpc_core::IsServerConnectionManagementEnabled() &&
+        in_flight_accept_streams > 0) {
+      defer_on_consumed = true;
+    }
+  }
+  if (op->on_consumed != nullptr) {
+    if (defer_on_consumed) {
+      grpc_closure_list_append(&on_accept_stream_cleared, op->on_consumed,
+                               absl::OkStatus());
+    } else {
+      grpc_core::ExecCtx::Run(DEBUG_LOCATION, op->on_consumed,
+                              absl::OkStatus());
+    }
   }
   gpr_mu_unlock(&mu->mu);
 }
@@ -1249,6 +1329,19 @@ void inproc_transports_create(grpc_core::Transport** server_transport,
 }
 }  // namespace
 
+namespace grpc_core {
+
+std::pair<OrphanablePtr<Transport>, OrphanablePtr<Transport>>
+MakeLegacyInProcessTransportPair() {
+  Transport* server_transport = nullptr;
+  Transport* client_transport = nullptr;
+  inproc_transports_create(&server_transport, &client_transport);
+  return std::pair(OrphanablePtr<Transport>(client_transport),
+                   OrphanablePtr<Transport>(server_transport));
+}
+
+}  // namespace grpc_core
+
 grpc_channel* grpc_legacy_inproc_channel_create(grpc_server* server,
                                                 const grpc_channel_args* args,
                                                 void* /*reserved*/) {
@@ -1285,11 +1378,16 @@ grpc_channel* grpc_legacy_inproc_channel_create(grpc_server* server,
     if (!new_channel.ok()) {
       GRPC_CHECK(!channel);
       LOG(ERROR) << "Failed to create client channel: "
-                 << grpc_core::StatusToString(error);
-      grpc_status_code status = static_cast<grpc_status_code>(error.code());
-      // client_transport was destroyed when grpc_channel_create_internal saw an
-      // error.
-      server_transport->Orphan();
+                 << grpc_core::StatusToString(new_channel.status());
+      grpc_status_code status =
+          static_cast<grpc_status_code>(new_channel.status().code());
+      // client_transport was orphaned when ChannelCreate() saw an error. Under
+      // server_connection_management, client_transport->Orphan() closes
+      // server_transport so the server cleans it up via its connectivity
+      // watcher.
+      if (!grpc_core::IsServerConnectionManagementEnabled()) {
+        server_transport->Orphan();
+      }
       channel = grpc_lame_client_channel_create(
           nullptr, status, "Failed to create client channel");
     } else {

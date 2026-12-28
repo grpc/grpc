@@ -616,10 +616,6 @@ class CallOpInvariantsValidator {
   //   because a once-only operation has already been performed, or a
   //   concurrent operation is already active).
   grpc_call_error ValidateAndCommit(const grpc_op* ops, size_t nops) {
-    if (!IsCallv3BatchValidationEnabled()) {
-      return GRPC_CALL_OK;
-    }
-
     uint8_t batch_ops = 0;
     for (size_t i = 0; i < nops; i++) {
       uint8_t op_bit = OpBit(ops[i].op);
@@ -647,7 +643,7 @@ class CallOpInvariantsValidator {
   // This allows subsequent operations of the same type to be validated and
   // committed. Should be called when the operation completes.
   void ResetConcurrentOps(uint8_t ops_mask) {
-    if (ops_mask == 0 || !IsCallv3BatchValidationEnabled()) {
+    if (ops_mask == 0) {
       return;
     }
     GRPC_DCHECK((ops_mask & kConcurrentOpsMask) != 0);

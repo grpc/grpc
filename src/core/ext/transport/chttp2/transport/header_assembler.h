@@ -265,6 +265,20 @@ class HeaderAssembler {
 
   // HPACK parser helpers
   struct ParseHeaderArgs {
+    ParseHeaderArgs() = delete;
+    explicit constexpr ParseHeaderArgs(
+        const bool is_initial_metadata, const bool is_end_headers,
+        const bool is_client, const uint32_t max_header_list_size_soft_limit,
+        const uint32_t max_header_list_size_hard_limit,
+        const uint32_t stream_id, CallSpan* const call_tracer)
+        : is_initial_metadata(is_initial_metadata),
+          is_end_headers(is_end_headers),
+          is_client(is_client),
+          max_header_list_size_soft_limit(max_header_list_size_soft_limit),
+          max_header_list_size_hard_limit(max_header_list_size_hard_limit),
+          stream_id(stream_id),
+          call_tracer(call_tracer) {}
+
     bool is_initial_metadata;
     bool is_end_headers;
     bool is_client;
