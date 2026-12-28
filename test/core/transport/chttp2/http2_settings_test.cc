@@ -20,6 +20,8 @@
 #include <grpc/slice_buffer.h>
 
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -1206,6 +1208,287 @@ TEST_P(Http2SettingsHandshakerTest, CoalescesInitialTransportWindowUpdate) {
   EXPECT_EQ(
       std::get<Http2WindowUpdateFrame>(lookahead_frames[1]),
       (Http2WindowUpdateFrame{/*stream_id=*/0, expected_lookahead_increment}));
+}
+
+struct PendingEndpointState {
+  std::mutex mu;
+  bool hold_read = false;
+  bool hold_write = false;
+  bool complete_on_destroy = true;
+  bool destroyed = false;
+  grpc_closure* read_cb = nullptr;
+  grpc_closure* write_cb = nullptr;
+  Notification read_started;
+  Notification write_started;
+
+  void ReleaseHeldWrite(absl::Status status) {
+    grpc_closure* cb = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      cb = std::exchange(write_cb, nullptr);
+    }
+    if (cb != nullptr) {
+      ExecCtx exec_ctx;
+      ExecCtx::Run(DEBUG_LOCATION, cb, std::move(status));
+    }
+  }
+};
+
+struct PendingFakeEndpoint {
+  grpc_endpoint base;
+  std::shared_ptr<PendingEndpointState> state;
+
+  static void Read(grpc_endpoint* ep, grpc_slice_buffer*, grpc_closure* cb,
+                   bool, int) {
+    auto* self = reinterpret_cast<PendingFakeEndpoint*>(ep);
+    bool hold = false;
+    bool destroyed = false;
+    {
+      std::lock_guard<std::mutex> lock(self->state->mu);
+      destroyed = self->state->destroyed;
+      if (!destroyed && self->state->hold_read) {
+        self->state->read_cb = cb;
+        hold = true;
+        self->state->read_started.Notify();
+      }
+    }
+    if (!hold) {
+      ExecCtx::Run(DEBUG_LOCATION, cb,
+                   destroyed ? absl::InternalError("Endpoint closing")
+                             : absl::UnavailableError("EOF"));
+    }
+  }
+
+  static void Write(
+      grpc_endpoint* ep, grpc_slice_buffer*, grpc_closure* cb,
+      grpc_event_engine::experimental::EventEngine::Endpoint::WriteArgs) {
+    auto* self = reinterpret_cast<PendingFakeEndpoint*>(ep);
+    bool hold = false;
+    bool destroyed = false;
+    {
+      std::lock_guard<std::mutex> lock(self->state->mu);
+      destroyed = self->state->destroyed;
+      if (!destroyed && self->state->hold_write) {
+        self->state->write_cb = cb;
+        hold = true;
+        self->state->write_started.Notify();
+      }
+    }
+    if (!hold) {
+      ExecCtx::Run(DEBUG_LOCATION, cb,
+                   destroyed ? absl::InternalError("Endpoint closing")
+                             : absl::OkStatus());
+    }
+  }
+
+  static void AddToPollset(grpc_endpoint*, grpc_pollset*) {}
+  static void AddToPollsetSet(grpc_endpoint*, grpc_pollset_set*) {}
+  static void DeleteFromPollsetSet(grpc_endpoint*, grpc_pollset_set*) {}
+
+  static void Destroy(grpc_endpoint* ep) {
+    auto* self = reinterpret_cast<PendingFakeEndpoint*>(ep);
+    grpc_closure* read_cb = nullptr;
+    grpc_closure* write_cb = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(self->state->mu);
+      self->state->destroyed = true;
+      if (self->state->complete_on_destroy) {
+        read_cb = std::exchange(self->state->read_cb, nullptr);
+        write_cb = std::exchange(self->state->write_cb, nullptr);
+      }
+    }
+    if (read_cb != nullptr) {
+      ExecCtx::Run(DEBUG_LOCATION, read_cb,
+                   absl::InternalError("Endpoint closing"));
+    }
+    if (write_cb != nullptr) {
+      ExecCtx::Run(DEBUG_LOCATION, write_cb,
+                   absl::InternalError("Endpoint closing"));
+    }
+    delete self;
+  }
+
+  static absl::string_view GetPeer(grpc_endpoint*) { return "fake:peer"; }
+  static absl::string_view GetLocalAddress(grpc_endpoint*) {
+    return "fake:local";
+  }
+  static int GetFd(grpc_endpoint*) { return -1; }
+  static bool CanTrackErr(grpc_endpoint*) { return false; }
+
+  static OrphanablePtr<grpc_endpoint> Create(
+      std::shared_ptr<PendingEndpointState> state) {
+    static const grpc_endpoint_vtable kVtable = {Read,
+                                                 Write,
+                                                 AddToPollset,
+                                                 AddToPollsetSet,
+                                                 DeleteFromPollsetSet,
+                                                 Destroy,
+                                                 GetPeer,
+                                                 GetLocalAddress,
+                                                 GetFd,
+                                                 CanTrackErr};
+    auto* ep = new PendingFakeEndpoint();
+    ep->base.vtable = &kVtable;
+    ep->state = std::move(state);
+    return OrphanablePtr<grpc_endpoint>(&ep->base);
+  }
+};
+
+TEST_P(Http2SettingsHandshakerTest, ShutdownPreservesError) {
+  auto event_engine = grpc_event_engine::experimental::GetDefaultEventEngine();
+
+  // Shutdown while read is pending preserves the caller's error instead of the
+  // endpoint teardown error.
+  {
+    auto ep_state = std::make_shared<PendingEndpointState>();
+    ep_state->hold_read = true;
+    auto handshaker = MakeHttp2SettingsHandshaker(GetParam());
+    HandshakerArgs args;
+    args.endpoint = PendingFakeEndpoint::Create(ep_state);
+    args.event_engine = event_engine.get();
+    Notification done;
+    absl::Status result;
+    {
+      ExecCtx exec_ctx;
+      handshaker->DoHandshake(&args, [&](absl::Status status) {
+        result = std::move(status);
+        done.Notify();
+      });
+    }
+    ep_state->read_started.WaitForNotification();
+    {
+      ExecCtx exec_ctx;
+      handshaker->Shutdown(absl::DeadlineExceededError("Handshake timed out"));
+    }
+    done.WaitForNotification();
+    EXPECT_EQ(result, absl::DeadlineExceededError("Handshake timed out"));
+  }
+
+  // Shutdown with partial bytes already buffered (e.g., an incomplete HTTP/1
+  // prefix on the client) preserves the shutdown error without wrapping it in
+  // HTTP/1 parse diagnostics.
+  {
+    auto ep_state = std::make_shared<PendingEndpointState>();
+    ep_state->hold_read = true;
+    auto handshaker = MakeHttp2SettingsHandshaker(GetParam());
+    HandshakerArgs args;
+    args.endpoint = PendingFakeEndpoint::Create(ep_state);
+    args.event_engine = event_engine.get();
+    args.read_buffer.Append(
+        Slice::FromCopiedString(GetParam() ? "HTTP/1.1" : "PRI * "));
+    Notification done;
+    absl::Status result;
+    {
+      ExecCtx exec_ctx;
+      handshaker->DoHandshake(&args, [&](absl::Status status) {
+        result = std::move(status);
+        done.Notify();
+      });
+    }
+    ep_state->read_started.WaitForNotification();
+    {
+      ExecCtx exec_ctx;
+      handshaker->Shutdown(absl::DeadlineExceededError("Handshake timed out"));
+    }
+    done.WaitForNotification();
+    EXPECT_EQ(result, absl::DeadlineExceededError("Handshake timed out"));
+  }
+
+  // Shutdown with an OK status produces a "Handshaker shutdown" error rather
+  // than the endpoint teardown error.
+  {
+    auto ep_state = std::make_shared<PendingEndpointState>();
+    ep_state->hold_read = true;
+    auto handshaker = MakeHttp2SettingsHandshaker(GetParam());
+    HandshakerArgs args;
+    args.endpoint = PendingFakeEndpoint::Create(ep_state);
+    args.event_engine = event_engine.get();
+    Notification done;
+    absl::Status result;
+    {
+      ExecCtx exec_ctx;
+      handshaker->DoHandshake(&args, [&](absl::Status status) {
+        result = std::move(status);
+        done.Notify();
+      });
+    }
+    ep_state->read_started.WaitForNotification();
+    {
+      ExecCtx exec_ctx;
+      handshaker->Shutdown(absl::OkStatus());
+    }
+    done.WaitForNotification();
+    EXPECT_FALSE(result.ok());
+    EXPECT_THAT(result.message(), ::testing::HasSubstr("Handshaker shutdown"));
+    EXPECT_THAT(result.ToString(),
+                ::testing::Not(::testing::HasSubstr("Endpoint closing")));
+  }
+
+  // Shutdown while both write and read are pending preserves the shutdown
+  // error.
+  {
+    auto ep_state = std::make_shared<PendingEndpointState>();
+    ep_state->hold_read = true;
+    ep_state->hold_write = true;
+    auto handshaker = MakeHttp2SettingsHandshaker(GetParam());
+    HandshakerArgs args;
+    args.endpoint = PendingFakeEndpoint::Create(ep_state);
+    args.event_engine = event_engine.get();
+    Notification done;
+    absl::Status result;
+    {
+      ExecCtx exec_ctx;
+      handshaker->DoHandshake(&args, [&](absl::Status status) {
+        result = std::move(status);
+        done.Notify();
+      });
+    }
+    ep_state->write_started.WaitForNotification();
+    ep_state->read_started.WaitForNotification();
+    {
+      ExecCtx exec_ctx;
+      handshaker->Shutdown(absl::CancelledError("shutdown during write"));
+    }
+    done.WaitForNotification();
+    EXPECT_EQ(result, absl::CancelledError("shutdown during write"));
+  }
+}
+
+TEST_P(Http2SettingsHandshakerTest,
+       ShutdownAfterPriorFailurePreservesOriginalError) {
+  auto event_engine = grpc_event_engine::experimental::GetDefaultEventEngine();
+  auto ep_state = std::make_shared<PendingEndpointState>();
+  ep_state->hold_write = true;
+  ep_state->complete_on_destroy = false;
+  auto handshaker = MakeHttp2SettingsHandshaker(GetParam());
+  HandshakerArgs args;
+  args.endpoint = PendingFakeEndpoint::Create(ep_state);
+  args.event_engine = event_engine.get();
+  // Invalid initial SETTINGS frame (ACK flag set) triggers synchronous
+  // HandshakeFailedLocked() inside DoHandshake() while the write is still in
+  // flight.
+  args.read_buffer.Append(Slice::FromCopiedString(MakeIncoming(
+      absl::string_view("\x00\x00\x00\x04\x01\x00\x00\x00\x00", 9))));
+  Notification done;
+  absl::Status result;
+  {
+    ExecCtx exec_ctx;
+    handshaker->DoHandshake(&args, [&](absl::Status status) {
+      result = std::move(status);
+      done.Notify();
+    });
+  }
+  ep_state->write_started.WaitForNotification();
+  {
+    ExecCtx exec_ctx;
+    handshaker->Shutdown(absl::CancelledError("late shutdown"));
+  }
+  ep_state->ReleaseHeldWrite(absl::InternalError("Endpoint closing"));
+  done.WaitForNotification();
+  EXPECT_FALSE(result.ok());
+  EXPECT_NE(result, absl::CancelledError("late shutdown"));
+  EXPECT_THAT(result.ToString(),
+              ::testing::Not(::testing::HasSubstr("Endpoint closing")));
 }
 
 INSTANTIATE_TEST_SUITE_P(IsClient, Http2SettingsHandshakerTest,
