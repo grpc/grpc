@@ -1216,7 +1216,6 @@ void grpc_server_add_channel_from_fd(grpc_server* server, int fd,
         if (!error.ok()) {
           LOG(ERROR) << "Failed to create channel: "
                      << grpc_core::StatusToString(error);
-          transport->Orphan();
         }
       } else {
         grpc_core::OrphanablePtr<grpc_core::Transport> transport(
