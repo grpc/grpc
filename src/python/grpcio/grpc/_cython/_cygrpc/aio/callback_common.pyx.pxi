@@ -58,7 +58,7 @@ cdef class CallbackWrapper:
             int success) noexcept:
         cdef CallbackContext *context = <CallbackContext *>functor
         cdef object waiter = <object>context.waiter
-        if not waiter.cancelled():
+        if not waiter.done():
             if success == 0:
                 (<CallbackFailureHandler>context.failure_handler).handle(waiter)
             else:

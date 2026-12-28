@@ -37,6 +37,7 @@
   "tests_aio.unit.compatibility_test.TestSyncHandlerInvokedOffLoop",
   "tests_aio.unit.compression_test.TestCompression",
   "tests_aio.unit.connectivity_test.TestConnectivityState",
+  "tests_aio.unit.connectivity_test.TestConnectivityStateClosedLoop",
   "tests_aio.unit.context_peer_test.TestContextPeer",
   "tests_aio.unit.done_callback_test.TestClientSideDoneCallback",
   "tests_aio.unit.done_callback_test.TestServerSideDoneCallback",

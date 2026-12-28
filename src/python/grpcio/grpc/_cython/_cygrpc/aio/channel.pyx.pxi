@@ -25,6 +25,11 @@ cdef CallbackFailureHandler _WATCH_CONNECTIVITY_FAILURE_HANDLER = CallbackFailur
     _WatchConnectivityFailed)
 
 
+def _resolve_watch_future(object future):
+    if not future.done():
+        future.set_result(None)
+
+
 cdef class AioChannel:
     def __cinit__(self, bytes target, tuple options, ChannelCredentials credentials, object loop):
         init_grpc_aio()
@@ -35,6 +40,7 @@ cdef class AioChannel:
         self.loop = loop
         self._status = AIO_CHANNEL_STATUS_READY
         self._registered_call_handles = {}
+        self._pending_watches = set()
 
         if credentials is None:
             self._is_secure = False
@@ -88,6 +94,7 @@ cdef class AioChannel:
             self.loop,
             _WATCH_CONNECTIVITY_FAILURE_HANDLER,
             None)
+        self._pending_watches.add(future)
         grpc_channel_watch_connectivity_state(
             self.channel,
             last_observed_state,
@@ -101,13 +108,41 @@ cdef class AioChannel:
             return False
         else:
             return True
+        finally:
+            self._pending_watches.discard(future)
 
     def closing(self):
         self._status = AIO_CHANNEL_STATUS_CLOSING
 
+    cdef void _resolve_pending_watches(self) except *:
+        if not self._pending_watches:
+            return
+        cdef list watches = list(self._pending_watches)
+        self._pending_watches.clear()
+        cdef object running_loop
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        for future in watches:
+            if running_loop is self.loop:
+                if not future.done():
+                    future.set_result(None)
+            elif not self.loop.is_closed():
+                try:
+                    self.loop.call_soon_threadsafe(
+                        _resolve_watch_future, future
+                    )
+                except RuntimeError:
+                    # The event loop may have closed concurrently.
+                    pass
+
     def close(self):
+        if self._status == AIO_CHANNEL_STATUS_DESTROYED:
+            return
         self._status = AIO_CHANNEL_STATUS_DESTROYED
         grpc_channel_destroy(self.channel)
+        self._resolve_pending_watches()
 
     def closed(self):
         return self._status in (AIO_CHANNEL_STATUS_CLOSING, AIO_CHANNEL_STATUS_DESTROYED)
