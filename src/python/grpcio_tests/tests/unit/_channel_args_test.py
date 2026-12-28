@@ -58,6 +58,61 @@ class ChannelArgsTest(unittest.TestCase):
                 options=invalid_arg,
             )
 
+    def test_nul_suffixed_channel_arg_keys_rejected(self):
+        # A NUL byte in a channel-arg key is truncated by core
+        # (ChannelArgs::FromC -> absl::string_view(const char*)), so a
+        # NUL-suffixed key used to miss the exact-match guards in
+        # #44115/#44110 while core read it as the real key and
+        # dereferenced the hostile __int__ value (SIGSEGV). Every
+        # NUL-containing key is now rejected at channel creation,
+        # whichever key it truncates to.
+        nul_keys = (
+            b"grpc.experimental.stats_plugins\x00junk",
+            b"grpc.socket_mutator\x00junk",
+            b"grpc.resource_quota\x00junk",
+            b"grpc.experimental.event_engine\x00junk",
+            b"grpc.experimental.grpclb_channel_args\x00junk",
+            # Extension forms (L800/L805/L812/L828/L839): same bypass,
+            # more keys and the server path.
+            b"grpc.xds_client_channel_args\x00junk",
+            b"grpc.fake_resolver.response_generator\x00junk",
+            b"grpc.experimental.server_call_tracer_factory\x00junk",
+            b"grpc.ssl_session_cache\x00junk",
+            b"grpc.xds_resource_name_generator\x00junk",
+            b"grpc.event_engine_use_memory_allocator_factory\x00junk",
+            b"grpc.server_config_fetcher\x00junk",
+        )
+        for nul_key in nul_keys:
+            with self.assertRaises(TypeError):
+                grpc.insecure_channel(
+                    "localhost:8080",
+                    options=[(nul_key, TestPointerWrapper())],
+                )
+
+    def test_nul_suffixed_str_channel_arg_key_rejected(self):
+        # The str-key form is encoded to bytes with the NUL preserved,
+        # so it must be rejected the same way.
+        with self.assertRaises(TypeError):
+            grpc.insecure_channel(
+                "localhost:8080",
+                options=[
+                    (
+                        "grpc.experimental.stats_plugins\x00junk",
+                        TestPointerWrapper(),
+                    )
+                ],
+            )
+
+    def test_nul_suffixed_unguarded_key_rejected(self):
+        # The rejection is key-independent: even a NUL-suffixed key
+        # for an unguarded key must raise TypeError (a mid-NUL key
+        # truncating to an unknown key used to pass through silently).
+        with self.assertRaises(TypeError):
+            grpc.insecure_channel(
+                "localhost:8080",
+                options=[(b"grpc.server\x00_config_fetcher", TestPointerWrapper())],
+            )
+
 
 if __name__ == "__main__":
     logging.basicConfig()
