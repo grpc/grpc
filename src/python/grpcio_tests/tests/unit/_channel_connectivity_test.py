@@ -14,6 +14,8 @@
 """Tests of grpc._channel.Channel connectivity."""
 
 import logging
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -167,6 +169,85 @@ class ChannelConnectivityTest(unittest.TestCase):
         channel.unsubscribe(callback.update)
         channel.close()
         self.assertFalse(recording_thread_pool.was_used())
+
+
+# Subprocess snippets for the subscribe() -> close() exit-hang regression
+# test. The hang is probabilistic (~65-90% per run on affected builds),
+# so each scenario is repeated; a single clean run proves nothing.
+# NOTE: no sleep is inserted between close() and exit on purpose: a sleep
+# there closes the race window and suppresses the hang.
+_SUBSCRIBE_CLOSE_EXIT = (
+    "import grpc\n"
+    "def _callback(connectivity):\n"
+    "    pass\n"
+    "channel = grpc.insecure_channel('localhost:1')\n"
+    "channel.subscribe(_callback, try_to_connect=True)\n"
+    "channel.close()\n"
+    "channel.unsubscribe(_callback)\n"
+)
+
+_SUBSCRIBE_CLOSE_EXIT_NO_UNSUBSCRIBE = (
+    "import grpc\n"
+    "def _callback(connectivity):\n"
+    "    pass\n"
+    "channel = grpc.insecure_channel('localhost:1')\n"
+    "channel.subscribe(_callback, try_to_connect=True)\n"
+    "channel.close()\n"
+)
+
+
+class ChannelSubscribeCloseExitTest(unittest.TestCase):
+    """Regression tests for the subscribe() -> close() shutdown hang.
+
+    A channel that had subscribe() called on it used to hang the process
+    at interpreter shutdown when closed before exit: the connectivity
+    polling thread died with an uncaught ValueError ("Channel closed!")
+    and Channel.__del__ never returned. The polling thread now exits
+    cleanly when the channel is closed, so the process exits normally.
+    """
+
+    def _assert_clean_exit(self, code, runs, timeout=15):
+        for _ in range(runs):
+            process = subprocess.Popen(
+                [sys.executable, "-c", code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                _, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                _, stderr = process.communicate()
+                self.fail(
+                    "subprocess did not exit within %ss (hang):\n%s"
+                    % (
+                        timeout,
+                        stderr.decode("utf-8", errors="replace"),
+                    )
+                )
+            self.assertEqual(
+                0,
+                process.returncode,
+                "subprocess exited with %s:\n%s"
+                % (
+                    process.returncode,
+                    stderr.decode("utf-8", errors="replace"),
+                ),
+            )
+            # The polling thread must not die with an uncaught exception.
+            self.assertNotIn(b"Exception in thread", stderr)
+
+    def test_subscribe_close_unsubscribe_exit(self):
+        # subscribe -> close -> unsubscribe -> exit; ~75% hang per run
+        # on affected builds, so repeat 20 times.
+        self._assert_clean_exit(_SUBSCRIBE_CLOSE_EXIT, runs=20)
+
+    def test_subscribe_close_exit_no_unsubscribe(self):
+        # subscribe -> close -> exit (no unsubscribe); ~90% hang per run
+        # on affected builds, so repeat 10 times.
+        self._assert_clean_exit(
+            _SUBSCRIBE_CLOSE_EXIT_NO_UNSUBSCRIBE, runs=10
+        )
 
 
 if __name__ == "__main__":
