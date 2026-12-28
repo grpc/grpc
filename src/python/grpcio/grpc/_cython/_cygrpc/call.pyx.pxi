@@ -74,6 +74,8 @@ cdef class Call:
     return call_error
 
   def peer(self):
+    if not self.is_valid:
+      raise ValueError("invalid call object cannot be used from Python")
     cdef char *peer = NULL
     with nogil:
       peer = grpc_call_get_peer(self.c_call)
