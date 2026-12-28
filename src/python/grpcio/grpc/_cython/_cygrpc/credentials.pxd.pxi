@@ -57,6 +57,12 @@ cdef class SSLSessionCacheLRU:
 
   cdef grpc_ssl_session_cache *_cache
 
+  # Set in __cinit__ once fork_handlers_and_grpc_init() has run.
+  # __dealloc__ runs even when __cinit__ never ran (a bare __new__ fails
+  # the arity check before the body executes), so __dealloc__ must not
+  # call grpc_shutdown() unless this object performed grpc_init().
+  cdef bint _grpc_initialized
+
 
 cdef class SSLChannelCredentials(ChannelCredentials):
 
