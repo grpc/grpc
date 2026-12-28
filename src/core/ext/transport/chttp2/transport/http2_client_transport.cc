@@ -1269,6 +1269,7 @@ Http2ClientTransport::Http2ClientTransport(
     flow_control_.InitFromHandshake(
         handshake_result->settings().local(),
         handshake_result->initial_window_update_sent());
+    http2_transport_stats_.RecordSettingsWrites();
     EnforceLatestIncomingSettings();
     transport_write_context_.SetFirstWriteCompleted();
   }
