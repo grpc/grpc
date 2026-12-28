@@ -17,6 +17,8 @@
 #include <stdlib.h>
 
 #include <algorithm>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "src/core/util/gethostname.h"
@@ -54,18 +56,21 @@ struct ServiceConfigChoice {
 };
 
 bool vector_contains(const std::vector<std::string>& v,
-                     const std::string& value) {
+                     absl::string_view value) {
   return std::find(v.begin(), v.end(), value) != v.end();
 }
 
 }  // namespace
 
 absl::StatusOr<std::string> ChooseServiceConfig(
-    absl::string_view service_config_json) {
+    absl::string_view service_config_json,
+    std::optional<std::string> (*get_hostname)()) {
   auto json = JsonParse(service_config_json);
   GRPC_RETURN_IF_ERROR(json.status());
   auto choices = LoadFromJson<std::vector<ServiceConfigChoice>>(*json);
   GRPC_RETURN_IF_ERROR(choices.status());
+  bool hostname_fetched = false;
+  std::optional<std::string> hostname;
   for (const ServiceConfigChoice& choice : *choices) {
     // Check client language, if specified.
     if (!choice.client_language.empty() &&
@@ -74,8 +79,12 @@ absl::StatusOr<std::string> ChooseServiceConfig(
     }
     // Check client hostname, if specified.
     if (!choice.client_hostname.empty()) {
-      const char* hostname = grpc_gethostname();
-      if (!vector_contains(choice.client_hostname, hostname)) {
+      if (!hostname_fetched) {
+        hostname_fetched = true;
+        hostname = get_hostname != nullptr ? get_hostname() : std::nullopt;
+      }
+      if (!hostname.has_value() ||
+          !vector_contains(choice.client_hostname, *hostname)) {
         continue;
       }
     }
@@ -90,6 +99,11 @@ absl::StatusOr<std::string> ChooseServiceConfig(
   }
   // No matching service config was found
   return "";
+}
+
+absl::StatusOr<std::string> ChooseServiceConfig(
+    absl::string_view service_config_json) {
+  return ChooseServiceConfig(service_config_json, GetHostname);
 }
 
 }  // namespace grpc_core

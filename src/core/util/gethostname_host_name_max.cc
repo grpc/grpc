@@ -23,17 +23,32 @@
 
 #ifdef GRPC_POSIX_HOST_NAME_MAX
 
-#include <grpc/support/alloc.h>
 #include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 #include <unistd.h>
 
-char* grpc_gethostname() {
-  char* hostname = static_cast<char*>(gpr_malloc(HOST_NAME_MAX));
-  if (gethostname(hostname, HOST_NAME_MAX) != 0) {
-    gpr_free(hostname);
-    return nullptr;
+#include <limits>
+#include <optional>
+#include <string>
+#include <utility>
+
+namespace grpc_core {
+
+std::optional<std::string> GetHostname() {
+  static_assert(HOST_NAME_MAX > 0, "HOST_NAME_MAX must be positive");
+  static_assert(
+      static_cast<uint64_t>(HOST_NAME_MAX) < std::numeric_limits<size_t>::max(),
+      "HOST_NAME_MAX + 1 must fit in size_t");
+  std::string hostname(static_cast<size_t>(HOST_NAME_MAX) + 1, '\0');
+  if (gethostname(hostname.data(), hostname.size()) != 0) {
+    return std::nullopt;
   }
-  return hostname;
+  hostname.resize(strlen(hostname.c_str()));
+  return std::move(hostname);
 }
+
+}  // namespace grpc_core
 
 #endif  // GRPC_POSIX_HOST_NAME_MAX

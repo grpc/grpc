@@ -10281,6 +10281,18 @@ targets:
   deps:
   - gtest
   - grpc_test_util
+- name: dns_service_config_helper_test
+  gtest: true
+  build: test
+  language: c++
+  headers: []
+  src:
+  - test/core/resolver/dns_service_config_helper_test.cc
+  - third_party/googletest/googlemock/src/gmock_main.cc
+  deps:
+  - gtest
+  - grpc
+  uses_polling: false
 - name: down_cast_test
   gtest: true
   build: test

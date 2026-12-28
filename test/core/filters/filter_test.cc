@@ -217,7 +217,12 @@ ValueOrFailure<ClientMetadataHandle> FilterTest::PullClientInitialMetadata(
 }
 
 ClientToServerNextMessage FilterTest::PullClientMessage(CallHandler handler) {
-  return BlockingRun(handler, "pull-client-message", [handler]() mutable {
+  return TickUntil(StartPullClientMessage(std::move(handler)));
+}
+
+absl::AnyInvocable<Poll<ClientToServerNextMessage>()>
+FilterTest::StartPullClientMessage(CallHandler handler) {
+  return StartRun(handler, "pull-client-message", [handler]() mutable {
     return Map(handler.PullMessage(), ReleaseCallState<CallHandler>);
   });
 }

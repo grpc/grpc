@@ -73,16 +73,6 @@ class ClientChannelTest : public YodelTest {
     });
   }
 
-  // Like TickUntilCallStarted(), but gives up after `timeout`.
-  std::optional<CallHandler> TryTickUntilCallStarted(
-      EventEngine::Duration timeout) {
-    return TryTickUntil<CallHandler>(timeout, [this]() -> Poll<CallHandler> {
-      auto handler = call_destination_->PopHandler();
-      if (handler.has_value()) return std::move(*handler);
-      return Pending();
-    });
-  }
-
   void QueueNameResolutionResult(Resolver::Result result) {
     if (resolver_ != nullptr) {
       resolver_->QueueNameResolutionResult(std::move(result));
@@ -467,12 +457,9 @@ CLIENT_CHANNEL_TEST(CallStartedWhileEnteringIdleIsNotStranded) {
       [](ServerMetadataHandle) {});
   WaitForAllPendingWork();
   // Execution: the idle timer fires and the channel enters IDLE.
-  ASSERT_TRUE(TryTickUntilTrue(std::chrono::seconds(10),
-                               [&]() { return *call_b_started; }));
+  TickUntilTrue([&]() { return *call_b_started; });
   // Verification.
-  std::optional<CallHandler> handler_b =
-      TryTickUntilCallStarted(std::chrono::minutes(10));
-  EXPECT_TRUE(handler_b.has_value()) << "call B was stranded";
+  CallHandler handler_b = TickUntilCallStarted();
   SpawnTestSeq(
       call_b.initiator, "cancel_b",
       [initiator = call_b.initiator]() mutable { initiator.Cancel(); });

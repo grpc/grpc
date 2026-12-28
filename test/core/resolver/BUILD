@@ -67,6 +67,25 @@ grpc_cc_test(
 )
 
 grpc_cc_test(
+    name = "dns_service_config_helper_test",
+    srcs = ["dns_service_config_helper_test.cc"],
+    external_deps = [
+        "absl/status:statusor",
+        "absl/strings",
+        "gtest",
+        "gtest_main",
+    ],
+    uses_event_engine = False,
+    uses_polling = False,
+    deps = [
+        "//:grpc",
+        "//:iomgr",
+        "//src/core:iomgr_port",
+        "//src/core:service_config_helper",
+    ],
+)
+
+grpc_cc_test(
     name = "sockaddr_resolver_test",
     srcs = ["sockaddr_resolver_test.cc"],
     external_deps = [
