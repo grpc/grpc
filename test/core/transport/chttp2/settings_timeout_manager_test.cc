@@ -945,7 +945,7 @@ TEST_P(SettingsPromiseManagerTest,
 
   // Once the handshake buffer drains without an ACK, timeout is armed and
   // expires immediately using the handshake sent time.
-  manager->NotifyHandshakeReadBufferDrained();
+  EXPECT_TRUE(manager->NotifyHandshakeReadBufferDrained());
   EXPECT_TRUE(manager->IsHandshakeReadBufferDrained());
   EXPECT_TRUE(manager->ShouldSpawnWaitForSettingsTimeout());
   Notification notification;
@@ -956,6 +956,8 @@ TEST_P(SettingsPromiseManagerTest,
                  notification.Notify();
                });
   notification.WaitForNotification();
+  // Subsequent notifications after the handshake timeout was armed are no-ops.
+  EXPECT_FALSE(manager->NotifyHandshakeReadBufferDrained());
 }
 
 TEST_P(SettingsPromiseManagerTest,
@@ -978,6 +980,7 @@ TEST_P(SettingsPromiseManagerTest,
   EXPECT_TRUE(manager->OnSettingsAckReceived().IsOk());
   EXPECT_TRUE(manager->IsHandshakeReadBufferDrained());
   EXPECT_TRUE(manager->ShouldSpawnWaitForSettingsTimeout());
+  EXPECT_TRUE(manager->NotifyHandshakeReadBufferDrained());
 
   chttp2::TransportFlowControl tfc("TestFlowControl", false, nullptr);
   manager->mutable_local().SetInitialWindowSize(123456);
@@ -1013,6 +1016,12 @@ TEST_P(SettingsPromiseManagerTest,
         {should_reset, http2_transport_stats_});
     EXPECT_GT(serialized.Length(), 9u);
   }
+  EXPECT_TRUE(manager->ShouldSpawnWaitForSettingsTimeout());
+  // Re-calling NotifyHandshakeReadBufferDrained() while a post-handshake
+  // SETTINGS #2 write is in flight must return false so
+  // DrainHandshakeReadBuffer does not arm SETTINGS #2's timeout before
+  // EndpointWrite() completes.
+  EXPECT_FALSE(manager->NotifyHandshakeReadBufferDrained());
   EXPECT_TRUE(manager->ShouldSpawnWaitForSettingsTimeout());
 }
 

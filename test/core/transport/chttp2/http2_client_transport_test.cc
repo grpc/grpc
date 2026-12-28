@@ -2367,10 +2367,10 @@ TEST_F(Http2ClientTransportTest,
             static_cast<int64_t>(kGoawaySendTimeoutSeconds) * 1000);
 }
 
-TEST_F(Http2ClientTransportTest, TestHandshakePausedReadLoopThenSettingsAck) {
-  // Verifies that when the server pipelines enough frames before its SETTINGS
-  // ACK to pause ReadLoop, WaitForSettingsTimeout does not fire spuriously
-  // before the already-buffered SETTINGS ACK is processed—even if
+TEST_F(Http2ClientTransportTest, TestHandshakeBufferedFramesThenSettingsAck) {
+  // Verifies that when the server pipelines frames below the ReadLoop pause
+  // threshold before its SETTINGS ACK, WaitForSettingsTimeout does not fire
+  // spuriously before the already-buffered SETTINGS ACK is processed—even if
   // settings_sent_time + settings_timeout has already elapsed.
   ExecCtx ctx;
   Http2SettingsManager handshake_settings;
@@ -2384,6 +2384,82 @@ TEST_F(Http2ClientTransportTest, TestHandshakePausedReadLoopThenSettingsAck) {
           .Set(GRPC_ARG_KEEPALIVE_TIME_MS, std::numeric_limits<int>::max())
           .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
               handshake_settings, Timestamp::Now() - Duration::Seconds(5)));
+
+  endpoint()->promise_endpoint() = PromiseEndpoint();
+  SliceBuffer initial_read_buffer;
+  constexpr uint32_t kNumSettingsFrames = 5;
+  for (uint32_t i = 0; i < kNumSettingsFrames; ++i) {
+    EventEngineSlice empty_settings = helper_.SerializedSettingsFrame({});
+    initial_read_buffer.Append(Slice(empty_settings.TakeCSlice()));
+  }
+  EventEngineSlice ack = helper_.SerializedSettingsFrameAck();
+  initial_read_buffer.Append(Slice(ack.TakeCSlice()));
+
+  PromiseEndpoint promise_endpoint(
+      std::make_unique<grpc_event_engine::experimental::MockEndpoint>(
+          endpoint()),
+      std::move(initial_read_buffer));
+  client_transport_ = MakeOrphanable<Http2ClientTransport>(
+      std::move(promise_endpoint), std::move(channel_args), event_engine(),
+      /*on_receive_settings=*/nullptr);
+
+  // Expect only SETTINGS ACK writes (no GOAWAY).
+  size_t total_ack_bytes = 0;
+  constexpr size_t kExpectedAckBytes = (kNumSettingsFrames + 1) * 9u;
+  auto expect_acks = [&total_ack_bytes](SliceBuffer& buf) {
+    std::string bytes(buf.JoinIntoSlice().as_string_view());
+    EXPECT_EQ(bytes.find(RFC9113::kSettingsTimeout), std::string::npos);
+    ASSERT_EQ(bytes.size() % 9u, 0u);
+    for (size_t offset = 0; offset < bytes.size(); offset += 9u) {
+      Http2FrameHeader hdr = Http2FrameHeader::Parse(
+          reinterpret_cast<const uint8_t*>(bytes.data() + offset));
+      EXPECT_EQ(hdr.type, 4u);   // SETTINGS
+      EXPECT_EQ(hdr.flags, 1u);  // ACK
+      EXPECT_EQ(hdr.length, 0u);
+    }
+    total_ack_bytes += bytes.size();
+  };
+  const std::shared_ptr<EventSequenceEndpoint::Step> first_step =
+      endpoint()->NewStep();
+  first_step->ThenExpectWrite(expect_acks);
+  client_transport_->SpawnTransportLoops();
+  first_step->Wait();
+  while (total_ack_bytes < kExpectedAckBytes) {
+    const std::shared_ptr<EventSequenceEndpoint::Step> step =
+        endpoint()->NewStep();
+    step->ThenExpectWrite(expect_acks);
+    step->Wait();
+  }
+  // Advance past the settings timeout and confirm the connection did not close.
+  event_engine()->TickForDuration(std::chrono::seconds(1));
+  event_engine()->TickUntilIdle();
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> close_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(close_step.get());
+  close_step->Wait();
+  client_transport_.reset();
+  event_engine()->TickUntilIdle();
+}
+
+TEST_F(Http2ClientTransportTest, TestHandshakePausedReadLoopThenSettingsAck) {
+  // Verifies that when the server pipelines enough frames before its SETTINGS
+  // ACK to pause ReadLoop mid-drain while the settings timeout has not yet
+  // elapsed, the timeout is armed on pause, writes flush, steady-state
+  // ReadLoop processes the buffered SETTINGS ACK, and the connection stays
+  // open past the timeout.
+  ExecCtx ctx;
+  Http2SettingsManager handshake_settings;
+  InitLocalSettings(handshake_settings.mutable_local(), /*is_client=*/true);
+  ASSERT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+  ASSERT_EQ(handshake_settings.ApplyIncomingSettings({}),
+            Http2ErrorCode::kNoError);
+  ChannelArgs channel_args =
+      GetChannelArgs()
+          .Set(GRPC_ARG_SETTINGS_TIMEOUT, 1000)
+          .Set(GRPC_ARG_KEEPALIVE_TIME_MS, std::numeric_limits<int>::max())
+          .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+              handshake_settings, Timestamp::Now()));
 
   endpoint()->promise_endpoint() = PromiseEndpoint();
   SliceBuffer initial_read_buffer;
@@ -2436,7 +2512,7 @@ TEST_F(Http2ClientTransportTest, TestHandshakePausedReadLoopThenSettingsAck) {
     step->Wait();
   }
   // Advance past the settings timeout and confirm the connection did not close.
-  event_engine()->TickForDuration(std::chrono::seconds(1));
+  event_engine()->TickForDuration(std::chrono::seconds(5));
   event_engine()->TickUntilIdle();
 
   const std::shared_ptr<EventSequenceEndpoint::Step> close_step =
@@ -2444,6 +2520,113 @@ TEST_F(Http2ClientTransportTest, TestHandshakePausedReadLoopThenSettingsAck) {
   AddTransportCloseExpectations(close_step.get());
   close_step->Wait();
   client_transport_.reset();
+  event_engine()->TickUntilIdle();
+}
+
+TEST_F(Http2ClientTransportTest,
+       TestHandshakePausedReadLoopWriteBackpressureTimesOut) {
+  // Verifies that when the server omits SETTINGS ACK and pipelines enough
+  // frames to pause ReadLoop mid-drain while TCP write backpressure stalls
+  // EndpointWrite(), WaitForSettingsTimeout is still armed and closes the
+  // connection after GRPC_ARG_SETTINGS_TIMEOUT rather than hanging
+  // indefinitely.
+  ExecCtx ctx;
+  Http2SettingsManager handshake_settings;
+  InitLocalSettings(handshake_settings.mutable_local(), /*is_client=*/true);
+  ASSERT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+  ASSERT_EQ(handshake_settings.ApplyIncomingSettings({}),
+            Http2ErrorCode::kNoError);
+  ChannelArgs channel_args =
+      GetChannelArgs()
+          .Set(GRPC_ARG_SETTINGS_TIMEOUT, 100)
+          .Set(GRPC_ARG_KEEPALIVE_TIME_MS, std::numeric_limits<int>::max())
+          .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+              handshake_settings, Timestamp::Now()));
+
+  endpoint()->promise_endpoint() = PromiseEndpoint();
+  SliceBuffer initial_read_buffer;
+  // Buffer enough empty SETTINGS frames to trigger MaybePauseReadLoop() with
+  // another frame still remaining (and no SETTINGS ACK).
+  constexpr uint32_t kNumSettingsFrames =
+      GrpcErrors::kDefaultMaxPendingInducedFrames + 1;
+  for (uint32_t i = 0; i < kNumSettingsFrames; ++i) {
+    EventEngineSlice empty_settings = helper_.SerializedSettingsFrame({});
+    initial_read_buffer.Append(Slice(empty_settings.TakeCSlice()));
+  }
+
+  class StallingWriteController
+      : public grpc_event_engine::experimental::BaseMockEndpointController {
+   public:
+    bool Read(absl::AnyInvocable<void(absl::Status)> on_read,
+              grpc_event_engine::experimental::SliceBuffer* /*buffer*/,
+              grpc_event_engine::experimental::EventEngine::Endpoint::ReadArgs
+              /*args*/) override {
+      pending_read_ = std::move(on_read);
+      return false;
+    }
+    bool Write(absl::AnyInvocable<void(absl::Status)> on_writable,
+               grpc_event_engine::experimental::SliceBuffer* /*data*/,
+               grpc_event_engine::experimental::EventEngine::Endpoint::WriteArgs
+               /*args*/) override {
+      write_started_ = true;
+      pending_write_ = std::move(on_writable);
+      return false;
+    }
+    bool write_started() const { return write_started_; }
+    void ClearPending() {
+      pending_read_ = nullptr;
+      pending_write_ = nullptr;
+    }
+
+   private:
+    bool write_started_ = false;
+    absl::AnyInvocable<void(absl::Status)> pending_read_;
+    absl::AnyInvocable<void(absl::Status)> pending_write_;
+  };
+  auto controller = std::make_shared<StallingWriteController>();
+
+  class DisconnectWatcher final : public Transport::StateWatcher {
+   public:
+    void OnDisconnect(absl::Status status,
+                      DisconnectInfo /*disconnect_info*/) override {
+      disconnect_status_ = std::move(status);
+    }
+    void OnPeerMaxConcurrentStreamsUpdate(
+        uint32_t /*max_concurrent_streams*/,
+        std::unique_ptr<MaxConcurrentStreamsUpdateDoneHandle> /*on_done*/)
+        override {}
+    grpc_pollset_set* interested_parties() const override { return nullptr; }
+    const std::optional<absl::Status>& disconnect_status() const {
+      return disconnect_status_;
+    }
+
+   private:
+    std::optional<absl::Status> disconnect_status_;
+  };
+  auto watcher = MakeRefCounted<DisconnectWatcher>();
+
+  PromiseEndpoint promise_endpoint(
+      std::make_unique<grpc_event_engine::experimental::MockEndpoint>(
+          controller),
+      std::move(initial_read_buffer));
+  client_transport_ = MakeOrphanable<Http2ClientTransport>(
+      std::move(promise_endpoint), std::move(channel_args), event_engine(),
+      /*on_receive_settings=*/nullptr);
+  client_transport_->StartWatch(watcher);
+  client_transport_->SpawnTransportLoops();
+
+  // Advance past both GRPC_ARG_SETTINGS_TIMEOUT (100ms) and
+  // kGoawaySendTimeoutSeconds (5s) while the write remains stalled.
+  event_engine()->TickForDuration(std::chrono::seconds(10));
+  event_engine()->TickUntilIdle();
+  EXPECT_TRUE(controller->write_started());
+  ASSERT_TRUE(watcher->disconnect_status().has_value());
+  EXPECT_TRUE(absl::StrContains(watcher->disconnect_status()->message(),
+                                RFC9113::kSettingsTimeout))
+      << *watcher->disconnect_status();
+
+  client_transport_.reset();
+  controller->ClearPending();
   event_engine()->TickUntilIdle();
 }
 

@@ -131,8 +131,15 @@ class SettingsPromiseManager final : public RefCounted<SettingsPromiseManager> {
     return handshake_read_buffer_drained_;
   }
 
-  void NotifyHandshakeReadBufferDrained() {
+  // Marks the handshake read buffer as drained and returns true iff the
+  // initial handshake SETTINGS frame still needs WaitForSettingsTimeout()
+  // spawned (never true for subsequent SETTINGS frames written by
+  // MultiplexerLoop, whose timeout must only be armed after EndpointWrite
+  // completes in NotifyFramesWriteDone()).
+  bool NotifyHandshakeReadBufferDrained() {
     handshake_read_buffer_drained_ = true;
+    return should_wait_for_settings_ack_ &&
+           sent_time_ != Timestamp::InfFuture();
   }
 
   //////////////////////////////////////////////////////////////////////////////
