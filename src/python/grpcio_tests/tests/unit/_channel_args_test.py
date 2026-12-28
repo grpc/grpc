@@ -58,6 +58,32 @@ class ChannelArgsTest(unittest.TestCase):
                 options=invalid_arg,
             )
 
+    def test_xds_resource_name_generator_pointer_rejected_server(self):
+        # A hostile __int__ value for grpc.xds_resource_name_generator
+        # used to crash the server process with SIGSEGV at
+        # grpc.server(xds=True) creation (XdsResourceNameGenerator::Ref()
+        # in grpc_server_config_fetcher_xds_create). The guard rejects
+        # the option at server creation, before any xDS traffic. The
+        # bootstrap option mirrors the crash trigger (A13): without it
+        # the fetcher is never created.
+        bootstrap = (
+            '{"xds_servers":[{"server_uri":"127.0.0.1:15999",'
+            '"channel_creds":[{"type":"insecure"}]}],'
+            '"node":{"id":"l777","cluster":"l777"}}'
+        )
+        with self.assertRaises(TypeError):
+            grpc.server(
+                futures.ThreadPoolExecutor(max_workers=1),
+                options=[
+                    (
+                        "grpc.TEST_ONLY_DO_NOT_USE_IN_PROD.xds_bootstrap_config",
+                        bootstrap,
+                    ),
+                    ("grpc.xds_resource_name_generator", TestPointerWrapper()),
+                ],
+                xds=True,
+            )
+
 
 if __name__ == "__main__":
     logging.basicConfig()
