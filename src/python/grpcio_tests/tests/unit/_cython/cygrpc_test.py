@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
+import os
 import platform
 import threading
 import time
@@ -40,6 +42,84 @@ def _metadata_plugin(context, callback):
         cygrpc.StatusCode.ok,
         b"",
     )
+
+
+class _UnderReportedLengthOperations:
+    """Operations sequence whose len() under-reports what it yields.
+
+    Regression helper for L965-C7: len() returns 1 while __iter__ yields
+    `count` SendMessageOperations.
+    """
+
+    def __init__(self, count):
+        self._count = count
+
+    def __len__(self):
+        return 1
+
+    def __iter__(self):
+        return iter(
+            [
+                cygrpc.SendMessageOperation(b"m%d" % i, _EMPTY_FLAGS)
+                for i in range(self._count)
+            ]
+        )
+
+
+def _dead_call_for_operate_test():
+    """An integrated call on a channel with no server behind it.
+
+    Mirrors lane L965 leg E21E: the first batch (send initial metadata +
+    receive status on client) is started so the call has outstanding work,
+    then operate() is called on it synchronously.
+    """
+    channel = cygrpc.Channel(
+        ("unix:/tmp/cygrpc_operate_test_dead_%d.sock" % os.getpid()).encode(),
+        (),
+        None,
+    )
+    call = channel.integrated_call(
+        0,
+        b"/t/M",
+        None,
+        time.time() + 30,
+        None,
+        None,
+        [
+            (
+                [
+                    cygrpc.SendInitialMetadataOperation((), _EMPTY_FLAGS),
+                    cygrpc.ReceiveStatusOnClientOperation(_EMPTY_FLAGS),
+                ],
+                "t",
+            )
+        ],
+        None,
+    )
+    return channel, call
+
+
+def _operate_with_lying_operations(self, channel, call, count):
+    try:
+        try:
+            result = call.operate(
+                _UnderReportedLengthOperations(count), "t2"
+            )
+        except ValueError:
+            pass  # core cleanly rejects the batch (e.g. too many ops)
+        else:
+            # False means the call had no outstanding work, so operate()
+            # never ran prepare() at all: fail loudly rather than pass
+            # vacuously.
+            self.assertTrue(result)
+        # Heap churn to trip glibc's malloc checks on any latent
+        # corruption from the batch.
+        for _ in range(5000):
+            b = bytes(64 + (_ % 7) * 128)
+            del b
+        gc.collect()
+    finally:
+        channel.close(cygrpc.StatusCode.ok, "test being torn down!")
 
 
 class TypeSmokeTest(unittest.TestCase):
@@ -88,6 +168,36 @@ class TypeSmokeTest(unittest.TestCase):
         cygrpc.MetadataPluginCallCredentials(
             _metadata_plugin, b"test plugin name!"
         )
+
+    def test_operate_with_under_reported_length_operations(self):
+        """operate() with an operations sequence whose len() lies (500).
+
+        Regression test for L965-C7: _BatchOperationTag.prepare() sized
+        its gpr_malloc from len(operations) but filled the array by
+        iterating operations, so a sequence reporting len()==1 while
+        yielding 500 SendMessageOperations wrote past the allocation and
+        crashed the process (SIGSEGV, rip=0x0; lane L965 leg E21E,
+        rc=139 in two fresh subprocesses, plain and MALLOC_CHECK_=3).
+        With the fix the sequence is materialized once in prepare(), so
+        the allocation and the iteration agree. Pre-fix this test aborts
+        the test runner; post-fix operate() returns True or raises a
+        clean ValueError if core rejects the 500-operation batch.
+        """
+        channel, call = _dead_call_for_operate_test()
+        _operate_with_lying_operations(self, channel, call, 500)
+
+    def test_operate_with_small_under_reported_length_operations(self):
+        """operate() with a small lying operations sequence (5 ops).
+
+        Same defect as the 500-count test, at a count that never crashed
+        even pre-fix (lane L965 legs E21/E21B/E21C, rc=0): the overflow
+        write is latent at 5 ops. This test is a correctness guard, not a
+        crash reproducer — it asserts operate() completes cleanly and the
+        process survives the churn; it cannot by itself prove the latent
+        write is gone. The 500-count test above is the crashing proof.
+        """
+        channel, call = _dead_call_for_operate_test()
+        _operate_with_lying_operations(self, channel, call, 5)
 
     def testServerStartNoExplicitShutdown(self):
         server = cygrpc.Server(
