@@ -393,8 +393,9 @@ class ChannelInit {
         fused_filters_[GRPC_NUM_CHANNEL_STACK_TYPES];
     PostProcessor post_processors_[GRPC_NUM_CHANNEL_STACK_TYPES]
                                   [static_cast<int>(PostProcessorSlot::kCount)];
-    // TODO(weizheyuan): Remove this once the corresponding experiment
-    // `fix_v3_filter_stack_server_side_ordering` is deleted.
+
+    // TODO(weizheyuan): Remove this when we deprecate V1 stack and use V3 by
+    // default.
     bool fix_v3_filter_stack_server_side_ordering_ = false;
   };
 
@@ -450,8 +451,7 @@ class ChannelInit {
     std::vector<PostProcessor> post_processors;
     channelz::PropertyTable filter_ordering;
 
-    // TODO(b/579000443): Remove this once
-    // `fix_v3_filter_stack_server_side_ordering` is true by default.
+    // TODO(b/579000443): Remove this once we deprecate V1.
     //
     // For compatibility only, if non-empty, this overrides the ordering in
     // `filters` for v1 registration code.
