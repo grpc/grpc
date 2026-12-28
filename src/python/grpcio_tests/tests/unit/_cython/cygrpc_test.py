@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import platform
 import threading
 import time
@@ -83,6 +84,38 @@ class TypeSmokeTest(unittest.TestCase):
         channel.close(cygrpc.StatusCode.cancelled, "Test method anyway!")
         with self.assertRaisesRegex(ValueError, "Test method anyway!"):
             channel.next_call_event()
+
+    def test_registered_method_rejects_raw_int_server(self):
+        """RegisteredMethod() with a raw int server raises instead of
+        segfaulting.
+
+        RegisteredMethod.__cinit__ took any int as the server pointer
+        and passed it straight to grpc_server_register_method()
+        (L928-C2, live-verified x2 on the released grpcio 1.86.0
+        wheel, rc=-11). It now takes the owning Server object, the
+        same shape as CallHandle in #44157. A regression here crashes
+        the test runner rather than failing this test.
+        """
+        with self.assertRaisesRegex(TypeError, "server must be a Server"):
+            cygrpc.RegisteredMethod(b"/t/M", 0xDEADBEEF)
+
+    def test_aio_call_rejects_foreign_registered_handle(self):
+        """Direct _AioCall with a hostile handle raises instead of
+        segfaulting.
+
+        _AioCall construction passes registered_call_handle straight
+        to grpc_channel_create_registered_call() via
+        PyLong_AsVoidPtr(); the membership check AioChannel.call()
+        got in #44158 does not cover direct construction (L928-C10,
+        live-verified x2, rc=-11). A regression here crashes the test
+        runner rather than failing this test.
+        """
+        loop = asyncio.new_event_loop()
+        channel = cygrpc.AioChannel(b"127.0.0.1:1", (), None, loop)
+        with self.assertRaisesRegex(
+                ValueError, "Invalid registered call handle"):
+            cygrpc._AioCall(channel, None, b"/t/M", None, None, 0xDEADBEEF)
+        loop.close()
 
     def test_metadata_plugin_call_credentials_up_down(self):
         cygrpc.MetadataPluginCallCredentials(
