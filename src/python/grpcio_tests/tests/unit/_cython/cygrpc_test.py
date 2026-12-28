@@ -84,6 +84,40 @@ class TypeSmokeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Test method anyway!"):
             channel.next_call_event()
 
+    def test_start_after_destroy_no_backup_queue(self):
+        """start(backup_queue=False) on a destroyed server raises, not crashes.
+
+        destroy() frees the C server and sets c_server to NULL. Without the
+        NULL check in start(), the backup_queue=False path skips
+        register_completion_queue() and passes the NULL pointer straight to
+        grpc_server_start(), segfaulting the process. With it, ValueError is
+        raised. A regression here crashes the test runner rather than
+        failing this test.
+        """
+        server = cygrpc.Server((), False)
+        server.destroy()
+        with self.assertRaisesRegex(
+            ValueError, "the server has been destroyed"
+        ):
+            server.start(backup_queue=False)
+
+    def test_start_after_destroy_with_backup_queue(self):
+        """start(backup_queue=True) on a destroyed server raises, not crashes.
+
+        Same destroyed-server state as the no-backup-queue test, reached
+        through the backup-queue path: start() registers its backup shutdown
+        queue before calling grpc_server_start(). This leg records the
+        S33 behaviour of lane L965; the register_completion_queue() guard
+        from the L947-C1 fix covers this path independently, and the NULL
+        check at the top of start() covers it as well.
+        """
+        server = cygrpc.Server((), False)
+        server.destroy()
+        with self.assertRaisesRegex(
+            ValueError, "the server has been destroyed"
+        ):
+            server.start(backup_queue=True)
+
     def test_metadata_plugin_call_credentials_up_down(self):
         cygrpc.MetadataPluginCallCredentials(
             _metadata_plugin, b"test plugin name!"

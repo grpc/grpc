@@ -161,6 +161,8 @@ cdef class Server:
         queue. In the case that no CQ is bound to the server, and the shutdown
         of server becomes un-observable.
     """
+    if self.c_server == NULL:
+      raise ValueError("the server has been destroyed")
     if self.is_started:
       raise ValueError("the server has already started")
     if backup_queue:
