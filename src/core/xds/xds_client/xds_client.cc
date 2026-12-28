@@ -149,10 +149,47 @@ class XdsClient::XdsChannel::AdsCall final
  private:
   class AdsReadDelayHandle;
 
+  // Tracks the initial-subscription timeout for a single resource on an
+  // AdsCall.
+  //
+  // Lifecycle and ownership:
+  // - Created as an OrphanablePtr in AdsCall::state_map_ when SubscribeLocked()
+  //   adds the resource to this stream, and destroyed when erased in
+  //   UnsubscribeLocked() or when AdsCall::Orphan() clears state_map_.
+  // - Holds a const RefCountedPtr<AdsCall> for its entire lifetime so that
+  //   XdsClient (and its mutex and EventEngine) remain valid until any
+  //   in-flight EventEngine timer callback finishes and releases its ref to
+  //   ResourceTimer outside XdsClient::mu_.  The AdsCall -> ResourceTimer ->
+  //   AdsCall reference cycle is always broken by Orphan() (via
+  //   UnsubscribeLocked() or AdsCall::Orphan() clearing state_map_).
+  //
+  // Edge cases handled:
+  // - Buffered sends: SubscribeLocked() creates the ResourceTimer,
+  //   ResourceNamesForRequest() marks subscription_sent_ when the resource is
+  //   actually included in a DiscoveryRequest, and OnRequestSent() starts the
+  //   timer via MaybeMarkSubscriptionSendComplete().
+  // - Resource seen before the initial send completes (e.g., unsubscribe,
+  //   resubscribe, and receive a response while another send_message op is in
+  //   flight; see https://github.com/grpc/grpc/issues/29583): MarkSeen() sets
+  //   resource_seen_ = true so a subsequent MaybeStartTimer() does not start
+  //   the timer.
+  // - Cached resources (e.g., after an ADS stream restart, or delivered by
+  //   another channel during fallback): neither MaybeStartTimer() nor
+  //   OnTimer() acts if state->HasResource() is already true.
+  // - Asynchronous EventEngine cancellation: EventEngine::Cancel() may return
+  //   false if the callback has already been dispatched onto a worker thread
+  //   and is waiting for XdsClient::mu_.  MaybeCancelTimer() unconditionally
+  //   resets timer_handle_ so that OnTimer() ignores the late callback once it
+  //   acquires mu_.
+  // - Shared fallback channels detached on fall-forward (SetHealthyLocked()):
+  //   FindResourceStateLocked() uses .find() and checks ContainsChannel() so a
+  //   timer on a channel no longer associated with the authority cannot
+  //   re-insert map entries or time out resources for that authority.
   class ResourceTimer final : public InternallyRefCounted<ResourceTimer> {
    public:
-    ResourceTimer(const XdsResourceType* type, const XdsResourceName& name)
-        : type_(type), name_(name) {}
+    ResourceTimer(RefCountedPtr<AdsCall> ads_call, const XdsResourceType* type,
+                  const XdsResourceName& name)
+        : ads_call_(std::move(ads_call)), type_(type), name_(name) {}
 
     // Disable thread-safety analysis because this method is called via
     // OrphanablePtr<>, but there's no way to pass the lock annotation
@@ -167,9 +204,9 @@ class XdsClient::XdsChannel::AdsCall final
       subscription_sent_ = true;
     }
 
-    void MaybeMarkSubscriptionSendComplete(RefCountedPtr<AdsCall> ads_call)
+    void MaybeMarkSubscriptionSendComplete()
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(&XdsClient::mu_) {
-      if (subscription_sent_) MaybeStartTimer(std::move(ads_call));
+      if (subscription_sent_) MaybeStartTimer();
     }
 
     void MarkSeen() ABSL_EXCLUSIVE_LOCKS_REQUIRED(&XdsClient::mu_) {
@@ -178,16 +215,33 @@ class XdsClient::XdsChannel::AdsCall final
     }
 
     void MaybeCancelTimer() ABSL_EXCLUSIVE_LOCKS_REQUIRED(&XdsClient::mu_) {
-      if (timer_handle_.has_value() &&
-          ads_call_->xds_client()->engine()->Cancel(*timer_handle_)) {
+      if (timer_handle_.has_value()) {
+        ads_call_->xds_client()->engine()->Cancel(*timer_handle_);
         timer_handle_.reset();
-        ads_call_.reset();
       }
     }
 
    private:
-    void MaybeStartTimer(RefCountedPtr<AdsCall> ads_call)
+    ResourceState* FindResourceStateLocked() const
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(&XdsClient::mu_) {
+      auto* xds_client = ads_call_->xds_client();
+      auto authority_it =
+          xds_client->authority_state_map_.find(name_.authority);
+      if (authority_it == xds_client->authority_state_map_.end()) {
+        return nullptr;
+      }
+      AuthorityState& authority_state = authority_it->second;
+      if (!authority_state.ContainsChannel(ads_call_->xds_channel())) {
+        return nullptr;
+      }
+      auto type_it = authority_state.type_map.find(type_);
+      if (type_it == authority_state.type_map.end()) return nullptr;
+      auto resource_it = type_it->second.find(name_.key);
+      if (resource_it == type_it->second.end()) return nullptr;
+      return &resource_it->second;
+    }
+
+    void MaybeStartTimer() ABSL_EXCLUSIVE_LOCKS_REQUIRED(&XdsClient::mu_) {
       // Don't start timer if we've already either seen the resource or
       // marked it as non-existing.
       // Note: There are edge cases where we can have seen the resource
@@ -206,13 +260,11 @@ class XdsClient::XdsChannel::AdsCall final
       // ADS stream restart).  If so, we don't start the timer, because
       // (a) we already have the resource and (b) the server may
       // optimize by not resending the resource that we already have.
-      auto& authority_state =
-          ads_call->xds_client()->authority_state_map_[name_.authority];
-      ResourceState& state = authority_state.type_map[type_][name_.key];
-      if (state.HasResource()) return;
+      ResourceState* state = FindResourceStateLocked();
+      if (state == nullptr || state->HasResource()) return;
       // Start timer.
-      ads_call_ = std::move(ads_call);
-      Duration timeout = ads_call_->xds_client()->request_timeout_;
+      auto* xds_client = ads_call_->xds_client();
+      Duration timeout = xds_client->request_timeout_;
       if (timeout == Duration::Zero()) {
         timeout = XdsDataErrorHandlingEnabled() &&
                           ads_call_->xds_channel()
@@ -220,53 +272,48 @@ class XdsClient::XdsChannel::AdsCall final
                       ? Duration::Seconds(30)
                       : Duration::Seconds(15);
       }
-      timer_handle_ = ads_call_->xds_client()->engine()->RunAfter(
-          timeout, [self = Ref(DEBUG_LOCATION, "timer")]() {
+      timer_handle_ = xds_client->engine()->RunAfter(
+          timeout, [self = Ref(DEBUG_LOCATION, "timer")]() mutable {
             ExecCtx exec_ctx;
             self->OnTimer();
+            self.reset();
           });
     }
 
     void OnTimer() {
-      {
-        MutexLock lock(ads_call_->xds_client()->mu_);
-        timer_handle_.reset();
-        auto& authority_state =
-            ads_call_->xds_client()->authority_state_map_[name_.authority];
-        ResourceState& state = authority_state.type_map[type_][name_.key];
-        // We might have received the resource after the timer fired but before
-        // the callback ran.
-        if (!state.HasResource()) {
-          GRPC_TRACE_LOG(xds_client, INFO)
-              << "[xds_client " << ads_call_->xds_client() << "] xds server "
-              << ads_call_->xds_channel()->server_uri()
-              << ": timeout obtaining resource {type=" << type_->type_url()
-              << " name="
-              << XdsClient::ConstructFullXdsResourceName(
-                     name_.authority, type_->type_url(), name_.key)
-              << "} from xds server";
-          resource_seen_ = true;
-          if (XdsDataErrorHandlingEnabled() &&
-              ads_call_->xds_channel()
-                  ->server_.ResourceTimerIsTransientFailure()) {
-            state.SetTimeout(
-                absl::StrCat("timeout obtaining resource from xDS server ",
-                             ads_call_->xds_channel()->server_uri()));
-          } else {
-            state.SetDoesNotExistOnTimeout();
-          }
-          ads_call_->xds_client()->NotifyWatchersOnResourceChanged(
-              state.failed_status(), state.watchers(),
-              ReadDelayHandle::NoWait());
-        }
+      MutexLock lock(ads_call_->xds_client()->mu_);
+      if (!timer_handle_.has_value()) return;
+      timer_handle_.reset();
+      ResourceState* state = FindResourceStateLocked();
+      // The channel may have been detached from the authority on fall-forward,
+      // or another channel for the authority may have already delivered the
+      // resource.
+      if (state == nullptr || state->HasResource()) return;
+      auto* xds_client = ads_call_->xds_client();
+      GRPC_TRACE_LOG(xds_client, INFO)
+          << "[xds_client " << xds_client << "] xds server "
+          << ads_call_->xds_channel()->server_uri()
+          << ": timeout obtaining resource {type=" << type_->type_url()
+          << " name="
+          << XdsClient::ConstructFullXdsResourceName(
+                 name_.authority, type_->type_url(), name_.key)
+          << "} from xds server";
+      resource_seen_ = true;
+      if (XdsDataErrorHandlingEnabled() &&
+          ads_call_->xds_channel()->server_.ResourceTimerIsTransientFailure()) {
+        state->SetTimeout(
+            absl::StrCat("timeout obtaining resource from xDS server ",
+                         ads_call_->xds_channel()->server_uri()));
+      } else {
+        state->SetDoesNotExistOnTimeout();
       }
-      ads_call_.reset();
+      xds_client->NotifyWatchersOnResourceChanged(
+          state->failed_status(), state->watchers(), ReadDelayHandle::NoWait());
     }
 
+    const RefCountedPtr<AdsCall> ads_call_;
     const XdsResourceType* type_;
     const XdsResourceName name_;
-
-    RefCountedPtr<AdsCall> ads_call_;
     // True if we have sent the initial subscription request for this
     // resource on this ADS stream.
     bool subscription_sent_ ABSL_GUARDED_BY(&XdsClient::mu_) = false;
@@ -782,7 +829,8 @@ void XdsClient::XdsChannel::AdsCall::SubscribeLocked(
     const XdsResourceType* type, const XdsResourceName& name, bool delay_send) {
   auto& state = state_map_[type].subscribed_resources[name.authority][name.key];
   if (state == nullptr) {
-    state = MakeOrphanable<ResourceTimer>(type, name);
+    state = MakeOrphanable<ResourceTimer>(Ref(DEBUG_LOCATION, "ResourceTimer"),
+                                          type, name);
     if (!delay_send) SendMessageLocked(type);
   }
 }
@@ -929,20 +977,19 @@ void XdsClient::XdsChannel::AdsCall::SendMessageLocked(
 
 void XdsClient::XdsChannel::AdsCall::OnRequestSent(bool ok) {
   MutexLock lock(xds_client()->mu_);
-  // For each resource that was in the message we just sent, start the
-  // resource timer if needed.
+  if (!IsCurrentCallOnChannel()) return;
+  const XdsResourceType* sent_type = send_message_pending_;
+  send_message_pending_ = nullptr;
   if (ok) {
-    auto& resource_type_state = state_map_[send_message_pending_];
+    // For each resource that was in the message we just sent, start the
+    // resource timer if needed.
+    auto& resource_type_state = state_map_[sent_type];
     for (const auto& [_, resource_map] :
          resource_type_state.subscribed_resources) {
       for (auto& [_, resource_timer] : resource_map) {
-        resource_timer->MaybeMarkSubscriptionSendComplete(
-            Ref(DEBUG_LOCATION, "ResourceTimer"));
+        resource_timer->MaybeMarkSubscriptionSendComplete();
       }
     }
-  }
-  send_message_pending_ = nullptr;
-  if (ok && IsCurrentCallOnChannel()) {
     // Continue to send another pending message if any.
     // TODO(roth): The current code to handle buffered messages has the
     // advantage of sending only the most recent list of resource names for
