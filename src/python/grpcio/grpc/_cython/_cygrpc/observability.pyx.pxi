@@ -40,7 +40,18 @@ def maybe_save_server_trace_context(RequestCallEvent event) -> None:
   with _observability.get_plugin() as plugin:
     if not (plugin and plugin.tracing_enabled):
       return
+    # A RequestCallEvent may hold an empty Call() whose c_call is NULL
+    # (Call.__cinit__ sets c_call = NULL). Passing it to
+    # grpc_call_tracer_get() dereferences the NULL call in core
+    # (grpc_call_get_arena) and segfaults, so there is no trace context
+    # to save for such an event.
+    if event.call is None or event.call.c_call == NULL:
+      return
     server_call_tracer = static_cast['ServerCallTracerInterface*'](_get_call_tracer(event.call.c_call))
+    # A live call may still carry no server call tracer; dereferencing
+    # the NULL tracer below would segfault the same way.
+    if server_call_tracer == NULL:
+      return
     # TraceId and SpanId is hex string, need to convert to str
     trace_id = _decode(codecs.decode(server_call_tracer.TraceId(), 'hex_codec'))
     span_id = _decode(codecs.decode(server_call_tracer.SpanId(), 'hex_codec'))
