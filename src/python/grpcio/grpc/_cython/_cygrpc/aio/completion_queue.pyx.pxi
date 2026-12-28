@@ -66,6 +66,18 @@ cdef class _BoundEventLoop:
 cdef class PollerCompletionQueue(BaseCompletionQueue):
 
     def __cinit__(self):
+        # Every other cygrpc constructor that touches Core
+        # (Channel, CompletionQueue, ...) calls
+        # fork_handlers_and_grpc_init() first; this one did not, so
+        # constructing a PollerCompletionQueue before any aio
+        # initialization jumped through a NULL function pointer and
+        # segfaulted. grpc_init() (called here) is the missing piece:
+        # _initialize_poller() likewise calls grpc_init() before
+        # constructing the global poller. Do NOT call init_grpc_aio()
+        # here instead: it creates the global PollerCompletionQueue
+        # itself, so calling it from this constructor would recurse
+        # and inflate the aio refcount.
+        fork_handlers_and_grpc_init()
         self._cq = grpc_completion_queue_create_for_next(NULL)
         self._shutdown.store(False)
         self._poller_thread = threading.Thread(target=self._poll_wrapper, daemon=True)
@@ -81,6 +93,10 @@ cdef class PollerCompletionQueue(BaseCompletionQueue):
         self._read_socket.setblocking(False)
 
         self._queue = cpp_event_queue()
+
+    def __dealloc__(self):
+        self.shutdown()
+        grpc_shutdown()
 
     def bind_loop(self, object loop):
         if loop in self._loops:
@@ -122,6 +138,9 @@ cdef class PollerCompletionQueue(BaseCompletionQueue):
             self._poll()
 
     cdef shutdown(self):
+        if self._cq == NULL:
+            return
+
         # Removes the socket hook from loops
         for loop in self._loops:
             self._loops.get(loop).close()
@@ -138,6 +157,7 @@ cdef class PollerCompletionQueue(BaseCompletionQueue):
         while not self._shutdown.load():
             self._poller_thread.join(timeout=_POLL_AWAKE_INTERVAL_S)
         grpc_completion_queue_destroy(self._cq)
+        self._cq = NULL
 
         # Clean up the write socket
         self._write_socket.close()
