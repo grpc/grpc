@@ -466,7 +466,8 @@ class DisconnectWatcher : public Transport::StateWatcher {
   Notification disconnected_;
 };
 
-ChannelArgs MakeHandshakeTransportArgs(Timestamp sent_time) {
+ChannelArgs MakeHandshakeTransportArgs(Timestamp sent_time,
+                                       int settings_timeout_ms = 100) {
   Http2SettingsManager handshake_settings;
   GRPC_CHECK(handshake_settings.MaybeSendUpdate().has_value());
   return ChannelArgs()
@@ -474,7 +475,7 @@ ChannelArgs MakeHandshakeTransportArgs(Timestamp sent_time) {
       .SetObject(grpc_event_engine::experimental::GetDefaultEventEngine())
       .Set(GRPC_ARG_HTTP2_BDP_PROBE, false)
       .Set(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 1000)
-      .Set("grpc.http2.settings_timeout", 100)
+      .Set("grpc.http2.settings_timeout", settings_timeout_ms)
       .SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
           handshake_settings, sent_time));
 }
@@ -629,20 +630,23 @@ std::string MakeRepeatedEmptySettingsFrames(size_t count) {
 TEST(SettingsTimeout,
      HandshakeBufferedSettingsAckAfterMemoryOptimization02EarlyBreak) {
   // Verifies that when memory_optimization_02 breaks out of the parse loop
-  // early after hitting DEFAULT_MAX_PENDING_INDUCED_FRAMES on slice 0,
-  // handshake_settings_sent_time does not fire inline before slice 1's
-  // buffered SETTINGS ACK is parsed.
+  // early after hitting DEFAULT_MAX_PENDING_INDUCED_FRAMES on slice 0 with a
+  // non-expired handshake settings timeout, settings_ack_watchdog is armed
+  // cleanly and then cancelled once writes drain and slice 1's buffered
+  // SETTINGS ACK is parsed.
   if (!IsMemoryOptimization02Enabled()) {
     GTEST_SKIP() << "memory_optimization_02 cannot be enabled in this build";
   }
   auto ep_state = std::make_shared<FakeEndpointState>();
-  const Timestamp expired_sent_time = Timestamp::Now() - Duration::Seconds(5);
+  const Timestamp sent_time = Timestamp::Now();
   OrphanablePtr<Transport> transport;
   Notification closed;
   {
     ExecCtx exec_ctx;
     transport = OrphanablePtr<Transport>(grpc_create_chttp2_transport(
-        MakeHandshakeTransportArgs(expired_sent_time),
+        MakeHandshakeTransportArgs(
+            sent_time,
+            /*settings_timeout_ms=*/5000 * grpc_test_slowdown_factor()),
         FakeEndpoint::Create(ep_state), /*is_client=*/false));
     grpc_slice_buffer read_buf;
     grpc_slice_buffer_init(&read_buf);
@@ -658,8 +662,7 @@ TEST(SettingsTimeout,
         transport.get(), &read_buf,
         /*notify_on_receive_settings=*/nullptr,
         /*interested_parties_until_recv_settings=*/nullptr,
-        /*notify_on_close=*/[&closed]() { closed.Notify(); },
-        expired_sent_time);
+        /*notify_on_close=*/[&closed]() { closed.Notify(); }, sent_time);
     grpc_slice_buffer_destroy(&read_buf);
   }
   ep_state->read_started.WaitForNotification();
@@ -674,10 +677,108 @@ TEST(SettingsTimeout,
 }
 
 TEST(SettingsTimeout,
+     HandshakeTimeoutFiresDuringWriteStallAfterMemoryOptimization02EarlyBreak) {
+  // Verifies that when memory_optimization_02 breaks out of the parse loop
+  // early on slice 0 while a write is stalled (leaving reading paused with
+  // unparsed slices still in read_buffer), settings_ack_watchdog is still
+  // armed and closes the transport with settings_timeout even while writes
+  // remain stalled.
+  if (!IsMemoryOptimization02Enabled()) {
+    GTEST_SKIP() << "memory_optimization_02 cannot be enabled in this build";
+  }
+  for (bool is_client : {false, true}) {
+    SCOPED_TRACE(is_client ? "client" : "server");
+    auto ep_state = std::make_shared<FakeEndpointState>();
+    ep_state->hold_first_write = true;
+    auto watcher = MakeRefCounted<DisconnectWatcher>();
+    OrphanablePtr<Transport> transport;
+    Notification closed;
+    {
+      ExecCtx exec_ctx;
+      transport = OrphanablePtr<Transport>(grpc_create_chttp2_transport(
+          MakeHandshakeTransportArgs(Timestamp::Now(),
+                                     /*settings_timeout_ms=*/100),
+          FakeEndpoint::Create(ep_state), is_client));
+      transport->StartWatch(watcher);
+    }
+    // Wait for constructor INITIAL_WRITE to be in flight so write_state != IDLE
+    // and reading stays paused after the early break.
+    ep_state->write_started.WaitForNotification();
+    {
+      ExecCtx exec_ctx;
+      const Timestamp sent_time = Timestamp::Now();
+      grpc_slice_buffer read_buf;
+      grpc_slice_buffer_init(&read_buf);
+      std::string burst =
+          MakeRepeatedEmptySettingsFrames(kDefaultMaxPendingInducedFrames);
+      grpc_slice_buffer_add(
+          &read_buf, grpc_slice_from_copied_buffer(burst.data(), burst.size()));
+      std::string trailing = MakeRepeatedEmptySettingsFrames(1);
+      grpc_slice_buffer_add(&read_buf, grpc_slice_from_copied_buffer(
+                                           trailing.data(), trailing.size()));
+      grpc_chttp2_transport_start_reading(
+          transport.get(), &read_buf,
+          /*notify_on_receive_settings=*/nullptr,
+          /*interested_parties_until_recv_settings=*/nullptr,
+          /*notify_on_close=*/[&closed]() { closed.Notify(); }, sent_time);
+      grpc_slice_buffer_destroy(&read_buf);
+    }
+
+    auto* t = reinterpret_cast<grpc_chttp2_transport*>(transport.get());
+    bool checked_initial_pause = false;
+    bool closing = false;
+    const Timestamp deadline =
+        Timestamp::Now() + Duration::Seconds(5) * grpc_test_slowdown_factor();
+    while (!closing && Timestamp::Now() < deadline) {
+      Notification checked;
+      bool paused = false;
+      size_t remaining_slices = 0;
+      {
+        ExecCtx exec_ctx;
+        t->combiner->Run(
+            NewClosure([t, &checked, &closing, &paused,
+                        &remaining_slices](grpc_error_handle) {
+              closing = !t->close_transport_on_writes_finished.ok() ||
+                        !t->closed_with_error.ok();
+              paused = t->reading_paused_on_pending_induced_frames;
+              remaining_slices = t->read_buffer.count;
+              checked.Notify();
+            }),
+            absl::OkStatus());
+      }
+      checked.WaitForNotification();
+      if (!checked_initial_pause) {
+        checked_initial_pause = true;
+        EXPECT_EQ(remaining_slices, 1u);
+        if (!closing) EXPECT_TRUE(paused);
+      }
+      if (!closing) {
+        gpr_sleep_until(grpc_timeout_milliseconds_to_deadline(10));
+      }
+    }
+    ASSERT_TRUE(closing)
+        << "settings_ack_watchdog did not fire during write stall";
+
+    // Release the held write so delayed close completes.
+    ep_state->ReleaseHeldWrite();
+    absl::Status disconnect_status = watcher->WaitForDisconnect();
+    closed.WaitForNotification();
+    EXPECT_THAT(disconnect_status.ToString(),
+                ::testing::HasSubstr("settings timeout"));
+    EXPECT_THAT(ep_state->GetWrittenBytes(),
+                ::testing::HasSubstr("settings_timeout"));
+    {
+      ExecCtx exec_ctx;
+      transport.reset();
+    }
+  }
+}
+
+TEST(SettingsTimeout,
      HandshakeExpiredTimeoutAfterMemoryOptimization02EarlyBreakWithoutAck) {
-  // Verifies that when memory_optimization_02 breaks early on slice 0 and
-  // slice 1 also has no SETTINGS ACK, the expired handshake settings timeout
-  // still fires once all buffered handshake slices finish parsing.
+  // Verifies that when memory_optimization_02 breaks early on slice 0 and no
+  // SETTINGS ACK was parsed in slice 0, an already-expired handshake settings
+  // timeout fires immediately without waiting for remaining buffered slices.
   if (!IsMemoryOptimization02Enabled()) {
     GTEST_SKIP() << "memory_optimization_02 cannot be enabled in this build";
   }
