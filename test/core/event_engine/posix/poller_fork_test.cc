@@ -383,6 +383,60 @@ TEST_F(PollerForkTest, ListenerInChild) {
   EXPECT_THAT(write_status.AwaitStatus(), ::testing::Not(IsOk()));
 }
 
+TEST_F(PollerForkTest, StaticForkHandlersInParent) {
+  RawPosixClient client(address_);
+  ASSERT_THAT(client.status(), IsOk());
+  auto endpoint = AwaitEndpoint();
+  StatusListener read_status;
+  StatusListener write_status;
+  SliceBuffer read_buffer;
+  SliceBuffer write_buffer;
+  MutableSlice slice = MutableSlice::CreateUninitialized(4 * 1024 * 1024);
+  std::fill(slice.begin(), slice.end(), 42);
+  write_buffer.Append(Slice(std::move(slice)));
+  ASSERT_FALSE(endpoint->Read(read_status.Setter(), &read_buffer, ReadArgs()));
+  ASSERT_FALSE(
+      endpoint->Write(write_status.Setter(), &write_buffer, WriteArgs()))
+      << "Need to send more data";
+  absl::SleepFor(absl::Milliseconds(50 * grpc_test_slowdown_factor()));
+  EventEngine::Prefork();
+  EventEngine::PostforkParent();
+  ASSERT_THAT(client.Read(write_buffer.Length()), IsOk());
+  ASSERT_THAT(client.Write("Hi!"), IsOk());
+  EXPECT_THAT(read_status.AwaitStatus(), IsOk());
+  EXPECT_THAT(write_status.AwaitStatus(), IsOk());
+}
+
+TEST_F(PollerForkTest, StaticForkHandlersInChildWithExpiredEngine) {
+  // Ensure expired engines in PosixEventEngine's active-instance registry are
+  // tolerated and active instances still handle static fork notifications.
+  {
+    auto transient = PosixEventEngine::MakePosixEventEngine();
+    ASSERT_NE(transient, nullptr);
+  }
+  RawPosixClient client(address_);
+  ASSERT_THAT(client.status(), IsOk());
+  auto endpoint = AwaitEndpoint();
+  StatusListener read_status;
+  StatusListener write_status;
+  SliceBuffer read_buffer;
+  SliceBuffer write_buffer;
+  MutableSlice slice = MutableSlice::CreateUninitialized(4 * 1024 * 1024);
+  std::fill(slice.begin(), slice.end(), 42);
+  write_buffer.Append(Slice(std::move(slice)));
+  ASSERT_FALSE(endpoint->Read(read_status.Setter(), &read_buffer, ReadArgs()));
+  ASSERT_FALSE(
+      endpoint->Write(write_status.Setter(), &write_buffer, WriteArgs()))
+      << "Need to send more data";
+  absl::SleepFor(absl::Milliseconds(50 * grpc_test_slowdown_factor()));
+  EventEngine::Prefork();
+  EventEngine::PostforkChild();
+  EXPECT_THAT(read_status.AwaitStatus(),
+              StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(write_status.AwaitStatus(),
+              StatusIs(absl::StatusCode::kCancelled));
+}
+
 #else  // GRPC_ENABLE_FORK_SUPPORT
 
 TEST(PollerForkTest, Skipped) {

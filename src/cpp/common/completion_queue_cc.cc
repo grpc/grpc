@@ -15,18 +15,26 @@
 //
 //
 
+#include <grpc/event_engine/event_engine.h>
 #include <grpc/grpc.h>
 #include <grpc/support/cpu.h>
+#include <grpc/support/port_platform.h>
 #include <grpc/support/sync.h>
 #include <grpc/support/time.h>
 #include <grpcpp/completion_queue.h>
 #include <grpcpp/impl/completion_queue_tag.h>
 #include <grpcpp/impl/grpc_library.h>
 
+#if defined(GRPC_ENABLE_FORK_SUPPORT) && \
+    defined(GRPC_POSIX_FORK_ALLOW_PTHREAD_ATFORK)
+#include <pthread.h>
+#endif
+
 #include <vector>
 
 #include "src/core/lib/experiments/experiments.h"
 #include "src/core/util/crash.h"
+#include "src/core/util/fork.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/sync.h"
 #include "src/core/util/thd.h"
@@ -206,5 +214,21 @@ void CompletionQueue::ReleaseCallbackAlternativeCQ(CompletionQueue* cq)
   GRPC_DCHECK(cq == g_callback_alternative_cq.cq);
   g_callback_alternative_cq.Unref();
 }
+
+namespace internal {
+
+void RegisterForkHandlers() {
+#if defined(GRPC_ENABLE_FORK_SUPPORT) && \
+    defined(GRPC_POSIX_FORK_ALLOW_PTHREAD_ATFORK)
+  if (grpc_core::Fork::Enabled() &&
+      grpc_core::Fork::TryClaimEventEngineForkHandlerRegistration()) {
+    pthread_atfork(grpc_event_engine::experimental::EventEngine::Prefork,
+                   grpc_event_engine::experimental::EventEngine::PostforkParent,
+                   grpc_event_engine::experimental::EventEngine::PostforkChild);
+  }
+#endif
+}
+
+}  // namespace internal
 
 }  // namespace grpc

@@ -234,24 +234,23 @@ void Fork::AwaitThreads() {
   }
 }
 
-void Fork::SetRegisterHandlersFunc(
-    grpc_custom_fork_handler_register_cb register_func) {
-  custom_fork_handler_register_func_ = register_func;
+void Fork::SetAutoRegisterForkHandlers(bool enable) {
+  auto_register_fork_handlers_.store(enable, std::memory_order_relaxed);
 }
 
-grpc_custom_fork_handler_register_cb Fork::GetRegisterHandlersFunc() {
-  return custom_fork_handler_register_func_;
+bool Fork::AutoRegisterForkHandlersEnabled() {
+  return auto_register_fork_handlers_.load(std::memory_order_relaxed);
+}
+
+bool Fork::TryClaimEventEngineForkHandlerRegistration() {
+  return !ee_fork_handlers_registered_.exchange(true,
+                                                std::memory_order_relaxed);
 }
 
 std::atomic<bool> Fork::support_enabled_(false);
+std::atomic<bool> Fork::auto_register_fork_handlers_(true);
+std::atomic<bool> Fork::ee_fork_handlers_registered_(false);
 bool Fork::override_enabled_ = false;
 std::set<Fork::child_postfork_func>* Fork::reset_child_polling_engine_ =
     nullptr;
-grpc_custom_fork_handler_register_cb Fork::custom_fork_handler_register_func_ =
-    nullptr;
 }  // namespace grpc_core
-
-void grpc_set_custom_fork_handler_registration(
-    grpc_custom_fork_handler_register_cb register_func) {
-  grpc_core::Fork::SetRegisterHandlersFunc(register_func);
-}

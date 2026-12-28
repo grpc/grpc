@@ -127,6 +127,17 @@ TEST(ForkTest, ExecCount) {
   thd.Join();  // This ensure that the call got un-blocked
 }
 
+TEST(ForkTest, AutoRegisterAndEventEngineClaim) {
+  ASSERT_TRUE(grpc_core::Fork::AutoRegisterForkHandlersEnabled());
+  grpc_core::Fork::SetAutoRegisterForkHandlers(false);
+  EXPECT_FALSE(grpc_core::Fork::AutoRegisterForkHandlersEnabled());
+  grpc_core::Fork::SetAutoRegisterForkHandlers(true);
+  EXPECT_TRUE(grpc_core::Fork::AutoRegisterForkHandlersEnabled());
+
+  EXPECT_TRUE(grpc_core::Fork::TryClaimEventEngineForkHandlerRegistration());
+  EXPECT_FALSE(grpc_core::Fork::TryClaimEventEngineForkHandlerRegistration());
+}
+
 int main(int argc, char** argv) {
   grpc::testing::TestEnvironment env(&argc, argv);
   ::testing::InitGoogleTest(&argc, argv);

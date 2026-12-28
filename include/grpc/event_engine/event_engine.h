@@ -645,6 +645,15 @@ class EventEngine : public std::enable_shared_from_this<EventEngine>,
   /// never be run, and this method will return true. If the callback type was
   /// an absl::AnyInvocable, it will be destroyed before the method returns.
   virtual bool Cancel(TaskHandle handle) = 0;
+
+  /// Prepares active gRPC EventEngine instances for fork().
+  static void Prefork();
+
+  /// Restores active gRPC EventEngine state in the parent process after fork().
+  static void PostforkParent();
+
+  /// Restores active gRPC EventEngine state in the child process after fork().
+  static void PostforkChild();
 };
 
 /// [DEPRECATED] Replace gRPC's default EventEngine factory.
@@ -722,7 +731,15 @@ std::ostream& operator<<(std::ostream& out,
 
 namespace detail {
 std::string FormatHandleString(uint64_t key1, uint64_t key2);
-}
+
+struct EventEngineForkHandlers {
+  void (*prefork)() = nullptr;
+  void (*postfork_parent)() = nullptr;
+  void (*postfork_child)() = nullptr;
+};
+
+void RegisterEventEngineForkHandlers(EventEngineForkHandlers handlers);
+}  // namespace detail
 
 template <typename Sink>
 void AbslStringify(Sink& out, const EventEngine::ConnectionHandle& handle) {

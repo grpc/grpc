@@ -39,85 +39,61 @@ if sys.platform == "win32":
 
 _fork_handler_failed = False
 
-# These cdef functions are always compiled, even on Windows, to satisfy the
-# declarations in fork.pxd.pxi. On Windows they are effectively unused
-# because _GRPC_ENABLE_FORK_SUPPORT is forced to False.
-# In simple terms, they are not run on Windows because
-# we don't register them on fork.
 
-cdef void* _c_prefork_handlers[10]
-cdef void* _c_postfork_parent_handlers[10]
-cdef void* _c_postfork_child_handlers[10]
-cdef int _c_handler_count = 0
-
-cdef void pygrpc_register_fork_handlers(grpc_fork_handler_cb prefork, grpc_fork_handler_cb postfork_parent, grpc_fork_handler_cb postfork_child) noexcept nogil:
-    global _c_handler_count
-    if _c_handler_count < 10:
-        _c_prefork_handlers[_c_handler_count] = <void*>prefork
-        _c_postfork_parent_handlers[_c_handler_count] = <void*>postfork_parent
-        _c_postfork_child_handlers[_c_handler_count] = <void*>postfork_child
-        _c_handler_count += 1
-
-cdef void __prefork() noexcept nogil:
-    cdef int i
-    for i in range(_c_handler_count):
-        if _c_prefork_handlers[i] != NULL:
-            (<grpc_fork_handler_cb>_c_prefork_handlers[i])()
-    with gil:
-        global _fork_handler_failed
-        _fork_handler_failed = False
-        with _fork_state.fork_in_progress_condition:
-            _fork_state.fork_in_progress = True
-        if not _fork_state.active_thread_count.await_zero_threads(
-                _AWAIT_THREADS_TIMEOUT_SECONDS):
-            _LOGGER.error(
-                'Failed to shutdown gRPC Python threads prior to fork. '
-                'Behavior after fork will be undefined.')
-            _fork_handler_failed = True
+def __prefork():
+    global _fork_handler_failed
+    _fork_handler_failed = False
+    with _fork_state.fork_in_progress_condition:
+        _fork_state.fork_in_progress = True
+    if not _fork_state.active_thread_count.await_zero_threads(
+            _AWAIT_THREADS_TIMEOUT_SECONDS):
+        _LOGGER.error(
+            'Failed to shutdown gRPC Python threads prior to fork. '
+            'Behavior after fork will be undefined.')
+        _fork_handler_failed = True
+    with nogil:
+        EventEngine.Prefork()
+        grpc_prefork()
 
 
-cdef void __postfork_parent() noexcept nogil:
-    cdef int i
-    for i in range(_c_handler_count):
-        if _c_postfork_parent_handlers[i] != NULL:
-            (<grpc_fork_handler_cb>_c_postfork_parent_handlers[i])()
-    with gil:
+def __postfork_parent():
+    with nogil:
+        grpc_postfork_parent()
+        EventEngine.PostforkParent()
+    with _fork_state.fork_in_progress_condition:
+        _fork_state.fork_in_progress = False
+        _fork_state.fork_in_progress_condition.notify_all()
+
+
+def __postfork_child():
+    with nogil:
+        grpc_postfork_child()
+        EventEngine.PostforkChild()
+    try:
+        if _fork_handler_failed:
+            return
+        # Thread could be holding the fork_in_progress_condition inside of
+        # block_if_fork_in_progress() when fork occurs. Reset the lock here.
+        _fork_state.fork_in_progress_condition = threading.Condition()
+        # A thread in return_from_user_request_generator() may hold this lock
+        # when fork occurs.
+        _fork_state.active_thread_count = _ActiveThreadCount()
+        for state_to_reset in _fork_state.postfork_states_to_reset:
+            state_to_reset.reset_postfork_child()
+        _fork_state.postfork_states_to_reset = []
+        _fork_state.fork_epoch += 1
+        for channel in _fork_state.channels:
+            channel._postfork_child()
         with _fork_state.fork_in_progress_condition:
             _fork_state.fork_in_progress = False
-            _fork_state.fork_in_progress_condition.notify_all()
-
-
-cdef void __postfork_child() noexcept nogil:
-    cdef int i
-    for i in range(_c_handler_count):
-        if _c_postfork_child_handlers[i] != NULL:
-            (<grpc_fork_handler_cb>_c_postfork_child_handlers[i])()
-    with gil:
-        try:
-            if _fork_handler_failed:
-                return
-            # Thread could be holding the fork_in_progress_condition inside of
-            # block_if_fork_in_progress() when fork occurs. Reset the lock here.
-            _fork_state.fork_in_progress_condition = threading.Condition()
-            # A thread in return_from_user_request_generator() may hold this lock
-            # when fork occurs.
-            _fork_state.active_thread_count = _ActiveThreadCount()
-            for state_to_reset in _fork_state.postfork_states_to_reset:
-                state_to_reset.reset_postfork_child()
-            _fork_state.postfork_states_to_reset = []
-            _fork_state.fork_epoch += 1
-            for channel in _fork_state.channels:
-                channel._postfork_child()
-            with _fork_state.fork_in_progress_condition:
-                _fork_state.fork_in_progress = False
-        except:
-            _LOGGER.error('Exiting child due to raised exception')
-            _LOGGER.error(sys.exc_info()[0])
-            os._exit(os.EX_USAGE)
+    except:
+        _LOGGER.error('Exiting child due to raised exception')
+        _LOGGER.error(sys.exc_info()[0])
+        os._exit(os.EX_USAGE)
 
 
 def fork_handlers_and_grpc_init():
-    grpc_set_custom_fork_handler_registration(pygrpc_register_fork_handlers)
+    Fork.SetAutoRegisterForkHandlers(False)
     grpc_init()
     if _GRPC_ENABLE_FORK_SUPPORT:
         with _fork_state.fork_handler_registered_lock:

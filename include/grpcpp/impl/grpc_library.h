@@ -28,12 +28,15 @@ namespace grpc {
 
 namespace internal {
 
+void RegisterForkHandlers();
+
 /// Classes that require gRPC to be initialized should inherit from this class.
 class GrpcLibrary {
  public:
   explicit GrpcLibrary(bool call_grpc_init = true) : grpc_init_called_(false) {
     if (call_grpc_init) {
       grpc_init();
+      RegisterForkHandlers();
       grpc_init_called_ = true;
     }
   }
