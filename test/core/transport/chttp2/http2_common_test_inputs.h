@@ -19,6 +19,7 @@
 #ifndef GRPC_TEST_CORE_TRANSPORT_CHTTP2_HTTP2_COMMON_TEST_INPUTS_H
 #define GRPC_TEST_CORE_TRANSPORT_CHTTP2_HTTP2_COMMON_TEST_INPUTS_H
 
+#include <grpc/event_engine/internal/write_event.h>
 #include <grpc/grpc.h>
 #include <grpc/support/port_platform.h>
 #include <grpc/support/time.h>
@@ -34,12 +35,15 @@
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
+#include "src/core/lib/event_engine/extensions/tcp_trace.h"
 #include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/transport/call_final_info.h"
 #include "src/core/telemetry/call_tracer.h"
 #include "src/core/telemetry/histogram_view.h"
+#include "src/core/telemetry/instrument.h"
 #include "src/core/telemetry/stats_data.h"
 #include "src/core/telemetry/tcp_tracer.h"
+#include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/ref_counted_string.h"
 #include "test/core/test_util/postmortem.h"
 #include "test/core/transport/chttp2/http2_frame_test_helper.h"
@@ -48,6 +52,7 @@
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 
 namespace grpc_core {
 namespace http2 {
@@ -474,6 +479,15 @@ class Http2TransportTest : public util::testing::TransportTest {
   }
 };
 
+class MockTcpCallTracer : public TcpCallTracer {
+ public:
+  MOCK_METHOD(void, RecordEvent,
+              (grpc_event_engine::experimental::internal::WriteEvent event,
+               absl::Time time, size_t byte_offset,
+               const std::vector<TcpEventMetric>& metrics),
+              (override));
+};
+
 // Test ClientCallTracerInterface::CallAttemptTracer capturing structured
 // HttpAnnotations recorded by Http2ClientTransport during outbound writes.
 class TestClientCallAttemptTracer final
@@ -521,7 +535,13 @@ class TestClientCallAttemptTracer final
       const TransportByteSize& /*transport_byte_size*/) override {}
   void RecordOutgoingBytes(
       const TransportByteSize& /*transport_byte_size*/) override {}
-  std::shared_ptr<TcpCallTracer> StartNewTcpTrace() override { return nullptr; }
+  std::shared_ptr<TcpCallTracer> StartNewTcpTrace() override {
+    if (!is_sampled_) {
+      return nullptr;
+    }
+    tcp_call_tracers_.push_back(std::make_shared<MockTcpCallTracer>());
+    return tcp_call_tracers_.back();
+  }
   void SetOptionalLabel(OptionalLabelKey /*key*/,
                         RefCountedStringValue /*value*/) override {}
 
@@ -550,12 +570,18 @@ class TestClientCallAttemptTracer final
   size_t GetTotalAnnotationsRecorded() const {
     return total_annotations_recorded_;
   }
+  // One TCP tracer for each traced write.
+  const std::vector<std::shared_ptr<MockTcpCallTracer>>& GetTcpCallTracers()
+      const {
+    return tcp_call_tracers_;
+  }
 
  private:
   const bool is_sampled_;
   size_t total_annotations_recorded_ = 0u;
   size_t metadata_sizes_annotation_count_ = 0u;
   std::vector<HttpAnnotation> http_annotations_;
+  std::vector<std::shared_ptr<MockTcpCallTracer>> tcp_call_tracers_;
 };
 
 // Test ServerCallTracerInterface capturing structured HttpAnnotations recorded
@@ -601,7 +627,13 @@ class TestServerCallTracer final : public ServerCallTracerInterface {
       const TransportByteSize& /*transport_byte_size*/) override {}
   void RecordOutgoingBytes(
       const TransportByteSize& /*transport_byte_size*/) override {}
-  std::shared_ptr<TcpCallTracer> StartNewTcpTrace() override { return nullptr; }
+  std::shared_ptr<TcpCallTracer> StartNewTcpTrace() override {
+    if (!is_sampled_) {
+      return nullptr;
+    }
+    tcp_call_tracers_.push_back(std::make_shared<MockTcpCallTracer>());
+    return tcp_call_tracers_.back();
+  }
 
   void RecordAnnotation(absl::string_view /*annotation*/) override {
     ++total_annotations_recorded_;
@@ -622,11 +654,17 @@ class TestServerCallTracer final : public ServerCallTracerInterface {
   size_t GetTotalAnnotationsRecorded() const {
     return total_annotations_recorded_;
   }
+  // One TCP tracer for each traced write.
+  const std::vector<std::shared_ptr<MockTcpCallTracer>>& GetTcpCallTracers()
+      const {
+    return tcp_call_tracers_;
+  }
 
  private:
   const bool is_sampled_;
   size_t total_annotations_recorded_ = 0u;
   std::vector<HttpAnnotation> http_annotations_;
+  std::vector<std::shared_ptr<MockTcpCallTracer>> tcp_call_tracers_;
 };
 
 // Validates the [kStart, kHeadWritten, kEnd] HttpAnnotation sequence,
@@ -660,6 +698,25 @@ inline void ValidateHttpAnnotations(
   EXPECT_FALSE(end_ann.write_stats().has_value());
   EXPECT_LE(gpr_time_cmp(head_ann.time(), end_ann.time()), 0);
 }
+
+class MockTcpTraceExtension
+    : public grpc_event_engine::experimental::TcpTraceExtension {
+ public:
+  MockTcpTraceExtension() = default;
+  ~MockTcpTraceExtension() override = default;
+
+  MockTcpTraceExtension(const MockTcpTraceExtension&) = delete;
+  MockTcpTraceExtension& operator=(const MockTcpTraceExtension&) = delete;
+  MockTcpTraceExtension(MockTcpTraceExtension&&) = delete;
+  MockTcpTraceExtension& operator=(MockTcpTraceExtension&&) = delete;
+
+  MOCK_METHOD(void, SetTcpTracer, (std::shared_ptr<TcpConnectionTracer> tracer),
+              (override));
+  MOCK_METHOD(void, EnableTcpTelemetry,
+              (RefCountedPtr<CollectionScope> collection_scope,
+               bool is_control_endpoint, bool trace_full_buffer),
+              (override));
+};
 
 }  // namespace testing
 }  // namespace http2

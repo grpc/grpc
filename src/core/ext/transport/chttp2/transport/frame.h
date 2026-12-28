@@ -254,6 +254,9 @@ uint32_t Http2ErrorCodeToFrameErrorCode(http2::Http2ErrorCode error_code);
 // Returns approximate memory usage of the frame.
 size_t GetFrameMemoryUsage(const Http2Frame& frame);
 
+// Returns the exact serialized wire size in bytes of the frame.
+size_t GetFrameWireSize(const Http2Frame& frame);
+
 ///////////////////////////////////////////////////////////////////////////////
 // GRPC Header
 

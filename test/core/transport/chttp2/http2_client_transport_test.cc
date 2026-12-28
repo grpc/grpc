@@ -53,10 +53,12 @@
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/telemetry/call_tracer.h"
+#include "src/core/telemetry/metrics.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/orphanable.h"
 #include "test/core/transport/chttp2/http2_common_test_inputs.h"
 #include "test/core/transport/chttp2/http2_frame_test_helper.h"
+#include "test/core/transport/util/mock_promise_endpoint.h"
 #include "test/core/transport/util/transport_test.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -1781,9 +1783,12 @@ TEST_P(Http2ClientHttpAnnotationTest, RecordsHttpAnnotationsBasedOnSampling) {
               attempt_tracer.GetHttpAnnotations()[1u]
                   .stream_stats()
                   ->remote_window_delta);
+    // HEADERS and DATA are two writes, and each of them is traced.
+    EXPECT_EQ(attempt_tracer.GetTcpCallTracers().size(), 2u);
   } else {
     EXPECT_EQ(attempt_tracer.GetTotalAnnotationsRecorded(), 0u);
     EXPECT_TRUE(attempt_tracer.GetHttpAnnotations().empty());
+    EXPECT_TRUE(attempt_tracer.GetTcpCallTracers().empty());
   }
 
   // Step 5: Tear down the transport cleanly before attempt_tracer goes out of
@@ -2039,6 +2044,52 @@ TEST_F(Http2ClientTransportTest,
   event_engine()->Tick();
   EXPECT_TRUE(trailing_metadata_received);
 }
+
+// Inherits directly from TransportTest so MockPromiseEndpoint can be used
+// without creating an unused EventSequenceEndpoint.
+class Http2ClientTransportTcpTracingTest
+    : public util::testing::TransportTest,
+      public ::testing::WithParamInterface<bool> {
+ protected:
+  void TearDown() override {
+    event_engine()->TickUntilIdle();
+    event_engine()->UnsetGlobalHooks();
+  }
+};
+
+TEST_P(Http2ClientTransportTcpTracingTest, TcpTracingOnTransportConstruction) {
+  ExecCtx ctx;
+  const bool tcp_tracing_enabled = GetParam();
+  const std::shared_ptr<GlobalStatsPluginRegistry::StatsPluginGroup>
+      stats_plugin_group =
+          GlobalStatsPluginRegistry::GetStatsPluginsForServer(ChannelArgs());
+  util::testing::MockPromiseEndpoint mock_endpoint(/*port=*/1000);
+  StrictMock<MockTcpTraceExtension>* const tcp_trace_extension =
+      mock_endpoint.endpoint->AddExtension<StrictMock<MockTcpTraceExtension>>();
+  ChannelArgs channel_args = GetChannelArgs().SetObject(stats_plugin_group);
+  if (tcp_tracing_enabled) {
+    channel_args =
+        channel_args.Set(GRPC_ARG_TCP_TRACING_ENABLED, /*value=*/true);
+    EXPECT_CALL(*tcp_trace_extension,
+                EnableTcpTelemetry(stats_plugin_group->GetCollectionScope(),
+                                   /*is_control_endpoint=*/false,
+                                   /*trace_full_buffer=*/false))
+        .Times(1);
+    EXPECT_CALL(*tcp_trace_extension, SetTcpTracer(::testing::NotNull()))
+        .Times(1);
+  }
+
+  const OrphanablePtr<Http2ClientTransport> transport =
+      MakeOrphanable<Http2ClientTransport>(
+          std::move(mock_endpoint.promise_endpoint), channel_args,
+          event_engine(), /*on_receive_settings=*/nullptr);
+}
+
+INSTANTIATE_TEST_SUITE_P(TcpTracingModes, Http2ClientTransportTcpTracingTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Enabled" : "DisabledByDefault";
+                         });
 
 // TODO(tjagtap) : [PH2][P4] Write tests similar to
 // TestHeaderDataHeaderFrameOrder for Continuation frame read.

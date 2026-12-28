@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "src/core/call/message.h"
@@ -784,6 +785,45 @@ uint32_t Http2ErrorCodeToFrameErrorCode(
 
 size_t GetFrameMemoryUsage(const Http2Frame& frame) {
   return MemoryUsageOf(frame);
+}
+
+namespace {
+class FrameWireSizeVisitor {
+ public:
+  size_t operator()(const Http2DataFrame& frame) const {
+    return kFrameHeaderSize + frame.payload.Length();
+  }
+  size_t operator()(const Http2HeaderFrame& frame) const {
+    return kFrameHeaderSize + frame.payload.Length();
+  }
+  size_t operator()(const Http2ContinuationFrame& frame) const {
+    return kFrameHeaderSize + frame.payload.Length();
+  }
+  size_t operator()(const Http2RstStreamFrame&) const {
+    return kFrameHeaderSize + 4u;
+  }
+  size_t operator()(const Http2SettingsFrame& frame) const {
+    return kFrameHeaderSize + (6u * frame.settings.size());
+  }
+  size_t operator()(const Http2PingFrame&) const {
+    return kFrameHeaderSize + 8u;
+  }
+  size_t operator()(const Http2GoawayFrame& frame) const {
+    return kFrameHeaderSize + 8u + frame.debug_data.length();
+  }
+  size_t operator()(const Http2WindowUpdateFrame&) const {
+    return kFrameHeaderSize + 4u;
+  }
+  size_t operator()(const Http2SecurityFrame& frame) const {
+    return kFrameHeaderSize + frame.payload.Length();
+  }
+  size_t operator()(const Http2UnknownFrame&) const { return 0u; }
+  size_t operator()(const Http2EmptyFrame&) const { return 0u; }
+};
+}  // namespace
+
+size_t GetFrameWireSize(const Http2Frame& frame) {
+  return std::visit(FrameWireSizeVisitor{}, frame);
 }
 
 ///////////////////////////////////////////////////////////////////////////////

@@ -22,6 +22,7 @@
 #include <grpc/support/port_platform.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -556,6 +557,21 @@ class Stream : public RefCounted<Stream> {
   bool HasRecordedHttpStart() const { return did_record_http_start_; }
   void MarkHttpStartRecorded() { did_record_http_start_ = true; }
 
+  // Total serialized wire bytes sent on this stream so far.
+  // Accessed only from the transport party.
+  void AddWireBytesWritten(const size_t num_bytes) {
+    byte_counter_ += num_bytes;
+  }
+  size_t GetByteCounter() const { return byte_counter_; }
+
+  // Tracks whether a TCP trace was already started for this stream in the
+  // current write cycle.
+  // Accessed only from the transport party.
+  bool IsTracedInCurrentWrite() const { return is_traced_in_current_write_; }
+  void SetTracedInCurrentWrite(const bool is_traced_in_current_write) {
+    is_traced_in_current_write_ = is_traced_in_current_write;
+  }
+
  private:
   void InitializeStream(const bool allow_true_binary_metadata_peer) {
     GRPC_HTTP2_STREAM_LOG << "Stream::InitializeStream stream_id="
@@ -586,6 +602,8 @@ class Stream : public RefCounted<Stream> {
   bool did_push_server_trailing_metadata_ = false;
   bool did_cancel_ = false;
   bool did_record_http_start_ = false;
+  bool is_traced_in_current_write_ = false;
+  size_t byte_counter_ = 0u;
   Timestamp last_window_update_time_ = Timestamp::InfPast();
   std::atomic<TarpitState> tarpit_state_{TarpitState::kNone};
   // Change this if ClientMetadataHandle and ServerMetadataHandle are changed
