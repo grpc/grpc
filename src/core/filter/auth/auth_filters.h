@@ -24,6 +24,8 @@
 #include <grpc/grpc_security_constants.h>
 #include <grpc/support/port_platform.h>
 
+#include <utility>
+
 #include "src/core/call/status_util.h"
 #include "src/core/credentials/call/call_credentials.h"
 #include "src/core/credentials/transport/security_connector.h"
@@ -139,9 +141,13 @@ class ServerAuthFilter final : public ImplementChannelFilter<ServerAuthFilter> {
     RunApplicationCode(const RunApplicationCode&) = delete;
     RunApplicationCode& operator=(const RunApplicationCode&) = delete;
     RunApplicationCode(RunApplicationCode&& other) noexcept
-        : state_(std::exchange(other.state_, nullptr)) {}
+        : state_(std::exchange(other.state_, nullptr)),
+          metadata_(std::exchange(other.metadata_, nullptr)) {}
     RunApplicationCode& operator=(RunApplicationCode&& other) noexcept {
-      state_ = std::exchange(other.state_, nullptr);
+      if (this != &other) {
+        state_ = std::exchange(other.state_, nullptr);
+        metadata_ = std::exchange(other.metadata_, nullptr);
+      }
       return *this;
     }
 
@@ -159,6 +165,7 @@ class ServerAuthFilter final : public ImplementChannelFilter<ServerAuthFilter> {
 
     struct State;
     State* state_;
+    ClientMetadata* metadata_;
   };
 
  public:

@@ -37,10 +37,15 @@
 #include "src/core/call/metadata_batch.h"
 #include "src/core/client_channel/client_channel_filter.h"
 #include "src/core/config/core_configuration.h"
+#include "src/core/ext/filters/http/message_compress/compression_filter.h"
+#include "src/core/ext/filters/http/server/http_server_filter.h"
 #include "src/core/ext/filters/logging/logging_sink.h"
+#include "src/core/ext/filters/message_size/message_size_filter.h"
+#include "src/core/filter/auth/auth_filters.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/channel/channel_fwd.h"
 #include "src/core/lib/channel/channel_stack.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/promise/arena_promise.h"
 #include "src/core/lib/promise/cancel_callback.h"
 #include "src/core/lib/promise/context.h"
@@ -49,6 +54,7 @@
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/lib/surface/channel_init.h"
 #include "src/core/lib/surface/channel_stack_type.h"
 #include "src/core/lib/transport/transport.h"
 #include "src/core/resolver/resolver_registry.h"
@@ -478,12 +484,25 @@ void RegisterLoggingFilter(LoggingSink* sink) {
   g_logging_sink = sink;
   CoreConfiguration::RegisterEphemeralBuilder(
       [](CoreConfiguration::Builder* builder) {
+        ChannelInit::FilterRegistration& server_logging_reg =
+            builder->channel_init()
+                ->RegisterFilter<ServerLoggingFilter>(GRPC_SERVER_CHANNEL)
+                // TODO(yashykt) : Figure out a good place to place this channel
+                // arg
+                .IfChannelArg("grpc.experimental.enable_observability", true);
+        if (IsFixV3FilterStackServerSideOrderingEnabled()) {
+          server_logging_reg.After<ServerAuthFilter>()
+              .After<ServerCompressionFilter>()
+              .After<HttpServerFilter>()
+              .After<ServerMessageSizeFilter>();
+        } else {
+          server_logging_reg.Before<ServerAuthFilter>()
+              .Before<ServerCompressionFilter>()
+              .Before<HttpServerFilter>()
+              .Before<ServerMessageSizeFilter>();
+        }
         builder->channel_init()
-            ->RegisterV2Filter<ServerLoggingFilter>(GRPC_SERVER_CHANNEL)
-            // TODO(yashykt) : Figure out a good place to place this channel arg
-            .IfChannelArg("grpc.experimental.enable_observability", true);
-        builder->channel_init()
-            ->RegisterV2Filter<ClientLoggingFilter>(GRPC_CLIENT_CHANNEL)
+            ->RegisterFilter<ClientLoggingFilter>(GRPC_CLIENT_CHANNEL)
             // TODO(yashykt) : Figure out a good place to place this channel arg
             .IfChannelArg("grpc.experimental.enable_observability", true);
       });

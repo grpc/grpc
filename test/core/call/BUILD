@@ -66,7 +66,9 @@ grpc_fuzz_test(
         "server_call_test.cc",
     ],
     external_deps = [
+        "absl/base:core_headers",
         "absl/status",
+        "absl/strings",
         "fuzztest",
         "fuzztest_main",
         "gtest",
@@ -76,9 +78,16 @@ grpc_fuzz_test(
         "//:call_tracer",
         "//:channelz",
         "//:debug_location",
+        "//:gpr",
         "//:grpc_base",
+        "//:grpc_public_hdrs",
         "//:promise",
+        "//:ref_counted_ptr",
         "//src/core:arena",
+        "//src/core:channel_args",
+        "//src/core:error",
+        "//src/core:grpc_check",
+        "//src/core:sync",
         "//src/core:time",
         "//test/core/call/yodel:yodel_test",
         "//test/core/end2end:cq_verifier",
@@ -190,7 +199,9 @@ grpc_cc_test(
     deps = [
         "//:grpc_base",
         "//src/core:call_final_info",
+        "//src/core:channelz_property_list",
         "//src/core:filter_fusion",
+        "//src/core:json",
     ],
 )
 

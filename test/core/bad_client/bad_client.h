@@ -47,6 +47,8 @@ struct grpc_bad_client_arg {
 #define GRPC_BAD_CLIENT_DISCONNECT 1
 #define GRPC_BAD_CLIENT_LARGE_REQUEST 2
 #define GRPC_BAD_CLIENT_MAX_CONCURRENT_REQUESTS_OF_ONE 4
+// Deliver each arg as an uncoalesced slice via the transport initial buffer.
+#define GRPC_BAD_CLIENT_PREBUFFER_SLICES 8
 
 // Test runner.
 //
