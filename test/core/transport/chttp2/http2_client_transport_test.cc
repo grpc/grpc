@@ -1715,6 +1715,56 @@ TEST_F(Http2ClientTransportTest, TestHttp2ClientTransportRecordsStats) {
   teardown_step->Wait();
 }
 
+TEST_F(Http2ClientTransportTest, TestHandshakeRecordsInitialSettingsWriteStat) {
+  // Verifies that constructing Http2ClientTransport from an
+  // Http2SettingsHandshakeResult records the initial non-ACK SETTINGS frame
+  // sent by the handshaker in http2_settings_writes, and that writing the
+  // subsequent SETTINGS ACK does not double-count it.
+  ExecCtx ctx;
+  const Http2GlobalStatsTestHelper stats_helper;
+  Http2SettingsManager handshake_settings;
+  InitLocalSettings(handshake_settings.mutable_local(), /*is_client=*/true);
+  ASSERT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+  ASSERT_EQ(handshake_settings.ApplyIncomingSettings({}),
+            Http2ErrorCode::kNoError);
+  ChannelArgs channel_args =
+      GetChannelArgs().SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+          handshake_settings, Timestamp::Now()));
+
+  endpoint()->promise_endpoint() = PromiseEndpoint();
+  SliceBuffer initial_read_buffer;
+  EventEngineSlice ack = helper_.SerializedSettingsFrameAck();
+  initial_read_buffer.Append(Slice(ack.TakeCSlice()));
+  PromiseEndpoint promise_endpoint(
+      std::make_unique<grpc_event_engine::experimental::MockEndpoint>(
+          endpoint()),
+      std::move(initial_read_buffer));
+  client_transport_ = MakeOrphanable<Http2ClientTransport>(
+      std::move(promise_endpoint), std::move(channel_args), event_engine(),
+      /*on_receive_settings=*/nullptr);
+
+  // The initial SETTINGS frame sent during handshake is recorded on
+  // construction.
+  stats_helper.ExpectSettingsWrites(/*expected_count=*/1u);
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> step =
+      endpoint()->NewStep();
+  step->ThenExpectWrite({helper_.SerializedSettingsFrameAck()});
+  client_transport_->SpawnTransportLoops();
+  step->Wait();
+  event_engine()->TickUntilIdle();
+
+  // Sending SETTINGS ACK must not increment http2_settings_writes.
+  stats_helper.ExpectSettingsWrites(/*expected_count=*/1u);
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> close_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(close_step.get());
+  close_step->Wait();
+  client_transport_.reset();
+  event_engine()->TickUntilIdle();
+}
+
 class Http2ClientHttpAnnotationTest
     : public Http2ClientTransportTest,
       public ::testing::WithParamInterface<bool> {};
