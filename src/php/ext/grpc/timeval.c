@@ -37,19 +37,30 @@ PHP_GRPC_FREE_WRAPPED_FUNC_END()
  * object of a class specified by class_type */
 php_grpc_zend_object create_wrapped_grpc_timeval(zend_class_entry *class_type
                                                  TSRMLS_DC) {
+#if PHP_VERSION_ID >= 70300
+  wrapped_grpc_timeval *intern = zend_object_alloc(sizeof(*intern), class_type);
+#else
   PHP_GRPC_ALLOC_CLASS_OBJECT(wrapped_grpc_timeval);
+#endif
   zend_object_std_init(&intern->std, class_type TSRMLS_CC);
-  object_properties_init(&intern->std, class_type);
+  if (class_type->default_properties_count) {
+    object_properties_init(&intern->std, class_type);
+  }
   PHP_GRPC_FREE_CLASS_OBJECT(wrapped_grpc_timeval, timeval_ce_handlers);
+}
+
+static void init_timeval(zval *timeval_object, gpr_timespec wrapped) {
+  ZVAL_OBJ(timeval_object,
+           create_wrapped_grpc_timeval(grpc_ce_timeval TSRMLS_CC));
+  wrapped_grpc_timeval *timeval =
+    PHP_GRPC_GET_WRAPPED_OBJECT(wrapped_grpc_timeval, timeval_object);
+  memcpy(&timeval->wrapped, &wrapped, sizeof(gpr_timespec));
 }
 
 zval *grpc_php_wrap_timeval(gpr_timespec wrapped TSRMLS_DC) {
   zval *timeval_object;
   PHP_GRPC_MAKE_STD_ZVAL(timeval_object);
-  object_init_ex(timeval_object, grpc_ce_timeval);
-  wrapped_grpc_timeval *timeval =
-    PHP_GRPC_GET_WRAPPED_OBJECT(wrapped_grpc_timeval, timeval_object);
-  memcpy(&timeval->wrapped, &wrapped, sizeof(gpr_timespec));
+  init_timeval(timeval_object, wrapped);
   return timeval_object;
 }
 
@@ -101,10 +112,7 @@ PHP_METHOD(Timeval, add) {
     PHP_GRPC_GET_WRAPPED_OBJECT(wrapped_grpc_timeval, getThis());
   wrapped_grpc_timeval *other =
     PHP_GRPC_GET_WRAPPED_OBJECT(wrapped_grpc_timeval, other_obj);
-  zval *sum =
-    grpc_php_wrap_timeval(gpr_time_add(self->wrapped, other->wrapped)
-                          TSRMLS_CC);
-  RETURN_DESTROY_ZVAL(sum);
+  init_timeval(return_value, gpr_time_add(self->wrapped, other->wrapped));
 }
 
 /**
@@ -127,10 +135,7 @@ PHP_METHOD(Timeval, subtract) {
     PHP_GRPC_GET_WRAPPED_OBJECT(wrapped_grpc_timeval, getThis());
   wrapped_grpc_timeval *other =
     PHP_GRPC_GET_WRAPPED_OBJECT(wrapped_grpc_timeval, other_obj);
-  zval *diff =
-    grpc_php_wrap_timeval(gpr_time_sub(self->wrapped, other->wrapped)
-                          TSRMLS_CC);
-  RETURN_DESTROY_ZVAL(diff);
+  init_timeval(return_value, gpr_time_sub(self->wrapped, other->wrapped));
 }
 
 /**
@@ -195,8 +200,7 @@ PHP_METHOD(Timeval, similar) {
  * @return Timeval The current time
  */
 PHP_METHOD(Timeval, now) {
-  zval *now = grpc_php_wrap_timeval(gpr_now(GPR_CLOCK_REALTIME) TSRMLS_CC);
-  RETURN_DESTROY_ZVAL(now);
+  init_timeval(return_value, gpr_now(GPR_CLOCK_REALTIME));
 }
 
 /**
@@ -204,9 +208,7 @@ PHP_METHOD(Timeval, now) {
  * @return Timeval Zero length time interval
  */
 PHP_METHOD(Timeval, zero) {
-  zval *grpc_php_timeval_zero =
-    grpc_php_wrap_timeval(gpr_time_0(GPR_CLOCK_REALTIME) TSRMLS_CC);
-  RETURN_DESTROY_ZVAL(grpc_php_timeval_zero);
+  init_timeval(return_value, gpr_time_0(GPR_CLOCK_REALTIME));
 }
 
 /**
@@ -214,9 +216,7 @@ PHP_METHOD(Timeval, zero) {
  * @return Timeval Infinite future time value
  */
 PHP_METHOD(Timeval, infFuture) {
-  zval *grpc_php_timeval_inf_future =
-    grpc_php_wrap_timeval(gpr_inf_future(GPR_CLOCK_REALTIME) TSRMLS_CC);
-  RETURN_DESTROY_ZVAL(grpc_php_timeval_inf_future);
+  init_timeval(return_value, gpr_inf_future(GPR_CLOCK_REALTIME));
 }
 
 /**
@@ -224,9 +224,7 @@ PHP_METHOD(Timeval, infFuture) {
  * @return Timeval Infinite past time value
  */
 PHP_METHOD(Timeval, infPast) {
-  zval *grpc_php_timeval_inf_past =
-    grpc_php_wrap_timeval(gpr_inf_past(GPR_CLOCK_REALTIME) TSRMLS_CC);
-  RETURN_DESTROY_ZVAL(grpc_php_timeval_inf_past);
+  init_timeval(return_value, gpr_inf_past(GPR_CLOCK_REALTIME));
 }
 
 /**
