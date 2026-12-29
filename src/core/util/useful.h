@@ -18,6 +18,7 @@
 #include <grpc/support/port_platform.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <type_traits>
 #include <variant>
@@ -35,6 +36,26 @@ T Clamp(T val, T min, T max) {
   if (val < min) return min;
   if (max < val) return max;
   return val;
+}
+
+// Clamps a non-bool integral value to [0, INT_MAX] as an int.
+template <typename T>
+constexpr int ClampToNonNegativeInt(const T value) {
+  static_assert(std::is_integral_v<T> && !std::is_same_v<T, bool>,
+                "ClampToNonNegativeInt requires a non-bool integral type.");
+  static_assert(sizeof(T) <= sizeof(int64_t),
+                "ClampToNonNegativeInt supports integers up to 64 bits.");
+  static_assert(std::numeric_limits<T>::is_specialized,
+                "ClampToNonNegativeInt requires specialized numeric_limits.");
+  if constexpr (std::is_signed_v<T>) {
+    if (value <= T{0}) return 0;
+  }
+  if constexpr (std::numeric_limits<T>::digits >
+                std::numeric_limits<int>::digits) {
+    constexpr int kMaxInt = std::numeric_limits<int>::max();
+    if (value > static_cast<T>(kMaxInt)) return kMaxInt;
+  }
+  return static_cast<int>(value);
 }
 
 // Set the n-th bit of i

@@ -210,6 +210,7 @@ grpc_cc_test(
     deps = [
         "//:gpr",
         "//:grpc",
+        "//:grpc_credentials_util",
         "//src/core:grpc_tls_credentials",
         "//src/core:slice",
         "//test/core/test_util:grpc_test_util",

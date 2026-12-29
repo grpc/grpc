@@ -315,7 +315,17 @@ auto ChaoticGoodServerTransport::TransportReadLoop(
     RefCountedPtr<ChaoticGoodTransport> transport) {
   return Seq(got_acceptor_.Wait(),
              Loop([this, transport = std::move(transport)]() mutable {
-               return ReadOneFrame(transport);
+               bool aborted;
+               {
+                 MutexLock lock(mu_);
+                 aborted = aborted_with_error_;
+               }
+               return If(
+                   aborted,
+                   []() -> absl::StatusOr<LoopCtl<absl::Status>> {
+                     return absl::UnavailableError("Transport closed");
+                   },
+                   [this, &transport]() { return ReadOneFrame(transport); });
              }));
 }
 
@@ -374,9 +384,13 @@ ChaoticGoodServerTransport::ChaoticGoodServerTransport(
 
 void ChaoticGoodServerTransport::SetCallDestination(
     RefCountedPtr<UnstartedCallDestination> call_destination) {
-  GRPC_CHECK(call_destination_ == nullptr);
-  GRPC_CHECK(call_destination != nullptr);
-  call_destination_ = call_destination;
+  {
+    MutexLock lock(mu_);
+    if (aborted_with_error_) return;
+    GRPC_CHECK(call_destination_ == nullptr);
+    GRPC_CHECK(call_destination != nullptr);
+    call_destination_ = std::move(call_destination);
+  }
   got_acceptor_.Set();
 }
 
@@ -472,10 +486,19 @@ absl::Status ChaoticGoodServerTransport::NewStream(
 
 void ChaoticGoodServerTransport::PerformOp(grpc_transport_op* op) {
   RefCountedPtr<Party> cancelled_party;
+  StreamMap cancelled_streams;
   bool close_outgoing_frames = false;
-  auto cleanup = absl::MakeCleanup([&close_outgoing_frames, this]() {
+  auto cleanup = absl::MakeCleanup([&close_outgoing_frames, &cancelled_streams,
+                                    this]() {
     if (close_outgoing_frames) {
       outgoing_frames_.MarkClosed();
+    }
+    for (auto& pair : cancelled_streams) {
+      auto stream = std::move(pair.second);
+      auto& call = stream->call;
+      call.SpawnInfallible("cancel", [stream = std::move(stream)]() mutable {
+        stream->call.Cancel();
+      });
     }
   });
   MutexLock lock(mu_);
@@ -498,7 +521,10 @@ void ChaoticGoodServerTransport::PerformOp(grpc_transport_op* op) {
     did_stuff = true;
   }
   if (!op->goaway_error.ok() || !op->disconnect_with_error.ok()) {
+    aborted_with_error_ = true;
     cancelled_party = std::move(party_);
+    cancelled_streams = std::move(stream_map_);
+    stream_map_.clear();
     close_outgoing_frames = true;
     state_tracker_.SetState(GRPC_CHANNEL_SHUTDOWN,
                             absl::UnavailableError("transport closed"),

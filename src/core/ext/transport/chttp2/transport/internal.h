@@ -430,6 +430,10 @@ struct grpc_chttp2_transport final : public grpc_core::FilterStackTransport,
   grpc_event_engine::experimental::EventEngine::TaskHandle
       settings_ack_watchdog =
           grpc_event_engine::experimental::EventEngine::TaskHandle::kInvalid;
+  // Send timestamp of the initial handshake SETTINGS frame while draining the
+  // initial handshake read_buffer; InfFuture() once consumed or cleared.
+  grpc_core::Timestamp handshake_settings_sent_time =
+      grpc_core::Timestamp::InfFuture();
 
   /// what is the next stream id to be allocated by this peer?
   /// copied to next_stream_id in parsing when parsing commences
@@ -493,6 +497,10 @@ struct grpc_chttp2_transport final : public grpc_core::FilterStackTransport,
   int min_tarpit_duration_ms;
   int max_tarpit_duration_ms;
   bool allow_tarpit;
+  // True for a PADDED HEADERS frame until its leading Pad Length byte is read.
+  bool incoming_header_pad_length_pending = false;
+  // Trailing padding bytes to strip from the current HEADERS frame.
+  uint8_t incoming_header_pad_length = 0;
 
   grpc_chttp2_stream* incoming_stream = nullptr;
   // active parser

@@ -35,11 +35,13 @@ namespace grpc_core {
 bool VerifySubjectAlternativeName(absl::string_view subject_alternative_name,
                                   const std::string& matcher) {
   if (subject_alternative_name.empty() ||
-      absl::StartsWith(subject_alternative_name, ".")) {
+      absl::StartsWith(subject_alternative_name, ".") ||
+      absl::StrContains(subject_alternative_name, '\0')) {
     // Illegal pattern/domain name
     return false;
   }
-  if (matcher.empty() || absl::StartsWith(matcher, ".")) {
+  if (matcher.empty() || absl::StartsWith(matcher, ".") ||
+      absl::StrContains(matcher, '\0')) {
     // Illegal domain name
     return false;
   }

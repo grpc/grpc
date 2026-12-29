@@ -23,17 +23,32 @@
 
 #ifdef GRPC_POSIX_SYSCONF
 
-#include <grpc/support/alloc.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 #include <unistd.h>
 
-char* grpc_gethostname() {
-  size_t host_name_max = (size_t)sysconf(_SC_HOST_NAME_MAX);
-  char* hostname = (char*)gpr_malloc(host_name_max);
-  if (gethostname(hostname, host_name_max) != 0) {
-    gpr_free(hostname);
-    return nullptr;
+#include <limits>
+#include <optional>
+#include <string>
+#include <utility>
+
+namespace grpc_core {
+
+std::optional<std::string> GetHostname() {
+  const auto host_name_max = sysconf(_SC_HOST_NAME_MAX);
+  if (host_name_max <= 0 || static_cast<uint64_t>(host_name_max) >=
+                                std::numeric_limits<size_t>::max()) {
+    return std::nullopt;
   }
-  return hostname;
+  std::string hostname(static_cast<size_t>(host_name_max) + 1, '\0');
+  if (gethostname(hostname.data(), hostname.size()) != 0) {
+    return std::nullopt;
+  }
+  hostname.resize(strlen(hostname.c_str()));
+  return std::move(hostname);
 }
+
+}  // namespace grpc_core
 
 #endif  // GRPC_POSIX_SYSCONF

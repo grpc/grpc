@@ -21,8 +21,10 @@
 #include <grpc/support/port_platform.h>
 #include <stdint.h>
 
+#include <cstddef>
 #include <limits>
 #include <memory>
+#include <type_traits>
 
 #include "gtest/gtest.h"
 
@@ -34,6 +36,138 @@ TEST(UsefulTest, ClampWorks) {
   EXPECT_EQ(Clamp(2, 0, 2), 2);
   EXPECT_EQ(Clamp(-1, 0, 2), 0);
   EXPECT_EQ(Clamp(3, 0, 2), 2);
+}
+
+TEST(UsefulTest, ClampToNonNegativeIntWorks) {
+  // Verifies ClampToNonNegativeInt clamps signed and unsigned values to
+  // [0, INT_MAX].
+  constexpr int kMaxInt = std::numeric_limits<int>::max();
+
+  // Return type must always be int regardless of input integer type.
+  static_assert(
+      std::is_same_v<decltype(ClampToNonNegativeInt(int8_t{0})), int>);
+  static_assert(std::is_same_v<decltype(ClampToNonNegativeInt(0)), int>);
+  static_assert(
+      std::is_same_v<decltype(ClampToNonNegativeInt(int64_t{0})), int>);
+  static_assert(
+      std::is_same_v<decltype(ClampToNonNegativeInt(ptrdiff_t{0})), int>);
+  static_assert(
+      std::is_same_v<decltype(ClampToNonNegativeInt(uint8_t{0u})), int>);
+  static_assert(std::is_same_v<decltype(ClampToNonNegativeInt(0u)), int>);
+  static_assert(
+      std::is_same_v<decltype(ClampToNonNegativeInt(uint64_t{0u})), int>);
+  static_assert(
+      std::is_same_v<decltype(ClampToNonNegativeInt(size_t{0u})), int>);
+
+  // Compile-time constexpr evaluation for signed and unsigned boundaries.
+  static_assert(ClampToNonNegativeInt(-5) == 0);
+  static_assert(ClampToNonNegativeInt(0) == 0);
+  static_assert(ClampToNonNegativeInt(1) == 1);
+  static_assert(ClampToNonNegativeInt(kMaxInt - 1) == kMaxInt - 1);
+  static_assert(ClampToNonNegativeInt(kMaxInt) == kMaxInt);
+  static_assert(ClampToNonNegativeInt(std::numeric_limits<int64_t>::min()) ==
+                0);
+  static_assert(ClampToNonNegativeInt(static_cast<int64_t>(kMaxInt) + 1) ==
+                kMaxInt);
+  static_assert(ClampToNonNegativeInt(std::numeric_limits<int64_t>::max()) ==
+                kMaxInt);
+  static_assert(ClampToNonNegativeInt(0u) == 0);
+  static_assert(ClampToNonNegativeInt(1u) == 1);
+  static_assert(ClampToNonNegativeInt(42u) == 42);
+  static_assert(ClampToNonNegativeInt(static_cast<uint64_t>(kMaxInt) + 1u) ==
+                kMaxInt);
+  static_assert(ClampToNonNegativeInt(std::numeric_limits<uint64_t>::max()) ==
+                kMaxInt);
+
+  // Signed 32-bit bounds: negative values clamp to zero.
+  EXPECT_EQ(ClampToNonNegativeInt(std::numeric_limits<int>::min()), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(-1), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(0), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(1), 1);
+  EXPECT_EQ(ClampToNonNegativeInt(42), 42);
+  EXPECT_EQ(ClampToNonNegativeInt(kMaxInt - 1), kMaxInt - 1);
+  EXPECT_EQ(ClampToNonNegativeInt(kMaxInt), kMaxInt);
+
+  // Signed 64-bit bounds: extremes clamp to 0 and INT_MAX.
+  EXPECT_EQ(ClampToNonNegativeInt(std::numeric_limits<int64_t>::min()), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(int64_t{-1}), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(int64_t{0}), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(int64_t{1}), 1);
+  EXPECT_EQ(ClampToNonNegativeInt(int64_t{42}), 42);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<int64_t>(kMaxInt) - 1),
+            kMaxInt - 1);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<int64_t>(kMaxInt)), kMaxInt);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<int64_t>(kMaxInt) + 1), kMaxInt);
+  EXPECT_EQ(ClampToNonNegativeInt(std::numeric_limits<int64_t>::max()),
+            kMaxInt);
+
+  // Signed ptrdiff_t bounds clamp to 0 and INT_MAX.
+  EXPECT_EQ(ClampToNonNegativeInt(std::numeric_limits<ptrdiff_t>::min()), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(ptrdiff_t{-1}), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(ptrdiff_t{0}), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(ptrdiff_t{1}), 1);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<ptrdiff_t>(kMaxInt) - 1),
+            kMaxInt - 1);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<ptrdiff_t>(kMaxInt)), kMaxInt);
+  EXPECT_EQ(ClampToNonNegativeInt(std::numeric_limits<ptrdiff_t>::max()),
+            kMaxInt);
+
+  // Unsigned 32-bit bounds: values above INT_MAX clamp to INT_MAX.
+  EXPECT_EQ(ClampToNonNegativeInt(0u), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(1u), 1);
+  EXPECT_EQ(ClampToNonNegativeInt(42u), 42);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<uint32_t>(kMaxInt) - 1u),
+            kMaxInt - 1);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<uint32_t>(kMaxInt)), kMaxInt);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<uint32_t>(kMaxInt) + 1u),
+            kMaxInt);
+  EXPECT_EQ(ClampToNonNegativeInt(std::numeric_limits<uint32_t>::max()),
+            kMaxInt);
+
+  // Unsigned 64-bit bounds, including bit-63 wrap boundary.
+  EXPECT_EQ(ClampToNonNegativeInt(uint64_t{0u}), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(uint64_t{1u}), 1);
+  EXPECT_EQ(ClampToNonNegativeInt(uint64_t{42u}), 42);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<uint64_t>(kMaxInt) - 1u),
+            kMaxInt - 1);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<uint64_t>(kMaxInt)), kMaxInt);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<uint64_t>(kMaxInt) + 1u),
+            kMaxInt);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<uint64_t>(kMaxInt) + 100u),
+            kMaxInt);
+  EXPECT_EQ(
+      ClampToNonNegativeInt(
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1u),
+      kMaxInt);
+  EXPECT_EQ(ClampToNonNegativeInt(std::numeric_limits<uint64_t>::max()),
+            kMaxInt);
+
+  // size_t bounds clamp oversized values to INT_MAX.
+  EXPECT_EQ(ClampToNonNegativeInt(size_t{0u}), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(size_t{1u}), 1);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<size_t>(kMaxInt) - 1u),
+            kMaxInt - 1);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<size_t>(kMaxInt)), kMaxInt);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<size_t>(kMaxInt) + 1u), kMaxInt);
+  EXPECT_EQ(ClampToNonNegativeInt(std::numeric_limits<size_t>::max()), kMaxInt);
+
+  // Narrow integer types preserve non-negative values and clamp negatives.
+  EXPECT_EQ(ClampToNonNegativeInt(std::numeric_limits<int8_t>::min()), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<int8_t>(-1)), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<int8_t>(0)), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<int8_t>(1)), 1);
+  EXPECT_EQ(ClampToNonNegativeInt(std::numeric_limits<int8_t>::max()), 127);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<uint8_t>(0u)), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<uint8_t>(1u)), 1);
+  EXPECT_EQ(ClampToNonNegativeInt(std::numeric_limits<uint8_t>::max()), 255);
+  EXPECT_EQ(ClampToNonNegativeInt(std::numeric_limits<int16_t>::min()), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<int16_t>(-1)), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<int16_t>(0)), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<int16_t>(1)), 1);
+  EXPECT_EQ(ClampToNonNegativeInt(std::numeric_limits<int16_t>::max()), 32767);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<uint16_t>(0u)), 0);
+  EXPECT_EQ(ClampToNonNegativeInt(static_cast<uint16_t>(1u)), 1);
+  EXPECT_EQ(ClampToNonNegativeInt(std::numeric_limits<uint16_t>::max()), 65535);
 }
 
 TEST(UsefulTest, ArraySize) {

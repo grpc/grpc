@@ -169,6 +169,22 @@ grpc_cc_library(
 )
 
 grpc_cc_library(
+    name = "pending_timer_event_engine",
+    testonly = True,
+    hdrs = ["util/pending_timer_event_engine.h"],
+    external_deps = [
+        "absl/base:core_headers",
+        "absl/functional:any_invocable",
+    ],
+    deps = [
+        ":delegating_event_engine",
+        "//:event_engine_base_hdrs",
+        "//src/core:grpc_check",
+        "//src/core:sync",
+    ],
+)
+
+grpc_cc_library(
     name = "mock_event_engine",
     testonly = True,
     hdrs = ["mock_event_engine.h"],

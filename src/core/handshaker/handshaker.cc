@@ -30,6 +30,7 @@
 
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/debug/trace.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/endpoint.h"
 #include "src/core/lib/iomgr/event_engine_shims/endpoint.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
@@ -162,7 +163,14 @@ void HandshakeManager::CallNextHandshakerLocked(absl::Status error) {
   // callback.
   if (!error.ok() || is_shutdown_ || args_.exit_early ||
       index_ == handshakers_.size()) {
-    if (error.ok() && is_shutdown_) {
+    // If the last handshaker already succeeded, preserve its OkStatus() result
+    // instead of converting it to a shutdown error (callers must already handle
+    // OkStatus() racing with Shutdown() due to the async hop below).  Still
+    // fail if index_ == 0 (Shutdown() called before DoHandshake() with an empty
+    // handshaker list).
+    if (error.ok() && is_shutdown_ &&
+        (!IsServerConnectionManagementEnabled() || index_ == 0 ||
+         index_ < handshakers_.size())) {
       error = GRPC_ERROR_CREATE("handshaker shutdown");
       args_.endpoint.reset();
     }

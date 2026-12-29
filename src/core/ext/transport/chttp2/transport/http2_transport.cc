@@ -56,6 +56,7 @@
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/util/grpc_check.h"
+#include "src/core/util/match.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/time.h"
 #include "src/core/util/useful.h"
@@ -420,27 +421,41 @@ void MaybeAddStreamWindowUpdateFrame(Stream& stream,
 // TarpitEntry implementation
 
 std::string TarpitEntry::DebugString() const {
-  std::string payload_str;
-  const OutgoingResetPayload* const reset =
-      std::get_if<OutgoingResetPayload>(&payload_);
-  const OutgoingTrailingMetadataPayload* const trailers =
-      std::get_if<OutgoingTrailingMetadataPayload>(&payload_);
-  if (reset != nullptr) {
-    payload_str = absl::StrCat(
-        "OutgoingReset(error_code=", reset->http2_error_code,
-        ", status=", reset->trailing_metadata_status.ToString(), ")");
-  } else if (trailers != nullptr) {
-    payload_str = absl::StrCat("OutgoingTrailingMetadata(",
-                               trailers->metadata != nullptr
-                                   ? trailers->metadata->DebugString()
-                                   : "null",
-                               ")");
-  } else {
-    payload_str = "unknown type";
-  }
+  const std::string payload_str = Match(
+      payload_,
+      [](const OutgoingResetPayload& reset) {
+        return absl::StrCat(
+            "OutgoingReset(error_code=", reset.http2_error_code,
+            ", status=", reset.trailing_metadata_status.ToString(), ")");
+      },
+      [](const OutgoingTrailingMetadataPayload& trailers) {
+        return absl::StrCat("OutgoingTrailingMetadata(",
+                            trailers.metadata != nullptr
+                                ? trailers.metadata->DebugString()
+                                : "null",
+                            ")");
+      });
   return absl::StrCat("TarpitEntry{stream_id=", stream_id_,
                       ", expire_time=", expire_time_.ToString(),
                       ", payload=", payload_str, "}");
+}
+
+absl::Status TarpitEntry::GetCancellationStatus() const {
+  return Match(
+      payload_,
+      [](const OutgoingResetPayload& reset) {
+        return reset.trailing_metadata_status;
+      },
+      [](const OutgoingTrailingMetadataPayload& trailers) {
+        GRPC_DCHECK(trailers.metadata != nullptr);
+        absl::Status status = ServerMetadataToStatus(*trailers.metadata);
+        if (!status.ok()) {
+          return status;
+        }
+        // Callers should not tarpit OK trailing metadata. If they do, cancel
+        // with a fixed error, since cancelling the call needs a non-OK status.
+        return absl::CancelledError("Stream closed with trailing metadata");
+      });
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -500,9 +515,9 @@ StatusFlag TarpitManager::StartTarpitTrailers(const uint32_t stream_id,
   return status;
 }
 
-StreamStateChange TarpitManager::OnTarpit(Stream& stream) {
+StreamStateChange TarpitManager::OnTarpit(Stream& stream, absl::Status status) {
   stream.SetTarpitActive();
-  return stream.OnInitiateReset(absl::CancelledError("Stream tarpitted"));
+  return stream.OnInitiateReset(std::move(status));
 }
 
 void TarpitManager::AddToQueue(TarpitEntry&& entry) {
@@ -533,11 +548,15 @@ void TarpitManager::Shutdown() {
 channelz::PropertyList TarpitManager::ChannelzProperties() const {
   channelz::PropertyList properties;
   properties.Set("allow_tarpit", allow_tarpit_)
-      .Set("min_tarpit_duration", min_tarpit_duration_)
-      .Set("max_tarpit_duration", max_tarpit_duration_)
       .Set("is_shutdown", shutdown_)
       .Set("current_tarpitted_streams_count", tarpit_queue_.Size())
       .Set("is_queue_empty", tarpit_queue_.IsEmpty());
+
+  if (allow_tarpit_) {
+    properties.Set("min_tarpit_duration", min_tarpit_duration_)
+        .Set("max_tarpit_duration", max_tarpit_duration_);
+  }
+
   if (!tarpit_queue_.IsEmpty()) {
     properties.Set("earliest_expiration_time",
                    tarpit_queue_.Top().GetExpireTime());

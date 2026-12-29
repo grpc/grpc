@@ -17,6 +17,7 @@
 #ifndef GRPC_SRC_CORE_EXT_FILTERS_RBAC_RBAC_FILTER_H
 #define GRPC_SRC_CORE_EXT_FILTERS_RBAC_RBAC_FILTER_H
 
+#include <grpc/grpc_security.h>
 #include <grpc/support/port_platform.h>
 #include <stddef.h>
 
@@ -28,6 +29,8 @@
 #include "src/core/lib/security/authorization/grpc_authorization_engine.h"
 #include "src/core/lib/security/authorization/rbac_policy.h"
 #include "src/core/lib/transport/transport.h"
+#include "src/core/transport/auth_context.h"
+#include "src/core/util/ref_counted_ptr.h"
 #include "absl/status/statusor.h"
 
 namespace grpc_core {
@@ -57,8 +60,8 @@ class RbacFilter : public ImplementChannelFilter<RbacFilter> {
   static absl::StatusOr<std::unique_ptr<RbacFilter>> Create(
       const ChannelArgs& args, ChannelFilter::Args filter_args);
 
-  RbacFilter(const Rbac& rbac,
-             EvaluateArgs::PerChannelArgs per_channel_evaluate_args);
+  RbacFilter(const Rbac& rbac, RefCountedPtr<grpc_auth_context> auth_context,
+             const ChannelArgs& args);
 
   class Call {
    public:
@@ -77,6 +80,8 @@ class RbacFilter : public ImplementChannelFilter<RbacFilter> {
 
  private:
   GrpcAuthorizationEngine authorization_engine_;
+  // Must precede per_channel_evaluate_args_ so auth_context_ outlives it.
+  RefCountedPtr<grpc_auth_context> auth_context_;
   // Per channel args used for authorization.
   EvaluateArgs::PerChannelArgs per_channel_evaluate_args_;
 };

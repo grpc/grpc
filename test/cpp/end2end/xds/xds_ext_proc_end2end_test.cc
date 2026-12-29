@@ -30,6 +30,7 @@
 #include "envoy/extensions/grpc_service/channel_credentials/insecure/v3/insecure_credentials.pb.h"
 #include "envoy/service/ext_proc/v3/external_processor.grpc.pb.h"
 #include "src/core/config/config_vars.h"
+#include "src/core/filter/ext_proc/ext_proc_messages.h"
 #include "src/core/lib/experiments/config.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/sync.h"
@@ -60,6 +61,7 @@ using ::grpc_core::EchoRequestMessageIs;
 using ::grpc_core::EchoResponseMessageIs;
 using ::grpc_core::GrpcStatusIs;
 using ::grpc_core::IsStatusOk;
+using ::grpc_core::kExtProcWindowUpdateThreshold;
 using ::grpc_core::MakeImmediateResponse;
 using ::grpc_core::MakeRequestBodyDrainCompleteResponse;
 using ::grpc_core::MakeRequestBodyMutationResponse;
@@ -1537,7 +1539,6 @@ TEST_P(XdsExtProcEnd2endTest, DrainIgnoredAfterHalfClose) {
 
 TEST_P(XdsExtProcEnd2endTest,
        StreamCleanCloseRequestBodyInFlightObservabilitySuccess) {
-  ResetStub();
   auto ext_proc_config = MakeFilterConfigBuilder()
                              .SetObservabilityMode(true)
                              .SetFailureModeAllow(false)
@@ -1572,7 +1573,6 @@ TEST_P(XdsExtProcEnd2endTest,
 
 TEST_P(XdsExtProcEnd2endTest,
        StreamCleanCloseResponseBodyInFlightObservabilitySuccess) {
-  ResetStub();
   auto ext_proc_config = MakeFilterConfigBuilder()
                              .SetObservabilityMode(true)
                              .SetFailureModeAllow(false)
@@ -1604,7 +1604,6 @@ TEST_P(XdsExtProcEnd2endTest,
 }
 
 TEST_P(XdsExtProcEnd2endTest, StreamCleanCloseRequestBodyNotDrainedFails) {
-  ResetStub();
   auto ext_proc_config = MakeFilterConfigBuilder()
                              .SetFailureModeAllow(false)
                              .SetRequestHeaderMode(false)
@@ -1634,7 +1633,6 @@ TEST_P(XdsExtProcEnd2endTest, StreamCleanCloseRequestBodyNotDrainedFails) {
 
 TEST_P(XdsExtProcEnd2endTest,
        StreamCleanCloseDuringRequestBodyDrainInFlightFails) {
-  ResetStub();
   auto ext_proc_config = MakeFilterConfigBuilder()
                              .SetFailureModeAllow(false)
                              .SetRequestHeaderMode(false)
@@ -1677,7 +1675,6 @@ TEST_P(XdsExtProcEnd2endTest,
 
 TEST_P(XdsExtProcEnd2endTest,
        StreamErrorFailureModeAllowBodiesNotConfiguredSuccess) {
-  ResetStub();
   auto ext_proc_config = MakeFilterConfigBuilder()
                              .SetFailureModeAllow(true)
                              .SetRequestHeaderMode(true)
@@ -1702,7 +1699,6 @@ TEST_P(XdsExtProcEnd2endTest,
 }
 
 TEST_P(XdsExtProcEnd2endTest, StreamErrorFailureModeAllowObservabilitySuccess) {
-  ResetStub();
   auto ext_proc_config = MakeFilterConfigBuilder()
                              .SetObservabilityMode(true)
                              .SetFailureModeAllow(true)
@@ -1916,6 +1912,165 @@ TEST_P(XdsExtProcUntrustedXdsServerEnd2endTest,
                       kRequestHeadersMutatedHeaderKey, kHeaderMutatedValue)),
                   ::testing::Contains(::testing::Pair(
                       kResponseHeadersMutatedHeaderKey, kHeaderMutatedValue))));
+}
+
+// Tests that the filter returns flow control window to the ext_proc server
+// for request messages received on the side-stream. The window for a message
+// is returned once it has been forwarded upstream. If the pending increment is
+// below kExtProcWindowUpdateThreshold, it is piggybacked on the next request
+// sent on the side-stream; otherwise, it is sent immediately in a standalone
+// ClientWindowUpdate request.
+TEST_P(XdsExtProcEnd2endTest, ExtProcFlowControlClientWindowUpdateForRequests) {
+  auto ext_proc_config = MakeFilterConfigBuilder()
+                             .SetRequestHeaderMode(false)
+                             .SetResponseHeaderMode(false)
+                             .SetRequestBodyMode(true)
+                             .Build();
+  SetFilterConfig(ext_proc_config);
+  StartBackendServer();
+  AsyncBidiStream stream;
+  stream.Start(stub_.get());
+  // The ext_proc server echoes a small message, which does not trigger an
+  // immediate window update.
+  EchoRequest request;
+  request.set_message(kMessage1);
+  stream.StartWrite(request);
+  auto ext_proc_stream = ext_proc_service().GetStream();
+  ASSERT_NE(ext_proc_stream, nullptr);
+  auto body_req = ext_proc_stream->GetNextRequest();
+  ASSERT_THAT(body_req, ::testing::Optional(MatchesRequestBody(
+                            EchoRequestMessageIs(kMessage1), !kEndOfStream)));
+  EXPECT_FALSE(body_req->has_client_window_update());
+  const int64_t small_body_size =
+      static_cast<int64_t>(body_req->request_body().body().size());
+  ASSERT_LT(small_body_size, kExtProcWindowUpdateThreshold);
+  ext_proc_stream->SendResponse(MakeRequestBodyMutationResponse(
+      body_req->request_body().body(), !kEndOfStream));
+  EXPECT_TRUE(stream.WaitForWrite());
+  EXPECT_THAT(stream.ReadMessage(),
+              ::testing::Optional(MatchesEchoResponse(kMessage1)));
+  // The next request sent on the side-stream carries the window update for
+  // the small message.
+  const std::string large_message(kExtProcWindowUpdateThreshold + 1000, 'x');
+  request.set_message(large_message);
+  stream.StartWrite(request);
+  body_req = ext_proc_stream->GetNextRequest();
+  ASSERT_THAT(body_req,
+              ::testing::Optional(MatchesRequestBody(
+                  EchoRequestMessageIs(large_message), !kEndOfStream)));
+  EXPECT_EQ(body_req->client_window_update()
+                .window_increment_sidestream_to_upstream(),
+            small_body_size);
+  EXPECT_EQ(body_req->client_window_update()
+                .window_increment_sidestream_to_downstream(),
+            0);
+  const int64_t large_body_size =
+      static_cast<int64_t>(body_req->request_body().body().size());
+  // The ext_proc server echoes a large message, which triggers an immediate
+  // standalone window update.
+  ext_proc_stream->SendResponse(MakeRequestBodyMutationResponse(
+      body_req->request_body().body(), !kEndOfStream));
+  auto update_req = ext_proc_stream->GetNextRequest();
+  ASSERT_TRUE(update_req.has_value());
+  EXPECT_FALSE(update_req->has_request_body());
+  EXPECT_EQ(update_req->client_window_update()
+                .window_increment_sidestream_to_upstream(),
+            large_body_size);
+  EXPECT_EQ(update_req->client_window_update()
+                .window_increment_sidestream_to_downstream(),
+            0);
+  EXPECT_TRUE(stream.WaitForWrite());
+  EXPECT_THAT(stream.ReadMessage(),
+              ::testing::Optional(MatchesEchoResponse(large_message)));
+  // Nothing is left to return.
+  stream.StartReadMessage();
+  stream.StartWritesDone();
+  auto eos_req = ext_proc_stream->GetNextRequest();
+  ASSERT_THAT(eos_req, ::testing::Optional(
+                           MatchesRequestBody(kEmptyBody, kEndOfStream)));
+  EXPECT_FALSE(eos_req->has_client_window_update());
+  ext_proc_stream->SendResponse(MakeRequestHalfCloseResponse());
+  EXPECT_FALSE(stream.WaitForRead().has_value());
+  EXPECT_THAT(stream.WaitForStatus(), ::testing::Optional(IsStatusOk()));
+}
+
+// Same as above, but for response messages, which use an independent flow
+// control window. The window for a message is returned once it has been
+// forwarded downstream.
+TEST_P(XdsExtProcEnd2endTest,
+       ExtProcFlowControlClientWindowUpdateForResponses) {
+  auto ext_proc_config = MakeFilterConfigBuilder()
+                             .SetRequestHeaderMode(false)
+                             .SetResponseHeaderMode(false)
+                             .SetResponseBodyMode(true)
+                             .SetResponseTrailerMode(true)
+                             .Build();
+  SetFilterConfig(ext_proc_config);
+  StartBackendServer();
+  AsyncBidiStream stream;
+  stream.Start(stub_.get());
+  // The ext_proc server echoes a small message, which does not trigger an
+  // immediate window update.
+  EchoRequest request;
+  request.set_message(kMessage1);
+  stream.StartWrite(request);
+  EXPECT_TRUE(stream.WaitForWrite());
+  stream.StartReadMessage();
+  auto ext_proc_stream = ext_proc_service().GetStream();
+  ASSERT_NE(ext_proc_stream, nullptr);
+  auto body_req = ext_proc_stream->GetNextRequest();
+  ASSERT_THAT(body_req, ::testing::Optional(MatchesResponseBody(
+                            EchoResponseMessageIs(kMessage1), !kEndOfStream)));
+  EXPECT_FALSE(body_req->has_client_window_update());
+  const int64_t small_body_size =
+      static_cast<int64_t>(body_req->response_body().body().size());
+  ASSERT_LT(small_body_size, kExtProcWindowUpdateThreshold);
+  ext_proc_stream->SendResponse(
+      MakeResponseBodyMutationResponse(body_req->response_body().body()));
+  EXPECT_THAT(stream.WaitForRead(),
+              ::testing::Optional(MatchesEchoResponse(kMessage1)));
+  // The next request sent on the side-stream carries the window update for
+  // the small message.
+  const std::string large_message(kExtProcWindowUpdateThreshold + 1000, 'x');
+  request.set_message(large_message);
+  stream.StartWrite(request);
+  EXPECT_TRUE(stream.WaitForWrite());
+  stream.StartReadMessage();
+  body_req = ext_proc_stream->GetNextRequest();
+  ASSERT_THAT(body_req,
+              ::testing::Optional(MatchesResponseBody(
+                  EchoResponseMessageIs(large_message), !kEndOfStream)));
+  EXPECT_EQ(body_req->client_window_update()
+                .window_increment_sidestream_to_downstream(),
+            small_body_size);
+  EXPECT_EQ(body_req->client_window_update()
+                .window_increment_sidestream_to_upstream(),
+            0);
+  const int64_t large_body_size =
+      static_cast<int64_t>(body_req->response_body().body().size());
+  // The ext_proc server echoes a large message, which triggers an immediate
+  // standalone window update.
+  ext_proc_stream->SendResponse(
+      MakeResponseBodyMutationResponse(body_req->response_body().body()));
+  auto update_req = ext_proc_stream->GetNextRequest();
+  ASSERT_TRUE(update_req.has_value());
+  EXPECT_FALSE(update_req->has_response_body());
+  EXPECT_EQ(update_req->client_window_update()
+                .window_increment_sidestream_to_downstream(),
+            large_body_size);
+  EXPECT_EQ(update_req->client_window_update()
+                .window_increment_sidestream_to_upstream(),
+            0);
+  EXPECT_THAT(stream.WaitForRead(),
+              ::testing::Optional(MatchesEchoResponse(large_message)));
+  // Nothing is left to return.
+  stream.StartWritesDone();
+  auto trailers_req = ext_proc_stream->GetNextRequest();
+  ASSERT_THAT(trailers_req,
+              ::testing::Optional(MatchesResponseTrailers(::testing::_)));
+  EXPECT_FALSE(trailers_req->has_client_window_update());
+  ext_proc_stream->SendResponse(MakeResponseTrailersMutationResponse({}));
+  EXPECT_THAT(stream.WaitForStatus(), ::testing::Optional(IsStatusOk()));
 }
 
 }  // namespace

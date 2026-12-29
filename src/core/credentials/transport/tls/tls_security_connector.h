@@ -150,6 +150,11 @@ class TlsChannelSecurityConnector final
 
     grpc_tls_custom_verification_check_request* request() { return &request_; }
 
+    // Non-OK if the peer could not be converted into a verification request
+    // (e.g. a peer property contains an embedded null byte). In that case the
+    // request must not be started and should be deleted by the caller.
+    const absl::Status& init_status() const { return init_status_; }
+
    private:
     void OnVerifyDone(bool run_callback_inline, absl::Status status);
     // The request will keep a reference of the security connector to make sure
@@ -157,6 +162,7 @@ class TlsChannelSecurityConnector final
     RefCountedPtr<TlsChannelSecurityConnector> security_connector_;
     grpc_tls_custom_verification_check_request request_;
     grpc_closure* on_peer_checked_;
+    absl::Status init_status_;
   };
 
   // Updates |client_handshaker_factory_| when the certificates that
@@ -272,6 +278,11 @@ class TlsServerSecurityConnector final : public grpc_server_security_connector {
 
     grpc_tls_custom_verification_check_request* request() { return &request_; }
 
+    // Non-OK if the peer could not be converted into a verification request
+    // (e.g. a peer property contains an embedded null byte). In that case the
+    // request must not be started and should be deleted by the caller.
+    const absl::Status& init_status() const { return init_status_; }
+
    private:
     void OnVerifyDone(bool run_callback_inline, absl::Status status);
     // The request will keep a reference of the security connector to make sure
@@ -279,6 +290,7 @@ class TlsServerSecurityConnector final : public grpc_server_security_connector {
     RefCountedPtr<TlsServerSecurityConnector> security_connector_;
     grpc_tls_custom_verification_check_request request_;
     grpc_closure* on_peer_checked_;
+    absl::Status init_status_;
   };
 
   // Updates |server_handshaker_factory_| when the certificates that

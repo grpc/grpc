@@ -507,6 +507,55 @@ TEST_F(CdsChannelFactoryTest, AggregateClusterDoesNotCreateChannelFactory) {
   EXPECT_EQ(recorded_channel_factory_, nullptr);
 }
 
+TEST_F(CdsChannelFactoryTest, SwitchFromLeafToAggregateAndBack) {
+  ASSERT_TRUE(ApplyLeafClusterUpdate(
+                  MakeLeafCluster(MakeGrpcServices(kAutoshardingServiceUri)))
+                  .ok());
+  ExpectOnlyConnectingUpdates();
+  std::shared_ptr<experimental::ChannelFactory> first_factory =
+      recorded_channel_factory_;
+  ASSERT_NE(first_factory, nullptr);
+  // Switch cluster "foo" from leaf to aggregate.
+  auto aggregate_cluster = std::make_shared<XdsClusterResource>();
+  aggregate_cluster->type = XdsClusterResource::Aggregate{{"leaf"}};
+  aggregate_cluster->lb_policy_grpc_services =
+      MakeGrpcServices(kAutoshardingServiceUri);
+  auto xds_config = MakeRefCounted<XdsConfig>();
+  xds_config->clusters["foo"].emplace(
+      std::move(aggregate_cluster), std::vector<absl::string_view>{"leaf"}, "");
+  xds_config->clusters["leaf"].emplace(MakeLeafCluster({}), MakeEndpoints(),
+                                       "");
+  ASSERT_TRUE(ApplyCdsUpdate("foo", std::move(xds_config)).ok());
+  ExpectOnlyConnectingUpdates();
+  EXPECT_EQ(recorded_channel_factory_, nullptr);
+  // Switch cluster "foo" back to a leaf cluster.
+  ASSERT_TRUE(ApplyLeafClusterUpdate(
+                  MakeLeafCluster(MakeGrpcServices(kAutoshardingServiceUri)))
+                  .ok());
+  ExpectOnlyConnectingUpdates();
+  ASSERT_NE(recorded_channel_factory_, nullptr);
+  EXPECT_NE(recorded_channel_factory_, first_factory);
+}
+
+TEST_F(CdsChannelFactoryTest, SwitchFromAggregateToLeaf) {
+  auto aggregate_cluster = std::make_shared<XdsClusterResource>();
+  aggregate_cluster->type = XdsClusterResource::Aggregate{{"leaf"}};
+  auto xds_config = MakeRefCounted<XdsConfig>();
+  xds_config->clusters["foo"].emplace(
+      std::move(aggregate_cluster), std::vector<absl::string_view>{"leaf"}, "");
+  xds_config->clusters["leaf"].emplace(MakeLeafCluster({}), MakeEndpoints(),
+                                       "");
+  ASSERT_TRUE(ApplyCdsUpdate("foo", std::move(xds_config)).ok());
+  ExpectOnlyConnectingUpdates();
+  EXPECT_EQ(recorded_channel_factory_, nullptr);
+  // Switch cluster "foo" from aggregate to leaf.
+  ASSERT_TRUE(ApplyLeafClusterUpdate(
+                  MakeLeafCluster(MakeGrpcServices(kAutoshardingServiceUri)))
+                  .ok());
+  ExpectOnlyConnectingUpdates();
+  EXPECT_NE(recorded_channel_factory_, nullptr);
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace grpc_core

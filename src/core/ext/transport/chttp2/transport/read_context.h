@@ -269,7 +269,7 @@ class ReadContext {
       SliceBuffer&& buffer, const bool is_end_headers,
       Http2Status&& original_status,
       const uint32_t max_header_list_size_hard_limit) {
-    const HeaderAssembler::ParseHeaderArgs args = {
+    const HeaderAssembler::ParseHeaderArgs args{
         /*is_initial_metadata=*/!metadata_state_.HeaderHasEndStream(),
         /*is_end_headers=*/is_end_headers,
         /*is_client=*/is_client_,
@@ -637,7 +637,8 @@ class ReadContext {
       DEFAULT_MAX_HEADER_LIST_SIZE_SOFT_LIMIT;
   HPackParser parser_;
   Http2FrameCountTracker tracker_;
-  Http2FrameHeader current_frame_header_ = {};
+  Http2FrameHeader current_frame_header_{/*length=*/0u, /*type=*/0u,
+                                         /*flags=*/0u, /*stream_id=*/0u};
   ReadLoopPauseRestart read_loop_manager_;
   HeaderAssembler header_assembler_;
   IncomingMetadataState metadata_state_;

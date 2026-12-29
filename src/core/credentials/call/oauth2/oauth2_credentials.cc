@@ -428,8 +428,8 @@ grpc_refresh_token_credentials_create_from_auth_refresh_token(
     return nullptr;
   }
   if (refresh_token.universe_domain != nullptr &&
-      absl::string_view(refresh_token.universe_domain) !=
-          kDefaultUniverseDomain) {
+      !absl::EqualsIgnoreCase(refresh_token.universe_domain,
+                              kDefaultUniverseDomain)) {
     LOG(ERROR) << "Refresh token credentials only support the default universe "
                   "domain ("
                << kDefaultUniverseDomain << "), got \""
@@ -440,7 +440,7 @@ grpc_refresh_token_credentials_create_from_auth_refresh_token(
   }
   auto env_universe_domain = grpc_core::GetEnv(kUniverseDomainEnvVar);
   if (env_universe_domain.has_value() && !env_universe_domain->empty() &&
-      *env_universe_domain != kDefaultUniverseDomain) {
+      !absl::EqualsIgnoreCase(*env_universe_domain, kDefaultUniverseDomain)) {
     LOG(ERROR) << "Refresh token credentials only support the default universe "
                   "domain ("
                << kDefaultUniverseDomain << "), got \""

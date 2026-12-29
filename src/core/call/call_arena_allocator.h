@@ -18,6 +18,7 @@
 #include <grpc/support/port_platform.h>
 #include <stddef.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 
@@ -29,8 +30,14 @@ namespace grpc_core {
 
 class CallSizeEstimator final {
  public:
+  // Upper bound on the tracked estimate. The estimate sizes the first block of
+  // every new call arena, so it stays bounded regardless of how large any
+  // earlier call grew. Calls that need more memory than this are unaffected
+  // functionally: their arena grows on demand.
+  static constexpr size_t kMaxCallSizeEstimate = 256 * 1024;
+
   explicit CallSizeEstimator(size_t initial_estimate)
-      : call_size_estimate_(initial_estimate) {}
+      : call_size_estimate_(std::min(initial_estimate, kMaxCallSizeEstimate)) {}
 
   GPR_ATTRIBUTE_ALWAYS_INLINE_FUNCTION size_t CallSizeEstimate() {
     // We round up our current estimate to the NEXT value of kRoundUpSize.
@@ -47,6 +54,7 @@ class CallSizeEstimator final {
 
   GPR_ATTRIBUTE_ALWAYS_INLINE_FUNCTION void UpdateCallSizeEstimate(
       size_t size) {
+    size = std::min(size, kMaxCallSizeEstimate);
     size_t cur = call_size_estimate_.load(std::memory_order_relaxed);
     if (cur < size) {
       // size grew: update estimate

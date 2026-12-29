@@ -26,6 +26,7 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -52,6 +53,10 @@ namespace testing {
 
 using ::testing::Combine;
 using ::testing::ValuesIn;
+
+static_assert(
+    !std::is_default_constructible_v<HeaderAssembler::ParseHeaderArgs>);
+static_assert(std::is_trivially_copyable_v<HeaderAssembler::ParseHeaderArgs>);
 
 //  headers: generated from simple_request.headers
 constexpr absl::string_view kSimpleRequestEncoded =

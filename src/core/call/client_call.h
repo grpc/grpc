@@ -57,8 +57,6 @@ class ClientCall final
     : public Call,
       public DualRefCounted<ClientCall, NonPolymorphicRefCount,
                             UnrefCallDestroy> {
-  friend class VirtualChannel;
-
  public:
   ClientCall(grpc_call* parent_call, uint32_t propagation_mask,
              grpc_completion_queue* cq, Slice path,
@@ -191,7 +189,7 @@ class ClientCall final
   const grpc_compression_options compression_options_;
   ServerMetadataHandle received_initial_metadata_;
   ServerMetadataHandle received_trailing_metadata_;
-  bool is_trailers_only_;
+  bool is_trailers_only_ = false;
   std::atomic<bool> saw_trailing_metadata_{false};
 };
 

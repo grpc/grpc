@@ -68,6 +68,7 @@ struct HandshakerArgs {
   SliceBuffer read_buffer;
   // A handshaker may set this to true before invoking on_handshake_done
   // to indicate that subsequent handshakers should be skipped.
+  // Any handshaker that sets this to true must also set endpoint to null.
   bool exit_early = false;
   // EventEngine to use for async work.
   // (This is just a convenience to avoid digging it out of args.)
@@ -141,6 +142,11 @@ class HandshakeManager : public RefCounted<HandshakeManager> {
 
   /// Shuts down the handshake manager (e.g., to clean up when the operation is
   /// aborted in the middle).
+  ///
+  /// Note that \a on_handshake_done may still be invoked with
+  /// absl::OkStatus() if shutdown races with the last handshaker completing
+  /// successfully (or with an already-scheduled completion callback); in that
+  /// case the callback still takes ownership of the resulting HandshakerArgs.
   void Shutdown(absl::Status error) ABSL_LOCKS_EXCLUDED(mu_);
 
  private:

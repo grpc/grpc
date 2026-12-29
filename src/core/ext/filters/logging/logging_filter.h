@@ -24,6 +24,7 @@
 #include <string>
 #include <utility>
 
+#include "src/core/channelz/property_list.h"
 #include "src/core/ext/filters/logging/logging_sink.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/channel/channel_fwd.h"
@@ -94,6 +95,9 @@ class ClientLoggingFilter final
     void OnClientToServerHalfClose();
     void OnServerToClientMessage(const Message& message);
     static inline const NoInterceptor OnFinalize;
+    channelz::PropertyList ChannelzProperties() const {
+      return channelz::PropertyList();
+    }
 
    private:
     std::optional<logging_filter_detail::CallData> call_data_;
@@ -122,6 +126,9 @@ class ServerLoggingFilter final
     void OnClientToServerHalfClose();
     void OnServerToClientMessage(const Message& message);
     static inline const NoInterceptor OnFinalize;
+    channelz::PropertyList ChannelzProperties() const {
+      return channelz::PropertyList();
+    }
 
    private:
     std::optional<logging_filter_detail::CallData> call_data_;

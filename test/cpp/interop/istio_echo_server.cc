@@ -31,10 +31,12 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "src/core/call/status_util.h"
@@ -92,14 +94,10 @@ namespace {
 void RunServer(const std::set<int>& grpc_ports, const std::set<int>& xds_ports,
                const std::set<int>& tls_ports) {
   // Get hostname
-  std::string hostname;
-  char* hostname_p = grpc_gethostname();
-  if (hostname_p == nullptr) {
-    hostname = absl::StrFormat("generated-%d", rand() % 1000);
-  } else {
-    hostname = hostname_p;
-    free(hostname_p);
-  }
+  std::optional<std::string> hostname_opt = grpc_core::GetHostname();
+  std::string hostname = hostname_opt.has_value()
+                             ? *std::move(hostname_opt)
+                             : absl::StrFormat("generated-%d", rand() % 1000);
   EchoTestServiceImpl echo_test_service(
       std::move(hostname), absl::GetFlag(FLAGS_service_version),
       absl::GetFlag(FLAGS_forwarding_address));

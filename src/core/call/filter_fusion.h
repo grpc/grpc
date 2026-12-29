@@ -25,6 +25,7 @@
 
 #include "src/core/call/call_filters.h"
 #include "src/core/call/metadata.h"
+#include "src/core/channelz/property_list.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/channel/promise_based_filter.h"
 #include "src/core/lib/promise/promise.h"
@@ -1092,6 +1093,27 @@ struct ConstructCall<Derived,
   }
 };
 
+template <typename Filter>
+channelz::PropertyList GetChildChannelzProperties(typename Filter::Call* call,
+                                                  Filter* filter) {
+  if constexpr (std::is_invocable_v<decltype(&Filter::Call::ChannelzProperties),
+                                    typename Filter::Call*, Filter*>) {
+    return call->ChannelzProperties(filter);
+  } else {
+    return call->ChannelzProperties();
+  }
+}
+
+template <typename Filter>
+void AppendChildChannelzProperties(typename Filter::Call* call, Filter* filter,
+                                   channelz::PropertyList& properties) {
+  channelz::PropertyList child_properties =
+      GetChildChannelzProperties<Filter>(call, filter);
+  if (!child_properties.empty()) {
+    properties.Set(Filter::TypeName(), std::move(child_properties));
+  }
+}
+
 template <typename FilterTypelist>
 struct CallWrapper;
 
@@ -1103,6 +1125,12 @@ struct CallWrapper<Typelist<Filter>> {
   }
 
   Call* get_call() { return call_.get(); }
+
+  void AppendChannelzProperties(FilterWrapper<Typelist<Filter>>* channel,
+                                channelz::PropertyList& properties) {
+    AppendChildChannelzProperties<Filter>(call_.get(), channel->get_filter(),
+                                          properties);
+  }
 
   ~CallWrapper() { call_.Destroy(); }
 
@@ -1121,6 +1149,15 @@ struct CallWrapper<Typelist<Filter0, Filters...>>
   }
 
   Call* get_call() { return call_.get(); }
+
+  void AppendChannelzProperties(
+      FilterWrapper<Typelist<Filter0, Filters...>>* channel,
+      channelz::PropertyList& properties) {
+    AppendChildChannelzProperties<Filter0>(call_.get(), channel->get_filter(),
+                                           properties);
+    CallWrapper<Typelist<Filters...>>::AppendChannelzProperties(channel,
+                                                                properties);
+  }
 
   ~CallWrapper() { call_.Destroy(); }
 
@@ -1182,6 +1219,13 @@ class FusedFilter
 
     explicit Call(FusedFilter<ep, kFlags, Filters...>* filter)
         : filter_calls_(filter->get_wrapper()) {};
+
+    channelz::PropertyList ChannelzProperties(FusedFilter* filter) {
+      GRPC_DCHECK_NE(filter, nullptr);
+      channelz::PropertyList properties;
+      filter_calls_.AppendChannelzProperties(filter->get_wrapper(), properties);
+      return properties;
+    }
 
    private:
     CallWrapper<Typelist<Filters...>> filter_calls_;

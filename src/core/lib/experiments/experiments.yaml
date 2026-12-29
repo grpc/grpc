@@ -66,11 +66,6 @@
   expiry: 2027/02/01
   owner: aadik@google.com
   test_tags: []
-- name: callv3_batch_validation
-  description: If enabled, perform validations on receiving a new batch.
-  expiry: 2027/02/01
-  owner: akshitpatel@google.com
-  test_tags: [core_end2end_test]
 - name: callv3_server_shutdown_broadcast
   description: If enabled, broadcast the shutdown transport op to Call V3 server transports.
   expiry: 2027/04/07
