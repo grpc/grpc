@@ -143,6 +143,7 @@ class ChaoticGoodServerTransport final : public ServerTransport {
         uint32_t stream_id,
         ClientInitialMetadataFrame client_initial_metadata_frame);
     absl::Status AddStream(uint32_t stream_id, CallInitiator call_initiator);
+    void MaybeSetShutdownStateLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
     RefCountedPtr<Stream> LookupStream(uint32_t stream_id);
     RefCountedPtr<Stream> ExtractStream(uint32_t stream_id);
 
@@ -166,6 +167,8 @@ class ChaoticGoodServerTransport final : public ServerTransport {
 
     Mutex mu_;
     StreamMap stream_map_ ABSL_GUARDED_BY(mu_);
+    bool closed_ ABSL_GUARDED_BY(mu_) = false;
+    size_t in_flight_start_calls_ ABSL_GUARDED_BY(mu_) = 0;
     uint32_t last_seen_new_stream_id_ ABSL_GUARDED_BY(mu_) = 0;
     ConnectivityStateTracker state_tracker_ ABSL_GUARDED_BY(mu_){
         "chaotic_good_server", GRPC_CHANNEL_READY};

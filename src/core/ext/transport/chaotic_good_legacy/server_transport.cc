@@ -428,7 +428,8 @@ void ChaoticGoodServerTransport::Orphan() {
 }
 
 void ChaoticGoodServerTransport::MaybeSetShutdownStateLocked() {
-  if (aborted_with_error_ && in_flight_start_calls_ == 0) {
+  if (aborted_with_error_ && in_flight_start_calls_ == 0 &&
+      state_tracker_.state() != GRPC_CHANNEL_SHUTDOWN) {
     state_tracker_.SetState(GRPC_CHANNEL_SHUTDOWN,
                             absl::UnavailableError("transport closed"),
                             "transport closed");

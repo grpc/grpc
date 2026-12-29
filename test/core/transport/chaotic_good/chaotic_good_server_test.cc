@@ -45,6 +45,7 @@
 #include "src/core/util/time.h"
 #include "src/core/util/uri.h"
 #include "test/core/event_engine/event_engine_test_utils.h"
+#include "test/core/event_engine/util/delegating_event_engine.h"
 #include "test/core/test_util/build.h"
 #include "test/core/test_util/port.h"
 #include "test/core/test_util/test_config.h"
@@ -204,12 +205,11 @@ INSTANTIATE_TEST_SUITE_P(ChaoticGoodServerTest, ChaoticGoodServerTest,
                                            CredentialsType::kFake));
 
 class DeferringEventEngine final
-    : public grpc_event_engine::experimental::EventEngine {
+    : public grpc_event_engine::experimental::DelegatingEventEngine {
  public:
-  explicit DeferringEventEngine(
-      std::shared_ptr<EventEngine> wrapped =
-          grpc_event_engine::experimental::GetDefaultEventEngine())
-      : wrapped_(std::move(wrapped)) {}
+  DeferringEventEngine()
+      : DelegatingEventEngine(
+            grpc_event_engine::experimental::GetDefaultEventEngine()) {}
 
   void Run(Closure* closure) override {
     std::lock_guard<std::mutex> lock(mu_);
@@ -238,12 +238,41 @@ class DeferringEventEngine final
     }
   }
 
+  size_t PendingCount() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return pending_.size();
+  }
+
   size_t CancelCount() const {
     return cancel_count_.load(std::memory_order_acquire);
   }
 
-  void ResetCancelCount() { cancel_count_.store(0, std::memory_order_release); }
+  void TriggerAccept(std::unique_ptr<Endpoint> ep) {
+    FakeListener* listener = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      listener = active_listener_;
+    }
+    ASSERT_NE(listener, nullptr);
+    listener->Accept(std::move(ep));
+  }
 
+  absl::StatusOr<std::unique_ptr<Listener>> CreateListener(
+      Listener::AcceptCallback on_accept,
+      absl::AnyInvocable<void(absl::Status)> on_shutdown,
+      const grpc_event_engine::experimental::EndpointConfig&,
+      std::unique_ptr<grpc_event_engine::experimental::MemoryAllocatorFactory>)
+      override {
+    return std::make_unique<FakeListener>(this, std::move(on_accept),
+                                          std::move(on_shutdown));
+  }
+
+  bool Cancel(TaskHandle handle) override {
+    cancel_count_.fetch_add(1, std::memory_order_acq_rel);
+    return DelegatingEventEngine::Cancel(handle);
+  }
+
+ private:
   class FakeListener final : public Listener {
    public:
     FakeListener(DeferringEventEngine* ee, Listener::AcceptCallback on_accept,
@@ -274,60 +303,6 @@ class DeferringEventEngine final
     absl::AnyInvocable<void(absl::Status)> on_shutdown_;
   };
 
-  size_t PendingCount() {
-    std::lock_guard<std::mutex> lock(mu_);
-    return pending_.size();
-  }
-
-  void TriggerAccept(std::unique_ptr<Endpoint> ep) {
-    FakeListener* listener = nullptr;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      listener = active_listener_;
-    }
-    ASSERT_NE(listener, nullptr);
-    listener->Accept(std::move(ep));
-  }
-
-  absl::StatusOr<std::unique_ptr<Listener>> CreateListener(
-      Listener::AcceptCallback on_accept,
-      absl::AnyInvocable<void(absl::Status)> on_shutdown,
-      const grpc_event_engine::experimental::EndpointConfig&,
-      std::unique_ptr<grpc_event_engine::experimental::MemoryAllocatorFactory>)
-      override {
-    return std::make_unique<FakeListener>(this, std::move(on_accept),
-                                          std::move(on_shutdown));
-  }
-  ConnectionHandle Connect(
-      OnConnectCallback on_connect, const ResolvedAddress& addr,
-      const grpc_event_engine::experimental::EndpointConfig& args,
-      grpc_event_engine::experimental::MemoryAllocator memory_allocator,
-      Duration timeout) override {
-    return wrapped_->Connect(std::move(on_connect), addr, args,
-                             std::move(memory_allocator), timeout);
-  }
-  bool CancelConnect(ConnectionHandle handle) override {
-    return wrapped_->CancelConnect(handle);
-  }
-  bool IsWorkerThread() override { return wrapped_->IsWorkerThread(); }
-  absl::StatusOr<std::unique_ptr<DNSResolver>> GetDNSResolver(
-      const DNSResolver::ResolverOptions& options) override {
-    return wrapped_->GetDNSResolver(options);
-  }
-  TaskHandle RunAfter(Duration when, Closure* closure) override {
-    return wrapped_->RunAfter(when, closure);
-  }
-  TaskHandle RunAfter(Duration when,
-                      absl::AnyInvocable<void()> closure) override {
-    return wrapped_->RunAfter(when, std::move(closure));
-  }
-  bool Cancel(TaskHandle handle) override {
-    cancel_count_.fetch_add(1, std::memory_order_acq_rel);
-    return wrapped_->Cancel(handle);
-  }
-
- private:
-  std::shared_ptr<EventEngine> wrapped_;
   std::mutex mu_;
   std::vector<absl::AnyInvocable<void()>> pending_;
   FakeListener* active_listener_ = nullptr;
@@ -385,12 +360,21 @@ class TrackingEndpoint final
   grpc_event_engine::experimental::EventEngine::ResolvedAddress addr_;
 };
 
-TEST(ChaoticGoodActiveConnectionTest,
-     OrphanBeforeHandshakeDoneDoesNotStartActivity) {
-  // Verifies that in both v2 and legacy ChaoticGoodServerListener, when
-  // ActiveConnection::Orphan() runs before HandshakingState::OnHandshakeDone()
-  // executes, OnHandshakeDone() closes the endpoint and returns without
-  // starting the settings activity or issuing any endpoint reads/writes.
+template <typename ListenerType>
+class ChaoticGoodActiveConnectionTest : public ::testing::Test {};
+
+using ChaoticGoodServerListenerTypes =
+    ::testing::Types<ChaoticGoodServerListener,
+                     chaotic_good_legacy::ChaoticGoodServerListener>;
+TYPED_TEST_SUITE(ChaoticGoodActiveConnectionTest,
+                 ChaoticGoodServerListenerTypes);
+
+TYPED_TEST(ChaoticGoodActiveConnectionTest,
+           OrphanBeforeHandshakeDoneDoesNotStartActivity) {
+  // Verifies that when ActiveConnection::Orphan() runs before
+  // HandshakingState::OnHandshakeDone() executes, OnHandshakeDone() closes the
+  // endpoint and returns without starting the settings activity or issuing any
+  // endpoint reads/writes.
   auto ee = std::make_shared<DeferringEventEngine>();
   ChannelArgs args =
       CoreConfiguration::Get()
@@ -402,76 +386,35 @@ TEST(ChaoticGoodActiveConnectionTest,
       grpc_event_engine::experimental::URIToResolvedAddress("ipv4:127.0.0.1:0")
           .value();
 
-  // V2 ChaoticGoodServerListener::ActiveConnection.
-  {
-    ee->ResetCancelCount();
-    auto server = MakeOrphanable<Server>(args);
-    auto listener =
-        MakeOrphanable<ChaoticGoodServerListener>(server.get(), args);
-    ASSERT_TRUE(listener->Bind(addr).ok());
-    auto stats = std::make_shared<TrackingEndpoint::Stats>();
-    ee->TriggerAccept(std::make_unique<TrackingEndpoint>(stats));
-    // Advance handshakers until HandshakeManager cancels its deadline timer
-    // and enqueues HandshakingState::OnHandshakeDone(OkStatus) on `ee`.
-    while (ee->CancelCount() == 0) {
-      ASSERT_TRUE(ee->RunOne());
-    }
-    EXPECT_EQ(ee->PendingCount(), 1u);
-    EXPECT_FALSE(stats->destroyed.load(std::memory_order_acquire));
-    {
-      ExecCtx exec_ctx;
-      // Orphan listener -> ActiveConnection::Orphan() before
-      // DeferringEventEngine runs OnHandshakeDone().
-      listener.reset();
-    }
-    EXPECT_FALSE(stats->destroyed.load(std::memory_order_acquire));
+  auto server = MakeOrphanable<Server>(args);
+  auto listener = MakeOrphanable<TypeParam>(server.get(), args);
+  ASSERT_TRUE(listener->Bind(addr).ok());
+  auto stats = std::make_shared<TrackingEndpoint::Stats>();
+  ee->TriggerAccept(std::make_unique<TrackingEndpoint>(stats));
+  // Advance handshakers until HandshakeManager cancels its deadline timer
+  // and enqueues HandshakingState::OnHandshakeDone(OkStatus) on `ee`.
+  while (ee->CancelCount() == 0) {
     ASSERT_TRUE(ee->RunOne());
-    EXPECT_EQ(ee->PendingCount(), 0u);
-    EXPECT_EQ(stats->read_calls.load(std::memory_order_acquire), 0);
-    EXPECT_EQ(stats->write_calls.load(std::memory_order_acquire), 0);
-    EXPECT_TRUE(stats->destroyed.load(std::memory_order_acquire));
-    {
-      ExecCtx exec_ctx;
-      server.reset();
-    }
-    ee->Drain();
   }
-
-  // Legacy chaotic_good_legacy::ChaoticGoodServerListener::ActiveConnection.
+  EXPECT_EQ(ee->PendingCount(), 1u);
+  EXPECT_FALSE(stats->destroyed.load(std::memory_order_acquire));
   {
-    ee->ResetCancelCount();
-    auto server = MakeOrphanable<Server>(args);
-    auto listener =
-        MakeOrphanable<chaotic_good_legacy::ChaoticGoodServerListener>(
-            server.get(), args);
-    ASSERT_TRUE(listener->Bind(addr).ok());
-    auto stats = std::make_shared<TrackingEndpoint::Stats>();
-    ee->TriggerAccept(std::make_unique<TrackingEndpoint>(stats));
-    // Advance handshakers until HandshakeManager cancels its deadline timer
-    // and enqueues HandshakingState::OnHandshakeDone(OkStatus) on `ee`.
-    while (ee->CancelCount() == 0) {
-      ASSERT_TRUE(ee->RunOne());
-    }
-    EXPECT_EQ(ee->PendingCount(), 1u);
-    EXPECT_FALSE(stats->destroyed.load(std::memory_order_acquire));
-    {
-      ExecCtx exec_ctx;
-      // Orphan listener -> ActiveConnection::Orphan() before
-      // DeferringEventEngine runs OnHandshakeDone().
-      listener.reset();
-    }
-    EXPECT_FALSE(stats->destroyed.load(std::memory_order_acquire));
-    ASSERT_TRUE(ee->RunOne());
-    EXPECT_EQ(ee->PendingCount(), 0u);
-    EXPECT_EQ(stats->read_calls.load(std::memory_order_acquire), 0);
-    EXPECT_EQ(stats->write_calls.load(std::memory_order_acquire), 0);
-    EXPECT_TRUE(stats->destroyed.load(std::memory_order_acquire));
-    {
-      ExecCtx exec_ctx;
-      server.reset();
-    }
-    ee->Drain();
+    ExecCtx exec_ctx;
+    // Orphan listener -> ActiveConnection::Orphan() before
+    // DeferringEventEngine runs OnHandshakeDone().
+    listener.reset();
   }
+  EXPECT_FALSE(stats->destroyed.load(std::memory_order_acquire));
+  ASSERT_TRUE(ee->RunOne());
+  EXPECT_EQ(ee->PendingCount(), 0u);
+  EXPECT_EQ(stats->read_calls.load(std::memory_order_acquire), 0);
+  EXPECT_EQ(stats->write_calls.load(std::memory_order_acquire), 0);
+  EXPECT_TRUE(stats->destroyed.load(std::memory_order_acquire));
+  {
+    ExecCtx exec_ctx;
+    server.reset();
+  }
+  ee->Drain();
 }
 
 }  // namespace testing

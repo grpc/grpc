@@ -280,6 +280,7 @@ grpc_cc_test(
         "//src/core:notification",
         "//src/core:resource_quota",
         "//src/core:time",
+        "//test/core/event_engine:delegating_event_engine",
         "//test/core/event_engine:event_engine_test_utils",
         "//test/core/test_util:build",
         "//test/core/test_util:grpc_test_util",
