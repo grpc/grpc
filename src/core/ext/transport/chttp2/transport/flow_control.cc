@@ -18,6 +18,7 @@
 
 #include "src/core/ext/transport/chttp2/transport/flow_control.h"
 
+#include <grpc/impl/channel_arg_names.h>
 #include <grpc/support/port_platform.h>
 #include <inttypes.h>
 
@@ -31,8 +32,11 @@
 
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
+#include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/resource_quota/memory_quota.h"
+#include "src/core/lib/resource_quota/resource_quota.h"
+#include "src/core/lib/transport/bdp_estimator.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/useful.h"
 #include "absl/log/log.h"
@@ -51,6 +55,74 @@ TestOnlyTransportTargetWindowEstimatesMocker*
 namespace {
 
 constexpr const int64_t kMaxWindowUpdateSize = (1u << 31) - 1;
+
+double ComputeTargetInitialWindowSizeFromMemoryPressureAndBdp(
+    double memory_pressure, int64_t bdp_estimate) {
+  const double bdp = bdp_estimate * 2.0;
+  // Linear interpolation between two values.
+  // Given a line segment between the two points (t_min, a), and (t_max, b),
+  // and a value t such that t_min <= t <= t_max, return the value on the line
+  // segment at t.
+  auto lerp = [](double t, double t_min, double t_max, double a, double b) {
+    return a + ((b - a) * (t - t_min) / (t_max - t_min));
+  };
+  // We split memory pressure into three broad regions:
+  // 1. Low memory pressure, the "anything goes" case - we assume no memory
+  //    pressure concerns and advertise a huge window to keep things flowing.
+  // 2. Moderate memory pressure, the "adjust to BDP" case - we linearly ramp
+  //    down window size to 2*BDP - which should still allow bytes to flow, but
+  //    is arguably more considered.
+  // 3. High memory pressure - past 50% we linearly ramp down window size from
+  //    BDP to 0 - at which point senders effectively must request to send bytes
+  //    to us.
+  //
+  //          ▲
+  //          │
+  //  4mb ────┤---------x----
+  //          │              -----
+  //  BDP ────┤                   ----x---
+  //          │                           ----
+  //          │                               -----
+  //          │                                    ----
+  //          │                                        -----
+  //          │                                             ---x
+  //          ├─────────┬─────────────┬────────────────────────┬─────►
+  //          │Anything │Adjust to    │Drop to zero            │
+  //          │Goes     │BDP          │                        │
+  //          0%        20%           50%                      100% memory
+  //                                                                pressure
+  const double kAnythingGoesPressure = 0.2;
+  const double kAdjustedToBdpPressure = 0.5;
+  const double kOneMegabyte = 1024.0 * 1024.0;
+  const double kAnythingGoesWindow = std::max(4.0 * kOneMegabyte, bdp);
+  if (memory_pressure < kAnythingGoesPressure) {
+    return kAnythingGoesWindow;
+  } else if (memory_pressure < kAdjustedToBdpPressure) {
+    return lerp(memory_pressure, kAnythingGoesPressure, kAdjustedToBdpPressure,
+                kAnythingGoesWindow, bdp);
+  } else if (memory_pressure < 1.0) {
+    return lerp(memory_pressure, kAdjustedToBdpPressure, 1.0, bdp, 0);
+  } else {
+    return 0;
+  }
+}
+
+uint32_t ComputeTargetInitialWindowSize(double memory_pressure,
+                                        int64_t bdp_estimate,
+                                        int64_t current_target_initial_window) {
+  uint32_t target = static_cast<uint32_t>(RoundUpToPowerOf2(
+      Clamp(ComputeTargetInitialWindowSizeFromMemoryPressureAndBdp(
+                memory_pressure, bdp_estimate),
+            0.0, static_cast<double>(kMaxInitialWindowSize))));
+  if (target < kMinPositiveInitialWindowSize) target = 0;
+  if (g_test_only_transport_target_window_estimates_mocker != nullptr) {
+    // Hook for simulating unusual flow control situations in tests.
+    target = g_test_only_transport_target_window_estimates_mocker
+                 ->ComputeNextTargetInitialWindowSizeFromPeriodicUpdate(
+                     current_target_initial_window);
+  }
+  return target;
+}
 
 }  // namespace
 
@@ -199,55 +271,9 @@ FlowControlAction TransportFlowControl::UpdateAction(FlowControlAction action) {
 double
 TransportFlowControl::TargetInitialWindowSizeBasedOnMemoryPressureAndBdp()
     const {
-  const double bdp = bdp_estimator_.EstimateBdp() * 2.0;
-  const double memory_pressure =
-      memory_owner_->GetPressureInfo().pressure_control_value;
-  // Linear interpolation between two values.
-  // Given a line segment between the two points (t_min, a), and (t_max, b),
-  // and a value t such that t_min <= t <= t_max, return the value on the line
-  // segment at t.
-  auto lerp = [](double t, double t_min, double t_max, double a, double b) {
-    return a + ((b - a) * (t - t_min) / (t_max - t_min));
-  };
-  // We split memory pressure into three broad regions:
-  // 1. Low memory pressure, the "anything goes" case - we assume no memory
-  //    pressure concerns and advertise a huge window to keep things flowing.
-  // 2. Moderate memory pressure, the "adjust to BDP" case - we linearly ramp
-  //    down window size to 2*BDP - which should still allow bytes to flow, but
-  //    is arguably more considered.
-  // 3. High memory pressure - past 50% we linearly ramp down window size from
-  //    BDP to 0 - at which point senders effectively must request to send bytes
-  //    to us.
-  //
-  //          ▲
-  //          │
-  //  4mb ────┤---------x----
-  //          │              -----
-  //  BDP ────┤                   ----x---
-  //          │                           ----
-  //          │                               -----
-  //          │                                    ----
-  //          │                                        -----
-  //          │                                             ---x
-  //          ├─────────┬─────────────┬────────────────────────┬─────►
-  //          │Anything │Adjust to    │Drop to zero            │
-  //          │Goes     │BDP          │                        │
-  //          0%        20%           50%                      100% memory
-  //                                                                pressure
-  const double kAnythingGoesPressure = 0.2;
-  const double kAdjustedToBdpPressure = 0.5;
-  const double kOneMegabyte = 1024.0 * 1024.0;
-  const double kAnythingGoesWindow = std::max(4.0 * kOneMegabyte, bdp);
-  if (memory_pressure < kAnythingGoesPressure) {
-    return kAnythingGoesWindow;
-  } else if (memory_pressure < kAdjustedToBdpPressure) {
-    return lerp(memory_pressure, kAnythingGoesPressure, kAdjustedToBdpPressure,
-                kAnythingGoesWindow, bdp);
-  } else if (memory_pressure < 1.0) {
-    return lerp(memory_pressure, kAdjustedToBdpPressure, 1.0, bdp, 0);
-  } else {
-    return 0;
-  }
+  return ComputeTargetInitialWindowSizeFromMemoryPressureAndBdp(
+      memory_owner_->GetPressureInfo().pressure_control_value,
+      bdp_estimator_.EstimateBdp());
 }
 
 void TransportFlowControl::UpdateSetting(
@@ -294,16 +320,9 @@ FlowControlAction TransportFlowControl::PeriodicUpdate() {
     // target might change based on how much memory pressure we are under
     // TODO(ncteisen): experiment with setting target to be huge under low
     // memory pressure.
-    uint32_t target = static_cast<uint32_t>(RoundUpToPowerOf2(
-        Clamp(TargetInitialWindowSizeBasedOnMemoryPressureAndBdp(), 0.0,
-              static_cast<double>(kMaxInitialWindowSize))));
-    if (target < kMinPositiveInitialWindowSize) target = 0;
-    if (g_test_only_transport_target_window_estimates_mocker != nullptr) {
-      // Hook for simulating unusual flow control situations in tests.
-      target = g_test_only_transport_target_window_estimates_mocker
-                   ->ComputeNextTargetInitialWindowSizeFromPeriodicUpdate(
-                       target_initial_window_size_ /* current target */);
-    }
+    const uint32_t target = ComputeTargetInitialWindowSize(
+        memory_owner_->GetPressureInfo().pressure_control_value,
+        bdp_estimator_.EstimateBdp(), target_initial_window_size_);
     // Though initial window 'could' drop to 0, we keep the floor at
     // kMinInitialWindowSize
     UpdateSetting(Http2Settings::initial_window_size_name(),
@@ -334,6 +353,54 @@ FlowControlAction TransportFlowControl::PeriodicUpdate() {
     }
   }
   return UpdateAction(action);
+}
+
+void ApplyInitialFlowControlSettings(const ChannelArgs& channel_args,
+                                     Http2Settings& local_settings) {
+  if (!channel_args.GetBool(GRPC_ARG_HTTP2_BDP_PROBE).value_or(true)) {
+    return;
+  }
+  auto* resource_quota = channel_args.GetObject<ResourceQuota>();
+  const double memory_pressure = resource_quota != nullptr
+                                     ? resource_quota->memory_quota()
+                                           ->GetPressureInfo()
+                                           .pressure_control_value
+                                     : 0.0;
+  int64_t current_target_initial_window = kDefaultWindow;
+  const int lookahead_bytes =
+      channel_args.GetInt(GRPC_ARG_HTTP2_STREAM_LOOKAHEAD_BYTES).value_or(-1);
+  if (lookahead_bytes >= 0) {
+    current_target_initial_window =
+        std::min(static_cast<uint32_t>(lookahead_bytes),
+                 Http2Settings::max_initial_window_size());
+  }
+  const uint32_t target = ComputeTargetInitialWindowSize(
+      memory_pressure, kInitialBdpDefault, current_target_initial_window);
+  const uint32_t new_initial_window_size =
+      std::min(target, Http2Settings::max_initial_window_size());
+  if (new_initial_window_size != current_target_initial_window) {
+    local_settings.SetInitialWindowSize(new_initial_window_size);
+  }
+  const uint32_t new_frame_size =
+      Clamp(target, Http2Settings::min_max_frame_size(),
+            Http2Settings::max_max_frame_size());
+  if (new_frame_size != kDefaultFrameSize) {
+    local_settings.SetMaxFrameSize(new_frame_size);
+  }
+  if (IsTcpFrameSizeTuningEnabled() &&
+      channel_args
+          .GetBool(GRPC_ARG_EXPERIMENTAL_HTTP2_PREFERRED_CRYPTO_FRAME_SIZE)
+          .value_or(false)) {
+    const uint32_t new_preferred_rx_crypto_frame_size =
+        Clamp(static_cast<unsigned int>(new_frame_size * 2),
+              Http2Settings::min_preferred_receive_crypto_message_size(),
+              Http2Settings::max_preferred_receive_crypto_message_size());
+    if (new_preferred_rx_crypto_frame_size !=
+        kDefaultPreferredRxCryptoFrameSize) {
+      local_settings.SetPreferredReceiveCryptoMessageSize(
+          new_preferred_rx_crypto_frame_size);
+    }
+  }
 }
 
 std::string TransportFlowControl::Stats::ToString() const {

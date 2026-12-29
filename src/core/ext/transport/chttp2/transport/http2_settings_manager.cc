@@ -36,17 +36,6 @@
 
 namespace grpc_core {
 
-void Http2SettingsManager::InitFromHandshake(
-    const Http2Settings& local_settings_sent,
-    const Http2Settings& peer_initial_settings) {
-  local_ = local_settings_sent;
-  sent_ = local_settings_sent;
-  update_state_ = UpdateState::kSending;
-  peer_ = peer_initial_settings;
-  count_updates_.allow_true_binary_metadata_update = true;
-  count_updates_.allow_security_frame_update = true;
-}
-
 std::optional<Http2SettingsFrame> Http2SettingsManager::MaybeSendUpdate() {
   switch (update_state_) {
     case UpdateState::kSending:

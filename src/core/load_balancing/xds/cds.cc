@@ -39,6 +39,7 @@
 #include "src/core/lib/debug/trace.h"
 #include "src/core/lib/iomgr/pollset_set.h"
 #include "src/core/load_balancing/address_filtering.h"
+#include "src/core/load_balancing/child_policy_handler.h"
 #include "src/core/load_balancing/delegating_helper.h"
 #include "src/core/load_balancing/lb_policy.h"
 #include "src/core/load_balancing/lb_policy_factory.h"
@@ -252,6 +253,7 @@ class CdsLb final : public LoadBalancingPolicy {
 
     void UpdateState(grpc_connectivity_state state, const absl::Status& status,
                      RefCountedPtr<SubchannelPicker> picker) override {
+      if (parent()->shutting_down_) return;
       parent_helper()->UpdateState(
           state, status, MakeRefCounted<Picker>(parent(), std::move(picker)));
     }
@@ -484,24 +486,16 @@ absl::Status CdsLb::UpdateLocked(UpdateArgs args) {
   if (child_policy_ == nullptr) {
     LoadBalancingPolicy::Args lb_args;
     lb_args.work_serializer = work_serializer();
-    lb_args.args = args.args;
-    lb_args.channel_control_helper =
-        std::make_unique<Helper>(RefAsSubclass<CdsLb>());
+    lb_args.args = channel_args();
+    lb_args.channel_control_helper = std::make_unique<Helper>(
+        RefAsSubclass<CdsLb>(DEBUG_LOCATION, "Helper"));
     child_policy_ =
-        CoreConfiguration::Get().lb_policy_registry().CreateLoadBalancingPolicy(
-            (*child_config)->name(), std::move(lb_args));
-    if (child_policy_ == nullptr) {
-      // Should never happen.
-      absl::Status status = absl::UnavailableError(absl::StrCat(
-          cluster_name_.as_string_view(), ": failed to create child policy"));
-      ReportTransientFailure(status);
-      return status;
-    }
+        MakeOrphanable<ChildPolicyHandler>(std::move(lb_args), &cds_lb_trace);
     grpc_pollset_set_add_pollset_set(child_policy_->interested_parties(),
                                      interested_parties());
     GRPC_TRACE_LOG(cds_lb, INFO)
-        << "[cdslb " << this << "] created child policy "
-        << (*child_config)->name() << " (" << child_policy_.get() << ")";
+        << "[cdslb " << this << "] created child policy handler ("
+        << child_policy_.get() << ")";
   }
   // Update child policy.
   update_args.config = std::move(*child_config);

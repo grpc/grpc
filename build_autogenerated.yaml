@@ -10281,6 +10281,18 @@ targets:
   deps:
   - gtest
   - grpc_test_util
+- name: dns_service_config_helper_test
+  gtest: true
+  build: test
+  language: c++
+  headers: []
+  src:
+  - test/core/resolver/dns_service_config_helper_test.cc
+  - third_party/googletest/googlemock/src/gmock_main.cc
+  deps:
+  - gtest
+  - grpc
+  uses_polling: false
 - name: down_cast_test
   gtest: true
   build: test
@@ -22609,6 +22621,26 @@ targets:
   deps:
   - gtest
   - grpc++_test_util
+- name: rbac_filter_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/event_engine/event_engine_test_utils.h
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h
+  - test/core/filters/filter_matchers.h
+  - test/core/filters/filter_test_v2.h
+  src:
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.proto
+  - test/core/event_engine/event_engine_test_utils.cc
+  - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.cc
+  - test/core/filters/filter_test_v2.cc
+  - test/core/filters/rbac_filter_test.cc
+  deps:
+  - gtest
+  - protobuf
+  - grpc_test_util
+  uses_polling: false
 - name: rbac_translator_test
   gtest: true
   build: test
@@ -23497,6 +23529,17 @@ targets:
   - gtest
   - grpc_test_util
   uses_polling: false
+- name: server_connection_management_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/event_engine/mock_event_engine.h
+  src:
+  - test/core/server/server_connection_management_test.cc
+  deps:
+  - gtest
+  - grpc_test_util
 - name: server_context_test_spouse_test
   gtest: true
   build: test
@@ -28200,6 +28243,8 @@ targets:
   headers:
   - test/core/event_engine/event_engine_test_utils.h
   - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h
+  - test/core/event_engine/util/delegating_event_engine.h
+  - test/core/event_engine/util/pending_timer_event_engine.h
   - test/core/test_util/scoped_env_var.h
   - test/core/xds/xds_client_test_peer.h
   - test/core/xds/xds_transport_fake.h

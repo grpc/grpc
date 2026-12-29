@@ -53,6 +53,7 @@
 #include "src/core/xds/xds_client/xds_resource_type_impl.h"
 #include "test/core/event_engine/event_engine_test_utils.h"
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h"
+#include "test/core/event_engine/util/pending_timer_event_engine.h"
 #include "test/core/test_util/scoped_env_var.h"
 #include "test/core/test_util/test_config.h"
 #include "test/core/xds/xds_client_test_peer.h"
@@ -75,6 +76,7 @@ using envoy::service::discovery::v3::DiscoveryRequest;
 using envoy::service::discovery::v3::DiscoveryResponse;
 using envoy::service::status::v3::ClientConfig;
 using grpc_event_engine::experimental::FuzzingEventEngine;
+using grpc_event_engine::experimental::PendingTimerEventEngine;
 
 namespace grpc_core {
 namespace testing {
@@ -813,6 +815,10 @@ class XdsClientTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    if (pending_event_engine_ != nullptr) {
+      pending_event_engine_->ClearCapturedTimer();
+      pending_event_engine_.reset();
+    }
     transport_factory_.reset();
     xds_client_.reset();
     event_engine_->FuzzingDone();
@@ -824,15 +830,25 @@ class XdsClientTest : public ::testing::Test {
 
   // Sets transport_factory_ and initializes xds_client_ with the
   // specified bootstrap config.
-  void InitXdsClient(FakeXdsBootstrap::Builder bootstrap_builder =
-                         FakeXdsBootstrap::Builder()) {
+  void InitXdsClient(
+      FakeXdsBootstrap::Builder bootstrap_builder = FakeXdsBootstrap::Builder(),
+      std::shared_ptr<grpc_event_engine::experimental::EventEngine>
+          client_event_engine = nullptr) {
     transport_factory_ = MakeRefCounted<FakeXdsTransportFactory>(
         []() { FAIL() << "Multiple concurrent reads"; }, event_engine_);
     auto metrics_reporter = std::make_unique<MetricsReporter>(event_engine_);
     metrics_reporter_ = metrics_reporter.get();
     xds_client_ = MakeRefCounted<XdsClient>(
-        bootstrap_builder.Build(), transport_factory_, event_engine_,
+        bootstrap_builder.Build(), transport_factory_,
+        client_event_engine != nullptr ? std::move(client_event_engine)
+                                       : event_engine_,
         std::move(metrics_reporter), "foo agent", "foo version");
+  }
+
+  std::shared_ptr<PendingTimerEventEngine> CreatePendingTimerEventEngine() {
+    pending_event_engine_ =
+        std::make_shared<PendingTimerEventEngine>(event_engine_);
+    return pending_event_engine_;
   }
 
   // Starts and cancels a watch for a Foo resource.
@@ -1002,6 +1018,7 @@ class XdsClientTest : public ::testing::Test {
 
   ScopedTimeCache time_cache_;
   std::shared_ptr<FuzzingEventEngine> event_engine_;
+  std::shared_ptr<PendingTimerEventEngine> pending_event_engine_;
   RefCountedPtr<FakeXdsTransportFactory> transport_factory_;
   RefCountedPtr<XdsClient> xds_client_;
   MetricsReporter* metrics_reporter_ = nullptr;
@@ -5829,7 +5846,25 @@ TEST_F(XdsClientTest, FederationDoesNotAcceptResourceFromWrongServer) {
                /*error_detail=*/absl::OkStatus(),
                /*resource_names=*/{kXdstpResourceName});
   CheckRequestNode(*request);  // Should be present on the first request.
-  // Send a response.
+  // Before the authority's server responds, send an update for the
+  // authority resource on the stream for the top-level server.
+  stream->SendMessageToClient(
+      ResponseBuilder(XdsFooResourceType::Get()->type_url())
+          .set_version_info("2")
+          .set_nonce("B")
+          .AddFooResource(XdsFooResource(kXdstpResourceName, 4))
+          .Serialize());
+  // The client should ACK.
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"2", /*response_nonce=*/"B",
+               /*error_detail=*/absl::OkStatus(), /*resource_names=*/{"foo1"});
+  // The update should be ignored by the client and must not cancel the
+  // does-not-exist timer for the authority's resource.
+  EXPECT_FALSE(watcher2->HasEvent());
+  EXPECT_TRUE(watcher2->WaitForDoesNotExist());
+  // Send a response from the authority's server.
   stream2->SendMessageToClient(
       ResponseBuilder(XdsFooResourceType::Get()->type_url())
           .set_version_info("2")
@@ -5854,7 +5889,7 @@ TEST_F(XdsClientTest, FederationDoesNotAcceptResourceFromWrongServer) {
       ResponseBuilder(XdsFooResourceType::Get()->type_url())
           .set_version_info("3")
           .set_nonce("C")
-          .AddFooResource(XdsFooResource(kXdstpResourceName, 4))
+          .AddFooResource(XdsFooResource(kXdstpResourceName, 5))
           .Serialize());
   // The client should ACK.
   request = WaitForRequest(stream.get());
@@ -5934,6 +5969,26 @@ TEST_F(XdsClientTest, FederationDoesNotAcceptResourceErrorFromWrongServer) {
                /*error_detail=*/absl::OkStatus(),
                /*resource_names=*/{kXdstpResourceName});
   CheckRequestNode(*request);  // Should be present on the first request.
+  // Before the authority's server responds, the top-level server sends an
+  // error for the authority's resource, even though it is not configured for
+  // that authority.
+  stream->SendMessageToClient(
+      ResponseBuilder(XdsFooResourceType::Get()->type_url())
+          .set_version_info("2")
+          .set_nonce("B")
+          .AddResourceError(kXdstpResourceName,
+                            absl::PermissionDeniedError("nope"))
+          .Serialize());
+  // The client should ACK the response from the top-level server.
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"2", /*response_nonce=*/"B",
+               /*error_detail=*/absl::OkStatus(), /*resource_names=*/{"foo1"});
+  // The error should be ignored by the client and must not cancel the
+  // does-not-exist timer for the authority's resource.
+  EXPECT_FALSE(watcher2->HasEvent());
+  EXPECT_TRUE(watcher2->WaitForDoesNotExist());
   // The authority's server sends a valid resource for the xdstp resource.
   stream2->SendMessageToClient(
       ResponseBuilder(XdsFooResourceType::Get()->type_url())
@@ -5957,8 +6012,8 @@ TEST_F(XdsClientTest, FederationDoesNotAcceptResourceErrorFromWrongServer) {
   // even though it is not configured for that authority.
   stream->SendMessageToClient(
       ResponseBuilder(XdsFooResourceType::Get()->type_url())
-          .set_version_info("2")
-          .set_nonce("B")
+          .set_version_info("3")
+          .set_nonce("C")
           .AddResourceError(kXdstpResourceName,
                             absl::PermissionDeniedError("nope"))
           .Serialize());
@@ -5966,7 +6021,7 @@ TEST_F(XdsClientTest, FederationDoesNotAcceptResourceErrorFromWrongServer) {
   request = WaitForRequest(stream.get());
   ASSERT_TRUE(request.has_value());
   CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
-               /*version_info=*/"2", /*response_nonce=*/"B",
+               /*version_info=*/"3", /*response_nonce=*/"C",
                /*error_detail=*/absl::OkStatus(), /*resource_names=*/{"foo1"});
   // The error should be ignored by the client, and the watcher for the
   // xdstp resource should see neither an error nor a resource update.
@@ -6727,6 +6782,401 @@ TEST_F(XdsClientTest, FallbackOnReachabilityOnlyNotEnabled) {
       ::testing::ElementsAre(::testing::Pair(kDefaultXdsServerUrl, 1))));
   // Clean up.
   CancelFooWatch(watcher.get(), kXdstpResourceName);
+  EXPECT_TRUE(stream->IsOrphaned());
+}
+
+TEST_F(XdsClientTest, ResourceTimerCallbackAfterWatchCancelled) {
+  auto pending_ee = CreatePendingTimerEventEngine();
+  InitXdsClient(FakeXdsBootstrap::Builder(), pending_ee);
+  pending_ee->ArmCaptureNextTimer();
+  auto watcher = StartFooWatch("foo1");
+  auto stream = WaitForAdsStream();
+  ASSERT_NE(stream, nullptr);
+  auto request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"", /*response_nonce=*/"",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1"});
+  event_engine_->TickUntilIdleIgnoringTimers();
+  ASSERT_TRUE(pending_ee->HasCapturedTimer());
+  // Cancel the watch while the timer callback is already in flight.
+  CancelFooWatch(watcher.get(), "foo1");
+  EXPECT_TRUE(stream->IsOrphaned());
+  EXPECT_EQ(pending_ee->CancelAttemptedCount(), 1);
+  // Late timer callback runs after cancellation and must be a no-op.
+  pending_ee->RunCapturedTimer();
+  EXPECT_THAT(GetResourceCounts(), ::testing::IsEmpty());
+  // Starting a fresh watch for the same resource must succeed and receive data.
+  auto watcher2 = StartFooWatch("foo1");
+  auto stream2 = WaitForAdsStream();
+  ASSERT_NE(stream2, nullptr);
+  request = WaitForRequest(stream2.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"", /*response_nonce=*/"",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1"});
+  stream2->SendMessageToClient(
+      ResponseBuilder(XdsFooResourceType::Get()->type_url())
+          .set_version_info("1")
+          .set_nonce("A")
+          .AddFooResource(XdsFooResource("foo1", 7))
+          .Serialize());
+  auto resource = watcher2->WaitForNextResource();
+  ASSERT_NE(resource, nullptr);
+  EXPECT_EQ(resource->name, "foo1");
+  EXPECT_EQ(resource->value, 7);
+  request = WaitForRequest(stream2.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"1", /*response_nonce=*/"A",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1"});
+  CancelFooWatch(watcher2.get(), "foo1");
+  EXPECT_TRUE(stream2->IsOrphaned());
+}
+
+TEST_F(XdsClientTest,
+       ResourceTimerCallbackAfterWatchCancelledOnSecondaryAuthority) {
+  constexpr char kAuthority[] = "xds.example.com";
+  const std::string kXdstpResourceName = absl::StrCat(
+      "xdstp://", kAuthority, "/", XdsFooResource::TypeUrl(), "/foo2");
+  auto pending_ee = CreatePendingTimerEventEngine();
+  InitXdsClient(FakeXdsBootstrap::Builder().AddAuthority(
+                    kAuthority, FakeXdsBootstrap::FakeAuthority()),
+                pending_ee);
+  // Watch a resource on the default authority so the ADS stream remains open.
+  auto primary_watcher = StartFooWatch("foo1");
+  auto stream = WaitForAdsStream();
+  ASSERT_NE(stream, nullptr);
+  auto request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"", /*response_nonce=*/"",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1"});
+  event_engine_->TickUntilIdleIgnoringTimers();
+  // Watch a resource on the secondary authority and capture its timer.
+  pending_ee->ArmCaptureNextTimer();
+  auto secondary_watcher = StartFooWatch(kXdstpResourceName);
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"", /*response_nonce=*/"",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1", kXdstpResourceName});
+  event_engine_->TickUntilIdleIgnoringTimers();
+  ASSERT_TRUE(pending_ee->HasCapturedTimer());
+  // Cancel the secondary authority watch and drain the unsubscribe request.
+  CancelFooWatch(secondary_watcher.get(), kXdstpResourceName);
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"", /*response_nonce=*/"",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1"});
+  EXPECT_EQ(pending_ee->CancelAttemptedCount(), 1);
+  // Late timer callback for the secondary authority runs after cancellation.
+  pending_ee->RunCapturedTimer();
+  // Receiving a response for the primary authority must succeed cleanly.
+  stream->SendMessageToClient(
+      ResponseBuilder(XdsFooResourceType::Get()->type_url())
+          .set_version_info("1")
+          .set_nonce("A")
+          .AddFooResource(XdsFooResource("foo1", 42))
+          .Serialize());
+  auto resource = primary_watcher->WaitForNextResource();
+  ASSERT_NE(resource, nullptr);
+  EXPECT_EQ(resource->name, "foo1");
+  EXPECT_EQ(resource->value, 42);
+  EXPECT_THAT(
+      GetResourceCounts(),
+      ::testing::ElementsAre(::testing::Pair(
+          ResourceCountLabelsEq(XdsClient::kOldStyleAuthority,
+                                XdsFooResourceType::Get()->type_url(), "acked"),
+          1)));
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"1", /*response_nonce=*/"A",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1"});
+  CancelFooWatch(primary_watcher.get(), "foo1");
+  EXPECT_TRUE(stream->IsOrphaned());
+}
+
+TEST_F(XdsClientTest, ResourceTimerCallbackAfterDelayedUnsubscribeAndRewatch) {
+  auto pending_ee = CreatePendingTimerEventEngine();
+  InitXdsClient(FakeXdsBootstrap::Builder(), pending_ee);
+  // Keep a second resource watched so the ADS stream stays open.
+  auto watcher2 = StartFooWatch("foo2");
+  auto stream = WaitForAdsStream();
+  ASSERT_NE(stream, nullptr);
+  auto request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"", /*response_nonce=*/"",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo2"});
+  event_engine_->TickUntilIdleIgnoringTimers();
+  // Watch foo1 and capture its timer.
+  pending_ee->ArmCaptureNextTimer();
+  auto watcher1 = StartFooWatch("foo1");
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"", /*response_nonce=*/"",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1", "foo2"});
+  event_engine_->TickUntilIdleIgnoringTimers();
+  ASSERT_TRUE(pending_ee->HasCapturedTimer());
+  // Cancel foo1 with delay_unsubscription=true, then immediately re-watch it.
+  CancelFooWatch(watcher1.get(), "foo1", /*delay_unsubscription=*/true);
+  EXPECT_EQ(pending_ee->CancelAttemptedCount(), 1);
+  auto watcher1b = StartFooWatch("foo1");
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"", /*response_nonce=*/"",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1", "foo2"});
+  event_engine_->TickUntilIdleIgnoringTimers();
+  // Running the stale callback from watcher1 must not time out watcher1b.
+  pending_ee->RunCapturedTimer();
+  event_engine_->TickUntilIdleIgnoringTimers();
+  EXPECT_FALSE(watcher1b->HasEvent());
+  EXPECT_THAT(GetResourceCounts(),
+              ::testing::ElementsAre(::testing::Pair(
+                  ResourceCountLabelsEq(XdsClient::kOldStyleAuthority,
+                                        XdsFooResourceType::Get()->type_url(),
+                                        "requested"),
+                  2)));
+  // Server delivers foo1 and foo2 cleanly.
+  stream->SendMessageToClient(
+      ResponseBuilder(XdsFooResourceType::Get()->type_url())
+          .set_version_info("1")
+          .set_nonce("A")
+          .AddFooResource(XdsFooResource("foo1", 10))
+          .AddFooResource(XdsFooResource("foo2", 20))
+          .Serialize());
+  auto res1 = watcher1b->WaitForNextResource();
+  ASSERT_NE(res1, nullptr);
+  EXPECT_EQ(res1->value, 10);
+  auto res2 = watcher2->WaitForNextResource();
+  ASSERT_NE(res2, nullptr);
+  EXPECT_EQ(res2->value, 20);
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"1", /*response_nonce=*/"A",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1", "foo2"});
+  CancelFooWatch(watcher1b.get(), "foo1", /*delay_unsubscription=*/true);
+  CancelFooWatch(watcher2.get(), "foo2");
+  EXPECT_TRUE(stream->IsOrphaned());
+}
+
+TEST_F(XdsClientTest, ResourceTimerCallbackAfterNack) {
+  auto pending_ee = CreatePendingTimerEventEngine();
+  InitXdsClient(FakeXdsBootstrap::Builder(), pending_ee);
+  pending_ee->ArmCaptureNextTimer();
+  auto watcher = StartFooWatch("foo1");
+  auto stream = WaitForAdsStream();
+  ASSERT_NE(stream, nullptr);
+  auto request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  event_engine_->TickUntilIdleIgnoringTimers();
+  ASSERT_TRUE(pending_ee->HasCapturedTimer());
+  // Server sends an invalid foo1 resource, triggering MarkSeen() and NACK.
+  stream->SendMessageToClient(
+      ResponseBuilder(XdsFooResourceType::Get()->type_url())
+          .set_version_info("1")
+          .set_nonce("A")
+          .AddInvalidResource(XdsFooResourceType::Get()->type_url(),
+                              "{\"name\":\"foo1\",\"value\":\"bad\"}")
+          .Serialize());
+  auto error = watcher->WaitForNextError();
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(error->code(), absl::StatusCode::kInvalidArgument);
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  EXPECT_EQ(pending_ee->CancelAttemptedCount(), 1);
+  // Late timer callback runs after MarkSeen() and must not overwrite NACK.
+  pending_ee->RunCapturedTimer();
+  EXPECT_TRUE(watcher->ExpectNoEvent());
+  EXPECT_THAT(GetResourceCounts(),
+              ::testing::ElementsAre(::testing::Pair(
+                  ResourceCountLabelsEq(XdsClient::kOldStyleAuthority,
+                                        XdsFooResourceType::Get()->type_url(),
+                                        "nacked"),
+                  1)));
+  CancelFooWatch(watcher.get(), "foo1");
+  EXPECT_TRUE(stream->IsOrphaned());
+}
+
+TEST_F(XdsClientTest, ResourceTimerCallbackAfterResourceError) {
+  testing::ScopedExperimentalEnvVar env_var(
+      "GRPC_EXPERIMENTAL_XDS_DATA_ERROR_HANDLING");
+  auto pending_ee = CreatePendingTimerEventEngine();
+  InitXdsClient(FakeXdsBootstrap::Builder(), pending_ee);
+  pending_ee->ArmCaptureNextTimer();
+  auto watcher = StartFooWatch("foo1");
+  auto stream = WaitForAdsStream();
+  ASSERT_NE(stream, nullptr);
+  auto request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  event_engine_->TickUntilIdleIgnoringTimers();
+  ASSERT_TRUE(pending_ee->HasCapturedTimer());
+  // Server reports a resource-level error, triggering MarkSeen().
+  stream->SendMessageToClient(
+      ResponseBuilder(XdsFooResourceType::Get()->type_url())
+          .set_version_info("1")
+          .set_nonce("A")
+          .AddResourceError("foo1", absl::PermissionDeniedError("denied"))
+          .Serialize());
+  auto error = watcher->WaitForNextError();
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(error->code(), absl::StatusCode::kPermissionDenied);
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  EXPECT_EQ(pending_ee->CancelAttemptedCount(), 1);
+  // Late timer callback runs after MarkSeen() and must not overwrite error.
+  pending_ee->RunCapturedTimer();
+  EXPECT_TRUE(watcher->ExpectNoEvent());
+  EXPECT_THAT(GetResourceCounts(),
+              ::testing::ElementsAre(::testing::Pair(
+                  ResourceCountLabelsEq(XdsClient::kOldStyleAuthority,
+                                        XdsFooResourceType::Get()->type_url(),
+                                        "received_error"),
+                  1)));
+  CancelFooWatch(watcher.get(), "foo1");
+  EXPECT_TRUE(stream->IsOrphaned());
+}
+
+TEST_F(XdsClientTest, ResourceTimerCallbackAfterStreamClosed) {
+  auto pending_ee = CreatePendingTimerEventEngine();
+  InitXdsClient(FakeXdsBootstrap::Builder(), pending_ee);
+  pending_ee->ArmCaptureNextTimer();
+  auto watcher = StartFooWatch("foo1");
+  auto stream = WaitForAdsStream();
+  ASSERT_NE(stream, nullptr);
+  auto request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  event_engine_->TickUntilIdleIgnoringTimers();
+  ASSERT_TRUE(pending_ee->HasCapturedTimer());
+  // Stream closes while the timer callback is already in flight.
+  stream->MaybeSendStatusToClient(absl::UnavailableError("stream closed"));
+  auto error = watcher->WaitForNextError();
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(error->code(), absl::StatusCode::kUnavailable);
+  EXPECT_EQ(pending_ee->CancelAttemptedCount(), 1);
+  // Late timer callback from the closed stream must be ignored.
+  pending_ee->RunCapturedTimer();
+  event_engine_->TickUntilIdleIgnoringTimers();
+  EXPECT_FALSE(watcher->HasEvent());
+  EXPECT_THAT(GetResourceCounts(),
+              ::testing::ElementsAre(::testing::Pair(
+                  ResourceCountLabelsEq(XdsClient::kOldStyleAuthority,
+                                        XdsFooResourceType::Get()->type_url(),
+                                        "requested"),
+                  1)));
+  // Restarted stream delivers the resource cleanly.
+  auto stream2 = WaitForAdsStream();
+  ASSERT_NE(stream2, nullptr);
+  request = WaitForRequest(stream2.get());
+  ASSERT_TRUE(request.has_value());
+  stream2->SendMessageToClient(
+      ResponseBuilder(XdsFooResourceType::Get()->type_url())
+          .set_version_info("1")
+          .set_nonce("A")
+          .AddFooResource(XdsFooResource("foo1", 9))
+          .Serialize());
+  auto resource = watcher->WaitForNextResource();
+  ASSERT_NE(resource, nullptr);
+  EXPECT_EQ(resource->value, 9);
+  request = WaitForRequest(stream2.get());
+  ASSERT_TRUE(request.has_value());
+  CancelFooWatch(watcher.get(), "foo1");
+  EXPECT_TRUE(stream2->IsOrphaned());
+}
+
+TEST_F(XdsClientTest, ResourceTimerCallbackAfterClientOrphaned) {
+  auto pending_ee = CreatePendingTimerEventEngine();
+  InitXdsClient(FakeXdsBootstrap::Builder(), pending_ee);
+  pending_ee->ArmCaptureNextTimer();
+  auto watcher = StartFooWatch("foo1");
+  auto stream = WaitForAdsStream();
+  ASSERT_NE(stream, nullptr);
+  auto request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  event_engine_->TickUntilIdleIgnoringTimers();
+  ASSERT_TRUE(pending_ee->HasCapturedTimer());
+  // Orphan XdsClient while the timer callback is already in flight.
+  xds_client_.reset();
+  EXPECT_TRUE(stream->IsOrphaned());
+  EXPECT_EQ(pending_ee->CancelAttemptedCount(), 1);
+  const int runs_before = pending_ee->get_run_count();
+  // Late timer callback must be a no-op and must not schedule any work.
+  pending_ee->RunCapturedTimer();
+  EXPECT_EQ(pending_ee->get_run_count(), runs_before);
+  EXPECT_TRUE(watcher->ExpectNoEvent());
+}
+
+TEST_F(XdsClientTest,
+       ResourceTimerCallbackAfterWatchCancelledThenOtherWatchCancelled) {
+  constexpr char kAuthority[] = "xds.example.com";
+  const std::string kXdstpResourceName = absl::StrCat(
+      "xdstp://", kAuthority, "/", XdsFooResource::TypeUrl(), "/foo3");
+  auto pending_ee = CreatePendingTimerEventEngine();
+  InitXdsClient(FakeXdsBootstrap::Builder().AddAuthority(
+                    kAuthority, FakeXdsBootstrap::FakeAuthority()),
+                pending_ee);
+  // Watch two resources on the default authority so cancelling one triggers
+  // an unsubscribe request and cache cleanup on the active ADS stream.
+  auto watcher1 = StartFooWatch("foo1");
+  auto stream = WaitForAdsStream();
+  ASSERT_NE(stream, nullptr);
+  auto request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  event_engine_->TickUntilIdleIgnoringTimers();
+  auto watcher2 = StartFooWatch("foo2");
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  event_engine_->TickUntilIdleIgnoringTimers();
+  // Watch a resource on the secondary authority and capture its timer.
+  pending_ee->ArmCaptureNextTimer();
+  auto secondary_watcher = StartFooWatch(kXdstpResourceName);
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  event_engine_->TickUntilIdleIgnoringTimers();
+  ASSERT_TRUE(pending_ee->HasCapturedTimer());
+  // Cancel the secondary authority watch and drain the unsubscribe request.
+  CancelFooWatch(secondary_watcher.get(), kXdstpResourceName);
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"", /*response_nonce=*/"",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1", "foo2"});
+  EXPECT_EQ(pending_ee->CancelAttemptedCount(), 1);
+  // Late timer callback for the secondary authority runs after cancellation.
+  pending_ee->RunCapturedTimer();
+  // Cancelling foo2 sends an unsubscribe message and triggers cache cleanup.
+  CancelFooWatch(watcher2.get(), "foo2");
+  request = WaitForRequest(stream.get());
+  ASSERT_TRUE(request.has_value());
+  CheckRequest(*request, XdsFooResourceType::Get()->type_url(),
+               /*version_info=*/"", /*response_nonce=*/"",
+               /*error_detail=*/absl::OkStatus(),
+               /*resource_names=*/{"foo1"});
+  EXPECT_THAT(GetResourceCounts(),
+              ::testing::ElementsAre(::testing::Pair(
+                  ResourceCountLabelsEq(XdsClient::kOldStyleAuthority,
+                                        XdsFooResourceType::Get()->type_url(),
+                                        "requested"),
+                  1)));
+  CancelFooWatch(watcher1.get(), "foo1");
   EXPECT_TRUE(stream->IsOrphaned());
 }
 

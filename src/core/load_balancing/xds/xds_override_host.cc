@@ -139,14 +139,8 @@ class XdsOverrideHostLb final : public LoadBalancingPolicy {
     void CancelConnectivityStateWatch(
         ConnectivityStateWatcherInterface* watcher) override;
 
-    RefCountedStringValue address_list() const
-        ABSL_EXCLUSIVE_LOCKS_REQUIRED(&XdsOverrideHostLb::mu_) {
-      return subchannel_entry_->address_list();
-    }
-
-    void set_last_used_time()
-        ABSL_EXCLUSIVE_LOCKS_REQUIRED(&XdsOverrideHostLb::mu_) {
-      subchannel_entry_->set_last_used_time();
+    SubchannelEntry* subchannel_entry() const {
+      return subchannel_entry_.get();
     }
 
     XdsOverrideHostLb* policy() const { return policy_.get(); }
@@ -547,9 +541,13 @@ LoadBalancingPolicy::PickResult XdsOverrideHostLb::Picker::Pick(PickArgs args) {
     // Populate the address list in the override host attribute so that
     // the StatefulSession filter can set the cookie.
     if (override_host_attr != nullptr) {
-      MutexLock lock(wrapper->policy()->mu_);
-      wrapper->set_last_used_time();
-      override_host_attr->set_actual_address_list(wrapper->address_list());
+      RefCountedStringValue address_list;
+      if (auto* entry = wrapper->subchannel_entry(); entry != nullptr) {
+        MutexLock lock(wrapper->policy()->mu_);
+        entry->set_last_used_time();
+        address_list = entry->address_list();
+      }
+      override_host_attr->set_actual_address_list(std::move(address_list));
     }
     // Unwrap the subchannel.
     complete_pick->subchannel = wrapper->wrapped_subchannel();

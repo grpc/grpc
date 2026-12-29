@@ -363,6 +363,7 @@ grpc_cc_test(
         "//src/core:sync",
         "//src/core:wait_for_single_owner",
         "//test/core/event_engine:event_engine_test_utils",
+        "//test/core/event_engine:pending_timer_event_engine",
         "//test/core/event_engine/fuzzing_event_engine",
         "//test/core/test_util:grpc_test_util",
         "//test/core/test_util:scoped_env_var",

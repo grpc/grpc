@@ -1215,12 +1215,11 @@ class SecureEndpoint final : public EventEngine::Endpoint,
           frame_protector_->FinishRead(false);
           if (is_initial_call) {
             // Failures on the initial call are still async.
-            event_engine_->Run(
-                [impl = Ref(), status = std::move(status)]() mutable {
-                  auto on_read = std::move(impl->on_read_);
-                  impl.reset();
-                  on_read(status);
-                });
+            event_engine_->Run([impl = Ref(), on_read = std::move(on_read),
+                                status = std::move(status)]() mutable {
+              impl.reset();
+              on_read(status);
+            });
             return false;
           }
           on_read(status);
