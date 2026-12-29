@@ -79,6 +79,7 @@
 #include "src/core/lib/transport/promise_endpoint.h"
 #include "src/core/lib/transport/transport.h"
 #include "src/core/telemetry/call_tracer.h"
+#include "src/core/transport/message_size_service_config.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/latent_see.h"
@@ -297,7 +298,8 @@ Http2Status Http2ClientTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
     GRPC_HTTP2_CLIENT_DLOG
         << "Http2ClientTransport::ProcessIncomingFrame(DataFrame) "
            "ExtractMessage";
-    ValueOrHttp2Status<MessageHandle> result = assembler.ExtractMessage();
+    ValueOrHttp2Status<MessageHandle> result = assembler.ExtractMessage(
+        stream->GetMaxRecvMessageLength(), kIsClient);
     if (!result.IsOk()) {
       GRPC_HTTP2_CLIENT_DLOG
           << "Http2ClientTransport::ProcessIncomingFrame(DataFrame) "
@@ -1359,6 +1361,7 @@ void Http2ClientTransport::ReadChannelArgs(const ChannelArgs& channel_args,
   read_context_.set_soft_limit(args.max_header_list_size_soft_limit);
   keepalive_permit_without_calls_ = args.keepalive_permit_without_calls;
   test_only_ack_pings_ = args.test_only_ack_pings;
+  max_recv_message_length_ = args.max_recv_message_length;
 
   if (args.initial_sequence_number > 0) {
     next_stream_id_ = args.initial_sequence_number;
@@ -1854,6 +1857,13 @@ auto Http2ClientTransport::CallOutboundLoop(RefCountedPtr<Stream> stream) {
 
   auto send_initial_metadata =
       [this, stream](ClientMetadataHandle&& metadata) mutable {
+        // Resolve after PullClientInitialMetadata() so client filters (such as
+        // ServiceConfigChannelArgFilter on DirectChannel) have populated
+        // ServiceConfigCallData, and before EnqueueInitialMetadata() so
+        // StreamDataQueue's mutex synchronizes this write before the stream can
+        // be added to stream_list_ and read by ReadLoop.
+        stream->SetMaxRecvMessageLength(GetMaxRecvSizeFromCallContext(
+            stream->GetCallHandler().arena(), max_recv_message_length_));
         absl::StatusOr<StreamWritabilityUpdate> enqueue_result =
             stream->EnqueueInitialMetadata(
                 std::forward<ClientMetadataHandle>(metadata));

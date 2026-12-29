@@ -355,12 +355,23 @@ Http2Status Http2ServerTransport::ProcessIncomingFrame(Http2DataFrame&& frame) {
     GRPC_HTTP2_SERVER_DLOG
         << "Http2ServerTransport::ProcessIncomingFrame(DataFrame) "
            "ExtractMessage";
-    ValueOrHttp2Status<MessageHandle> result = assembler.ExtractMessage();
+    ValueOrHttp2Status<MessageHandle> result =
+        assembler.ExtractMessage(max_recv_message_length_, kIsClient);
     if (!result.IsOk()) {
       GRPC_HTTP2_SERVER_DLOG
           << "Http2ServerTransport::ProcessIncomingFrame(DataFrame) "
              "ExtractMessage Failed";
-      return ValueOrHttp2Status<MessageHandle>::TakeStatus(std::move(result));
+      Http2Status error =
+          ValueOrHttp2Status<MessageHandle>::TakeStatus(std::move(result));
+      if (error.GetType() == Http2Status::Http2ErrorType::kStreamError &&
+          error.GetStreamErrorCode() == Http2ErrorCode::kEnhanceYourCalm) {
+        BeginCloseStreamWithTrailingMetadata(
+            std::move(stream),
+            Http2ErrorCodeToFrameErrorCode(error.GetStreamErrorCode()),
+            error.GetAbslStreamError(), /*tarpit=*/true);
+        return Http2Status::Ok();
+      }
+      return error;
     }
     MessageHandle message = TakeValue(std::move(result));
     if (message != nullptr) {
@@ -1047,6 +1058,11 @@ absl::Status Http2ServerTransport::DequeueStreamFrames(
     // by RST_STREAM and we close the stream when we dequeue the RST_STREAM.
   }
 
+  // Transport-initiated abort trailers set kAbortTrailingMetadataDequeued
+  // instead of kTrailingMetadataDequeued so we intentionally skip
+  // GetCallTracer() above (they are not synchronized with CallSpine and could
+  // race with SetContext<CallTracer>() during OnClientInitialMetadata or
+  // OnFinalize).
   if (result.IsResetStreamDequeued()) {
     GRPC_HTTP2_SERVER_DLOG
         << "Http2ServerTransport::DequeueStreamFrames ResetStreamDequeued "
@@ -1319,6 +1335,30 @@ void Http2ServerTransport::EnqueueResetStreamFromTransportParty(
   // a chance that we may overcount induced frames.
   // It is a bug, but not worth fixing for now.
   read_context_.OnResetFrameEnqueued(reset_stream_error_code);
+}
+
+void Http2ServerTransport::EnqueueResetWithTrailingMetadataFromTransportParty(
+    RefCountedPtr<Stream> stream, ServerMetadataHandle&& metadata,
+    const uint32_t fallback_error_code) {
+  GRPC_DCHECK(stream != nullptr);
+  const StreamDataQueue<ServerMetadataHandle>::ResetWithTrailingMetadataResult
+      enqueue_result = stream->EnqueueResetWithTrailingMetadata(
+          std::move(metadata), fallback_error_code);
+  GRPC_HTTP2_SERVER_DLOG
+      << "Enqueued ResetWithTrailingMetadata for stream_id="
+      << stream->GetStreamId() << " enqueued=" << enqueue_result.enqueued
+      << " became_writable=" << enqueue_result.writability.became_writable;
+  if (GPR_LIKELY(enqueue_result.enqueued)) {
+    StreamWritabilityUpdate writability = enqueue_result.writability;
+    if (!AreTransportFlowControlTokensAvailable()) {
+      // If the stream was already marked writable while parked in
+      // kWaitForTransportFlowControl, re-enqueue at kStreamClosed so trailing
+      // HEADERS + RST_STREAM are not blocked on the transport window.
+      writability.became_writable = true;
+    }
+    GRPC_UNUSED const absl::Status status =
+        MaybeAddStreamToWritableStreamList(std::move(stream), writability);
+  }
 }
 
 absl::Status Http2ServerTransport::MaybeAddStreamToWritableStreamList(
@@ -1673,6 +1713,40 @@ void Http2ServerTransport::BeginCloseStream(
       *stream, stream->OnInitiateReset(std::move(trailing_metadata_status)));
 }
 
+void Http2ServerTransport::BeginCloseStreamWithTrailingMetadata(
+    RefCountedPtr<Stream> stream, const uint32_t fallback_error_code,
+    absl::Status trailing_metadata_status, const bool tarpit,
+    DebugLocation whence) {
+  GRPC_DCHECK(!trailing_metadata_status.ok());
+  GRPC_DCHECK(stream != nullptr);
+  if (stream->IsStreamClosed() || stream->IsTarpitted()) {
+    return;
+  }
+
+  GRPC_HTTP2_SERVER_DLOG
+      << "Http2ServerTransport::BeginCloseStreamWithTrailingMetadata for "
+         "stream id: "
+      << stream->GetStreamId()
+      << " fallback_error_code=" << fallback_error_code
+      << " status=" << trailing_metadata_status << " tarpit=" << tarpit
+      << " location=" << whence.file() << ":" << whence.line();
+
+  ServerMetadataHandle metadata =
+      ServerMetadataFromStatus(trailing_metadata_status);
+  if (tarpit && tarpit_manager_.allow_tarpit()) {
+    HandleStreamStateChange(
+        *stream, tarpit_manager_.StartTarpitAbortTrailers(
+                     *stream, std::move(metadata),
+                     std::move(trailing_metadata_status), fallback_error_code));
+    return;
+  }
+
+  EnqueueResetWithTrailingMetadataFromTransportParty(
+      stream, std::move(metadata), fallback_error_code);
+  HandleStreamStateChange(
+      *stream, stream->OnInitiateReset(std::move(trailing_metadata_status)));
+}
+
 void Http2ServerTransport::HandleStreamStateChange(
     Stream& stream, const StreamStateChange change) {
   GRPC_HTTP2_SERVER_DLOG
@@ -1879,16 +1953,22 @@ void Http2ServerTransport::ActOnTarpitEntries(
       std::optional<TarpitEntry::OutgoingTrailingMetadataPayload> trailers =
           entry.TakeOutgoingTrailingMetadataPayload();
       GRPC_DCHECK(trailers.has_value());
-      const absl::StatusOr<StreamWritabilityUpdate> enqueue_result =
-          stream->EnqueueTrailingMetadata(std::move(trailers->metadata));
-      if (GPR_LIKELY(enqueue_result.ok())) {
-        GRPC_UNUSED const absl::Status status =
-            MaybeAddStreamToWritableStreamList(std::move(stream),
-                                               *enqueue_result);
+      if (trailers->abort_stream) {
+        EnqueueResetWithTrailingMetadataFromTransportParty(
+            std::move(stream), std::move(trailers->metadata),
+            trailers->fallback_error_code);
       } else {
-        HandleStreamStateChange(*stream,
-                                stream->ForceClose(absl::InternalError(
-                                    "Failed to enqueue trailing metadata")));
+        const absl::StatusOr<StreamWritabilityUpdate> enqueue_result =
+            stream->EnqueueTrailingMetadata(std::move(trailers->metadata));
+        if (GPR_LIKELY(enqueue_result.ok())) {
+          GRPC_UNUSED const absl::Status status =
+              MaybeAddStreamToWritableStreamList(std::move(stream),
+                                                 *enqueue_result);
+        } else {
+          HandleStreamStateChange(*stream,
+                                  stream->ForceClose(absl::InternalError(
+                                      "Failed to enqueue trailing metadata")));
+        }
       }
     } else {
       GRPC_DCHECK(false)
@@ -2139,6 +2219,7 @@ void Http2ServerTransport::ReadChannelArgs(const ChannelArgs& channel_args,
       settings_->local().max_concurrent_streams());
   keepalive_permit_without_calls_ = args.keepalive_permit_without_calls;
   test_only_ack_pings_ = args.test_only_ack_pings;
+  max_recv_message_length_ = args.max_recv_message_length;
   max_concurrent_streams_overload_protection_ =
       args.max_concurrent_streams_overload_protection;
 

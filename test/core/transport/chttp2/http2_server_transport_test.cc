@@ -41,6 +41,7 @@
 #include "src/core/call/metadata_batch.h"
 #include "src/core/call/metadata_info.h"
 #include "src/core/ext/transport/chttp2/transport/frame.h"
+#include "src/core/ext/transport/chttp2/transport/hpack_encoder.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
@@ -4089,6 +4090,191 @@ TEST_F(Http2ServerTransportTest,
   teardown_step->Wait();
   server_transport.reset();
   event_engine()->TickUntilIdle();
+}
+
+TEST_F(Http2ServerTransportTest,
+       RejectsOversizedPartialRequestWithTrailingHeaders) {
+  // Verifies that Http2ServerTransport rejects a request whose declared gRPC
+  // length exceeds GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH on the first partial
+  // DATA frame, emitting Trailers-Only HEADERS (:status, content-type,
+  // grpc-status=8, grpc-message) followed by RST_STREAM(NO_ERROR) and ignoring
+  // any subsequent DATA frame for the stream.
+  ExecCtx ctx;
+  InitTransport(GetChannelArgs()
+                    .Set(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH, 5)
+                    .Set(GRPC_ARG_HTTP_ALLOW_TARPIT, false)
+                    .Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
+
+  StrictMock<MockFunction<void()>> on_cancelled;
+  EXPECT_CALL(on_cancelled, Call());
+  AddStream([&on_cancelled](CallHandler call_handler) {
+    return [call_handler, &on_cancelled]() mutable {
+      return TrySeq(
+          call_handler.PullClientInitialMetadata(),
+          [call_handler, &on_cancelled](ClientMetadataHandle /*md*/) mutable {
+            return Map(call_handler.WasCancelled(),
+                       [&on_cancelled](const bool cancelled) {
+                         EXPECT_TRUE(cancelled);
+                         on_cancelled.Call();
+                         return absl::OkStatus();
+                       });
+          });
+    };
+  });
+  SpawnTransportLoopsAndExchangeSettings();
+
+  SliceBuffer raw_data;
+  AppendGrpcHeaderToSliceBuffer(raw_data, /*flags=*/0, /*length=*/100);
+  raw_data.Append(Slice::FromCopiedString("ab"));
+  SliceBuffer trailing_garbage;
+  trailing_garbage.Append(Slice::FromCopiedString("cccccc"));
+
+  ServerMetadata expected_md;
+  expected_md.Set(HttpStatusMetadata(), 200);
+  expected_md.Set(ContentTypeMetadata(), ContentTypeMetadata::kApplicationGrpc);
+  expected_md.Set(GrpcStatusMetadata(), GRPC_STATUS_RESOURCE_EXHAUSTED);
+  expected_md.Set(GrpcMessageMetadata(),
+                  Slice::FromStaticString(
+                      "SERVER: Received message larger than max (100 vs. 5)"));
+  HPackCompressor encoder;
+  SliceBuffer expected_header_payload;
+  ASSERT_TRUE(encoder.EncodeRawHeaders(expected_md, expected_header_payload,
+                                       /*allow_true_binary_metadata=*/true));
+  const std::string expected_header_str =
+      std::string(expected_header_payload.JoinIntoString());
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> step =
+      endpoint()->NewStep();
+  step->ThenPerformRead({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false),
+      helper_.SerializedRawDataFrame(std::move(raw_data), /*stream_id=*/1u,
+                                     /*end_stream=*/false),
+      helper_.SerializedRawDataFrame(std::move(trailing_garbage),
+                                     /*stream_id=*/1u, /*end_stream=*/false),
+  });
+  step->ThenExpectWrite({
+      // Transport-level (stream 0) flow control: both DATA frames (7-byte
+      // `raw_data` + 6-byte `trailing_garbage` = 13 bytes) are charged before
+      // CanStreamReceiveDataFrames() rejects the second frame, and must be
+      // replenished so the rejected stream does not leak the connection window.
+      // PrepareControlFrames() calls MaybeAddTransportWindowUpdateFrame()
+      // (with writing_anyway=true), prepending this stream-0 WINDOW_UPDATE
+      // ahead of HEADERS/RST_STREAM. No stream-level (stream 1) WINDOW_UPDATE
+      // is sent out because stream 1 is read-closed
+      // (CanSendWindowUpdateFrames() returns false).
+      helper_.SerializedWindowUpdateFrame(/*stream_id=*/0u, /*increment=*/13u),
+      helper_.SerializedHeaderFrame(expected_header_str, /*stream_id=*/1u,
+                                    /*end_headers=*/true, /*end_stream=*/true),
+      helper_.SerializedResetStreamFrame(
+          /*stream_id=*/1u,
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError)),
+  });
+  step->Wait();
+  event_engine()->Tick();
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/1u);
+  teardown_step->Wait();
+}
+
+TEST_F(Http2ServerTransportTest,
+       RejectsOversizedPartialRequestWithTarpitAndClosesReadsSynchronously) {
+  // Verifies that with tarpitting enabled, an oversized partial request
+  // synchronously closes reads (so a back-to-back DATA frame is not parsed as a
+  // fresh gRPC header) and emits trailing HEADERS + RST_STREAM(NO_ERROR) only
+  // after the tarpit timer expires.
+  ExecCtx ctx;
+  InitTransport(
+      GetChannelArgs()
+          .Set(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH, 5)
+          .Set(GRPC_ARG_HTTP_ALLOW_TARPIT, true)
+          .Set(GRPC_ARG_HTTP_TARPIT_MIN_DURATION_MS, kLongTarpitDurationMs)
+          .Set(GRPC_ARG_HTTP_TARPIT_MAX_DURATION_MS, kLongTarpitDurationMs)
+          .Set(GRPC_ARG_HTTP2_BDP_PROBE, false)
+          .Set(GRPC_ARG_KEEPALIVE_TIME_MS, std::numeric_limits<int>::max()));
+
+  AddStream([](CallHandler call_handler) {
+    return [call_handler]() mutable {
+      return TrySeq(
+          call_handler.PullClientInitialMetadata(),
+          [call_handler](ClientMetadataHandle /*md*/) mutable {
+            return Map(call_handler.WasCancelled(), [](const bool cancelled) {
+              EXPECT_TRUE(cancelled);
+              return absl::OkStatus();
+            });
+          });
+    };
+  });
+  SpawnTransportLoopsAndExchangeSettings();
+
+  SliceBuffer raw_data;
+  AppendGrpcHeaderToSliceBuffer(raw_data, /*flags=*/0, /*length=*/100);
+  raw_data.Append(Slice::FromCopiedString("ab"));
+  // Invalid flags byte (0x99) at byte 0; would trigger an INTERNAL_ERROR if
+  // reads were not closed synchronously before processing this frame.
+  SliceBuffer next_chunk;
+  next_chunk.Append(
+      Slice::FromCopiedString(absl::string_view("\x99\x00\x00\x00\x01x", 6)));
+
+  ServerMetadata expected_md;
+  expected_md.Set(HttpStatusMetadata(), 200);
+  expected_md.Set(ContentTypeMetadata(), ContentTypeMetadata::kApplicationGrpc);
+  expected_md.Set(GrpcStatusMetadata(), GRPC_STATUS_RESOURCE_EXHAUSTED);
+  expected_md.Set(GrpcMessageMetadata(),
+                  Slice::FromStaticString(
+                      "SERVER: Received message larger than max (100 vs. 5)"));
+  HPackCompressor encoder;
+  SliceBuffer expected_header_payload;
+  ASSERT_TRUE(encoder.EncodeRawHeaders(expected_md, expected_header_payload,
+                                       /*allow_true_binary_metadata=*/true));
+  const std::string expected_header_str =
+      expected_header_payload.JoinIntoString();
+
+  const grpc_event_engine::experimental::FuzzingEventEngine::Time start_time =
+      event_engine()->Now();
+  const std::shared_ptr<EventSequenceEndpoint::Step> step =
+      endpoint()->NewStep();
+  step->ThenPerformRead({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1u, /*end_headers=*/true, /*end_stream=*/false),
+      helper_.SerializedRawDataFrame(std::move(raw_data), /*stream_id=*/1u,
+                                     /*end_stream=*/false),
+      helper_.SerializedRawDataFrame(std::move(next_chunk), /*stream_id=*/1u,
+                                     /*end_stream=*/false),
+  });
+  step->ThenExpectWrite({
+      // Transport-level (stream 0) flow control: both DATA frames (7-byte
+      // `raw_data` + 6-byte `next_chunk` = 13 bytes) are charged before
+      // CanStreamReceiveDataFrames() rejects the second frame, and must be
+      // replenished so the rejected stream does not leak the connection window.
+      // When the tarpit expires, PrepareControlFrames() calls
+      // MaybeAddTransportWindowUpdateFrame() (with writing_anyway=true),
+      // prepending this stream-0 WINDOW_UPDATE ahead of HEADERS/RST_STREAM. No
+      // stream-level (stream 1) WINDOW_UPDATE is sent out because stream 1 is
+      // read-closed (CanSendWindowUpdateFrames() returns false).
+      helper_.SerializedWindowUpdateFrame(/*stream_id=*/0u, /*increment=*/13u),
+      helper_.SerializedHeaderFrame(expected_header_str, /*stream_id=*/1u,
+                                    /*end_headers=*/true, /*end_stream=*/true),
+      helper_.SerializedResetStreamFrame(
+          /*stream_id=*/1u,
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError)),
+  });
+  step->Wait();
+  const int64_t elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          event_engine()->Now() - start_time)
+          .count();
+  EXPECT_GE(elapsed_ms, kLongTarpitDurationMs);
+  event_engine()->Tick();
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get(), /*last_stream_id=*/1u);
+  teardown_step->Wait();
 }
 
 }  // namespace testing

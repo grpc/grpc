@@ -1586,6 +1586,230 @@ TEST_P(StreamDataQueueTest, ServerEnqueueDequeueFlowTest) {
   EXPECT_TRUE(stream_data_queue->TestOnlyIsEmpty());
 }
 
+TEST_P(StreamDataQueueTest,
+       ServerAbortWithTrailingMetadataUnblocksFlowControlStall) {
+  // Verifies that EnqueueResetWithTrailingMetadata discards a message stalled
+  // on stream flow control (is_writable_ == false with non-empty queue_),
+  // transitions the stream back to writable at kStreamClosed, ignores further
+  // enqueues, and emits pure trailers (no :status/content-type because initial
+  // metadata was already dequeued) plus RST_STREAM(NO_ERROR) with 0 FC tokens.
+  HPackCompressor encoder;
+  HPackCompressor expected_encoder;
+  constexpr uint32_t kMaxFrameLength = 1024u;
+
+  RefCountedPtr<StreamDataQueue<ServerMetadataHandle>> stream_data_queue =
+      MakeRefCounted<StreamDataQueue<ServerMetadataHandle>>(
+          GetArena(), /*is_client=*/false, /*queue_size=*/100);
+  stream_data_queue->SetStreamId(/*stream_id=*/1,
+                                 kAllowTrueBinaryMetadataSetting);
+
+  EnqueueInitialMetadataAndCheckSuccess(
+      stream_data_queue, TestServerInitialMetadata(),
+      /*expected_writeable_state=*/true,
+      /*expected_priority=*/WritableStreamPriority::kDefault);
+  // Checks `became_writable` (edge-triggered); false because initial metadata
+  // above already transitioned the queue to writable.
+  EnqueueMessageAndCheckSuccess(
+      stream_data_queue,
+      TestMessage(SliceBuffer(Slice::ZeroContentsWithLength(10)), 0),
+      /*expected_writeable_state=*/false,
+      /*expected_priority=*/WritableStreamPriority::kDefault);
+
+  std::vector<Http2Frame> expected_initial_frames;
+  GetExpectedHeaderAndContinuationFrames(
+      kMaxFrameLength, expected_initial_frames, kPathDemoServiceStep2,
+      /*end_stream=*/false);
+  SliceBuffer initial_encode_scratch;
+  ASSERT_TRUE(expected_encoder.EncodeRawHeaders(*TestServerInitialMetadata(),
+                                                initial_encode_scratch,
+                                                kAllowTrueBinaryMetadataSetting));
+  // Dequeue with max_tokens=0 and stream_fc_tokens=0: initial metadata (0
+  // tokens) is popped, while the 10-byte message (15 tokens including the
+  // 5-byte gRPC header) stays at the front of `queue_`. Unlike enqueue (which
+  // optimistically assumes flow-control tokens exist), DequeueFrames() calls
+  // UpdateWritableStateDequeueLocked(0), sees AreNextBytesDataLocked() is true
+  // with 0 remaining stream FC tokens, and sets is_writable_ = false—putting
+  // the queue into the stalled (non-empty, not-writable) state tested below.
+  DequeueAndCheckSuccess(
+      stream_data_queue, std::move(expected_initial_frames), encoder,
+      /*can_send_reset_stream=*/false,
+      /*expected_flags=*/DequeueFlags::kInitialMetadataDequeued,
+      /*max_tokens=*/0u, kMaxFrameLength, /*flow_control_tokens_consumed=*/0u,
+      /*expected_writable_state=*/false, /*stream_fc_tokens=*/0u,
+      /*expected_is_next_frame_data=*/true);
+
+  ServerMetadataHandle abort_md = ServerMetadataFromStatus(
+      absl::ResourceExhaustedError("SERVER: Received message larger than max"));
+  auto abort_result = stream_data_queue->EnqueueResetWithTrailingMetadata(
+      std::move(abort_md),
+      Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kEnhanceYourCalm));
+  EXPECT_TRUE(abort_result.enqueued);
+  EXPECT_TRUE(abort_result.writability.became_writable);
+  EXPECT_EQ(abort_result.writability.priority,
+            WritableStreamPriority::kStreamClosed);
+
+  // Subsequent enqueues (including duplicate abort/reset/trailers) are ignored
+  // because IsEnqueueClosed() treats kQueuedWithTrailingMetadata as closed.
+  auto dup_result = stream_data_queue->EnqueueResetWithTrailingMetadata(
+      TestServerTrailingMetadata(), 0);
+  EXPECT_FALSE(dup_result.enqueued);
+  EXPECT_FALSE(dup_result.writability.became_writable);
+  // Simulates CallOutboundLoop racing in with trailing metadata before dequeue:
+  // must not trip the !is_trailing_metadata_or_half_close_queued_ DCHECK, must
+  // return an ok() no-op (became_writable=false), and must not enqueue into
+  // `queue_` (verified by dequeue below).
+  EnqueueTrailingMetadataAndCheckSuccess(
+      stream_data_queue, TestServerTrailingMetadata(),
+      /*expected_writeable_state=*/false,
+      /*expected_priority=*/WritableStreamPriority::kStreamClosed);
+  // Simulates another error path calling EnqueueResetStream before dequeue:
+  // must return an ok() no-op (became_writable=false) without overwriting
+  // kQueuedWithTrailingMetadata with kQueued (which would drop the synthetic
+  // trailing HEADERS frame on dequeue below).
+  EnqueueResetStreamAndCheckSuccess(
+      stream_data_queue, /*expected_writeable_state=*/false,
+      /*expected_priority=*/WritableStreamPriority::kStreamClosed);
+
+  // Dequeue emits only trailing HEADERS (no :status/content-type) + RST_STREAM.
+  ServerMetadataHandle expected_md = ServerMetadataFromStatus(
+      absl::ResourceExhaustedError("SERVER: Received message larger than max"));
+  SliceBuffer expected_header_payload;
+  ASSERT_TRUE(expected_encoder.EncodeRawHeaders(
+      *expected_md, expected_header_payload, kAllowTrueBinaryMetadataSetting));
+  std::vector<Http2Frame> expected_abort_frames;
+  expected_abort_frames.emplace_back(
+      Http2HeaderFrame{/*stream_id=*/1, /*end_headers=*/true,
+                       /*end_stream=*/true,
+                       std::move(expected_header_payload)});
+  expected_abort_frames.emplace_back(Http2RstStreamFrame{
+      /*stream_id=*/1,
+      Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError)});
+
+  DequeueAndCheckSuccess(
+      stream_data_queue, std::move(expected_abort_frames), encoder,
+      /*can_send_reset_stream=*/true,
+      /*expected_flags=*/
+      (DequeueFlags::kAbortTrailingMetadataDequeued |
+       DequeueFlags::kResetStreamDequeued),
+      /*max_tokens=*/0u, kMaxFrameLength, /*flow_control_tokens_consumed=*/0u,
+      /*expected_writable_state=*/false, /*stream_fc_tokens=*/0u);
+  EXPECT_TRUE(stream_data_queue->TestOnlyIsEmpty());
+}
+
+TEST_P(StreamDataQueueTest,
+       ServerAbortWithTrailingMetadataAddsTrailersOnlyHeaders) {
+  // Verifies that when initial metadata was queued but never dequeued,
+  // EnqueueResetWithTrailingMetadata discards it and emits a Trailers-Only
+  // HEADERS frame with :status: 200 and content-type: application/grpc.
+  HPackCompressor encoder;
+  HPackCompressor expected_encoder;
+  constexpr uint32_t kMaxFrameLength = 1024u;
+
+  RefCountedPtr<StreamDataQueue<ServerMetadataHandle>> stream_data_queue =
+      MakeRefCounted<StreamDataQueue<ServerMetadataHandle>>(
+          GetArena(), /*is_client=*/false, /*queue_size=*/100);
+  stream_data_queue->SetStreamId(/*stream_id=*/1,
+                                 kAllowTrueBinaryMetadataSetting);
+
+  EnqueueInitialMetadataAndCheckSuccess(
+      stream_data_queue, TestServerInitialMetadata(),
+      /*expected_writeable_state=*/true,
+      /*expected_priority=*/WritableStreamPriority::kDefault);
+
+  auto abort_result = stream_data_queue->EnqueueResetWithTrailingMetadata(
+      ServerMetadataFromStatus(absl::ResourceExhaustedError("too large")),
+      Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kEnhanceYourCalm));
+  EXPECT_TRUE(abort_result.enqueued);
+  EXPECT_FALSE(abort_result.writability.became_writable);
+  EXPECT_EQ(abort_result.writability.priority,
+            WritableStreamPriority::kStreamClosed);
+
+  ServerMetadataHandle expected_md =
+      ServerMetadataFromStatus(absl::ResourceExhaustedError("too large"));
+  expected_md->Set(HttpStatusMetadata(), 200);
+  expected_md->Set(ContentTypeMetadata(),
+                   ContentTypeMetadata::kApplicationGrpc);
+  SliceBuffer expected_header_payload;
+  ASSERT_TRUE(expected_encoder.EncodeRawHeaders(
+      *expected_md, expected_header_payload, kAllowTrueBinaryMetadataSetting));
+  std::vector<Http2Frame> expected_frames;
+  expected_frames.emplace_back(
+      Http2HeaderFrame{/*stream_id=*/1, /*end_headers=*/true,
+                       /*end_stream=*/true,
+                       std::move(expected_header_payload)});
+  expected_frames.emplace_back(Http2RstStreamFrame{
+      /*stream_id=*/1,
+      Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError)});
+
+  DequeueAndCheckSuccess(
+      stream_data_queue, std::move(expected_frames), encoder,
+      /*can_send_reset_stream=*/true,
+      /*expected_flags=*/
+      (DequeueFlags::kAbortTrailingMetadataDequeued |
+       DequeueFlags::kResetStreamDequeued),
+      /*max_tokens=*/0u, kMaxFrameLength, /*flow_control_tokens_consumed=*/0u,
+      /*expected_writable_state=*/false);
+  EXPECT_TRUE(stream_data_queue->TestOnlyIsEmpty());
+}
+
+TEST_P(StreamDataQueueTest,
+       ServerAbortWithTrailingMetadataWakesBlockedEnqueueMessage) {
+  // Verifies that clearing a full queue in EnqueueResetWithTrailingMetadata
+  // wakes a producer suspended in EnqueueMessage so it exits cleanly.
+  RefCountedPtr<StreamDataQueue<ServerMetadataHandle>> stream_data_queue =
+      MakeRefCounted<StreamDataQueue<ServerMetadataHandle>>(
+          GetArena(), /*is_client=*/false, /*queue_size=*/10);
+  stream_data_queue->SetStreamId(/*stream_id=*/1,
+                                 kAllowTrueBinaryMetadataSetting);
+  EnqueueInitialMetadataAndCheckSuccess(
+      stream_data_queue, TestServerInitialMetadata(),
+      /*expected_writeable_state=*/true,
+      /*expected_priority=*/WritableStreamPriority::kDefault);
+  // First message (10 bytes + 5-byte gRPC header = 15 tokens) does NOT block
+  // even though 15 > queue_size (10): SimpleQueue::PollEnqueue() always admits
+  // an enqueue when tokens_consumed_ == 0 (initial metadata takes 0 tokens).
+  // This fills the queue (tokens_consumed_ = 15) so the second enqueue blocks.
+  // expected_writeable_state checks became_writable (false because initial
+  // metadata already transitioned the queue to writable).
+  EnqueueMessageAndCheckSuccess(
+      stream_data_queue,
+      TestMessage(SliceBuffer(Slice::ZeroContentsWithLength(10)), 0),
+      /*expected_writeable_state=*/false,
+      /*expected_priority=*/WritableStreamPriority::kDefault);
+
+  StrictMock<MockFunction<void(absl::Status)>> on_done;
+  EXPECT_CALL(on_done, Call(absl::OkStatus()));
+  // This second EnqueueMessage (15 tokens) is the one that blocks:
+  // tokens_consumed_ is now 15 (non-zero) and exceeds queue_size (10), so
+  // PollEnqueue() saves `waker_` and returns Pending{} until
+  // EnqueueResetWithTrailingMetadata() clears the queue and wakes it (on
+  // re-poll, IsEnqueueClosed() is true, so it resolves cleanly).
+  GetParty()->Spawn(
+      "BlockedEnqueue",
+      [stream_data_queue]() {
+        return Map(
+            stream_data_queue->EnqueueMessage(
+                TestMessage(SliceBuffer(Slice::ZeroContentsWithLength(10)), 0)),
+            [](absl::StatusOr<
+                StreamDataQueue<ServerMetadataHandle>::StreamWritabilityUpdate>
+                   result) {
+              EXPECT_TRUE(result.ok());
+              EXPECT_FALSE(result->became_writable);
+              EXPECT_EQ(result->priority,
+                        WritableStreamPriority::kStreamClosed);
+              return absl::OkStatus();
+            });
+      },
+      [&on_done](absl::Status status) { on_done.Call(status); });
+
+  event_engine()->TickUntilIdle();
+  auto abort_result = stream_data_queue->EnqueueResetWithTrailingMetadata(
+      ServerMetadataFromStatus(absl::ResourceExhaustedError("too large")),
+      Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kEnhanceYourCalm));
+  EXPECT_TRUE(abort_result.enqueued);
+  event_engine()->TickUntilIdle();
+}
+
 INSTANTIATE_TEST_SUITE_P(StreamDataQueueTest, StreamDataQueueTest,
                          ::testing::Bool());
 

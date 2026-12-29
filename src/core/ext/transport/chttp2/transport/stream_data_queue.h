@@ -32,6 +32,7 @@
 #include <variant>
 
 #include "src/core/call/message.h"
+#include "src/core/call/metadata_batch.h"
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/header_assembler.h"
 #include "src/core/ext/transport/chttp2/transport/hpack_encoder.h"
@@ -107,7 +108,15 @@ class SimpleQueue {
   void Clear() {
     while (queue_.Pop().has_value()) {
     }
+    tokens_consumed_ = 0;
     GRPC_DCHECK(IsEmpty());
+  }
+
+  // Clears the queue, resets consumed tokens, and returns any pending producer
+  // waker so the caller can invoke Wakeup() after releasing external locks.
+  Waker ClearAndTakeWaker() {
+    Clear();
+    return std::move(waker_);
   }
 
   std::optional<uint32_t> GetNextEntryTokens() {
@@ -214,6 +223,9 @@ class DequeueFlags {
   static constexpr uint8_t kInitialMetadataDequeued = 0x04u;
   static constexpr uint8_t kMessageDequeued = 0x08u;
   static constexpr uint8_t kTrailingMetadataDequeued = 0x10u;
+  // Set instead of kTrailingMetadataDequeued for transport-initiated abort
+  // trailers (not synchronized through CallSpine).
+  static constexpr uint8_t kAbortTrailingMetadataDequeued = 0x20u;
 
   DequeueFlags() = default;
 
@@ -230,6 +242,9 @@ class DequeueFlags {
   bool IsTrailingMetadataDequeued() const {
     return (flags_ & kTrailingMetadataDequeued) != 0u;
   }
+  bool IsAbortTrailingMetadataDequeued() const {
+    return (flags_ & kAbortTrailingMetadataDequeued) != 0u;
+  }
 
   bool operator==(uint8_t flags) const { return flags_ == flags; }
 
@@ -242,6 +257,9 @@ class DequeueFlags {
   void set_initial_metadata_dequeued() { flags_ |= kInitialMetadataDequeued; }
   void set_message_dequeued() { flags_ |= kMessageDequeued; }
   void set_trailing_metadata_dequeued() { flags_ |= kTrailingMetadataDequeued; }
+  void set_abort_trailing_metadata_dequeued() {
+    flags_ |= kAbortTrailingMetadataDequeued;
+  }
 
   uint8_t flags_ = 0u;
 };
@@ -441,6 +459,50 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
         WritableStreamPriority::kStreamClosed);
   }
 
+  struct ResetWithTrailingMetadataResult {
+    bool enqueued = false;
+    StreamWritabilityUpdate writability;
+  };
+
+  // Server-only: aborts the stream by discarding any unsent queued entries,
+  // closing further enqueues, and scheduling `metadata` (with :status and
+  // content-type added if initial metadata has not been sent) followed by
+  // RST_STREAM(NO_ERROR). If reset/trailing metadata has already been queued or
+  // dequeued, returns `enqueued = false` without modifying state.
+  // Safe to call concurrently with the call party.
+  ResetWithTrailingMetadataResult EnqueueResetWithTrailingMetadata(
+      MetadataHandle&& metadata, const uint32_t fallback_error_code) {
+    Waker waker;
+    ResetWithTrailingMetadataResult result;
+    {
+      MutexLock lock(mu_);
+      GRPC_DCHECK(!is_client_);
+      GRPC_DCHECK(metadata != nullptr);
+
+      if (GPR_UNLIKELY(IsEnqueueClosed())) {
+        GRPC_STREAM_DATA_QUEUE_DEBUG << "Enqueue closed.";
+        return {/*enqueued=*/false,
+                {/*became_writable=*/false,
+                 WritableStreamPriority::kStreamClosed}};
+      }
+
+      waker = queue_.ClearAndTakeWaker();
+      abort_trailing_metadata_ = std::move(metadata);
+      reset_stream_state_ = ResetStreamState::kQueuedWithTrailingMetadata;
+      reset_stream_error_code_ = fallback_error_code;
+      // Pass became_non_empty=true because queued data was discarded and
+      // trailing HEADERS + RST_STREAM do not consume stream flow-control
+      // tokens, so a stream previously stalled on stream flow control must
+      // transition back to writable.
+      result = {/*enqueued=*/true,
+                UpdateWritableStateAndPriorityEnqueueLocked(
+                    /*became_non_empty=*/true,
+                    WritableStreamPriority::kStreamClosed)};
+    }
+    waker.Wakeup();
+    return result;
+  }
+
   // Enqueue Reset Stream.
   // 1. This function is thread safe.
   // 2. ResetStream frame can be enqueued at any point after the creation of the
@@ -497,6 +559,10 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
     bool IsTrailingMetadataDequeued() const {
       return flags.IsTrailingMetadataDequeued();
     }
+
+    bool IsAbortTrailingMetadataDequeued() const {
+      return flags.IsAbortTrailingMetadataDequeued();
+    }
   };
 
   // TODO(akshitpatel) : [PH2][P4] : Measure the performance of this function
@@ -538,8 +604,8 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
     // If a reset stream is queued, we do not want to send any more frames. Any
     // metadata enqueued has not reached HPACK encoder, so it is safe to drop
     // all frames.
-    if (std::optional<DequeueResult> result =
-            HandleResetStreamLocked(can_send_reset_stream, frame_sender)) {
+    if (std::optional<DequeueResult> result = HandleResetStreamLocked(
+            can_send_reset_stream, max_frame_length, encoder, frame_sender)) {
       return std::move(*result);
     }
 
@@ -884,7 +950,8 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
   // DequeueResult. Otherwise, it returns std::nullopt.
   // This function must be called with mu_ held.
   std::optional<DequeueResult> HandleResetStreamLocked(
-      const bool can_send_reset_stream, FrameSender& frame_sender)
+      const bool can_send_reset_stream, const uint32_t max_frame_length,
+      HPackCompressor& encoder, FrameSender& frame_sender)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     switch (reset_stream_state_) {
       case ResetStreamState::kDequeued:
@@ -911,6 +978,59 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
         return DequeueResult{is_writable_, priority_,
                              /*flow_control_tokens_consumed=*/0u, flags};
       }
+      case ResetStreamState::kQueuedWithTrailingMetadata: {
+        GRPC_STREAM_DATA_QUEUE_DEBUG
+            << "Reset stream with trailing metadata is queued. Skipping any "
+               "remaining unsent frames.";
+        is_writable_ = false;
+        DequeueFlags flags;
+        MetadataHandle trailing_metadata = std::move(abort_trailing_metadata_);
+        GRPC_DCHECK(queue_.IsEmpty());
+        queue_.Clear();
+        message_disassembler_.Clear();
+        GRPC_DCHECK_EQ(initial_metadata_disassembler_.GetBufferedLength(), 0u);
+        if (can_send_reset_stream) {
+          if (GPR_LIKELY(trailing_metadata != nullptr)) {
+            if (!initial_metadata_disassembler_.HasSentHeaderFrame()) {
+              trailing_metadata->Set(HttpStatusMetadata(), 200);
+              trailing_metadata->Set(ContentTypeMetadata(),
+                                     ContentTypeMetadata::kApplicationGrpc);
+            }
+            if (GPR_LIKELY(trailing_metadata_disassembler_.PrepareForSending(
+                    std::move(trailing_metadata), encoder))) {
+              while (trailing_metadata_disassembler_.HasMoreData()) {
+                bool is_end_headers = false;
+                frame_sender.AddRegularFrame(
+                    trailing_metadata_disassembler_.GetNextFrame(
+                        max_frame_length, is_end_headers));
+              }
+              // Use kAbortTrailingMetadataDequeued rather than
+              // kTrailingMetadataDequeued because these trailers are enqueued
+              // directly from the transport party without synchronizing with
+              // CallSpine (so callers must not read CallTracer from the arena).
+              flags.set_abort_trailing_metadata_dequeued();
+              frame_sender.AddRegularFrame(Http2RstStreamFrame{
+                  stream_id_,
+                  Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kNoError)});
+              flags.set_reset_stream_dequeued();
+            } else {
+              LOG(ERROR) << "Failed to encode abort trailing metadata for "
+                            "stream_id="
+                         << stream_id_ << "; sending RST_STREAM instead.";
+              frame_sender.AddRegularFrame(
+                  Http2RstStreamFrame{stream_id_, reset_stream_error_code_});
+              flags.set_reset_stream_dequeued();
+            }
+          } else {
+            frame_sender.AddRegularFrame(
+                Http2RstStreamFrame{stream_id_, reset_stream_error_code_});
+            flags.set_reset_stream_dequeued();
+          }
+        }
+        reset_stream_state_ = ResetStreamState::kDequeued;
+        return DequeueResult{is_writable_, priority_,
+                             /*flow_control_tokens_consumed=*/0u, flags};
+      }
       case ResetStreamState::kNotQueued:
         return std::nullopt;
       default:
@@ -925,6 +1045,7 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
       case ResetStreamState::kNotQueued:
         return false;
       case ResetStreamState::kQueued:
+      case ResetStreamState::kQueuedWithTrailingMetadata:
       case ResetStreamState::kDequeued:
         // This can happen when the transport tries to close the stream and the
         // stream is cancelled from the call stack.
@@ -946,6 +1067,7 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
   enum class ResetStreamState : uint8_t {
     kNotQueued = 0,
     kQueued,
+    kQueuedWithTrailingMetadata,
     kDequeued,
   };
 
@@ -967,6 +1089,7 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
       WritableStreamPriority::kDefault;
   uint32_t reset_stream_error_code_ ABSL_GUARDED_BY(mu_) =
       static_cast<uint32_t>(Http2ErrorCode::kNoError);
+  MetadataHandle abort_trailing_metadata_ ABSL_GUARDED_BY(mu_);
 
   // Accessed only during dequeue.
   HeaderDisassembler initial_metadata_disassembler_;

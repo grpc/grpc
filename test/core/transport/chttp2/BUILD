@@ -1139,6 +1139,7 @@ grpc_cc_test(
         "//:grpc",
         "//:grpc_base",
         "//:grpc_transport_chttp2",
+        "//:hpack_encoder",
         "//:orphanable",
         "//:ref_counted_ptr",
         "//src/core:arena",

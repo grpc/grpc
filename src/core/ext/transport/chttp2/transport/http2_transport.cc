@@ -55,6 +55,7 @@
 #include "src/core/lib/event_engine/tcp_socket_utils.h"
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/transport/message_size_service_config.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/match.h"
 #include "src/core/util/ref_counted_ptr.h"
@@ -112,7 +113,10 @@ std::string TransportChannelArgs::DebugString() const {
       " initial_sequence_number: ", initial_sequence_number,
       " test_only_ack_pings: ", test_only_ack_pings,
       " max_concurrent_streams_overload_protection: ",
-      max_concurrent_streams_overload_protection);
+      max_concurrent_streams_overload_protection, " max_recv_message_length: ",
+      max_recv_message_length.has_value()
+          ? absl::StrCat(*max_recv_message_length)
+          : "unlimited");
 }
 
 void ReadChannelArgs(const ChannelArgs& channel_args,
@@ -170,6 +174,8 @@ void ReadChannelArgs(const ChannelArgs& channel_args,
 
   args.test_only_ack_pings =
       channel_args.GetBool("grpc.http2.ack_pings").value_or(kDefaultAckPings);
+
+  args.max_recv_message_length = GetMaxRecvSizeFromChannelArgs(channel_args);
 
   GRPC_HTTP2_COMMON_DLOG << "ChannelArgs: " << args.DebugString();
 }
@@ -518,6 +524,20 @@ StatusFlag TarpitManager::StartTarpitTrailers(const uint32_t stream_id,
 StreamStateChange TarpitManager::OnTarpit(Stream& stream, absl::Status status) {
   stream.SetTarpitActive();
   return stream.OnInitiateReset(std::move(status));
+}
+
+StreamStateChange TarpitManager::StartTarpitAbortTrailers(
+    Stream& stream, ServerMetadataHandle metadata, absl::Status status,
+    const uint32_t fallback_error_code) {
+  GRPC_DCHECK(allow_tarpit_);
+  GRPC_DCHECK_NE(stream.GetStreamId(), kInvalidStreamId);
+  const Timestamp expire_time = Timestamp::Now() + GetTarpitDuration();
+  TarpitEntry entry = TarpitEntry::CreateOutgoingTrailingMetadata(
+      stream.GetStreamId(), std::move(metadata), expire_time,
+      /*abort_stream=*/true, fallback_error_code);
+  const StreamStateChange change = OnTarpit(stream, std::move(status));
+  AddToQueue(std::move(entry));
+  return change;
 }
 
 void TarpitManager::AddToQueue(TarpitEntry&& entry) {

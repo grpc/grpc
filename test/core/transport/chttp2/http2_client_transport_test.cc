@@ -2414,6 +2414,69 @@ TEST_F(Http2ClientTransportTest,
             static_cast<int64_t>(kGoawaySendTimeoutSeconds) * 1000);
 }
 
+TEST_F(Http2ClientTransportTest, RejectsOversizedPartialResponseMessage) {
+  // Verifies that Http2ClientTransport rejects a response whose declared gRPC
+  // message length exceeds GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH as soon as the
+  // 5-byte header arrives, sending RST_STREAM(ENHANCE_YOUR_CALM) and surfacing
+  // RESOURCE_EXHAUSTED with the expected CLIENT error message.
+  ExecCtx ctx;
+  InitTransport(GetChannelArgs()
+                    .Set(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH, 5)
+                    .Set(GRPC_ARG_HTTP2_BDP_PROBE, false));
+  SpawnTransportLoopsAndExchangeSettings();
+
+  SliceBuffer raw_data;
+  AppendGrpcHeaderToSliceBuffer(raw_data, /*flags=*/0, /*length=*/100);
+  raw_data.Append(Slice::FromCopiedString("ab"));
+
+  std::shared_ptr<EventSequenceEndpoint::Step> step = endpoint()->NewStep();
+  step->ThenExpectWrite({
+      helper_.SerializedHeaderFrame(std::string(kPathDemoServiceStep.begin(),
+                                                kPathDemoServiceStep.end())),
+  });
+  step->ThenPerformRead({
+      helper_.SerializedHeaderFrame(
+          std::string(kPathDemoServiceStep.begin(), kPathDemoServiceStep.end()),
+          /*stream_id=*/1, /*end_headers=*/true, /*end_stream=*/false),
+      helper_.SerializedRawDataFrame(std::move(raw_data), /*stream_id=*/1,
+                                     /*end_stream=*/false),
+  });
+  step->ThenExpectWrite({
+      helper_.SerializedWindowUpdateFrame(/*stream_id=*/0, /*increment=*/7),
+      helper_.SerializedResetStreamFrame(
+          /*stream_id=*/1,
+          Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kEnhanceYourCalm)),
+  });
+
+  CallInitiator initiator = StartCall(TestInitialMetadata());
+  StrictMock<MockFunction<void()>> on_done;
+  EXPECT_CALL(on_done, Call());
+  initiator.SpawnInfallible("test-wait", [initiator, &on_done]() mutable {
+    return Seq(initiator.PullServerTrailingMetadata(),
+               [&on_done](ServerMetadataHandle metadata) mutable {
+                 EXPECT_EQ(metadata->get(GrpcStatusMetadata()),
+                           GRPC_STATUS_RESOURCE_EXHAUSTED);
+                 const Slice* msg = metadata->get_pointer(GrpcMessageMetadata());
+                 EXPECT_NE(msg, nullptr);
+                 if (msg != nullptr) {
+                   EXPECT_EQ(msg->as_string_view(),
+                             "CLIENT: Received message larger than max "
+                             "(100 vs. 5)");
+                 }
+                 on_done.Call();
+                 return Empty{};
+               });
+  });
+
+  step->Wait();
+  event_engine()->Tick();
+
+  std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get());
+  teardown_step->Wait();
+}
+
 // TODO(tjagtap) : [PH2][P4] Write tests similar to
 // TestHeaderDataHeaderFrameOrder for Continuation frame read.
 

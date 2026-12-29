@@ -64,20 +64,25 @@ void TestMaxMessageLengthOnServerOnRequest(CoreEnd2endTest& test) {
   auto c = test.NewClientCall("/service/method").Create();
   IncomingStatusOnClient server_status;
   IncomingMetadata server_initial_metadata;
-  c.NewBatch(1)
-      .SendInitialMetadata({})
+  // Wait for the server to accept the call before sending the oversized
+  // message; transports that enforce max receive message length on the read
+  // path (such as PH2) reject the stream immediately and may cancel the call
+  // before RequestCall completes if headers and data are sent together.
+  c.NewBatch(1).SendInitialMetadata({});
+  auto s = test.RequestCall(101);
+  test.Expect(1, true);
+  test.Expect(101, true);
+  test.Step();
+  c.NewBatch(2)
       .SendMessage(GetTooLargeMessage())
       .SendCloseFromClient()
       .RecvInitialMetadata(server_initial_metadata)
       .RecvStatusOnClient(server_status);
-  auto s = test.RequestCall(101);
-  test.Expect(101, true);
-  test.Step();
   IncomingCloseOnServer client_close;
   IncomingMessage client_message;
   s.NewBatch(102).RecvCloseOnServer(client_close).RecvMessage(client_message);
   test.Expect(102, true);
-  test.Expect(1, true);
+  test.Expect(2, true);
   test.Step();
   EXPECT_EQ(s.method(), "/service/method");
   EXPECT_TRUE(client_close.was_cancelled());
@@ -304,15 +309,20 @@ CORE_END2END_TEST(Http2Tests,
   auto c = NewClientCall("/service/method").Create();
   IncomingStatusOnClient server_status;
   IncomingMetadata server_initial_metadata;
-  c.NewBatch(1)
-      .SendInitialMetadata({{"grpc-internal-encoding-request", "gzip"}})
+  // Accept the call before sending the oversized compressed message so
+  // transports enforcing the limit on the read path do not cancel it before
+  // RequestCall completes.
+  c.NewBatch(1).SendInitialMetadata(
+      {{"grpc-internal-encoding-request", "gzip"}});
+  auto s = RequestCall(101);
+  Expect(1, true);
+  Expect(101, true);
+  Step();
+  c.NewBatch(2)
       .SendMessage(std::string(1024, 'a'))
       .SendCloseFromClient()
       .RecvInitialMetadata(server_initial_metadata)
       .RecvStatusOnClient(server_status);
-  auto s = RequestCall(101);
-  Expect(101, true);
-  Step();
   IncomingMessage client_message;
   IncomingCloseOnServer client_close;
   s.NewBatch(102).RecvMessage(client_message);
@@ -322,7 +332,7 @@ CORE_END2END_TEST(Http2Tests,
   // test we have for failing a receive operation in a batch.
   Expect(102, false);
   Expect(103, true);
-  Expect(1, true);
+  Expect(2, true);
   Step();
   EXPECT_EQ(s.method(), "/service/method");
   EXPECT_TRUE(client_close.was_cancelled());

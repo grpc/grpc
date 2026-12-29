@@ -150,6 +150,7 @@ struct TransportChannelArgs {
   uint32_t max_header_list_size_soft_limit;
   int max_usable_hpack_table_size;
   int initial_sequence_number;
+  std::optional<uint32_t> max_recv_message_length;
 
   std::string DebugString() const;
 };
@@ -277,6 +278,8 @@ class TarpitEntry {
 
   struct OutgoingTrailingMetadataPayload {
     ServerMetadataHandle metadata;
+    bool abort_stream = false;
+    uint32_t fallback_error_code = 0;
   };
 
   TarpitEntry(TarpitEntry&&) = default;
@@ -298,10 +301,13 @@ class TarpitEntry {
   }
   static TarpitEntry CreateOutgoingTrailingMetadata(
       const uint32_t stream_id, ServerMetadataHandle metadata,
-      const Timestamp expire_time) {
-    return TarpitEntry(stream_id,
-                       OutgoingTrailingMetadataPayload{std::move(metadata)},
-                       expire_time);
+      const Timestamp expire_time, const bool abort_stream = false,
+      const uint32_t fallback_error_code = 0) {
+    return TarpitEntry(
+        stream_id,
+        OutgoingTrailingMetadataPayload{std::move(metadata), abort_stream,
+                                        fallback_error_code},
+        expire_time);
   }
 
   Timestamp GetExpireTime() const { return expire_time_; }
@@ -435,6 +441,13 @@ class TarpitManager {
   // Marks `stream` as tarpitted, closes reads, and cancels the call with
   // non-OK `status`.
   StreamStateChange OnTarpit(Stream& stream, absl::Status status);
+
+  // Synchronously marks `stream` as tarpitted, closes reads, cancels the call,
+  // and queues delayed abort trailing metadata on the transport party.
+  StreamStateChange StartTarpitAbortTrailers(Stream& stream,
+                                             ServerMetadataHandle metadata,
+                                             absl::Status status,
+                                             uint32_t fallback_error_code);
 
   // Tradeoff note: If one tarpit entry has shorter tarpit time than its
   // previous entry, the entry will be stalled. This is intentional to avoid

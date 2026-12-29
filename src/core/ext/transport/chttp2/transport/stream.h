@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -303,6 +304,16 @@ class Stream : public RefCounted<Stream> {
     return data_queue_->EnqueueResetStream(error_code);
   }
 
+  auto EnqueueResetWithTrailingMetadata(ServerMetadataHandle&& metadata,
+                                        const uint32_t fallback_error_code) {
+    GRPC_HTTP2_STREAM_LOG << "Stream::EnqueueResetWithTrailingMetadata"
+                          << " with fallback_error_code = "
+                          << fallback_error_code;
+    GRPC_DCHECK(is_server()) << "Only supported for server";
+    return data_queue_->EnqueueResetWithTrailingMetadata(std::move(metadata),
+                                                         fallback_error_code);
+  }
+
   // Called from the transport party
   auto DequeueFrames(const uint32_t tokens,
                      const uint32_t stream_flow_control_tokens,
@@ -556,6 +567,18 @@ class Stream : public RefCounted<Stream> {
   bool HasRecordedHttpStart() const { return did_record_http_start_; }
   void MarkHttpStartRecorded() { did_record_http_start_ = true; }
 
+  // Written once on the call party before EnqueueInitialMetadata() on the
+  // client, and read on the transport party during ExtractMessage().
+  void SetMaxRecvMessageLength(
+      const std::optional<uint32_t> max_recv_message_length) {
+    max_recv_message_length_ = max_recv_message_length;
+  }
+
+  GPR_ATTRIBUTE_ALWAYS_INLINE_FUNCTION std::optional<uint32_t>
+  GetMaxRecvMessageLength() const {
+    return max_recv_message_length_;
+  }
+
  private:
   void InitializeStream(const bool allow_true_binary_metadata_peer) {
     GRPC_HTTP2_STREAM_LOG << "Stream::InitializeStream stream_id="
@@ -581,6 +604,7 @@ class Stream : public RefCounted<Stream> {
 
   StreamState state_;
   uint32_t stream_id_ = kInvalidStreamId;
+  std::optional<uint32_t> max_recv_message_length_;
   bool did_receive_initial_metadata_ = false;
   bool did_receive_trailing_metadata_ = false;
   bool did_push_server_trailing_metadata_ = false;
