@@ -78,9 +78,7 @@ zval *grpc_parse_metadata_array(grpc_metadata_array
     key_len = GRPC_SLICE_LENGTH(elem->key);
     str_key = ecalloc(key_len + 1, sizeof(char));
     memcpy(str_key, GRPC_SLICE_START_PTR(elem->key), key_len);
-    str_val = ecalloc(GRPC_SLICE_LENGTH(elem->value) + 1, sizeof(char));
-    memcpy(str_val, GRPC_SLICE_START_PTR(elem->value),
-           GRPC_SLICE_LENGTH(elem->value));
+    str_val = (char *)GRPC_SLICE_START_PTR(elem->value);
     if (php_grpc_zend_hash_find(array_hash, str_key, key_len, (void **)&data)
         == SUCCESS) {
       if (Z_TYPE_P(data) != IS_ARRAY) {
@@ -92,7 +90,6 @@ zval *grpc_parse_metadata_array(grpc_metadata_array
                              "Metadata hash somehow contains wrong types.",
                              1 TSRMLS_CC);
         efree(str_key);
-        efree(str_val);
         PHP_GRPC_FREE_STD_ZVAL(array);
         return NULL;
       }
@@ -108,7 +105,6 @@ zval *grpc_parse_metadata_array(grpc_metadata_array
       PHP_GRPC_FREE_STD_ZVAL(inner_array);
     }
     efree(str_key);
-    efree(str_val);
   }
   return array;
 }
