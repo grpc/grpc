@@ -21,6 +21,7 @@
 #include <grpc/support/port_platform.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -48,6 +49,16 @@ class Http2SettingsManager {
   // Before the first SETTINGS ACK frame is received acked_ will hold the
   // default values.
   const Http2Settings& acked() const { return acked_; }
+  // Hard limit for incoming metadata. This is a local resource-protection
+  // bound, not a peer-visible flow-control setting: enforcing only the
+  // ACKed value lets a peer that never ACKs our SETTINGS frame keep the
+  // 16 MiB default instead of the configured limit (16 KiB by default)
+  // for the lifetime of the connection. Enforce the stricter of the
+  // configured (local) and ACKed values from the first frame.
+  uint32_t max_header_list_size_hard_limit() const {
+    return std::min(local_.max_header_list_size(),
+                    acked_.max_header_list_size());
+  }
   const Http2Settings& peer() const { return peer_; }
 
   channelz::PropertyGrid ChannelzProperties() const {
