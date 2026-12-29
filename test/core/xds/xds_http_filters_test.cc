@@ -707,11 +707,11 @@ TEST_P(XdsRbacFilterConfigTest, ParseAllPermissionTypes) {
   string_matcher->mutable_safe_regex()->set_regex("regex_match");
   // destination IP match with prefix len
   auto* cidr_range = policy.add_permissions()->mutable_destination_ip();
-  cidr_range->set_address_prefix("127.0.0");
+  cidr_range->set_address_prefix("127.0.0.0");
   cidr_range->mutable_prefix_len()->set_value(24);
   // destination IP match
   cidr_range = policy.add_permissions()->mutable_destination_ip();
-  cidr_range->set_address_prefix("10.0.0");
+  cidr_range->set_address_prefix("10.0.0.0");
   // destination port match
   policy.add_permissions()->set_destination_port(1234);
   // metadata match
@@ -766,9 +766,9 @@ TEST_P(XdsRbacFilterConfigTest, ParseAllPermissionTypes) {
             // path regex match
             "{path=StringMatcher{safe_regex=regex_match}}, "
             // destination IP match with prefix len
-            "{dest_ip=CidrRange{address_prefix=127.0.0,prefix_len=24}}, "
+            "{dest_ip=CidrRange{address_prefix=127.0.0.0,prefix_len=24}}, "
             // destination IP match
-            "{dest_ip=CidrRange{address_prefix=10.0.0,prefix_len=0}}, "
+            "{dest_ip=CidrRange{address_prefix=10.0.0.0,prefix_len=0}}, "
             // destination port match
             "{dest_port=1234}, "
             // metadata match
@@ -906,13 +906,13 @@ TEST_P(XdsRbacFilterConfigTest, ParseAllPrincipalTypes) {
   string_matcher->set_exact("exact_match");
   // source IP
   auto* cidr_range = policy.add_principals()->mutable_source_ip();
-  cidr_range->set_address_prefix("127.0.0");
+  cidr_range->set_address_prefix("127.0.0.0");
   // direct remote IP
   cidr_range = policy.add_principals()->mutable_direct_remote_ip();
-  cidr_range->set_address_prefix("127.0.1");
+  cidr_range->set_address_prefix("127.0.1.0");
   // remote IP
   cidr_range = policy.add_principals()->mutable_remote_ip();
-  cidr_range->set_address_prefix("127.0.2");
+  cidr_range->set_address_prefix("127.0.2.0");
   // header match
   // (not testing all possible header matchers here, since they're
   // covered in the AllPermissionTypes test above)
@@ -946,12 +946,12 @@ TEST_P(XdsRbacFilterConfigTest, ParseAllPrincipalTypes) {
             // authenticated principal name
             "{principal_name=StringMatcher{exact=exact_match}}, "
             // source IP match
-            "{source_ip=CidrRange{address_prefix=127.0.0,prefix_len=0}}, "
+            "{source_ip=CidrRange{address_prefix=127.0.0.0,prefix_len=0}}, "
             // direct remote IP
             "{direct_remote_ip="
-            "CidrRange{address_prefix=127.0.1,prefix_len=0}}, "
+            "CidrRange{address_prefix=127.0.1.0,prefix_len=0}}, "
             // remote IP
-            "{remote_ip=CidrRange{address_prefix=127.0.2,prefix_len=0}}, "
+            "{remote_ip=CidrRange{address_prefix=127.0.2.0,prefix_len=0}}, "
             // header exact match with invert
             "{header=HeaderMatcher{header_name1 "
             "StringMatcher{exact=exact_match}}}, "
@@ -1341,6 +1341,49 @@ TEST_P(XdsRbacFilterConfigTest, ParseInvalidStringMatchers) {
                    FieldPrefix(),
                    ".rules.policies[policy_name].principals[0].url_path.path "
                    "error:field not present]"))
+      << status;
+}
+
+TEST_P(XdsRbacFilterConfigTest, ParseInvalidCidrRanges) {
+  RBAC rbac;
+  auto* rules = rbac.mutable_rules();
+  rules->set_action(rules->DENY);
+  auto& policy = (*rules->mutable_policies())["policy_name"];
+  auto* cidr_range = policy.add_permissions()->mutable_destination_ip();
+  cidr_range->set_address_prefix("127.0.0");
+  cidr_range->mutable_prefix_len()->set_value(24);
+  cidr_range = policy.add_principals()->mutable_source_ip();
+  cidr_range->set_address_prefix("10.0.0.0/8");
+  cidr_range = policy.add_principals()->mutable_direct_remote_ip();
+  cidr_range->set_address_prefix("foobar");
+  cidr_range = policy.add_principals()->mutable_not_id()->mutable_remote_ip();
+  cidr_range->set_address_prefix("");
+  auto config = ParseConfig(rbac);
+  absl::Status status = errors_.status(absl::StatusCode::kInvalidArgument,
+                                       "errors validating filter config");
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(status.message(),
+            absl::StrCat("errors validating filter config: ["
+                         "field:",
+                         FieldPrefix(),
+                         ".rules.policies[policy_name].permissions[0]"
+                         ".destination_ip.address_prefix "
+                         "error:Failed to parse address:127.0.0:0; "
+                         "field:",
+                         FieldPrefix(),
+                         ".rules.policies[policy_name].principals[0]"
+                         ".source_ip.address_prefix "
+                         "error:Failed to parse address:10.0.0.0/8:0; "
+                         "field:",
+                         FieldPrefix(),
+                         ".rules.policies[policy_name].principals[1]"
+                         ".direct_remote_ip.address_prefix "
+                         "error:Failed to parse address:foobar:0; "
+                         "field:",
+                         FieldPrefix(),
+                         ".rules.policies[policy_name].principals[2].not_id"
+                         ".remote_ip.address_prefix "
+                         "error:Failed to parse address::0]"))
       << status;
 }
 
