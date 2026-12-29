@@ -467,12 +467,13 @@ bool HasRejectedRefreshTokenUniverseDomain(const Json& json) {
   auto ud_it = json.object().find("universe_domain");
   if (ud_it != json.object().end() &&
       (ud_it->second.type() != Json::Type::kString ||
-       absl::string_view(ud_it->second.string()) != kDefaultUniverseDomain)) {
+       !absl::EqualsIgnoreCase(ud_it->second.string(),
+                               kDefaultUniverseDomain))) {
     return true;
   }
   std::optional<std::string> env_ud = GetEnv(kUniverseDomainEnvVar);
   return env_ud.has_value() && !env_ud->empty() &&
-         *env_ud != kDefaultUniverseDomain;
+         !absl::EqualsIgnoreCase(*env_ud, kDefaultUniverseDomain);
 }
 
 }  // namespace grpc_core

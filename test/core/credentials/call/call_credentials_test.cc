@@ -2852,6 +2852,46 @@ TEST_F(
   creds->Unref();
 }
 
+TEST_F(CredentialsTest,
+       TestGoogleDefaultCredsIncompleteRefreshTokenMixedCaseDefaultFallsBack) {
+  ExecCtx exec_ctx;
+  testing::ScopedEnvVar universe_env("GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+                                     "GoogleApis.Com");
+  const char missing_field_refresh_token_str[] =
+      "{ \"client_id\": \"env-missing-field.apps.googleusercontent.com\","
+      "  \"client_secret\": \"EmssLNjJy1332hD4KFsecret\","
+      "  \"universe_domain\": \"GOOGLEAPIS.COM\","
+      "  \"type\": \"authorized_user\"}";
+  grpc_flush_cached_google_default_credentials();
+  ScopedGoogleDefaultCredsEnvFile env_file(
+      "env_incomplete_refresh_token_case_insensitive_default_universe",
+      missing_field_refresh_token_str);
+  ScopedWellKnownCredsFile well_known_file("well_known_valid_refresh_token",
+                                           test_refresh_token_str);
+  set_gce_tenancy_checker_for_testing(test_gce_tenancy_checker);
+  g_test_gce_tenancy_checker_called = false;
+  g_test_is_on_gce = false;
+  HttpRequest::SetOverride(httpcli_get_should_not_be_called,
+                           httpcli_post_should_not_be_called,
+                           httpcli_put_should_not_be_called);
+  grpc_channel_credentials* raw_creds =
+      grpc_google_default_credentials_create(nullptr, nullptr);
+  HttpRequest::SetOverride(nullptr, nullptr, nullptr);
+  ASSERT_NE(raw_creds, nullptr);
+  EXPECT_TRUE(g_test_well_known_creds_path_getter_called);
+  EXPECT_FALSE(g_test_gce_tenancy_checker_called);
+  grpc_composite_channel_credentials* creds =
+      reinterpret_cast<grpc_composite_channel_credentials*>(raw_creds);
+  const grpc_google_refresh_token_credentials* refresh =
+      reinterpret_cast<const grpc_google_refresh_token_credentials*>(
+          creds->call_creds());
+  EXPECT_STREQ(refresh->refresh_token().client_id,
+               "32555999999.apps.googleusercontent.com");
+  EXPECT_STREQ(refresh->refresh_token().refresh_token,
+               "1/Blahblasj424jladJDSGNf-u4Sua3HDA2ngjd42");
+  creds->Unref();
+}
+
 TEST_F(
     CredentialsTest,
     TestGoogleDefaultCredsIncompleteRefreshTokenEmptyEnvUniverseStillFallsBack) {
