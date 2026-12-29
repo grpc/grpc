@@ -113,6 +113,9 @@ class SpiffeBundle final {
  private:
   // Constructs the `root_stack_` OpenSSL representation of the roots.
   absl::Status CreateX509Stack();
+  // Frees `root_stack_` and the certificates it owns, and clears it so that it
+  // is neither freed nor read a second time.
+  void ClearRootStack();
 
   std::vector<std::string> roots_;
   std::unique_ptr<STACK_OF(X509)*> root_stack_;

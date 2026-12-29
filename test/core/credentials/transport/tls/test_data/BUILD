@@ -30,6 +30,7 @@ exports_files([
     "spiffe/test_bundles/spiffebundle_empty_keys.json",
     "spiffe/test_bundles/server1_spiffe.pem",
     "spiffe/test_bundles/spiffebundle2.json",
+    "spiffe/test_bundles/spiffebundle_concatenated_certs.json",
     "spiffe/test_bundles/spiffebundle_corrupted_cert.json",
     "spiffe/test_bundles/spiffebundle_empty_string_key.json",
     "spiffe/test_bundles/spiffebundle_invalid_trustdomain.json",
