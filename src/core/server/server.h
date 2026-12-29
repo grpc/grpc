@@ -587,6 +587,12 @@ class Server : public ServerInterface,
                                    const ChannelArgs& args)
       ABSL_LOCKS_EXCLUDED(mu_global_);
 
+  // Adds a transport to the server for legacy callers that do not manage
+  // connections via ListenerState.  Only called when the
+  // server_connection_management experiment is enabled.
+  // Unconditionally takes ownership of `transport` and guarantees that it will
+  // be orphaned even if adding the connection fails.  If `transport` is null,
+  // returns UNAVAILABLE.
   // TODO(roth): When we have time, migrate all callers to manage
   // connections in ListenerState and remove this method.  This will
   // require changing at least the following callers:

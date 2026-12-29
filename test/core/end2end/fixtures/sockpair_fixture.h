@@ -69,7 +69,6 @@ class SockpairFixture : public CoreTestFixture {
       absl::AnyInvocable<void(grpc_server*)>& pre_server_start) override {
     auto args = MutateServerArgs(in_args);
     ExecCtx exec_ctx;
-    Transport* transport;
     auto* server = grpc_server_create(args.ToC().get(), nullptr);
     grpc_server_register_completion_queue(server, cq, nullptr);
     pre_server_start(server);
@@ -83,7 +82,7 @@ class SockpairFixture : public CoreTestFixture {
     grpc_endpoint_add_to_pollset(server_endpoint.get(), grpc_cq_pollset(cq));
     Server* core_server = Server::FromC(server);
     if (!IsServerConnectionManagementEnabled()) {
-      transport = grpc_create_chttp2_transport(
+      Transport* transport = grpc_create_chttp2_transport(
           server_channel_args, std::move(server_endpoint), false);
       grpc_error_handle error = core_server->SetupTransport(
           transport, nullptr, core_server->channel_args());
