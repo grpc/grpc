@@ -462,6 +462,8 @@ class Server : public ServerInterface,
       ListenerState* const listener_state_;
     };
 
+    // TODO(roth): Remove ConnectionsToBeDrained and the legacy drain methods
+    // below as part of removing the server_connection_management experiment.
     struct ConnectionsToBeDrained {
       absl::flat_hash_set<OrphanablePtr<ListenerInterface::LogicalConnection>>
           connections;
@@ -539,6 +541,8 @@ class Server : public ServerInterface,
     bool started_ ABSL_GUARDED_BY(mu_) = false;
     absl::flat_hash_set<OrphanablePtr<ListenerInterface::LogicalConnection>>
         connections_ ABSL_GUARDED_BY(mu_);
+    // TODO(roth): Remove these fields as part of removing the
+    // server_connection_management experiment.
     std::deque<ConnectionsToBeDrained> connections_to_be_drained_list_
         ABSL_GUARDED_BY(mu_);
     grpc_event_engine::experimental::EventEngine::TaskHandle
@@ -916,7 +920,7 @@ class Server : public ServerInterface,
                                       Timestamp deadline)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 
-  void OnDrainGraceTimer();
+  void OnDrainGraceTimer() ABSL_LOCKS_EXCLUDED(mu_global_);
   void RescheduleDrainGraceTimerLocked()
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_global_);
 

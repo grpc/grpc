@@ -1638,6 +1638,50 @@ TEST_F(ServerConnectionManagementTest,
 }
 
 TEST_F(ServerConnectionManagementTest,
+       FiniteExpiryMergesIntoExistingInfiniteGraceBucket) {
+  ServerTestPeer peer(server_.get());
+  auto conn_inf = AddActiveConnection();
+  auto conn_short = AddActiveConnection();
+
+  peer.StartDrainingConnection(listener_state_, conn_inf.connection, "inf",
+                               Duration::Infinity());
+  peer.StartDrainingConnection(listener_state_, conn_short.connection, "short",
+                               Duration::Seconds(10));
+  TaskHandle timer = event_engine_->LastTimerHandle();
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_inf.transport->goaway_count(), 1);
+  EXPECT_EQ(conn_short.transport->goaway_count(), 1);
+  EXPECT_EQ(peer.DrainingBucketCount(), 2);
+  EXPECT_EQ(peer.NumDrainingConnections(), 2);
+
+  // Fire timer without draining run queue yet: conn_short merges into the
+  // existing InfFuture() bucket alongside conn_inf without overwriting it.
+  time_source_->Advance(Duration::Seconds(10));
+  event_engine_->FireTimer(timer);
+  EXPECT_EQ(conn_inf.transport->disconnect_count(), 0);
+  EXPECT_FALSE(conn_inf.transport->orphaned());
+  EXPECT_EQ(peer.DrainingBucketCount(), 1);
+  EXPECT_EQ(peer.NumDrainingConnections(), 2);
+  EXPECT_EQ(event_engine_->ActiveTimerCount(), 0);
+  EXPECT_FALSE(peer.DrainGraceTimerHandle().has_value());
+
+  // After draining run queue, only conn_short disconnects and is removed;
+  // conn_inf remains open and tracked in the InfFuture() bucket.
+  event_engine_->DrainRunQueue();
+  EXPECT_EQ(conn_short.transport->disconnect_count(), 1);
+  EXPECT_TRUE(conn_short.transport->orphaned());
+  EXPECT_EQ(conn_inf.transport->disconnect_count(), 0);
+  EXPECT_FALSE(conn_inf.transport->orphaned());
+  EXPECT_EQ(peer.DrainingBucketCount(), 1);
+  EXPECT_EQ(peer.NumDrainingConnections(), 1);
+  EXPECT_EQ(event_engine_->ActiveTimerCount(), 0);
+  EXPECT_FALSE(peer.DrainGraceTimerHandle().has_value());
+  EXPECT_EQ(
+      listener_state_->connection_quota()->TestOnlyActiveIncomingConnections(),
+      1);
+}
+
+TEST_F(ServerConnectionManagementTest,
        DisconnectAllDrainingConnectionsDisconnectsAndClearsTimers) {
   ServerTestPeer peer(server_.get());
   auto conn_a = AddActiveConnection();
