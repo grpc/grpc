@@ -440,7 +440,29 @@ class Server : public ServerInterface,
   // Sets up a transport.  Creates a channel stack and binds the transport to
   // the server.  Called from the listener when a new connection is accepted.
   // Takes ownership of a ref on resource_user from the caller.
+  // TODO(roth): Remove this as part of removing the
+  // server_connection_management experiment.
   grpc_error_handle SetupTransport(Transport* transport,
+                                   grpc_pollset* accepting_pollset,
+                                   const ChannelArgs& args)
+      ABSL_LOCKS_EXCLUDED(mu_global_);
+
+  // Adds a transport to the server for legacy callers that do not manage
+  // connections via ListenerState.  Only called when the
+  // server_connection_management experiment is enabled.
+  // Unconditionally takes ownership of `transport` and guarantees that it will
+  // be orphaned even if adding the connection fails.  If `transport` is null,
+  // returns UNAVAILABLE.
+  // TODO(roth): When we have time, migrate all callers to manage
+  // connections in ListenerState and remove this method.  This will
+  // require changing at least the following callers:
+  // - the legacy grpc_server_add_channel_from_fd() API (should
+  //   migrate to the new PassiveListener API)
+  // - the inproc transport (needs to use a listener as part of the
+  //   transport selection work)
+  // - the chaotic_good transport (needs to be changed to use the
+  //   ListenerState APIs)
+  absl::Status LegacyAddConnection(OrphanablePtr<Transport> transport,
                                    grpc_pollset* accepting_pollset,
                                    const ChannelArgs& args)
       ABSL_LOCKS_EXCLUDED(mu_global_);
