@@ -927,6 +927,47 @@ TEST_F(ServerConnectionManagementTest,
   EXPECT_EQ(transport_ref->orphan_count(), 1);
 }
 
+TEST_F(ServerConnectionManagementTest,
+       LegacyAddConnectionNullTransportReturnsUnavailable) {
+  ExecCtx exec_ctx;
+  absl::Status status = server_->LegacyAddConnection(nullptr, nullptr, args_);
+  EXPECT_EQ(status.code(), absl::StatusCode::kUnavailable);
+}
+
+TEST_F(ServerConnectionManagementTest,
+       LegacyAddConnectionV3FailureOrphansTransportOnce) {
+  auto transport = MakeOrphanable<FakeServerTransport>();
+  auto transport_ref = transport->RefAsSubclass<FakeServerTransport>();
+  // Trigger ServerConfigSelectorInterceptor::Create() failure by passing a
+  // non-object value for the channel arg.
+  ChannelArgs bad_args =
+      args_.Set(ServerConfigSelectorProvider::ChannelArgName(), 0);
+  {
+    ExecCtx exec_ctx;
+    absl::Status status =
+        server_->LegacyAddConnection(std::move(transport), nullptr, bad_args);
+    EXPECT_FALSE(status.ok());
+  }
+  EXPECT_EQ(transport_ref->orphan_count(), 1);
+}
+
+TEST_F(ServerConnectionManagementTest,
+       LegacyAddConnectionV1FailureOrphansTransportOnce) {
+  // Trigger server channel stack filter initialization failure by passing a
+  // non-object value for the channel arg.
+  ChannelArgs bad_args =
+      args_.Set(ServerConfigSelectorProvider::ChannelArgName(), 0);
+  int orphan_count = 0;
+  {
+    ExecCtx exec_ctx;
+    absl::Status status = server_->LegacyAddConnection(
+        MakeOrphanable<FakeFilterStackTransport>(&orphan_count), nullptr,
+        bad_args);
+    EXPECT_FALSE(status.ok());
+  }
+  EXPECT_EQ(orphan_count, 1);
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace grpc_core
