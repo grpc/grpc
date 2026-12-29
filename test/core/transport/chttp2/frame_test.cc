@@ -95,7 +95,7 @@ Http2Frame ParseFrame(I... i) {
   SliceBuffer buffer;
   buffer.Append(Slice::FromCopiedBuffer(ByteVec(i...)));
   uint8_t hdr[9];
-  buffer.MoveFirstNBytesIntoBuffer(9, hdr);
+  buffer.MoveFirstNBytesIntoBuffer(absl::MakeSpan(hdr));
   Http2FrameHeader frame_hdr = Http2FrameHeader::Parse(hdr);
   EXPECT_EQ(frame_hdr.length, buffer.Length())
       << "frame_hdr=" << frame_hdr.ToString();
@@ -110,7 +110,7 @@ Http2Status ValidateFrame(I... i) {
   SliceBuffer buffer;
   buffer.Append(Slice::FromCopiedBuffer(ByteVec(i...)));
   uint8_t hdr[9];
-  buffer.MoveFirstNBytesIntoBuffer(9, hdr);
+  buffer.MoveFirstNBytesIntoBuffer(absl::MakeSpan(hdr));
   Http2FrameHeader frame_hdr = Http2FrameHeader::Parse(hdr);
   EXPECT_EQ(frame_hdr.length, buffer.Length())
       << "frame_hdr=" << frame_hdr.ToString();
@@ -267,7 +267,7 @@ void VerifyGoawayDebugDataSerialization(const size_t input_length,
   const size_t expected_payload_length = 8u + expected_length;
   ASSERT_EQ(out.Length(), kFrameHeaderSize + expected_payload_length);
   uint8_t header_bytes[kFrameHeaderSize];
-  out.MoveFirstNBytesIntoBuffer(kFrameHeaderSize, header_bytes);
+  out.MoveFirstNBytesIntoBuffer(absl::MakeSpan(header_bytes));
   const Http2FrameHeader header = Http2FrameHeader::Parse(header_bytes);
   EXPECT_EQ(header.length, expected_payload_length);
   EXPECT_EQ(header.type, 7u);

@@ -33,6 +33,7 @@
 #include "src/core/util/status_helper.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_format.h"
+#include "absl/types/span.h"
 
 absl::Status grpc_chttp2_data_parser_begin_frame(uint8_t flags,
                                                  uint32_t stream_id,
@@ -99,8 +100,8 @@ grpc_core::Poll<grpc_error_handle> grpc_deframe_unprocessed_incoming_frames(
   }
 
   uint8_t header[GRPC_HEADER_SIZE_IN_BYTES];
-  grpc_slice_buffer_copy_first_into_buffer(slices, GRPC_HEADER_SIZE_IN_BYTES,
-                                           header);
+  const auto header_bytes = absl::MakeSpan(header);
+  grpc_core::CopySliceBufferPrefix(*slices, header_bytes);
 
   switch (header[0]) {
     case 0:
@@ -153,8 +154,7 @@ grpc_core::Poll<grpc_error_handle> grpc_deframe_unprocessed_incoming_frames(
   if (stream_out != nullptr) {
     s->call_tracer_wrapper.RecordIncomingBytes(
         {GRPC_HEADER_SIZE_IN_BYTES, length, 0});
-    grpc_slice_buffer_move_first_into_buffer(slices, GRPC_HEADER_SIZE_IN_BYTES,
-                                             header);
+    grpc_core::MoveSliceBufferPrefix(*slices, header_bytes);
     grpc_slice_buffer_move_first(slices, length, stream_out->c_slice_buffer());
     s->num_frames = 0;
   }
