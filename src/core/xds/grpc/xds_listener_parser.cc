@@ -553,6 +553,15 @@ std::optional<FilterChain::FilterChainMatch> FilterChainMatchParse(
       filter_chain_match.prefix_ranges.push_back(*cidr_range);
     }
   }
+  // direct_source_prefix_ranges
+  // This field can't be ignored because the filter chain, with its security
+  // config, would then be used for connections that it isn't meant for.
+  envoy_config_listener_v3_FilterChainMatch_direct_source_prefix_ranges(
+      filter_chain_match_proto, &size);
+  if (size != 0) {
+    ValidationErrors::ScopedField field(errors, ".direct_source_prefix_ranges");
+    errors->AddError("field not supported");
+  }
   // source_type
   int32_t source_type = envoy_config_listener_v3_FilterChainMatch_source_type(
       filter_chain_match_proto);
@@ -921,6 +930,13 @@ LdsResourceParseServer(const XdsResourceType::DecodeContext& context,
   if (ParseBoolValue(
           envoy_config_listener_v3_Listener_use_original_dst(listener))) {
     ValidationErrors::ScopedField field(&errors, "use_original_dst");
+    errors.AddError("field not supported");
+  }
+  // filter_chain_matcher
+  // If this field is set, the control plane selects the filter chain with it
+  // and not with the filter_chain_match field of the filter chains.
+  if (envoy_config_listener_v3_Listener_has_filter_chain_matcher(listener)) {
+    ValidationErrors::ScopedField field(&errors, "filter_chain_matcher");
     errors.AddError("field not supported");
   }
   // filter_chains
