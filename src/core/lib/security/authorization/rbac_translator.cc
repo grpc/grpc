@@ -334,7 +334,13 @@ absl::StatusOr<std::map<std::string, Rbac::Policy>> ParseRulesArray(
           policy_or.status().code(),
           absl::StrCat("rules ", i, ": ", policy_or.status().message()));
     }
-    policies[policy_name] = std::move(policy_or.value());
+    // Policies are keyed by rule name, so a repeated name would drop a rule.
+    // gRFC A43 asks for unique names within each list.
+    if (!policies.try_emplace(policy_name, std::move(policy_or.value()))
+             .second) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "rules ", i, ": duplicate \"name\" \"", policy_name, "\"."));
+    }
   }
   return std::move(policies);
 }
