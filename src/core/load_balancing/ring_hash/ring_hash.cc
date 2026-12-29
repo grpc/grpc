@@ -233,6 +233,7 @@ class RingHash final : public LoadBalancingPolicy {
     OrphanablePtr<LoadBalancingPolicy> child_policy_;
 
     grpc_connectivity_state connectivity_state_ = GRPC_CHANNEL_IDLE;
+    bool orphaned_ = false;
     absl::Status status_;
     RefCountedPtr<SubchannelPicker> picker_;
   };
@@ -549,6 +550,7 @@ class RingHash::RingHashEndpoint::Helper final
 //
 
 void RingHash::RingHashEndpoint::Orphan() {
+  orphaned_ = true;
   if (child_policy_ != nullptr) {
     // Remove pollset_set linkage.
     grpc_pollset_set_del_pollset_set(child_policy_->interested_parties(),
@@ -570,6 +572,7 @@ void RingHash::RingHashEndpoint::ResetBackoffLocked() {
 }
 
 void RingHash::RingHashEndpoint::RequestConnectionLocked() {
+  if (orphaned_) return;
   if (child_policy_ == nullptr) {
     CreateChildPolicy();
   } else {
@@ -633,6 +636,7 @@ absl::Status RingHash::RingHashEndpoint::UpdateChildPolicyLocked() {
 void RingHash::RingHashEndpoint::OnStateUpdate(
     grpc_connectivity_state new_state, const absl::Status& status,
     RefCountedPtr<SubchannelPicker> picker) {
+  if (orphaned_ || child_policy_ == nullptr) return;
   GRPC_TRACE_LOG(ring_hash_lb, INFO)
       << "[RH " << ring_hash_.get() << "] connectivity changed for endpoint "
       << this << " (" << ring_hash_->endpoints_[index_].ToString()
@@ -640,7 +644,6 @@ void RingHash::RingHashEndpoint::OnStateUpdate(
       << "): prev_state=" << ConnectivityStateName(connectivity_state_)
       << " new_state=" << ConnectivityStateName(new_state) << " (" << status
       << ")";
-  if (child_policy_ == nullptr) return;  // Already orphaned.
   // Update state.
   connectivity_state_ = new_state;
   status_ = status;

@@ -3834,6 +3834,59 @@ TEST_F(Http2ServerTransportTest, TestHttp2ServerTransportRecordsStats) {
   teardown_step->Wait();
 }
 
+TEST_F(Http2ServerTransportTest, TestHandshakeRecordsInitialSettingsWriteStat) {
+  // Verifies that constructing Http2ServerTransport from an
+  // Http2SettingsHandshakeResult records the initial non-ACK SETTINGS frame
+  // sent by the handshaker in http2_settings_writes, and that writing the
+  // subsequent SETTINGS ACK does not double-count it.
+  ExecCtx ctx;
+  const Http2GlobalStatsTestHelper stats_helper;
+  Http2SettingsManager handshake_settings;
+  InitLocalSettings(handshake_settings.mutable_local(), /*is_client=*/false);
+  ASSERT_TRUE(handshake_settings.MaybeSendUpdate().has_value());
+  ASSERT_EQ(handshake_settings.ApplyIncomingSettings({}),
+            Http2ErrorCode::kNoError);
+  ChannelArgs channel_args =
+      GetChannelArgs().SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
+          handshake_settings, Timestamp::Now()));
+
+  endpoint()->promise_endpoint() = PromiseEndpoint();
+  SliceBuffer initial_read_buffer;
+  EventEngineSlice ack = helper_.SerializedSettingsFrameAck();
+  initial_read_buffer.Append(Slice(ack.TakeCSlice()));
+  PromiseEndpoint promise_endpoint(
+      std::make_unique<grpc_event_engine::experimental::MockEndpoint>(
+          endpoint()),
+      std::move(initial_read_buffer));
+  const std::shared_ptr<EventSequenceEndpoint::Step> step =
+      endpoint()->NewStep();
+  step->ThenExpectWrite({helper_.SerializedSettingsFrameAck()});
+
+  OrphanablePtr<Http2ServerTransport> server_transport =
+      MakeOrphanable<Http2ServerTransport>(
+          std::move(promise_endpoint), std::move(channel_args), event_engine(),
+          /*on_receive_settings=*/nullptr, /*on_close_callback=*/nullptr);
+
+  // The initial SETTINGS frame sent during handshake is recorded on
+  // construction.
+  stats_helper.ExpectSettingsWrites(/*expected_count=*/1u);
+
+  server_transport->SetCallDestination(
+      MakeRefCounted<TestCallDestination>(this));
+  step->Wait();
+  event_engine()->Tick();
+
+  // Sending SETTINGS ACK must not increment http2_settings_writes.
+  stats_helper.ExpectSettingsWrites(/*expected_count=*/1u);
+
+  const std::shared_ptr<EventSequenceEndpoint::Step> teardown_step =
+      endpoint()->NewStep();
+  AddTransportCloseExpectations(teardown_step.get());
+  teardown_step->Wait();
+  server_transport.reset();
+  event_engine()->TickUntilIdle();
+}
+
 TEST_F(Http2ServerTransportTest,
        TestHttp2ServerTransportMaxSecurityFramesPerReadCycle) {
   // Verifies that up to kCurrentCycleMaxSecurityFrames SECURITY frames are
