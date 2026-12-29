@@ -528,6 +528,78 @@ TEST_F(StreamsNotSeenTest, StartStreamBeforeGoaway) {
   ExecCtx::Get()->Flush();
 }
 
+// Per RFC 9113 Section 6.8, the most-significant bit of GOAWAY Last-Stream-ID
+// is reserved and must be ignored on receipt. Sending 0x80000000 must be
+// treated identically to Last-Stream-ID 0, cancelling stream 1 with
+// kNotSeenByServer.
+TEST_F(StreamsNotSeenTest, StartStreamBeforeGoawayWithReservedBitSet) {
+  grpc_call* c =
+      grpc_channel_create_call(channel_, nullptr, GRPC_PROPAGATE_DEFAULTS, cq_,
+                               grpc_slice_from_static_string("/foo"), nullptr,
+                               grpc_timeout_seconds_to_deadline(1), nullptr);
+  GRPC_CHECK(c);
+  grpc_metadata_array initial_metadata_recv;
+  grpc_metadata_array trailing_metadata_recv;
+  grpc_metadata_array_init(&initial_metadata_recv);
+  grpc_metadata_array_init(&trailing_metadata_recv);
+  grpc_op* op;
+  grpc_op ops[6];
+  grpc_status_code status;
+  const char* error_string;
+  grpc_call_error error;
+  grpc_slice details;
+  // Send the request
+  memset(ops, 0, sizeof(ops));
+  op = ops;
+  op->op = GRPC_OP_SEND_INITIAL_METADATA;
+  op->data.send_initial_metadata.count = 0;
+  op->flags = 0;
+  op->reserved = nullptr;
+  op++;
+  op->op = GRPC_OP_SEND_CLOSE_FROM_CLIENT;
+  op->flags = 0;
+  op->reserved = nullptr;
+  op++;
+  error = grpc_call_start_batch(c, ops, static_cast<size_t>(op - ops), Tag(101),
+                                nullptr);
+  GRPC_CHECK_EQ(error, GRPC_CALL_OK);
+  cqv_->Expect(Tag(101), true);
+  cqv_->Verify();
+  // Send a GOAWAY with the reserved R-bit set and effective Last-Stream-ID 0.
+  SendGoaway(0x80000000u);
+  memset(ops, 0, sizeof(ops));
+  op = ops;
+  op->op = GRPC_OP_RECV_INITIAL_METADATA;
+  op->data.recv_initial_metadata.recv_initial_metadata = &initial_metadata_recv;
+  op->flags = 0;
+  op->reserved = nullptr;
+  op++;
+  op->op = GRPC_OP_RECV_STATUS_ON_CLIENT;
+  op->data.recv_status_on_client.trailing_metadata = &trailing_metadata_recv;
+  op->data.recv_status_on_client.status = &status;
+  op->data.recv_status_on_client.status_details = &details;
+  op->data.recv_status_on_client.error_string = &error_string;
+  op->flags = 0;
+  op->reserved = nullptr;
+  op++;
+  error = grpc_call_start_batch(c, ops, static_cast<size_t>(op - ops), Tag(102),
+                                nullptr);
+  GRPC_CHECK_EQ(error, GRPC_CALL_OK);
+  cqv_->Expect(Tag(102), true);
+  cqv_->Verify();
+  // Verify status and metadata
+  EXPECT_EQ(status, GRPC_STATUS_UNAVAILABLE);
+  EXPECT_TRUE(TrailingMetadataRecordingFilter::trailing_metadata_available());
+  EXPECT_EQ(TrailingMetadataRecordingFilter::stream_network_state(),
+            GrpcStreamNetworkState::kNotSeenByServer);
+  grpc_slice_unref(details);
+  gpr_free(const_cast<char*>(error_string));
+  grpc_metadata_array_destroy(&initial_metadata_recv);
+  grpc_metadata_array_destroy(&trailing_metadata_recv);
+  grpc_call_unref(c);
+  ExecCtx::Get()->Flush();
+}
+
 // Client's HTTP2 transport starts a new stream, sends the request on the wire,
 // notices that the transport is destroyed. The test verifies that the HTTP2
 // transport does not add GrpcNetworkStreamState metadata since we don't know

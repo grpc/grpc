@@ -58,7 +58,9 @@ grpc_error_handle grpc_chttp2_goaway_parser_parse(void* parser,
         p->state = GRPC_CHTTP2_GOAWAY_LSI0;
         return absl::OkStatus();
       }
-      p->last_stream_id = (static_cast<uint32_t>(*cur)) << 24;
+      // Per RFC 9113 Section 6.8, the most-significant bit is reserved and
+      // must be ignored on receipt.
+      p->last_stream_id = (static_cast<uint32_t>(*cur) & 0x7fu) << 24;
       ++cur;
       [[fallthrough]];
     case GRPC_CHTTP2_GOAWAY_LSI1:
