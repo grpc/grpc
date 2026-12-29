@@ -262,6 +262,8 @@ TEST(Http2CommonTransportTest, TestReadTransportChannelArgs) {
     EXPECT_EQ(transport_flow_control.ph2_enable_rx_crypto(), false);
     EXPECT_EQ(args.max_usable_hpack_table_size, -1);
     EXPECT_GE(args.max_header_list_size_soft_limit, 8192u);
+    EXPECT_EQ(args.max_recv_message_length,
+              static_cast<uint32_t>(GRPC_DEFAULT_MAX_RECV_MESSAGE_LENGTH));
   }
 
   {
@@ -284,6 +286,8 @@ TEST(Http2CommonTransportTest, TestReadTransportChannelArgs) {
     EXPECT_EQ(transport_flow_control.ph2_enable_rx_crypto(), false);
     EXPECT_EQ(args.max_usable_hpack_table_size, -1);
     EXPECT_GE(args.max_header_list_size_soft_limit, 8192u);
+    EXPECT_EQ(args.max_recv_message_length,
+              static_cast<uint32_t>(GRPC_DEFAULT_MAX_RECV_MESSAGE_LENGTH));
   }
 
   {
@@ -298,7 +302,8 @@ TEST(Http2CommonTransportTest, TestReadTransportChannelArgs) {
             .Set(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, true)
             .Set(GRPC_ARG_EXPERIMENTAL_HTTP2_PREFERRED_CRYPTO_FRAME_SIZE, true)
             .Set(GRPC_ARG_HTTP2_HPACK_TABLE_SIZE_ENCODER, 1024)
-            .Set(GRPC_ARG_MAX_METADATA_SIZE, 12345);
+            .Set(GRPC_ARG_MAX_METADATA_SIZE, 12345)
+            .Set(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH, 54321);
 
     ReadChannelArgs(channel_args, args, settings, transport_flow_control,
                     /*is_client=*/true);
@@ -311,6 +316,19 @@ TEST(Http2CommonTransportTest, TestReadTransportChannelArgs) {
     EXPECT_EQ(transport_flow_control.ph2_enable_rx_crypto(), true);
     EXPECT_EQ(args.max_usable_hpack_table_size, 1024);
     EXPECT_EQ(args.max_header_list_size_soft_limit, 12345u);
+    EXPECT_EQ(args.max_recv_message_length, 54321u);
+  }
+
+  {
+    // 3b. Test unlimited and minimal-stack max_recv_message_length.
+    TransportChannelArgs args;
+    ReadChannelArgs(ChannelArgs().Set(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH, -1),
+                    args, settings, transport_flow_control, /*is_client=*/true);
+    EXPECT_EQ(args.max_recv_message_length, std::nullopt);
+
+    ReadChannelArgs(ChannelArgs().Set(GRPC_ARG_MINIMAL_STACK, true), args,
+                    settings, transport_flow_control, /*is_client=*/false);
+    EXPECT_EQ(args.max_recv_message_length, std::nullopt);
   }
 
   {

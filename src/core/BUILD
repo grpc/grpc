@@ -9776,6 +9776,7 @@ grpc_cc_library(
     ],
     external_deps = [
         "absl/log",
+        "absl/strings:str_format",
     ],
     deps = [
         "arena",
@@ -9940,6 +9941,7 @@ grpc_cc_library(
         "memory_quota",
         "message",
         "message_assembler",
+        "message_size_service_config",
         "metadata",
         "metadata_batch",
         "metadata_info",
@@ -10261,6 +10263,7 @@ grpc_cc_library(
         "loop",
         "map",
         "match",
+        "message_size_service_config",
         "metadata",
         "metadata_info",
         "mpsc",

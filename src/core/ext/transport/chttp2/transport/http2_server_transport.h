@@ -516,6 +516,10 @@ class Http2ServerTransport final : public ServerTransport,
   void EnqueueResetStreamFromTransportParty(
       const uint32_t stream_id, const uint32_t reset_stream_error_code);
 
+  void EnqueueResetWithTrailingMetadataFromTransportParty(
+      RefCountedPtr<Stream> stream, ServerMetadataHandle&& metadata,
+      uint32_t fallback_error_code);
+
   //////////////////////////////////////////////////////////////////////////////
   // Stream Operations
 
@@ -564,6 +568,15 @@ class Http2ServerTransport final : public ServerTransport,
                         absl::Status trailing_metadata_status, bool tarpit,
                         bool override_tarpit = false,
                         DebugLocation whence = {});
+
+  // Like BeginCloseStream, but sends synthetic trailing HEADERS carrying
+  // `trailing_metadata_status` followed by RST_STREAM(NO_ERROR) (matching
+  // CHTTP2's close_from_api). Synchronously closes reads on the transport party
+  // even when tarpitting.
+  void BeginCloseStreamWithTrailingMetadata(
+      RefCountedPtr<Stream> stream, uint32_t fallback_error_code,
+      absl::Status trailing_metadata_status, bool tarpit,
+      DebugLocation whence = {});
 
   // Handles stream state changes by discarding pending header parsing if reads
   // became closed, and triggering cleanup if the stream became closed.
@@ -814,6 +827,8 @@ class Http2ServerTransport final : public ServerTransport,
   std::optional<KeepaliveManager> keepalive_manager_;
 
   bool keepalive_permit_without_calls_;
+  // Written once in ReadChannelArgs() during construction; read-only afterward.
+  std::optional<uint32_t> max_recv_message_length_;
 
   GoawayManager goaway_manager_;
 

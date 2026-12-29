@@ -22,6 +22,7 @@
 #include <grpc/support/port_platform.h>
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 #include "src/core/call/message.h"
@@ -33,6 +34,7 @@
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "absl/log/log.h"
+#include "absl/strings/str_format.h"
 
 namespace grpc_core {
 namespace http2 {
@@ -77,8 +79,12 @@ class GrpcMessageAssembler {
 
   // Returns a valid MessageHandle if it has a complete message.
   // Returns a nullptr if it does not have a complete message.
-  // Returns an error if an incomplete message is received and the stream ends.
-  ValueOrHttp2Status<MessageHandle> ExtractMessage() {
+  // Returns an error if an incomplete message is received and the stream ends,
+  // or if `max_recv_message_length` is set and the declared message length
+  // exceeds it (clearing buffered bytes immediately).
+  ValueOrHttp2Status<MessageHandle> ExtractMessage(
+      const std::optional<uint32_t> max_recv_message_length = std::nullopt,
+      const bool is_client = false) {
     const size_t current_len = message_buffer_.Length();
     if (current_len < kGrpcHeaderSizeInBytes) {
       return ReturnNullOrError();
@@ -89,6 +95,16 @@ class GrpcMessageAssembler {
       return header.TakeStatus(std::move(header));
     }
     const uint32_t header_length = header.value().length;
+
+    if (GPR_UNLIKELY(max_recv_message_length.has_value() &&
+                     header_length > *max_recv_message_length)) {
+      message_buffer_.Clear();
+      return Http2Status::Http2StreamError(
+          Http2ErrorCode::kEnhanceYourCalm,
+          absl::StrFormat("%s: Received message larger than max (%u vs. %u)",
+                          is_client ? "CLIENT" : "SERVER", header_length,
+                          *max_recv_message_length));
+    }
 
     if constexpr (sizeof(size_t) == 4) {
       if (GPR_UNLIKELY(header_length > kOneGb)) {
@@ -155,6 +171,8 @@ class GrpcMessageDisassembler {
   }
 
   size_t GetBufferedLength() const { return message_.Length(); }
+
+  void Clear() { message_.Clear(); }
 
   // Gets the next Http2DataFrame with a payload of size max_length or lesser.
   Http2DataFrame GenerateNextFrame(const uint32_t stream_id,

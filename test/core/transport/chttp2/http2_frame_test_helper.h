@@ -59,6 +59,13 @@ class Http2FrameTestHelper {
         Http2DataFrame{stream_id, end_stream, std::move(buffer)});
   }
 
+  EventEngineSlice SerializedRawDataFrame(
+      SliceBuffer payload, const uint32_t stream_id = 1,
+      const bool end_stream = false) const {
+    return EventEngineSliceFromHttp2Frame(
+        Http2DataFrame{stream_id, end_stream, std::move(payload)});
+  }
+
   EventEngineSlice SerializedHeaderFrame(std::string_view payload,
                                          const uint32_t stream_id = 1,
                                          const bool end_headers = true,

@@ -423,6 +423,8 @@ class HeaderDisassembler {
 
   bool HasMoreData() const { return !is_done_ && buffer_.Length() > 0; }
 
+  bool HasSentHeaderFrame() const { return did_send_header_frame_; }
+
   // This number can be used for backpressure related calculations.
   size_t GetBufferedLength() const { return buffer_.Length(); }
 

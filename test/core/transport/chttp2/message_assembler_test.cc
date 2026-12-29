@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "src/core/call/message.h"
@@ -411,6 +412,102 @@ TEST(GrpcMessageAssemblerTest, ValidateGrpcMessageHeaderFlags) {
     ExpectStreamError(message, Http2ErrorCode::kInternalError,
                       "Invalid gRPC header flags: 5");
   }
+}
+
+TEST(GrpcMessageAssemblerTest, RejectsOversizedMessageOnPartialFirstFrame) {
+  // Verifies that ExtractMessage rejects a message whose declared length
+  // exceeds max_recv_message_length as soon as the 5-byte header arrives,
+  // without waiting for the remaining payload, and clears buffered bytes.
+  {
+    GrpcMessageAssembler assembler;
+    SliceBuffer frame;
+    AppendHeaderAndPartialMessage(frame, kFlags0, /*length=*/100, "ab");
+    ASSERT_TRUE(assembler.AppendNewDataFrame(frame, kNotEndStream).IsOk());
+    ValueOrHttp2Status<MessageHandle> result =
+        assembler.ExtractMessage(/*max_recv_message_length=*/5,
+                                 /*is_client=*/false);
+    ExpectStreamError(result, Http2ErrorCode::kEnhanceYourCalm,
+                      "SERVER: Received message larger than max (100 vs. 5)");
+    EXPECT_EQ(result.GetAbslStreamError().code(),
+              absl::StatusCode::kResourceExhausted);
+    // Buffer was cleared, so a subsequent empty END_STREAM is not flagged as an
+    // incomplete frame.
+    SliceBuffer empty;
+    ASSERT_TRUE(assembler.AppendNewDataFrame(empty, kEndStream).IsOk());
+    ExpectMessageNull(assembler.ExtractMessage());
+  }
+
+  {
+    GrpcMessageAssembler assembler;
+    SliceBuffer frame;
+    AppendHeaderAndPartialMessage(frame, kFlags0, /*length=*/100, "ab");
+    ASSERT_TRUE(assembler.AppendNewDataFrame(frame, kNotEndStream).IsOk());
+    ValueOrHttp2Status<MessageHandle> result =
+        assembler.ExtractMessage(/*max_recv_message_length=*/5,
+                                 /*is_client=*/true);
+    ExpectStreamError(result, Http2ErrorCode::kEnhanceYourCalm,
+                      "CLIENT: Received message larger than max (100 vs. 5)");
+    EXPECT_EQ(result.GetAbslStreamError().code(),
+              absl::StatusCode::kResourceExhausted);
+  }
+}
+
+TEST(GrpcMessageAssemblerTest, RejectsOversizedMessageWithSplitHeader) {
+  // Verifies that an oversized message whose 5-byte gRPC header is split across
+  // two DATA frames is rejected once the 5th header byte arrives.
+  SliceBuffer full_header;
+  AppendGrpcHeaderToSliceBuffer(full_header, kFlags0, /*length=*/100);
+  SliceBuffer frame1;
+  full_header.MoveFirstNBytesIntoSliceBuffer(2, frame1);
+  full_header.Append(Slice::FromCopiedString("xy"));
+
+  GrpcMessageAssembler assembler;
+  ASSERT_TRUE(assembler.AppendNewDataFrame(frame1, kNotEndStream).IsOk());
+  ExpectMessageNull(assembler.ExtractMessage(/*max_recv_message_length=*/5,
+                                             /*is_client=*/false));
+  ASSERT_TRUE(assembler.AppendNewDataFrame(full_header, kNotEndStream).IsOk());
+  ExpectStreamError(assembler.ExtractMessage(/*max_recv_message_length=*/5,
+                                             /*is_client=*/false),
+                    Http2ErrorCode::kEnhanceYourCalm,
+                    "SERVER: Received message larger than max (100 vs. 5)");
+}
+
+TEST(GrpcMessageAssemblerTest, RejectsSecondOversizedMessageInSameFrame) {
+  // Verifies that when a valid message and a partial oversized message share
+  // one DATA frame, the first message is extracted and the second is rejected.
+  SliceBuffer frame;
+  AppendHeaderAndMessage(frame, "ok!!");
+  AppendHeaderAndPartialMessage(frame, kFlags0, /*length=*/100, "ab");
+
+  GrpcMessageAssembler assembler;
+  ASSERT_TRUE(assembler.AppendNewDataFrame(frame, kNotEndStream).IsOk());
+  ExpectMessagePayload(assembler.ExtractMessage(/*max_recv_message_length=*/10,
+                                                /*is_client=*/false),
+                       4, kFlags0, "ok!!");
+  ExpectStreamError(assembler.ExtractMessage(/*max_recv_message_length=*/10,
+                                             /*is_client=*/false),
+                    Http2ErrorCode::kEnhanceYourCalm,
+                    "SERVER: Received message larger than max (100 vs. 10)");
+}
+
+TEST(GrpcMessageAssemblerTest, AllowsExactLimitAndUnlimited) {
+  // Verifies that messages equal to max_recv_message_length pass, and nullopt
+  // imposes no limit.
+  GrpcMessageAssembler assembler;
+  SliceBuffer frame1;
+  AppendHeaderAndMessage(frame1, "12345");
+  ASSERT_TRUE(assembler.AppendNewDataFrame(frame1, kNotEndStream).IsOk());
+  ExpectMessagePayload(assembler.ExtractMessage(/*max_recv_message_length=*/5,
+                                                /*is_client=*/false),
+                       5, kFlags0, "12345");
+
+  SliceBuffer frame2;
+  AppendHeaderAndMessage(frame2, kStr1024);
+  ASSERT_TRUE(assembler.AppendNewDataFrame(frame2, kEndStream).IsOk());
+  ExpectMessagePayload(
+      assembler.ExtractMessage(/*max_recv_message_length=*/std::nullopt,
+                               /*is_client=*/false),
+      kStr1024.size(), kFlags0, kStr1024);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
