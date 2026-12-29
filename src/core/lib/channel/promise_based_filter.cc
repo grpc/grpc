@@ -857,10 +857,14 @@ void BaseCallData::ReceiveMessage::Done(const ServerMetadata& metadata,
       state_ = State::kCancelledWhilstIdle;
       break;
     case State::kForwardedBatch:
-      state_ = State::kCancelledWhilstForwarding;
+      if (!IsRecvMessageFilterBypassFixEnabled() || discard_buffered_message) {
+        state_ = State::kCancelledWhilstForwarding;
+      }
       break;
     case State::kForwardedBatchNoPipe:
-      state_ = State::kCancelledWhilstForwardingNoPipe;
+      if (!IsRecvMessageFilterBypassFixEnabled() || discard_buffered_message) {
+        state_ = State::kCancelledWhilstForwardingNoPipe;
+      }
       break;
     case State::kCompletedWhileBatchCompleted:
     case State::kBatchCompleted: {

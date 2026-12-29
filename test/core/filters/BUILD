@@ -449,6 +449,7 @@ grpc_cc_test(
         "//:gpr",
         "//:grpc",
         "//:grpc_base",
+        "//:grpc_http_filters",
         "//:grpc_unsecure",
         "//:ref_counted_ptr",
         "//src/core:activity",

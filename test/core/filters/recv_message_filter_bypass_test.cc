@@ -40,10 +40,12 @@
 #include "src/core/call/message.h"
 #include "src/core/call/metadata_batch.h"
 #include "src/core/config/core_configuration.h"
+#include "src/core/ext/filters/http/message_compress/compression_filter.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/channel/channel_args_preconditioning.h"
 #include "src/core/lib/channel/channel_stack.h"
 #include "src/core/lib/channel/promise_based_filter.h"
+#include "src/core/lib/compression/message_compress.h"
 #include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/call_combiner.h"
 #include "src/core/lib/iomgr/closure.h"
@@ -418,6 +420,34 @@ TEST(RecvMessageFilterBypassTest,
   EXPECT_TRUE(env.app.init_md_ready_called);
   EXPECT_TRUE(env.app.msg_ready_called);
   EXPECT_EQ(env.app.captured_payload, std::string("hello") + kMutationSuffix);
+}
+
+// Successful trailers can arrive before the ready message's callback runs.
+// Preserve that pending message until the compression filter processes it.
+TEST(RecvMessageFilterBypassTest,
+     CompressedMessageDecompressedWhenTrailingCallbackRunsFirst) {
+  ASSERT_TRUE(IsRecvMessageFilterBypassFixEnabled());
+  ExecCtx exec_ctx;
+  FakeCallStack env({{&ClientCompressionFilter::kFilter, nullptr},
+                     {&MockTransportFilter::kFilter, nullptr}});
+  env.mock.recv_initial_metadata->Set(HttpStatusMetadata(), 200);
+  env.mock.recv_initial_metadata->Set(GrpcEncodingMetadata(), GRPC_COMPRESS_GZIP);
+  env.RunOnCombiner(env.mock.recv_initial_metadata_ready);
+  EXPECT_TRUE(env.app.init_md_ready_called);
+  const std::string payload(1024, 'x');
+  SliceBuffer sb;
+  sb.Append(Slice::FromCopiedString(payload));
+  auto compressed = MessageCompress(GRPC_COMPRESS_GZIP, sb);
+  ASSERT_TRUE(compressed.has_value());
+  *env.mock.recv_message = std::move(*compressed);
+  *env.mock.recv_message_flags = GRPC_WRITE_INTERNAL_COMPRESS;
+  env.recv_trail_md.Set(GrpcStatusMetadata(), GRPC_STATUS_OK);
+  env.RunOnCombiner(env.mock.recv_trailing_metadata_ready);
+  EXPECT_FALSE(env.app.msg_ready_called);
+  env.RunOnCombiner(env.mock.recv_message_ready);
+  EXPECT_TRUE(env.app.msg_ready_called);
+  EXPECT_EQ(env.app.captured_payload, payload);
+  EXPECT_EQ(env.recv_message_flags & GRPC_WRITE_INTERNAL_COMPRESS, 0u);
 }
 
 // Same, but the server completes with a non-OK status. The received
