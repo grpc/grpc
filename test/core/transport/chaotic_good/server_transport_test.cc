@@ -523,6 +523,124 @@ TEST_F(TransportTest, ConnectivityWatchAfterOrphanNotifiesShutdown) {
   event_engine()->UnsetGlobalHooks();
 }
 
+TEST_F(TransportTest, PerformOpGoawaySkipsQueuedStartCall) {
+  // Verifies that when two new streams are processed in one transport Party
+  // turn (offloading stream 3's "server-write" onto EventEngine while running
+  // stream 5 inline), if PerformOp(goaway_error) and Orphan() run before
+  // EventEngine executes stream 3's queued closure, StartCall() is NOT invoked
+  // for stream 3.
+  auto owned_frame_transport =
+      MakeOrphanable<MockFrameTransport>(event_engine());
+  auto* frame_transport = owned_frame_transport.get();
+  auto call_destination = MakeRefCounted<StrictMock<MockCallDestination>>();
+  EXPECT_CALL(*call_destination, Orphaned()).Times(1);
+  auto transport = MakeOrphanable<ChaoticGoodServerTransport>(
+      MakeChannelArgs(event_engine()), std::move(owned_frame_transport),
+      MessageChunker(0, 1));
+  transport->SetCallDestination(call_destination);
+
+  std::vector<std::string> started_paths;
+  frame_transport->ExpectWrite(
+      MakeProtoFrame<ServerTrailingMetadataFrame>(1, "status: 0"));
+  frame_transport->ExpectWrite(
+      MakeProtoFrame<ServerTrailingMetadataFrame>(5, "status: 0"));
+  EXPECT_CALL(*call_destination, StartCall(_))
+      .Times(2)
+      .WillRepeatedly([&](UnstartedCallHandler unstarted_call_handler) {
+        auto path = std::string(
+            unstarted_call_handler.UnprocessedClientInitialMetadata()
+                .get_pointer(HttpPathMetadata())
+                ->as_string_view());
+        started_paths.push_back(path);
+        auto handler = unstarted_call_handler.StartCall();
+        handler.PushServerTrailingMetadata(TestTrailingMetadata());
+        if (path == "/demo.Service/Stream1") {
+          // Queue streams 3 and 5 while inside Stream1's Party turn so
+          // StreamDispatch's Party processes both in one turn, offloading
+          // stream 3's "server-write" onto EventEngine.
+          frame_transport->Read(MakeProtoFrame<ClientInitialMetadataFrame>(
+              3, "path: '/demo.Service/Stream3'"));
+          frame_transport->Read(MakeProtoFrame<ClientInitialMetadataFrame>(
+              5, "path: '/demo.Service/Stream5'"));
+        }
+      });
+
+  {
+    ExecCtx exec_ctx;
+    frame_transport->Read(MakeProtoFrame<ClientInitialMetadataFrame>(
+        1, "path: '/demo.Service/Stream1'"));
+    grpc_transport_op* goaway_op = grpc_make_transport_op(nullptr);
+    goaway_op->goaway_error = absl::UnavailableError("server shutdown");
+    transport->PerformOp(goaway_op);
+    transport.reset();
+  }
+  event_engine()->TickUntilIdle();
+  EXPECT_THAT(started_paths, ::testing::ElementsAre("/demo.Service/Stream1",
+                                                    "/demo.Service/Stream5"));
+  event_engine()->UnsetGlobalHooks();
+}
+
+TEST_F(TransportTest,
+       PerformOpGoawayDefersShutdownUntilInFlightStartCallReturns) {
+  // Verifies that when PerformOp(goaway_error) runs while
+  // call_destination_->StartCall() is in flight, GRPC_CHANNEL_SHUTDOWN is
+  // deferred until StartCall() returns.
+  auto owned_frame_transport =
+      MakeOrphanable<MockFrameTransport>(event_engine());
+  auto* frame_transport = owned_frame_transport.get();
+  auto call_destination = MakeRefCounted<StrictMock<MockCallDestination>>();
+  EXPECT_CALL(*call_destination, Orphaned()).Times(1);
+  auto transport = MakeOrphanable<ChaoticGoodServerTransport>(
+      MakeChannelArgs(event_engine()), std::move(owned_frame_transport),
+      MessageChunker(0, 1));
+  transport->SetCallDestination(call_destination);
+
+  std::vector<std::pair<grpc_connectivity_state, absl::Status>> states;
+  {
+    ExecCtx exec_ctx;
+    grpc_transport_op* watch_op = grpc_make_transport_op(nullptr);
+    watch_op->start_connectivity_watch_state = GRPC_CHANNEL_READY;
+    watch_op->start_connectivity_watch =
+        MakeOrphanable<RecordingConnectivityWatcher>(&states);
+    transport->PerformOp(watch_op);
+  }
+
+  frame_transport->ExpectWrite(MakeProtoFrame<ServerTrailingMetadataFrame>(
+      1, "status: 14 message: \"SERVER: server shutdown\""));
+  bool start_call_ran = false;
+  bool shutdown_during_start_call = false;
+  std::optional<CallHandler> call_handler;
+  EXPECT_CALL(*call_destination, StartCall(_))
+      .WillOnce([&](UnstartedCallHandler unstarted_call_handler) {
+        call_handler.emplace(unstarted_call_handler.StartCall());
+        start_call_ran = true;
+        grpc_transport_op* goaway_op = grpc_make_transport_op(nullptr);
+        goaway_op->goaway_error = absl::UnavailableError("server shutdown");
+        transport->PerformOp(goaway_op);
+        shutdown_during_start_call = !states.empty();
+      });
+
+  {
+    ExecCtx exec_ctx;
+    frame_transport->Read(MakeProtoFrame<ClientInitialMetadataFrame>(
+        1, "path: '/demo.Service/Step'"));
+  }
+  event_engine()->TickUntilIdle();
+
+  EXPECT_TRUE(start_call_ran);
+  EXPECT_FALSE(shutdown_during_start_call);
+  ASSERT_EQ(states.size(), 1u);
+  EXPECT_EQ(states[0].first, GRPC_CHANNEL_SHUTDOWN);
+
+  call_handler.reset();
+  {
+    ExecCtx exec_ctx;
+    transport.reset();
+  }
+  event_engine()->TickUntilIdle();
+  event_engine()->UnsetGlobalHooks();
+}
+
 }  // namespace testing
 }  // namespace chaotic_good
 }  // namespace grpc_core

@@ -242,10 +242,32 @@ absl::Status ChaoticGoodServerTransport::NewStream(
     return add_result;
   }
   call_initiator->SpawnGuarded(
-      "server-write", [this, stream_id, call_initiator = *call_initiator,
+      "server-write", [self = RefAsSubclass<ChaoticGoodServerTransport>(),
+                       stream_id, call_initiator = *call_initiator,
                        call_handler = std::move(call.handler)]() mutable {
-        call_destination_->StartCall(std::move(call_handler));
-        return CallOutboundLoop(stream_id, call_initiator);
+        RefCountedPtr<UnstartedCallDestination> call_destination;
+        {
+          MutexLock lock(self->mu_);
+          if (!self->aborted_with_error_) {
+            ++self->in_flight_start_calls_;
+            call_destination = self->call_destination_;
+          }
+        }
+        if (call_destination != nullptr) {
+          call_destination->StartCall(std::move(call_handler));
+          MutexLock lock(self->mu_);
+          GRPC_CHECK_GT(self->in_flight_start_calls_, 0u);
+          --self->in_flight_start_calls_;
+          self->MaybeSetShutdownStateLocked();
+        }
+        return If(
+            call_destination != nullptr,
+            [self = std::move(self), stream_id,
+             call_initiator = std::move(call_initiator)]() mutable {
+              return self->CallOutboundLoop(stream_id,
+                                            std::move(call_initiator));
+            },
+            []() { return absl::UnavailableError("Transport closed"); });
       });
   return absl::OkStatus();
 }
@@ -405,6 +427,15 @@ void ChaoticGoodServerTransport::Orphan() {
   Unref();
 }
 
+void ChaoticGoodServerTransport::MaybeSetShutdownStateLocked() {
+  if (aborted_with_error_ && in_flight_start_calls_ == 0 &&
+      state_tracker_.state() != GRPC_CHANNEL_SHUTDOWN) {
+    state_tracker_.SetState(GRPC_CHANNEL_SHUTDOWN,
+                            absl::UnavailableError("transport closed"),
+                            "transport closed");
+  }
+}
+
 void ChaoticGoodServerTransport::AbortWithError() {
   // Mark transport as unavailable when the endpoint write/read failed.
   // Close all the available pipes.
@@ -413,9 +444,7 @@ void ChaoticGoodServerTransport::AbortWithError() {
   aborted_with_error_ = true;
   StreamMap stream_map = std::move(stream_map_);
   stream_map_.clear();
-  state_tracker_.SetState(GRPC_CHANNEL_SHUTDOWN,
-                          absl::UnavailableError("transport closed"),
-                          "transport closed");
+  MaybeSetShutdownStateLocked();
   lock.Release();
   for (auto& pair : stream_map) {
     auto stream = std::move(pair.second);
@@ -526,9 +555,7 @@ void ChaoticGoodServerTransport::PerformOp(grpc_transport_op* op) {
     cancelled_streams = std::move(stream_map_);
     stream_map_.clear();
     close_outgoing_frames = true;
-    state_tracker_.SetState(GRPC_CHANNEL_SHUTDOWN,
-                            absl::UnavailableError("transport closed"),
-                            "transport closed");
+    MaybeSetShutdownStateLocked();
     did_stuff = true;
   }
   if (!did_stuff) {
