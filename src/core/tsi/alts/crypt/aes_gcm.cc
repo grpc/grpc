@@ -144,6 +144,9 @@ struct gsec_aes_gcm_aead_crypter {
 
 static char* aes_gcm_get_openssl_errors() {
   BIO* bio = BIO_new(BIO_s_mem());
+  if (bio == nullptr) {
+    return nullptr;
+  }
   ERR_print_errors(bio);
   BUF_MEM* mem = nullptr;
   char* error_msg = nullptr;
@@ -173,6 +176,17 @@ static void aes_gcm_format_errors(const char* error_msg, char** error_details) {
     *error_details = static_cast<char*>(gpr_malloc(len + 1));
     snprintf(*error_details, len + 1, "%s, %s", error_msg, openssl_errors);
     gpr_free(openssl_errors);
+  } else if (error_msg != nullptr) {
+    *error_details = static_cast<char*>(gpr_malloc(strlen(error_msg) + 1));
+    memcpy(*error_details, error_msg, strlen(error_msg) + 1);
+  } else {
+    gpr_free(openssl_errors);
+  }
+}
+
+static void clear_plaintext_buffer(struct iovec plaintext_vec) {
+  if (plaintext_vec.iov_base != nullptr && plaintext_vec.iov_len > 0) {
+    memset(plaintext_vec.iov_base, 0x00, plaintext_vec.iov_len);
   }
 }
 
@@ -547,7 +561,7 @@ static grpc_status_code gsec_aes_gcm_aead_crypter_decrypt_iovec(
         continue;
       }
       aes_gcm_format_errors("ciphertext is nullptr.", error_details);
-      memset(plaintext_vec.iov_base, 0x00, plaintext_vec.iov_len);
+      clear_plaintext_buffer(plaintext_vec);
       return GRPC_STATUS_INVALID_ARGUMENT;
     }
     int bytes_written = 0;
@@ -565,12 +579,12 @@ static grpc_status_code gsec_aes_gcm_aead_crypter_decrypt_iovec(
     if (!EVP_DecryptUpdate(aes_gcm_crypter->ctx, plaintext, &bytes_written,
                            ciphertext, static_cast<int>(bytes_to_write))) {
       aes_gcm_format_errors("Decrypting ciphertext failed.", error_details);
-      memset(plaintext_vec.iov_base, 0x00, plaintext_vec.iov_len);
+      clear_plaintext_buffer(plaintext_vec);
       return GRPC_STATUS_INTERNAL;
     }
     if (static_cast<size_t>(bytes_written) > ciphertext_length) {
       aes_gcm_format_errors("More bytes written than expected.", error_details);
-      memset(plaintext_vec.iov_base, 0x00, plaintext_vec.iov_len);
+      clear_plaintext_buffer(plaintext_vec);
       return GRPC_STATUS_INTERNAL;
     }
     ciphertext += bytes_written;
@@ -583,7 +597,7 @@ static grpc_status_code gsec_aes_gcm_aead_crypter_decrypt_iovec(
     aes_gcm_format_errors(
         "Not enough plaintext buffer to hold encrypted ciphertext.",
         error_details);
-    memset(plaintext_vec.iov_base, 0x00, plaintext_vec.iov_len);
+    clear_plaintext_buffer(plaintext_vec);
     return GRPC_STATUS_INVALID_ARGUMENT;
   }
   uint8_t tag[kAesGcmTagLength];
@@ -601,7 +615,7 @@ static grpc_status_code gsec_aes_gcm_aead_crypter_decrypt_iovec(
         continue;
       }
       aes_gcm_format_errors("ciphertext is nullptr.", error_details);
-      memset(plaintext_vec.iov_base, 0x00, plaintext_vec.iov_len);
+      clear_plaintext_buffer(plaintext_vec);
       return GRPC_STATUS_INVALID_ARGUMENT;
     }
     memcpy(tag_tmp, ciphertext, ciphertext_length);
@@ -611,22 +625,20 @@ static grpc_status_code gsec_aes_gcm_aead_crypter_decrypt_iovec(
   if (!EVP_CIPHER_CTX_ctrl(aes_gcm_crypter->ctx, EVP_CTRL_GCM_SET_TAG,
                            kAesGcmTagLength, reinterpret_cast<void*>(tag))) {
     aes_gcm_format_errors("Setting tag failed.", error_details);
-    memset(plaintext_vec.iov_base, 0x00, plaintext_vec.iov_len);
+    clear_plaintext_buffer(plaintext_vec);
     return GRPC_STATUS_INTERNAL;
   }
   int bytes_written_temp = 0;
   if (!EVP_DecryptFinal_ex(aes_gcm_crypter->ctx, nullptr,
                            &bytes_written_temp)) {
     aes_gcm_format_errors("Checking tag failed.", error_details);
-    if (plaintext_vec.iov_base != nullptr) {
-      memset(plaintext_vec.iov_base, 0x00, plaintext_vec.iov_len);
-    }
+    clear_plaintext_buffer(plaintext_vec);
     return GRPC_STATUS_FAILED_PRECONDITION;
   }
   if (bytes_written_temp != 0) {
     aes_gcm_format_errors("Openssl wrote some unexpected bytes.",
                           error_details);
-    memset(plaintext_vec.iov_base, 0x00, plaintext_vec.iov_len);
+    clear_plaintext_buffer(plaintext_vec);
     return GRPC_STATUS_INTERNAL;
   }
   *plaintext_bytes_written = plaintext_vec.iov_len - plaintext_length;

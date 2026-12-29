@@ -2155,6 +2155,33 @@ TEST(AltsCryptTest, GsecTestDoVectorTestsIeee) {
   gsec_aead_free_test_vector(test_vector_20);
 }
 
+TEST(AltsCryptTest, DecryptIovecNullPlaintextErrorPath) {
+  uint8_t key[kAes128GcmKeyLength] = {};
+  uint8_t nonce[kAesGcmNonceLength] = {};
+  gsec_aead_crypter* crypter = nullptr;
+  ASSERT_EQ(gsec_aes_gcm_aead_crypter_create(
+                std::make_unique<grpc_core::GsecKey>(
+                    absl::MakeConstSpan(key, sizeof(key)), /*is_rekey=*/false),
+                kAesGcmNonceLength, kAesGcmTagLength, &crypter,
+                /*error_details=*/nullptr),
+            GRPC_STATUS_OK);
+  // Pass a nullptr ciphertext iovec with non-zero length while plaintext_vec is
+  // {nullptr, 0} (as used by integrity-only mode). Error cleanup must not call
+  // memset(nullptr, 0, 0).
+  struct iovec bad_ciphertext = {nullptr, kAesGcmTagLength + 4};
+  struct iovec null_plaintext = {nullptr, 0};
+  size_t bytes_written = 0;
+  char* error_details = nullptr;
+  EXPECT_EQ(gsec_aead_crypter_decrypt_iovec(crypter, nonce, sizeof(nonce),
+                                            /*aad_vec=*/nullptr, 0,
+                                            &bad_ciphertext, 1, null_plaintext,
+                                            &bytes_written, &error_details),
+            GRPC_STATUS_INVALID_ARGUMENT);
+  EXPECT_NE(error_details, nullptr);
+  gpr_free(error_details);
+  gsec_aead_crypter_destroy(crypter);
+}
+
 int main(int argc, char** argv) {
   grpc::testing::TestEnvironment env(&argc, argv);
   ::testing::InitGoogleTest(&argc, argv);
