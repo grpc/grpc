@@ -437,10 +437,14 @@ void ChannelInit::SortFilterRegistrationsByDependencies(
 
   channelz::PropertyTable filter_ordering;
 
-  auto populate_channelz_property =
-      [](channelz::PropertyTable& table, const DependencyTracker& dependencies,
-         const std::vector<Filter>& filters,
-         absl::Span<const size_t> filter_indices = {}) {
+  auto populate_channelz_properties =
+      [type](absl::string_view label, channelz::PropertyTable& table,
+             const DependencyTracker& dependencies,
+             const std::vector<Filter>& filters,
+             absl::Span<const size_t> filter_indices = {}) {
+        GRPC_TRACE_LOG(channel_stack, INFO)
+            << "Channelz " << label << " "
+            << grpc_channel_stack_type_string(type) << ":";
         for (size_t i = 0; i < filters.size(); ++i) {
           const auto& filter =
               filters[filter_indices.empty() ? i : filter_indices[i]];
@@ -451,13 +455,16 @@ void ChannelInit::SortFilterRegistrationsByDependencies(
           }
           absl::StrAppend(&ordering_str, " [", filter.ordering, "/",
                           filter.version, "]");
+          GRPC_TRACE_LOG(channel_stack, INFO)
+              << "  " << filter.name << " " << ordering_str;
           table.AppendRow(channelz::PropertyList()
                               .Set("name", filter.name.name())
                               .Set("ordering", ordering_str));
         }
       };
 
-  populate_channelz_property(filter_ordering, dependencies, filters);
+  populate_channelz_properties("channel_stack_filters", filter_ordering,
+                               dependencies, filters);
 
   const bool need_v1_compat_order = !grpc_channel_stack_type_is_client(type) &&
                                     fix_v3_filter_stack_server_side_ordering;
@@ -477,8 +484,8 @@ void ChannelInit::SortFilterRegistrationsByDependencies(
                              v1_dependencies, filters, v1_filter_indices,
                              terminal_filters);
     }
-    populate_channelz_property(v1_filter_ordering, v1_dependencies, filters,
-                               v1_filter_indices);
+    populate_channelz_properties("v1_channel_stack_filters", v1_filter_ordering,
+                                 v1_dependencies, filters, v1_filter_indices);
     stack_config.v1_filter_indices = std::move(v1_filter_indices);
     stack_config.v1_filter_ordering = std::move(v1_filter_ordering);
   }
