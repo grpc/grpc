@@ -79,6 +79,7 @@ grpc_cc_test(
         "//src/core:resolved_address",
         "//src/core:status_helper",
         "//src/core:sync",
+        "//src/core:time",
         "//test/core/event_engine:mock_event_engine",
         "//test/core/test_util:grpc_test_util",
     ],
