@@ -50,6 +50,7 @@ grpc_cc_test(
     ],
     uses_polling = False,
     deps = [
+        "//:config_vars",
         "//:gpr",
         "//:grpc",
         "//src/core:event_engine_thread_count",

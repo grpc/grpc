@@ -26,6 +26,7 @@
 #include <tuple>
 #include <vector>
 
+#include "src/core/config/config_vars.h"
 #include "src/core/lib/event_engine/thread_pool/thread_count.h"
 #include "src/core/lib/event_engine/thread_pool/work_stealing_thread_pool.h"
 #include "src/core/util/notification.h"
@@ -298,6 +299,78 @@ TYPED_TEST(ThreadPoolTest, DISABLED_TestDumpStack) {
   }
   absl::SleepFor(absl::Seconds(2));
   p1.Quiesce();
+}
+
+// Pools created while an instance is alive do not wake a worker for closures
+// queued on the caller's own local queue.
+class SkipLocalWakeupsTest : public testing::Test {
+ protected:
+  SkipLocalWakeupsTest() {
+    grpc_core::ConfigVars::Overrides overrides;
+    overrides.event_engine_skip_local_wakeups = true;
+    grpc_core::ConfigVars::SetOverrides(overrides);
+  }
+  ~SkipLocalWakeupsTest() override { grpc_core::ConfigVars::Reset(); }
+};
+
+TEST_F(SkipLocalWakeupsTest, LocallyQueuedChainRuns) {
+  WorkStealingThreadPool pool(4);
+  constexpr int kDepth = 10000;
+  std::atomic<int> count{0};
+  grpc_core::Notification done;
+  std::function<void()> step = [&] {
+    if (count.fetch_add(1) + 1 == kDepth) {
+      done.Notify();
+      return;
+    }
+    pool.Run(step);
+  };
+  pool.Run(step);
+  done.WaitForNotification();
+  EXPECT_EQ(count.load(), kDepth);
+  pool.Quiesce();
+}
+
+TEST_F(SkipLocalWakeupsTest, FanOutFromPoolThreadRuns) {
+  WorkStealingThreadPool pool(4);
+  constexpr int kChildren = 1000;
+  std::atomic<int> count{0};
+  grpc_core::Notification done;
+  pool.Run([&] {
+    for (int i = 0; i < kChildren; ++i) {
+      pool.Run([&] {
+        if (count.fetch_add(1) + 1 == kChildren) done.Notify();
+      });
+    }
+  });
+  done.WaitForNotification();
+  pool.Quiesce();
+}
+
+// A closure queued locally by a worker that then blocks must not wait for
+// that worker. The lifeguard wakes an idle worker to steal it; without that,
+// it would wait for the idle worker's backoff, up to several seconds.
+TEST_F(SkipLocalWakeupsTest, WorkLeftByBlockedWorkerIsStolen) {
+  WorkStealingThreadPool pool(2);
+  // Let the idle workers back off to a long sleep.
+  absl::SleepFor(absl::Seconds(10));
+  grpc_core::Notification stranded_ran;
+  grpc_core::Notification blocker_done;
+  absl::Time queued_at;
+  absl::Time ran_at;
+  pool.Run([&] {
+    queued_at = absl::Now();
+    pool.Run([&] {
+      ran_at = absl::Now();
+      stranded_ran.Notify();
+    });
+    absl::SleepFor(absl::Seconds(3));
+    blocker_done.Notify();
+  });
+  stranded_ran.WaitForNotification();
+  EXPECT_LT(ran_at - queued_at, absl::Seconds(1));
+  blocker_done.WaitForNotification();
+  pool.Quiesce();
 }
 
 class BusyThreadCountTest : public testing::Test {};

@@ -92,10 +92,12 @@ grpc_cc_test(
     uses_event_engine = False,
     uses_polling = False,
     deps = [
+        "//:config_vars",
         "//:exec_ctx",
         "//:grpc",
         "//src/core:common_event_engine_closures",
         "//src/core:event_engine_thread_pool",
+        "//src/core:notification",
         "//src/core:posix_event_engine_timer",
         "//src/core:posix_event_engine_timer_manager",
         "//test/core/test_util:grpc_test_util",
@@ -289,6 +291,7 @@ grpc_cc_test(
         "absl/log:log",
         "absl/status:statusor",
         "absl/strings",
+        "absl/time",
         "gtest",
     ],
     tags = [

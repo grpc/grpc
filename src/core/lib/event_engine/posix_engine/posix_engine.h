@@ -237,9 +237,17 @@ class PosixEventEngine final : public PosixEventEngineWithFdSupport {
 
    private:
     void PollerWorkInternal();
+    // Queues the next PollerWorkInternal() unless the cycle is done.
+    void ScheduleLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(&mu_);
 
     std::shared_ptr<ThreadPool> executor_;
     std::shared_ptr<grpc_event_engine::experimental::PosixEventPoller> poller_;
+    // When local enqueues do not wake workers (see
+    // ConfigVars::EventEngineSkipLocalWakeups()), the next poll is queued
+    // before the closures for the events just collected. The thread pool
+    // takes local work in LIFO order, so this thread runs those closures first
+    // and polls again afterwards.
+    const bool schedule_poll_before_events_;
     grpc_core::Mutex mu_;
     std::atomic_bool done_{false};
     int is_scheduled_ ABSL_GUARDED_BY(&mu_) = 0;

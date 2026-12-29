@@ -40,6 +40,7 @@ class GPR_DLL ConfigVars {
     absl::optional<double> experimental_target_memory_pressure;
     absl::optional<double> experimental_memory_pressure_threshold;
     absl::optional<bool> enable_fork_support;
+    absl::optional<bool> event_engine_skip_local_wakeups;
     absl::optional<bool> abort_on_leaks;
     absl::optional<bool> use_system_roots_over_language_callback;
     absl::optional<bool> not_use_system_ssl_roots;
@@ -93,6 +94,14 @@ class GPR_DLL ConfigVars {
   // comma-separated list of engines, which are tried in priority order first ->
   // last.
   absl::string_view PollStrategy() const { return poll_strategy_; }
+  // EXPERIMENTAL. If true, an EventEngine thread pool worker does not wake
+  // another worker for closures it adds to its own local queue, which it runs
+  // itself. This saves a futex wakeup and a thread hop per closure, which
+  // lowers CPU usage on servers handling mostly unary RPCs. Closures queued
+  // from outside the pool still wake a worker.
+  bool EventEngineSkipLocalWakeups() const {
+    return event_engine_skip_local_wakeups_;
+  }
   // A debugging aid to cause a call to abort() when gRPC objects are leaked
   // past grpc_shutdown()
   bool AbortOnLeaks() const { return abort_on_leaks_; }
@@ -149,6 +158,7 @@ class GPR_DLL ConfigVars {
   double experimental_target_memory_pressure_;
   double experimental_memory_pressure_threshold_;
   bool enable_fork_support_;
+  bool event_engine_skip_local_wakeups_;
   bool abort_on_leaks_;
   bool use_system_roots_over_language_callback_;
   bool not_use_system_ssl_roots_;

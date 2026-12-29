@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/config/config_vars.h"
 #include "src/core/lib/debug/trace.h"
 #include "src/core/lib/event_engine/ares_resolver.h"
 #include "src/core/lib/event_engine/poller.h"
@@ -204,6 +205,8 @@ PosixEventEngine::PollingCycle::PollingCycle(
     std::shared_ptr<PosixEventPoller> poller)
     : executor_(std::move(executor)),
       poller_(std::move(poller)),
+      schedule_poll_before_events_(
+          grpc_core::ConfigVars::Get().EventEngineSkipLocalWakeups()),
       is_scheduled_(1) {
   GRPC_CHECK_NE(poller_, nullptr);
   executor_->Run([this]() { PollerWorkInternal(); });
@@ -223,20 +226,32 @@ void PosixEventEngine::PollingCycle::PollerWorkInternal() {
   --is_scheduled_;
   GRPC_CHECK_EQ(is_scheduled_, 0);
   bool again = false;
+  bool scheduled = false;
   // TODO(vigneshbabu): The timeout specified here is arbitrary. For
   // instance, this can be improved by setting the timeout to the next
   // expiring timer.
-  auto result = poller_->Work(24h, [&]() { again = true; });
+  auto result = poller_->Work(24h, [&]() {
+    if (!schedule_poll_before_events_) {
+      again = true;
+      return;
+    }
+    mu_.AssertHeld();
+    ScheduleLocked();
+    scheduled = true;
+  });
   if (result == Poller::WorkResult::kDeadlineExceeded) {
     // The EventEngine is not shutting down but the next asynchronous
     // PollerWorkInternal did not get scheduled. Schedule it now.
     again = true;
   }
-  if (!done_ && again) {
-    executor_->Run([this]() { PollerWorkInternal(); });
-    ++is_scheduled_;
-  }
+  if (again && !scheduled) ScheduleLocked();
   cond_.SignalAll();
+}
+
+void PosixEventEngine::PollingCycle::ScheduleLocked() {
+  if (done_) return;
+  executor_->Run([this]() { PollerWorkInternal(); });
+  ++is_scheduled_;
 }
 
 void AsyncConnect::Start(EventEngine::Duration timeout) {

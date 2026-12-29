@@ -69,6 +69,8 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 
 namespace grpc_event_engine {
 namespace experimental {
@@ -1188,6 +1190,70 @@ TEST(PosixEndpointTest, RcvLowatWakeupBehaviorTest) {
   close(server_fd);
 }
 #endif  // GPR_APPLE
+
+// When local enqueues do not wake workers, the poller queues its next poll on
+// its own thread before the closure for a single ready event, and the closure
+// runs first. If the closure blocks, another worker must still poll, so that
+// other connections are served.
+TEST(PosixEndpointTest,
+     PollingContinuesWhileReadCallbackBlocksWithoutLocalWakeups) {
+  grpc_core::ConfigVars::Overrides overrides;
+  overrides.event_engine_skip_local_wakeups = true;
+  grpc_core::ConfigVars::SetOverrides(overrides);
+  PosixEventEngine::Options options;
+  // One thread runs the blocked callback and one runs TimerManager. The idle
+  // third one must be woken to take over polling.
+  options.reserve_threads = 3;
+  auto engine = PosixEventEngine::MakePosixEventEngine(options);
+  grpc_core::ConfigVars::Reset();
+  int blocked_fds[2];
+  int other_fds[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, blocked_fds),
+            0);
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, other_fds), 0);
+  auto resource_quota = grpc_core::ResourceQuota::Default();
+  auto memory_quota = resource_quota->memory_quota();
+  const ChannelArgsEndpointConfig config(
+      grpc_core::ChannelArgs().SetObject(resource_quota));
+  auto blocked = engine->CreatePosixEndpointFromFd(
+      blocked_fds[0], config, memory_quota->CreateMemoryAllocator("blocked"));
+  ASSERT_TRUE(blocked.ok()) << blocked.status();
+  auto other = engine->CreatePosixEndpointFromFd(
+      other_fds[0], config, memory_quota->CreateMemoryAllocator("other"));
+  ASSERT_TRUE(other.ok()) << other.status();
+  SliceBuffer blocked_buffer;
+  SliceBuffer other_buffer;
+  EventEngine::Endpoint::ReadArgs args;
+  args.set_read_hint_bytes(1);
+  grpc_core::Notification blocked_started;
+  grpc_core::Notification blocked_done;
+  grpc_core::Notification other_read;
+  ASSERT_FALSE((*blocked)->Read(
+      [&](absl::Status status) {
+        EXPECT_TRUE(status.ok()) << status;
+        blocked_started.Notify();
+        absl::SleepFor(absl::Seconds(3));
+        blocked_done.Notify();
+      },
+      &blocked_buffer, args));
+  ASSERT_FALSE((*other)->Read(
+      [&](absl::Status status) {
+        EXPECT_TRUE(status.ok()) << status;
+        other_read.Notify();
+      },
+      &other_buffer, args));
+  ASSERT_EQ(write(blocked_fds[1], "x", 1), 1);
+  blocked_started.WaitForNotification();
+  const absl::Time start = absl::Now();
+  ASSERT_EQ(write(other_fds[1], "y", 1), 1);
+  other_read.WaitForNotification();
+  EXPECT_LT(absl::Now() - start, absl::Seconds(1));
+  blocked_done.WaitForNotification();
+  blocked->reset();
+  other->reset();
+  close(blocked_fds[1]);
+  close(other_fds[1]);
+}
 
 }  // namespace experimental
 }  // namespace grpc_event_engine
