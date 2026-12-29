@@ -299,6 +299,10 @@ static grpc_error_handle create_default_creds_from_path(
     *creds =
         grpc_refresh_token_credentials_create_from_auth_refresh_token(token);
     if (*creds == nullptr) {
+      // `token` is already a valid authorized_user credential, so any nullptr
+      // return here indicates a policy/validation rejection (such as an
+      // unsupported universe_domain). Fail closed rather than falling back to
+      // another credential source.
       *fail_closed = true;
       return GRPC_ERROR_CREATE(
           "grpc_refresh_token_credentials_create_from_auth_refresh_token "
