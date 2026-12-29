@@ -1,4 +1,4 @@
-FROM us-docker.pkg.dev/grpc-testing/testing-images-public/rake-compiler-dock-image:1.12.0-mri-aarch64-linux-gnu@sha256:5384f1a2055b0d10fea19e361c3e35b347583e34e4a176fd0d536541ef96274e
+FROM ghcr.io/rake-compiler/rake-compiler-dock-image:1.13.0-mri-aarch64-linux-gnu@sha256:ae643f477c083fcea51295dad81bebbd9712c3707c014b78a7b1447e82d25824
 
 #=================
 # Install ccache

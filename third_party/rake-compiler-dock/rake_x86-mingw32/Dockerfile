@@ -1,4 +1,9 @@
-FROM us-docker.pkg.dev/grpc-testing/testing-images-public/rake-compiler-dock-image:1.12.0-mri-x86-mingw32@sha256:11155aa66b97169143b42b2f2e11de7df32f4cd7be4d6ae5fa195110df8296ed
+FROM ghcr.io/rake-compiler/rake-compiler-dock-image:1.13.0-mri-x86-mingw32@sha256:1fb38bc0fdb1f36890cb81f0540534efd00d6129a0510e378528036f0e8a626a
+
+# Use posix pthread for mingw so that C++ standard library threading
+# (std::thread, std::mutex, etc.) is available.
+RUN update-alternatives --set i686-w64-mingw32-gcc /usr/bin/i686-w64-mingw32-gcc-posix && \
+    update-alternatives --set i686-w64-mingw32-g++ /usr/bin/i686-w64-mingw32-g++-posix
 
 RUN find / -name win32.h | while read f ; do sed -i 's/gettimeofday/rb_gettimeofday/' $f ; done
 
