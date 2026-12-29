@@ -32,6 +32,14 @@ grpc_byte_buffer *string_to_byte_buffer(char *string, size_t length) {
 }
 
 zend_string* byte_buffer_to_zend_string(grpc_byte_buffer *buffer) {
+  if (buffer != NULL && buffer->type == GRPC_BB_RAW &&
+      buffer->data.raw.compression == GRPC_COMPRESS_NONE &&
+      buffer->data.raw.slice_buffer.count == 1) {
+    const grpc_slice *slice = buffer->data.raw.slice_buffer.slices;
+    return zend_string_init((const char *)GRPC_SLICE_START_PTR(*slice),
+                            GRPC_SLICE_LENGTH(*slice), 0);
+  }
+
   grpc_byte_buffer_reader reader;
   if (buffer == NULL || !grpc_byte_buffer_reader_init(&reader, buffer)) {
     /* TODO(dgq): distinguish between the error cases. */
