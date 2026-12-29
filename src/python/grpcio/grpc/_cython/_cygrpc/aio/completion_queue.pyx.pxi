@@ -58,7 +58,7 @@ cdef class _BoundEventLoop:
                 self._has_reader = False
 
     def close(self):
-        if self.loop:
+        if self.loop and not self.loop.is_closed():
             if self._has_reader:
                 self.loop.remove_reader(self.read_socket)
 
@@ -86,6 +86,13 @@ cdef class PollerCompletionQueue(BaseCompletionQueue):
         if loop in self._loops:
             return
         else:
+            closed_loops = [
+                bound_loop
+                for bound_loop in self._loops
+                if bound_loop.is_closed()
+            ]
+            for bound_loop in closed_loops:
+                del self._loops[bound_loop]
             self._loops[loop] = _BoundEventLoop(loop, self._read_socket, self._handle_events)
 
     cdef int _poll(self) except -1 nogil:
@@ -174,9 +181,15 @@ cdef class PollerCompletionQueue(BaseCompletionQueue):
                     <grpc_completion_queue_functor *>event.tag,
                     event.success
                 )
+            elif loop.is_closed():
+                cpython.Py_DECREF(<object>context.callback_wrapper)
             else:
-                loop.call_soon_threadsafe(
-                    _handle_callback_wrapper,
-                    <CallbackWrapper>context.callback_wrapper,
-                    event.success
-                )
+                try:
+                    loop.call_soon_threadsafe(
+                        _handle_callback_wrapper,
+                        <CallbackWrapper>context.callback_wrapper,
+                        event.success
+                    )
+                except RuntimeError:
+                    # The event loop may have closed concurrently.
+                    cpython.Py_DECREF(<object>context.callback_wrapper)

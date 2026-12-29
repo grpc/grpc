@@ -26,3 +26,6 @@ cdef class AioChannel:
         AioChannelStatus _status
         bint _is_secure
         dict _registered_call_handles
+        set _pending_watches
+
+    cdef void _resolve_pending_watches(self) except *
