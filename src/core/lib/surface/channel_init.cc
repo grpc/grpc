@@ -400,7 +400,7 @@ void ChannelInit::SortFilterRegistrationsByDependencies(
     StackConfig& stack_config,
     const std::vector<std::unique_ptr<ChannelInit::FilterRegistration>>&
         filter_registrations,
-    grpc_channel_stack_type type, channelz::PropertyTable& filter_ordering,
+    grpc_channel_stack_type type,
     bool fix_v3_filter_stack_server_side_ordering) {
   // Phase 1: Build a map from filter to the set of filters that must be
   // initialized before it.
@@ -435,12 +435,38 @@ void ChannelInit::SortFilterRegistrationsByDependencies(
         registration->ordering_, registration->registration_source_);
   }
 
-  std::vector<size_t> v1_filter_indices;
+  channelz::PropertyTable filter_ordering;
+
+  auto populate_channelz_property =
+      [](channelz::PropertyTable& table, const DependencyTracker& dependencies,
+         const std::vector<Filter>& filters,
+         absl::Span<const size_t> filter_indices = {}) {
+        for (size_t i = 0; i < filters.size(); ++i) {
+          const auto& filter =
+              filters[filter_indices.empty() ? i : filter_indices[i]];
+          auto after = dependencies.DependenciesFor(filter.name);
+          std::string ordering_str;
+          if (!after.empty()) {
+            ordering_str = absl::StrCat("after ", absl::StrJoin(after, ", "));
+          }
+          absl::StrAppend(&ordering_str, " [", filter.ordering, "/",
+                          filter.version, "]");
+          table.AppendRow(channelz::PropertyList()
+                              .Set("name", filter.name.name())
+                              .Set("ordering", ordering_str));
+        }
+      };
+
+  populate_channelz_property(filter_ordering, dependencies, filters);
+
   const bool need_v1_compat_order = !grpc_channel_stack_type_is_client(type) &&
                                     fix_v3_filter_stack_server_side_ordering;
   if (need_v1_compat_order) {
     // Rerun the same topological sort algorithm but invert the ordering.
     // Adds an override "v1_filter_indices" on top for backward compatibility.
+
+    std::vector<size_t> v1_filter_indices;
+    channelz::PropertyTable v1_filter_ordering;
     DependencyTracker v1_dependencies{/*reverse_ordering=*/true};
     BuildDependencyTracker(filter_registrations, v1_dependencies);
     while (auto* registration = v1_dependencies.Next()) {
@@ -451,20 +477,12 @@ void ChannelInit::SortFilterRegistrationsByDependencies(
                              v1_dependencies, filters, v1_filter_indices,
                              terminal_filters);
     }
+    populate_channelz_property(v1_filter_ordering, v1_dependencies, filters,
+                               v1_filter_indices);
+    stack_config.v1_filter_indices = std::move(v1_filter_indices);
+    stack_config.v1_filter_ordering = std::move(v1_filter_ordering);
   }
 
-  for (const auto& filter : filters) {
-    auto after = dependencies.DependenciesFor(filter.name);
-    std::string ordering_str;
-    if (!after.empty()) {
-      ordering_str = absl::StrCat("after ", absl::StrJoin(after, ", "));
-    }
-    absl::StrAppend(&ordering_str, " [", filter.ordering, "/", filter.version,
-                    "]");
-    filter_ordering.AppendRow(channelz::PropertyList()
-                                  .Set("name", filter.name.name())
-                                  .Set("ordering", ordering_str));
-  }
   // Log out the graph we built if that's been requested.
   if (GRPC_TRACE_FLAG_ENABLED(channel_stack)) {
     std::vector<size_t> default_indices(filters.size());
@@ -474,7 +492,7 @@ void ChannelInit::SortFilterRegistrationsByDependencies(
   }
   stack_config.filters = std::move(filters);
   stack_config.terminators = std::move(terminal_filters);
-  stack_config.v1_filter_indices = std::move(v1_filter_indices);
+  stack_config.filter_ordering = std::move(filter_ordering);
 }
 
 std::vector<ChannelInit::Filter> ChannelInit::SortFusedFilterRegistrations(
@@ -514,11 +532,10 @@ ChannelInit::StackConfig ChannelInit::BuildStackConfig(
     if (post_processors[i] == nullptr) continue;
     post_processor_functions.emplace_back(std::move(post_processors[i]));
   }
-  channelz::PropertyTable filter_ordering;
 
   StackConfig stack_config;
   SortFilterRegistrationsByDependencies(
-      stack_config, filter_registrations, type, filter_ordering,
+      stack_config, filter_registrations, type,
       fix_v3_filter_stack_server_side_ordering);
 
   std::vector<Filter> fused_filters =
@@ -541,7 +558,6 @@ ChannelInit::StackConfig ChannelInit::BuildStackConfig(
   }
   stack_config.fused_filters = std::move(fused_filters);
   stack_config.post_processors = std::move(post_processor_functions);
-  stack_config.filter_ordering = std::move(filter_ordering);
 
   return stack_config;
 };
@@ -727,9 +743,16 @@ void ChannelInit::AddToInterceptionChainBuilder(
 void ChannelInit::AddData(channelz::DataSink sink,
                           grpc_channel_stack_type type) const {
   const auto& stack_config = stack_configs_[type];
+
   sink.AddData(
       "channel_stack_filters",
       channelz::PropertyList().Set("elements", stack_config.filter_ordering));
+  if (stack_config.v1_filter_ordering.has_value()) {
+    sink.AddData("v1_channel_stack_filters",
+                 channelz::PropertyList().Set(
+                     "elements", *stack_config.v1_filter_ordering));
+  }
+
   sink.AddData("fused_filters",
                channelz::PropertyList().Set("elements", [&stack_config]() {
                  channelz::PropertyTable elements;

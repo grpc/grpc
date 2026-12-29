@@ -451,11 +451,14 @@ class ChannelInit {
     std::vector<PostProcessor> post_processors;
     channelz::PropertyTable filter_ordering;
 
-    // TODO(b/579000443): Remove this once we deprecate V1.
+    // TODO(b/579000443): Remove these 2 fields once we deprecate V1.
     //
     // For compatibility only, if non-empty, this overrides the ordering in
     // `filters` for v1 registration code.
     std::vector<std::size_t> v1_filter_indices;
+    // For compatibility only, if non-empty, this overrides the ordering in
+    // `filter_ordering` for v1 registration code.
+    std::optional<channelz::PropertyTable> v1_filter_ordering;
   };
 
   StackConfig stack_configs_[GRPC_NUM_CHANNEL_STACK_TYPES];
@@ -470,7 +473,7 @@ class ChannelInit {
       StackConfig& stack_config,
       const std::vector<std::unique_ptr<FilterRegistration>>&
           filter_registrations,
-      grpc_channel_stack_type type, channelz::PropertyTable& filter_ordering,
+      grpc_channel_stack_type type,
       bool fix_v3_filter_stack_server_side_ordering);
 
   static std::vector<Filter> SortFusedFilterRegistrations(
