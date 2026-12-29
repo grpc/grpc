@@ -257,4 +257,17 @@
   });
 }
 
++ (void)preconnectWithHost:(NSString *)host callOptions:(nullable GRPCCallOptions *)callOptions {
+  if (host.length == 0) {
+    return;
+  }
+  GRPCCallOptions *actualCallOptions =
+      callOptions ? [callOptions copy] : [[GRPCCallOptions alloc] init];
+  id<GRPCTransportFactory> transportFactory = [[GRPCTransportRegistry sharedInstance]
+      getTransportFactoryWithID:actualCallOptions.transport];
+  if ([transportFactory respondsToSelector:@selector(preconnectWithHost:callOptions:)]) {
+    [transportFactory preconnectWithHost:host callOptions:actualCallOptions];
+  }
+}
+
 @end

@@ -57,6 +57,14 @@ NSUInteger TransportIDHash(GRPCTransportID);
 /** Get a list of factories for transport interceptors. */
 @property(nonatomic, readonly) NSArray<id<GRPCInterceptorFactory>> *transportInterceptorFactories;
 
+@optional
+
+/**
+ * Proactively initiate a transport connection to \p host using channel options from \p callOptions
+ * without starting an RPC stream.
+ */
+- (void)preconnectWithHost:(NSString *)host callOptions:(GRPCCallOptions *)callOptions;
+
 @end
 
 /** The registry of transport implementations. */

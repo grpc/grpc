@@ -82,6 +82,11 @@ NS_ASSUME_NONNULL_BEGIN
                               completionQueue:(GRPCCompletionQueue *)queue
                                   callOptions:(GRPCCallOptions *)callOptions;
 
+/**
+ * Proactively initiates a connection on the underlying gRPC core channel without creating a call.
+ */
+- (void)connect;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -21,6 +21,7 @@
 #import <GRPCClient/GRPCTransport.h>
 
 #import "GRPCCallInternal.h"
+#import "GRPCChannelPool.h"
 #import "GRPCInsecureChannelFactory.h"
 #import "GRPCSecureChannelFactory.h"
 
@@ -66,6 +67,10 @@ static dispatch_once_t gInitGRPCCoreInsecureFactory;
   return factory;
 }
 
+- (void)preconnectWithHost:(NSString *)host callOptions:(GRPCCallOptions *)callOptions {
+  [[GRPCChannelPool sharedInstance] preconnectWithHost:host callOptions:callOptions];
+}
+
 @end
 
 @implementation GRPCCoreInsecureFactory
@@ -93,6 +98,10 @@ static dispatch_once_t gInitGRPCCoreInsecureFactory;
 
 - (id<GRPCChannelFactory>)createCoreChannelFactoryWithCallOptions:(GRPCCallOptions *)callOptions {
   return [GRPCInsecureChannelFactory sharedInstance];
+}
+
+- (void)preconnectWithHost:(NSString *)host callOptions:(GRPCCallOptions *)callOptions {
+  [[GRPCChannelPool sharedInstance] preconnectWithHost:host callOptions:callOptions];
 }
 
 @end
