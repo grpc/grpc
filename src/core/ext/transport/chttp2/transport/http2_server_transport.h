@@ -670,6 +670,8 @@ class Http2ServerTransport final : public ServerTransport,
   void ReadChannelArgs(const ChannelArgs& channel_args,
                        TransportChannelArgs& args);
 
+  void MaybeInitializeSecurityFrameHandler();
+
   auto SecurityFrameLoop() {
     GRPC_HTTP2_SERVER_DLOG << "Http2ServerTransport::SecurityFrameLoop Factory";
     return AssertResultType<Empty>(Loop([this]() {

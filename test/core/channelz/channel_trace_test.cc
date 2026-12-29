@@ -22,12 +22,14 @@
 #include <grpc/grpc.h>
 #include <grpc/grpc_security.h>
 #include <grpc/impl/channel_arg_names.h>
+#include <grpc/support/time.h>
 #include <stdlib.h>
 
 #include <list>
 #include <ostream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "src/core/channelz/channelz.h"
 #include "src/core/util/json/json.h"
@@ -455,6 +457,66 @@ TEST(ChannelTracerTest, TraceNodeEphemeralTest) {
   grpc_channelz_v2_Entity_trace(entity, &size);
   EXPECT_EQ(size, 0);
   upb_Arena_Free(arena);
+}
+
+TEST(ChannelTracerTest, StaleParentHandleAfterSlotReuse) {
+  ChannelTrace tracer(256);
+  ChannelTrace::Node node = tracer.NewNode(std::string(300, 'a'));
+  node.Commit();
+  for (int i = 0; i < 65535; ++i) {
+    tracer.NewNode(std::string(300, 'b')).Commit();
+  }
+  ChannelTrace::Node child = node.NewNode("child");
+  EXPECT_FALSE(child.ProducesOutput());
+  child.Commit();
+  tracer.NewNode(std::string(300, 'c')).Commit();
+}
+
+TEST(ChannelTracerTest, UncommittedHandleAfterSlotReuse) {
+  ChannelTrace tracer(256);
+  {
+    ChannelTrace::Node node = tracer.NewNode(std::string(300, 'a'));
+    for (int i = 0; i < 65535; ++i) {
+      tracer.NewNode(std::string(300, 'b')).Commit();
+    }
+  }
+  tracer.NewNode("after").Commit();
+  std::vector<std::string> events;
+  tracer.ForEachTraceEvent(
+      [&events](gpr_timespec, std::string desc) { events.push_back(desc); });
+  EXPECT_THAT(events, ::testing::ElementsAre("after"));
+}
+
+TEST(ChannelTracerTest, StaleParentHandleWithLiveReusedSlot) {
+  ChannelTrace tracer(256);
+  ChannelTrace::Node node = tracer.NewNode(std::string(300, 'a'));
+  node.Commit();
+  for (int i = 0; i < 65535; ++i) {
+    tracer.NewNode(std::string(300, 'b')).Commit();
+  }
+  tracer.NewNode("live").Commit();
+  ChannelTrace::Node child = node.NewNode("child");
+  EXPECT_FALSE(child.ProducesOutput());
+  child.Commit();
+  std::vector<std::string> events;
+  tracer.ForEachTraceEvent(
+      [&events](gpr_timespec, std::string desc) { events.push_back(desc); });
+  EXPECT_THAT(events, ::testing::ElementsAre("live"));
+}
+
+TEST(ChannelTracerTest, UncommittedHandleWithLiveReusedSlot) {
+  ChannelTrace tracer(256);
+  {
+    ChannelTrace::Node node = tracer.NewNode(std::string(300, 'a'));
+    for (int i = 0; i < 65535; ++i) {
+      tracer.NewNode(std::string(300, 'b')).Commit();
+    }
+    tracer.NewNode("live").Commit();
+  }
+  std::vector<std::string> events;
+  tracer.ForEachTraceEvent(
+      [&events](gpr_timespec, std::string desc) { events.push_back(desc); });
+  EXPECT_THAT(events, ::testing::ElementsAre("live"));
 }
 
 // Tests that the code is thread-safe.

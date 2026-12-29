@@ -19,8 +19,15 @@
 #ifndef GRPC_SRC_CORE_UTIL_GETHOSTNAME_H
 #define GRPC_SRC_CORE_UTIL_GETHOSTNAME_H
 
-// Returns the hostname of the local machine.
-// Caller takes ownership of result.
-char* grpc_gethostname();
+#include <optional>
+#include <string>
+
+namespace grpc_core {
+
+// Returns the hostname of the local machine, or std::nullopt on error or
+// unsupported platforms.
+std::optional<std::string> GetHostname();
+
+}  // namespace grpc_core
 
 #endif  // GRPC_SRC_CORE_UTIL_GETHOSTNAME_H

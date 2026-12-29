@@ -28,7 +28,9 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "src/core/call/metadata_batch.h"
 #include "src/core/call/security_context.h"
@@ -58,6 +60,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 
 namespace grpc_core {
 
@@ -113,17 +116,20 @@ grpc_metadata_array MetadataBatchToMetadataArray(
 }  // namespace
 
 struct ServerAuthFilter::RunApplicationCode::State {
-  explicit State(ClientMetadata& client_metadata)
-      : client_metadata(&client_metadata) {}
+  explicit State(const ClientMetadata& client_metadata)
+      : md(MetadataBatchToMetadataArray(&client_metadata)) {}
   Waker waker{GetContext<Activity>()->MakeOwningWaker()};
-  absl::StatusOr<ClientMetadata*> client_metadata;
-  grpc_metadata_array md = MetadataBatchToMetadataArray(*client_metadata);
+  grpc_metadata_array md;
+  absl::Status status;
+  // Keys consumed by the metadata processor, removed on the call's activity.
+  std::vector<std::string> consumed_keys;
   std::atomic<bool> done{false};
 };
 
 ServerAuthFilter::RunApplicationCode::RunApplicationCode(
     ServerAuthFilter* filter, ClientMetadata& metadata)
-    : state_(GetContext<Arena>()->ManagedNew<State>(metadata)) {
+    : state_(GetContext<Arena>()->ManagedNew<State>(metadata)),
+      metadata_(&metadata) {
   GRPC_TRACE_LOG(call, ERROR)
       << GetContext<Activity>()->DebugTag()
       << "[server-auth]: Delegate to application: filter=" << filter
@@ -135,10 +141,13 @@ ServerAuthFilter::RunApplicationCode::RunApplicationCode(
 }
 
 Poll<absl::Status> ServerAuthFilter::RunApplicationCode::operator()() {
-  if (state_->done.load(std::memory_order_acquire)) {
-    return Poll<absl::Status>(std::move(state_->client_metadata).status());
+  if (!state_->done.load(std::memory_order_acquire)) return Pending{};
+  if (state_->status.ok()) {
+    for (const std::string& key : state_->consumed_keys) {
+      metadata_->Remove(absl::string_view(key));
+    }
   }
-  return Pending{};
+  return Poll<absl::Status>(std::move(state_->status));
 }
 
 void ServerAuthFilter::RunApplicationCode::OnMdProcessingDone(
@@ -156,15 +165,18 @@ void ServerAuthFilter::RunApplicationCode::OnMdProcessingDone(
   }
 
   if (status == GRPC_STATUS_OK) {
-    ClientMetadata& md = **state->client_metadata;
-    for (size_t i = 0; i < num_consumed_md; i++) {
-      md.Remove(StringViewFromSlice(consumed_md[i].key));
+    if (consumed_md != nullptr && num_consumed_md > 0) {
+      state->consumed_keys.reserve(num_consumed_md);
+      for (size_t i = 0; i < num_consumed_md; i++) {
+        state->consumed_keys.emplace_back(
+            StringViewFromSlice(consumed_md[i].key));
+      }
     }
   } else {
     if (error_details == nullptr) {
       error_details = "Authentication metadata processing failed.";
     }
-    state->client_metadata =
+    state->status =
         absl::Status(static_cast<absl::StatusCode>(status), error_details);
   }
 

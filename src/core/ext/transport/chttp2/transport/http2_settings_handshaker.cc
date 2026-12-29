@@ -33,12 +33,13 @@
 #include <variant>
 
 #include "src/core/ext/transport/chttp2/transport/chttp2_transport.h"
+#include "src/core/ext/transport/chttp2/transport/flow_control.h"
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings.h"
 #include "src/core/ext/transport/chttp2/transport/http2_settings_manager.h"
 #include "src/core/ext/transport/chttp2/transport/http2_status.h"
-#include "src/core/ext/transport/chttp2/transport/legacy_frame.h"
 #include "src/core/ext/transport/chttp2/transport/transport_common.h"
+#include "src/core/filter/filter_args.h"
 #include "src/core/handshaker/handshaker.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/iomgr/closure.h"
@@ -96,6 +97,7 @@ class Http2SettingsHandshaker final : public Handshaker {
 
   Http2SettingsManager settings_ ABSL_GUARDED_BY(mu_);
   Timestamp settings_sent_time_ ABSL_GUARDED_BY(mu_);
+  uint32_t initial_window_update_sent_ ABSL_GUARDED_BY(mu_) = 0;
   SliceBuffer write_buffer_ ABSL_GUARDED_BY(mu_);
   SliceBuffer read_buffer_ ABSL_GUARDED_BY(mu_);
   bool prefix_read_ ABSL_GUARDED_BY(mu_);
@@ -112,17 +114,25 @@ class Http2SettingsHandshaker final : public Handshaker {
 void Http2SettingsHandshaker::DoHandshake(
     HandshakerArgs* args,
     absl::AnyInvocable<void(absl::Status)> on_handshake_done) {
-  if (args->exit_early || args->endpoint == nullptr) {
+  if (args->endpoint == nullptr) {
     InvokeOnHandshakeDone(args, std::move(on_handshake_done), absl::OkStatus());
     return;
   }
   MutexLock lock(mu_);
   args_ = args;
   on_handshake_done_ = std::move(on_handshake_done);
-  // Initialize local settings from channel args.
+  // Initialize local settings from channel args and initial flow control.
   InitLocalSettings(settings_.mutable_local(), is_client_);
   ReadSettingsFromChannelArgs(args_->args, settings_.mutable_local(),
                               is_client_);
+  // TODO(tjagtap) : [PH2][P0] : Enable initial flow control settings for PH2
+  // once PH2 supports recovering from INITIAL_WINDOW_SIZE == 0 (e.g., via
+  // SetMinProgressSize() / SetPendingSize()). Until then, skip this for v3 to
+  // match non-handshake PH2 behavior (see chttp2_transport.cc).
+  if (!args_->args.GetBool(GRPC_ARG_USE_V3_STACK).value_or(false)) {
+    chttp2::ApplyInitialFlowControlSettings(args_->args,
+                                            settings_.mutable_local());
+  }
   // Prepare outgoing connection preface (client only) and initial SETTINGS
   // frame.
   if (is_client_) {
@@ -132,8 +142,26 @@ void Http2SettingsHandshaker::DoHandshake(
   std::optional<Http2SettingsFrame> settings_frame =
       settings_.MaybeSendUpdate();
   GRPC_CHECK(settings_frame.has_value());
-  Http2Frame frame(std::move(*settings_frame));
-  Serialize(absl::Span<Http2Frame>(&frame, 1), write_buffer_);
+  Http2Frame frames[2] = {std::move(*settings_frame), Http2EmptyFrame{}};
+  size_t num_frames = 1;
+  // Per RFC 9113, SETTINGS_INITIAL_WINDOW_SIZE only raises the per-stream
+  // window; the connection-level window always starts at 65,535 bytes until we
+  // send a stream-0 WINDOW_UPDATE. Without the handshaker, chttp2 emits both
+  // frames together in its initial write. If the handshaker only sent SETTINGS
+  // and deferred WINDOW_UPDATE(0) until after the transport is created (which
+  // waits for the peer's SETTINGS to arrive), a peer that receives our SETTINGS
+  // first and immediately sends a >64 KiB RPC would hit the 65,535-byte
+  // connection window limit and stall for an extra RTT waiting for our
+  // post-handshake write. Coalesce WINDOW_UPDATE(0) with SETTINGS here whenever
+  // our target initial window exceeds 65,535 bytes.
+  const uint32_t local_initial_window = settings_.local().initial_window_size();
+  if (local_initial_window > Http2Settings::kDefaultInitialWindowSize) {
+    initial_window_update_sent_ =
+        local_initial_window - Http2Settings::kDefaultInitialWindowSize;
+    frames[num_frames++] =
+        Http2WindowUpdateFrame{/*stream_id=*/0, initial_window_update_sent_};
+  }
+  Serialize(absl::Span<Http2Frame>(frames, num_frames), write_buffer_);
   // Start write.
   grpc_event_engine::experimental::EventEngine::Endpoint::WriteArgs write_args;
   write_args.set_max_frame_size(INT_MAX);
@@ -239,31 +267,11 @@ void Http2SettingsHandshaker::OnReadDoneLocked(absl::Status error) {
     uint8_t buf[kFrameHeaderSize];
     read_buffer_.CopyFirstNBytesIntoBuffer(kFrameHeaderSize, buf);
     Http2FrameHeader hdr = Http2FrameHeader::Parse(buf);
-    if (hdr.type != GRPC_CHTTP2_FRAME_SETTINGS || hdr.flags != 0) {
+    http2::Http2Status header_status = ValidateInitialSettingsFrameHeader(
+        hdr, settings_.acked().max_frame_size(), is_client_);
+    if (!header_status.IsOk()) {
       read_done_ = true;
-      HandshakeFailedLocked(GRPC_ERROR_CREATE(absl::StrFormat(
-          "Expected SETTINGS frame as the first frame, got frame type %d, "
-          "flags %d",
-          hdr.type, hdr.flags)));
-      return;
-    }
-    if (hdr.stream_id != 0) {
-      read_done_ = true;
-      HandshakeFailedLocked(
-          GRPC_ERROR_CREATE("Settings frame received for non-zero stream"));
-      return;
-    }
-    if (hdr.length % 6 != 0) {
-      read_done_ = true;
-      HandshakeFailedLocked(
-          GRPC_ERROR_CREATE("settings frames must be a multiple of six bytes"));
-      return;
-    }
-    if (hdr.length > settings_.acked().max_frame_size()) {
-      read_done_ = true;
-      HandshakeFailedLocked(GRPC_ERROR_CREATE(
-          absl::StrFormat("Frame size %d larger than max frame size %d",
-                          hdr.length, settings_.acked().max_frame_size())));
+      HandshakeFailedLocked(GRPC_ERROR_CREATE(header_status.DebugString()));
       return;
     }
     read_buffer_.MoveFirstNBytesIntoBuffer(kFrameHeaderSize, buf);
@@ -330,7 +338,7 @@ void Http2SettingsHandshaker::MaybeFinishLocked() {
     read_buffer_.Swap(&args_->read_buffer);
     args_->args =
         args_->args.SetObject(MakeRefCounted<Http2SettingsHandshakeResult>(
-            settings_.local(), settings_.peer(), settings_sent_time_));
+            settings_, settings_sent_time_, initial_window_update_sent_));
   }
   InvokeOnHandshakeDone(args_, std::move(on_handshake_done_),
                         std::move(status_));
