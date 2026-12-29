@@ -142,6 +142,7 @@ class ChaoticGoodServerTransport final : public ServerTransport {
   // Resolves to a StatusOr<tuple<SliceBuffer, SliceBuffer>>
   auto ReadFrameBody(Slice read_buffer);
   void SendCancel(uint32_t stream_id, absl::Status why);
+  void MaybeSetShutdownStateLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   absl::Status NewStream(ChaoticGoodTransport& transport,
                          const FrameHeader& header,
                          SliceBuffer initial_metadata_payload);
@@ -159,7 +160,8 @@ class ChaoticGoodServerTransport final : public ServerTransport {
                       LockBasedMpscSender<ServerFrame> outgoing_frames,
                       CallInitiator call_initiator);
 
-  RefCountedPtr<UnstartedCallDestination> call_destination_;
+  RefCountedPtr<UnstartedCallDestination> call_destination_
+      ABSL_GUARDED_BY(mu_);
   const RefCountedPtr<CallArenaAllocator> call_arena_allocator_;
   const std::shared_ptr<grpc_event_engine::experimental::EventEngine>
       event_engine_;
@@ -169,6 +171,7 @@ class ChaoticGoodServerTransport final : public ServerTransport {
   // Map of stream incoming server frames, key is stream_id.
   StreamMap stream_map_ ABSL_GUARDED_BY(mu_);
   bool aborted_with_error_ ABSL_GUARDED_BY(mu_) = false;
+  size_t in_flight_start_calls_ ABSL_GUARDED_BY(mu_) = 0;
   uint32_t last_seen_new_stream_id_ = 0;
   RefCountedPtr<Party> party_;
   ConnectivityStateTracker state_tracker_ ABSL_GUARDED_BY(mu_){

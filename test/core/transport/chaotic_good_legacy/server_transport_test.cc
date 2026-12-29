@@ -432,6 +432,193 @@ TEST_F(TransportTest, OrphanBeforeSetCallDestinationDoesNotRead) {
   event_engine()->UnsetGlobalHooks();
 }
 
+TEST_F(TransportTest, PerformOpGoawaySkipsQueuedStartCall) {
+  // Verifies that when two new streams arrive in one read batch (causing Party
+  // to offload the first stream's "server-write" closure onto EventEngine), if
+  // PerformOp(goaway_error) and Orphan() run before the offloaded closure
+  // executes, StartCall() is NOT invoked for the offloaded stream and no UAF
+  // occurs.
+  MockPromiseEndpoint control_endpoint(1);
+  MockPromiseEndpoint data_endpoint(2);
+  auto server_connection_factory =
+      MakeRefCounted<StrictMock<MockServerConnectionFactory>>();
+  auto call_destination = MakeRefCounted<StrictMock<MockCallDestination>>();
+  EXPECT_CALL(*call_destination, Orphaned()).Times(1);
+  std::vector<std::string> started_paths;
+  EXPECT_CALL(*call_destination, StartCall(_))
+      .WillOnce([&](UnstartedCallHandler unstarted_call_handler) {
+        started_paths.push_back(std::string(
+            unstarted_call_handler.UnprocessedClientInitialMetadata()
+                .get_pointer(HttpPathMetadata())
+                ->as_string_view()));
+      });
+
+  auto control_address =
+      grpc_event_engine::experimental::URIToResolvedAddress("ipv4:1.2.3.4:5678")
+          .value();
+  EXPECT_CALL(*control_endpoint.endpoint, GetPeerAddress)
+      .WillRepeatedly(
+          [&control_address]() -> const grpc_event_engine::experimental::
+                                   EventEngine::ResolvedAddress& {
+                                     return control_address;
+                                   });
+  EXPECT_CALL(*control_endpoint.endpoint, GetLocalAddress)
+      .WillRepeatedly(
+          [&control_address]() -> const grpc_event_engine::experimental::
+                                   EventEngine::ResolvedAddress& {
+                                     return control_address;
+                                   });
+
+  absl::AnyInvocable<void(absl::Status)> saved_on_read;
+  grpc_event_engine::experimental::SliceBuffer* saved_buffer = nullptr;
+  EXPECT_CALL(*control_endpoint.endpoint, Read)
+      .WillOnce([&](absl::AnyInvocable<void(absl::Status)> on_read,
+                    grpc_event_engine::experimental::SliceBuffer* buffer,
+                    grpc_event_engine::experimental::EventEngine::Endpoint::
+                        ReadArgs) {
+        saved_on_read = std::move(on_read);
+        saved_buffer = buffer;
+        return false;
+      })
+      .WillRepeatedly(Return(false));
+
+  auto channel_args = MakeChannelArgs(event_engine());
+  auto transport = MakeOrphanable<ChaoticGoodServerTransport>(
+      channel_args, std::move(control_endpoint.promise_endpoint),
+      MakeConfig(channel_args, std::move(data_endpoint.promise_endpoint)),
+      server_connection_factory);
+  transport->SetCallDestination(call_destination);
+  event_engine()->TickUntilIdle();
+  ASSERT_TRUE(saved_on_read != nullptr);
+
+  // Deliver two ClientInitialMetadata frames in one read so Party::RunLocked
+  // offloads stream 1's "server-write" onto EventEngine while running stream 3
+  // inline. Then close and orphan the transport before EventEngine runs the
+  // offloaded closure for stream 1.
+  const auto md1 = EncodeProto<chaotic_good_frame::ClientMetadata>(
+      "path: '/demo.Service/Stream1'");
+  const auto md3 = EncodeProto<chaotic_good_frame::ClientMetadata>(
+      "path: '/demo.Service/Stream3'");
+  saved_buffer->Append(SerializedFrameHeader(FrameType::kClientInitialMetadata,
+                                             0, 1, md1.length()));
+  saved_buffer->Append(md1.Copy());
+  saved_buffer->Append(SerializedFrameHeader(FrameType::kClientInitialMetadata,
+                                             0, 3, md3.length()));
+  saved_buffer->Append(md3.Copy());
+  {
+    ExecCtx exec_ctx;
+    saved_on_read(absl::OkStatus());
+    grpc_transport_op* goaway_op = grpc_make_transport_op(nullptr);
+    goaway_op->goaway_error = absl::UnavailableError("server shutdown");
+    transport->PerformOp(goaway_op);
+    transport.reset();
+  }
+  event_engine()->TickUntilIdle();
+  EXPECT_THAT(started_paths, ::testing::ElementsAre("/demo.Service/Stream3"));
+  ::testing::Mock::VerifyAndClearExpectations(control_endpoint.endpoint);
+  ::testing::Mock::VerifyAndClearExpectations(data_endpoint.endpoint);
+  event_engine()->UnsetGlobalHooks();
+}
+
+TEST_F(TransportTest,
+       PerformOpGoawayDefersShutdownUntilInFlightStartCallReturns) {
+  // Verifies that when PerformOp(goaway_error) runs while
+  // call_destination_->StartCall() is in flight, GRPC_CHANNEL_SHUTDOWN is
+  // deferred until StartCall() returns.
+  MockPromiseEndpoint control_endpoint(1);
+  MockPromiseEndpoint data_endpoint(2);
+  auto server_connection_factory =
+      MakeRefCounted<StrictMock<MockServerConnectionFactory>>();
+  auto call_destination = MakeRefCounted<StrictMock<MockCallDestination>>();
+  EXPECT_CALL(*call_destination, Orphaned()).Times(1);
+
+  auto control_address =
+      grpc_event_engine::experimental::URIToResolvedAddress("ipv4:1.2.3.4:5678")
+          .value();
+  EXPECT_CALL(*control_endpoint.endpoint, GetPeerAddress)
+      .WillRepeatedly(
+          [&control_address]() -> const grpc_event_engine::experimental::
+                                   EventEngine::ResolvedAddress& {
+                                     return control_address;
+                                   });
+  EXPECT_CALL(*control_endpoint.endpoint, GetLocalAddress)
+      .WillRepeatedly(
+          [&control_address]() -> const grpc_event_engine::experimental::
+                                   EventEngine::ResolvedAddress& {
+                                     return control_address;
+                                   });
+
+  absl::AnyInvocable<void(absl::Status)> saved_on_read;
+  grpc_event_engine::experimental::SliceBuffer* saved_buffer = nullptr;
+  EXPECT_CALL(*control_endpoint.endpoint, Read)
+      .WillOnce([&](absl::AnyInvocable<void(absl::Status)> on_read,
+                    grpc_event_engine::experimental::SliceBuffer* buffer,
+                    grpc_event_engine::experimental::EventEngine::Endpoint::
+                        ReadArgs) {
+        saved_on_read = std::move(on_read);
+        saved_buffer = buffer;
+        return false;
+      })
+      .WillRepeatedly(Return(false));
+
+  auto channel_args = MakeChannelArgs(event_engine());
+  auto transport = MakeOrphanable<ChaoticGoodServerTransport>(
+      channel_args, std::move(control_endpoint.promise_endpoint),
+      MakeConfig(channel_args, std::move(data_endpoint.promise_endpoint)),
+      server_connection_factory);
+  transport->SetCallDestination(call_destination);
+  event_engine()->TickUntilIdle();
+  ASSERT_TRUE(saved_on_read != nullptr);
+
+  std::vector<std::pair<grpc_connectivity_state, absl::Status>> states;
+  {
+    ExecCtx exec_ctx;
+    grpc_transport_op* watch_op = grpc_make_transport_op(nullptr);
+    watch_op->start_connectivity_watch_state = GRPC_CHANNEL_READY;
+    watch_op->start_connectivity_watch =
+        MakeOrphanable<RecordingConnectivityWatcher>(&states);
+    transport->PerformOp(watch_op);
+  }
+
+  bool start_call_ran = false;
+  bool shutdown_during_start_call = false;
+  EXPECT_CALL(*call_destination, StartCall(_))
+      .WillOnce([&](UnstartedCallHandler) {
+        start_call_ran = true;
+        grpc_transport_op* goaway_op = grpc_make_transport_op(nullptr);
+        goaway_op->goaway_error = absl::UnavailableError("server shutdown");
+        transport->PerformOp(goaway_op);
+        shutdown_during_start_call = !states.empty();
+      });
+
+  const auto client_initial_metadata =
+      EncodeProto<chaotic_good_frame::ClientMetadata>(
+          "path: '/demo.Service/Step'");
+  saved_buffer->Append(SerializedFrameHeader(FrameType::kClientInitialMetadata,
+                                             0, 1,
+                                             client_initial_metadata.length()));
+  saved_buffer->Append(client_initial_metadata.Copy());
+  {
+    ExecCtx exec_ctx;
+    saved_on_read(absl::OkStatus());
+  }
+  event_engine()->TickUntilIdle();
+
+  EXPECT_TRUE(start_call_ran);
+  EXPECT_FALSE(shutdown_during_start_call);
+  ASSERT_EQ(states.size(), 1u);
+  EXPECT_EQ(states[0].first, GRPC_CHANNEL_SHUTDOWN);
+
+  {
+    ExecCtx exec_ctx;
+    transport.reset();
+  }
+  event_engine()->TickUntilIdle();
+  ::testing::Mock::VerifyAndClearExpectations(control_endpoint.endpoint);
+  ::testing::Mock::VerifyAndClearExpectations(data_endpoint.endpoint);
+  event_engine()->UnsetGlobalHooks();
+}
+
 }  // namespace testing
 }  // namespace chaotic_good_legacy
 }  // namespace grpc_core

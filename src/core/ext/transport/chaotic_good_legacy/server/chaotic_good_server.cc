@@ -168,15 +168,17 @@ ChaoticGoodServerListener::ActiveConnection::~ActiveConnection() {
 
 void ChaoticGoodServerListener::ActiveConnection::Orphan() {
   GRPC_TRACE_LOG(chaotic_good, INFO) << "ActiveConnection::Orphan() " << this;
-  if (handshaking_state_ != nullptr) {
-    handshaking_state_->Shutdown();
-    handshaking_state_.reset();
-  }
+  RefCountedPtr<HandshakingState> handshaking_state;
   ActivityPtr activity;
   {
     MutexLock lock(mu_);
     orphaned_ = true;
+    handshaking_state = std::move(handshaking_state_);
     activity = std::move(receive_settings_activity_);
+  }
+  if (handshaking_state != nullptr) {
+    handshaking_state->Shutdown();
+    handshaking_state.reset();
   }
   activity.reset();
   Unref();
@@ -423,6 +425,15 @@ void ChaoticGoodServerListener::ActiveConnection::HandshakingState::
     LOG_EVERY_N_SEC(ERROR, 5)
         << "Server handshake done but has empty endpoint.";
     connection_->Done();
+    return;
+  }
+  bool orphaned = false;
+  {
+    MutexLock lock(connection_->mu_);
+    orphaned = connection_->orphaned_;
+  }
+  if (orphaned) {
+    (*result)->endpoint.reset();
     return;
   }
   GRPC_CHECK(grpc_event_engine::experimental::grpc_is_event_engine_endpoint(
