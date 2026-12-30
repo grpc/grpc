@@ -14802,6 +14802,7 @@ targets:
   - third_party/googletest/googlemock/src/gmock_main.cc
   deps:
   - gtest
+  - absl/base:config
 - name: fuzzing_event_engine_test
   gtest: true
   build: test
