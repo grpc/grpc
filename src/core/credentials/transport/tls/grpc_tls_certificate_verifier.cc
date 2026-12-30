@@ -154,8 +154,12 @@ bool HostNameCertificateVerifier::Verify(
       }
     }
   }
-  // If there's no SAN, try the CN.
-  if (dns_names_size == 0) {
+  // If there's no SAN of any type, try the CN. A cert carrying only
+  // IP/URI/email SANs must not fall back to the CN (RFC 6125; matches the
+  // TSI path, which requires san_count == 0).
+  if (dns_names_size == 0 && ip_names_size == 0 &&
+      request->peer_info.san_names.uri_names_size == 0 &&
+      request->peer_info.san_names.email_names_size == 0) {
     const char* common_name = request->peer_info.common_name;
     // We are using the target name sent from the client as a matcher to match
     // against identity name on the peer cert.
