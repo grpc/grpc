@@ -321,13 +321,26 @@ class CallOpSendMessage {
 
  protected:
   void AddOp(grpc_op* ops, size_t* nops) {
-    if (msg_ == nullptr && !send_buf_.Valid()) return;
+    if (msg_ == nullptr && !send_buf_.Valid()) {
+      serializer_ = nullptr;
+      return;
+    }
     if (hijacked_) {
       serializer_ = nullptr;
       return;
     }
     if (msg_ != nullptr) {
-      ABSL_CHECK(serializer_(msg_).ok());
+      auto status = serializer_(msg_);
+      if (!status.ok()) {
+        ABSL_LOG(ERROR) << "Failed to serialize message: "
+                        << status.error_code() << " " << status.error_message()
+                        << " " << status.error_details();
+        failed_send_ = true;
+        msg_ = nullptr;
+        serializer_ = nullptr;
+        write_options_.Clear();
+        return;
+      }
     }
     serializer_ = nullptr;
     grpc_op* op = &ops[(*nops)++];
@@ -339,10 +352,10 @@ class CallOpSendMessage {
     write_options_.Clear();
   }
   void FinishOp(bool* status) {
-    if (msg_ == nullptr && !send_buf_.Valid()) return;
+    if (msg_ == nullptr && !send_buf_.Valid() && !failed_send_) return;
     send_buf_.Clear();
-    if (hijacked_ && failed_send_) {
-      // Hijacking interceptor failed this Op
+    if (failed_send_) {
+      // Hijacking interceptor or serialization failed this Op
       *status = false;
     } else if (!*status) {
       // This Op was passed down to core and the Op failed
@@ -361,7 +374,7 @@ class CallOpSendMessage {
 
   void SetFinishInterceptionHookPoint(
       InterceptorBatchMethodsImpl* interceptor_methods) {
-    if (msg_ != nullptr || send_buf_.Valid()) {
+    if (msg_ != nullptr || send_buf_.Valid() || failed_send_) {
       interceptor_methods->AddInterceptionHookPoint(
           experimental::InterceptionHookPoints::POST_SEND_MESSAGE);
     }
@@ -390,6 +403,7 @@ template <class M>
 Status CallOpSendMessage::SendMessage(
     const M& message, WriteOptions options,
     grpc_event_engine::experimental::MemoryAllocator* allocator) {
+  failed_send_ = false;
   write_options_ = options;
   // Serialize immediately since we do not have access to the message pointer
   bool own_buf;
@@ -404,6 +418,7 @@ template <class M>
 Status CallOpSendMessage::SendMessagePtr(
     const M* message, WriteOptions options,
     grpc_event_engine::experimental::MemoryAllocator* allocator) {
+  failed_send_ = false;
   msg_ = message;
   write_options_ = options;
   // Store the serializer for later since we have access to the message

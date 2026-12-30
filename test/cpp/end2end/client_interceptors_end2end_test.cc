@@ -30,6 +30,8 @@
 #include <grpcpp/support/channel_arguments.h>
 #include <grpcpp/support/client_interceptor.h>
 
+#include <climits>
+#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -175,6 +177,51 @@ class HijackingInterceptorFactory
       experimental::ClientRpcInfo* info) override {
     return new HijackingInterceptor(info);
   }
+};
+
+class SerializationFailureInterceptor : public experimental::Interceptor {
+ public:
+  SerializationFailureInterceptor(bool* pre_send_message_seen,
+                                  bool* post_send_message_seen)
+      : pre_send_message_seen_(pre_send_message_seen),
+        post_send_message_seen_(post_send_message_seen) {}
+  void Intercept(experimental::InterceptorBatchMethods* methods) override {
+    if (methods->QueryInterceptionHookPoint(
+            experimental::InterceptionHookPoints::PRE_SEND_MESSAGE)) {
+      *pre_send_message_seen_ = true;
+      // This call is expected to fail serialization and return nullptr
+      auto* buf = methods->GetSerializedSendMessage();
+      EXPECT_EQ(buf, nullptr);
+    }
+    if (methods->QueryInterceptionHookPoint(
+            experimental::InterceptionHookPoints::POST_SEND_MESSAGE)) {
+      *post_send_message_seen_ = true;
+      EXPECT_FALSE(methods->GetSendMessageStatus());
+    }
+    methods->Proceed();
+  }
+
+ private:
+  bool* pre_send_message_seen_;
+  bool* post_send_message_seen_;
+};
+
+class SerializationFailureInterceptorFactory
+    : public experimental::ClientInterceptorFactoryInterface {
+ public:
+  SerializationFailureInterceptorFactory(bool* pre_send_message_seen,
+                                         bool* post_send_message_seen)
+      : pre_send_message_seen_(pre_send_message_seen),
+        post_send_message_seen_(post_send_message_seen) {}
+  experimental::Interceptor* CreateClientInterceptor(
+      experimental::ClientRpcInfo* /*info*/) override {
+    return new SerializationFailureInterceptor(pre_send_message_seen_,
+                                               post_send_message_seen_);
+  }
+
+ private:
+  bool* pre_send_message_seen_;
+  bool* post_send_message_seen_;
 };
 
 class HijackingInterceptorMakesAnotherCall : public experimental::Interceptor {
@@ -904,6 +951,57 @@ TEST_F(ClientInterceptorsEnd2endTest, ClientInterceptorLogThenHijackTest) {
       server_address_, InsecureChannelCredentials(), args, std::move(creators));
   MakeCall(channel);
   LoggingInterceptor::VerifyUnaryCall();
+}
+
+TEST_F(ClientInterceptorsEnd2endTest, SerializationFailureInInterceptor) {
+  ChannelArguments args;
+  bool pre_send_message_seen = false;
+  bool post_send_message_seen = false;
+  std::vector<std::unique_ptr<experimental::ClientInterceptorFactoryInterface>>
+      creators;
+  creators.push_back(std::make_unique<SerializationFailureInterceptorFactory>(
+      &pre_send_message_seen, &post_send_message_seen));
+  auto channel = server_->experimental().InProcessChannelWithInterceptors(
+      args, std::move(creators));
+  auto stub = grpc::testing::EchoTestService::NewStub(channel);
+  ClientContext context;
+  EchoRequest request;
+  EchoResponse response;
+  // Too big to be serialized (exceeds 2GB total)
+  request.set_message(string(static_cast<size_t>(INT_MAX), 'a'));
+  Status s = stub->Echo(&context, request, &response);
+  EXPECT_EQ(s.error_code(), StatusCode::INTERNAL);
+  EXPECT_TRUE(pre_send_message_seen);
+  EXPECT_TRUE(post_send_message_seen);
+}
+
+TEST_F(ClientInterceptorsEnd2endTest,
+       SerializationFailureInChainedInterceptors) {
+  ChannelArguments args;
+  bool first_pre_send_message_seen = false;
+  bool first_post_send_message_seen = false;
+  bool second_pre_send_message_seen = false;
+  bool second_post_send_message_seen = false;
+  std::vector<std::unique_ptr<experimental::ClientInterceptorFactoryInterface>>
+      creators;
+  creators.push_back(std::make_unique<SerializationFailureInterceptorFactory>(
+      &first_pre_send_message_seen, &first_post_send_message_seen));
+  creators.push_back(std::make_unique<SerializationFailureInterceptorFactory>(
+      &second_pre_send_message_seen, &second_post_send_message_seen));
+  auto channel = server_->experimental().InProcessChannelWithInterceptors(
+      args, std::move(creators));
+  auto stub = grpc::testing::EchoTestService::NewStub(channel);
+  ClientContext context;
+  EchoRequest request;
+  EchoResponse response;
+  // Too big to be serialized (exceeds 2GB total)
+  request.set_message(string(static_cast<size_t>(INT_MAX), 'a'));
+  Status s = stub->Echo(&context, request, &response);
+  EXPECT_EQ(s.error_code(), StatusCode::INTERNAL);
+  EXPECT_TRUE(first_pre_send_message_seen);
+  EXPECT_TRUE(first_post_send_message_seen);
+  EXPECT_TRUE(second_pre_send_message_seen);
+  EXPECT_TRUE(second_post_send_message_seen);
 }
 
 TEST_F(ClientInterceptorsEnd2endTest,
