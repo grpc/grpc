@@ -19610,6 +19610,7 @@ target_include_directories(function_signature_test
 target_link_libraries(function_signature_test
   ${_gRPC_ALLTARGETS_LIBRARIES}
   gtest
+  absl::config
 )
 
 

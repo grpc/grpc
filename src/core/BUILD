@@ -11817,7 +11817,12 @@ grpc_cc_library(
     hdrs = [
         "util/function_signature.h",
     ],
+    defines = select({
+        "//:grpc_small_clients": ["GRPC_FUNCTION_SIGNATURE_TYPE_NAME_USE_FALLBACK"],
+        "//conditions:default": [],
+    }),
     external_deps = [
+        "absl/base:config",
         "absl/strings",
     ],
 )
