@@ -30,20 +30,7 @@ namespace grpc_core {
 std::atomic<size_t> InterceptionChainBuilder::next_filter_id_{0};
 
 ///////////////////////////////////////////////////////////////////////////////
-// HijackedCall
-
-CallInitiator HijackedCall::MakeCall() {
-  auto metadata = Arena::MakePooledForOverwrite<ClientMetadata>();
-  *metadata = metadata_->Copy();
-  return MakeCallWithMetadata(std::move(metadata));
-}
-
-CallInitiator HijackedCall::MakeCallWithMetadata(
-    ClientMetadataHandle metadata) {
-  auto call = MakeCallPair(std::move(metadata), call_handler_.arena()->Ref());
-  destination_->StartCall(std::move(call.handler));
-  return std::move(call.initiator);
-}
+// Interceptor
 
 CallInitiator Interceptor::MakeChildCall(ClientMetadataHandle metadata,
                                          RefCountedPtr<Arena> arena) {
