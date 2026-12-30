@@ -673,8 +673,7 @@ absl::Status Server::ListenerState::LegacyAddActiveConnection(
   OwningConnectionPtr owned_connection(connection);
   {
     MutexLock lock(server_->mu_global_);
-    if (state_ == State::kStarted && !server_->shutdown_published_ &&
-        !server_->calls_cancelled_) {
+    if (state_ == State::kStarted) {
       GRPC_TRACE_LOG(server, INFO) << "tracking new active connection";
       active_connections_.insert(std::move(owned_connection));
       owned_connection = nullptr;  // Eliminate use-after-move warnings below.
@@ -2131,11 +2130,11 @@ bool Server::HasOpenConnectionsLocked() {
     return !channels_.empty() || !connections_.empty();
   }
   if (legacy_listener_state_ != nullptr &&
-      legacy_listener_state_->NumOpenConnectionsLocked() > 0) {
+      legacy_listener_state_->NumActiveConnectionsLocked() > 0) {
     return true;
   }
   for (const auto& listener_state : listener_states_) {
-    if (listener_state->NumOpenConnectionsLocked() > 0) return true;
+    if (listener_state->NumActiveConnectionsLocked() > 0) return true;
   }
   return !draining_connections_.empty();
 }
@@ -2154,14 +2153,14 @@ size_t Server::NumHandshakingConnectionsLocked() {
 }
 
 size_t Server::NumActiveConnectionsLocked() {
-  size_t num_open_connections =
+  size_t num_active_connections =
       legacy_listener_state_ != nullptr
-          ? legacy_listener_state_->NumOpenConnectionsLocked()
+          ? legacy_listener_state_->NumActiveConnectionsLocked()
           : 0;
   for (const auto& listener_state : listener_states_) {
-    num_open_connections += listener_state->NumOpenConnectionsLocked();
+    num_active_connections += listener_state->NumActiveConnectionsLocked();
   }
-  return num_open_connections;
+  return num_active_connections;
 }
 
 size_t Server::NumDrainingConnectionsLocked() {
@@ -2386,10 +2385,7 @@ void Server::MaybeFinishShutdown() {
     MutexLock lock(mu_call_);
     KillPendingWorkLocked(GRPC_ERROR_CREATE("Server Shutdown"));
   }
-  const bool has_open_connections =
-      IsServerConnectionManagementEnabled()
-          ? HasOpenConnectionsLocked()
-          : (!channels_.empty() || !connections_.empty());
+  const bool has_open_connections = HasOpenConnectionsLocked();
   if (has_open_connections || listeners_destroyed_ < listener_states_.size()) {
     if (GRPC_TRACE_FLAG_ENABLED(server)) {
       LOG(INFO) << "Waiting for " << channels_.size() << " channels, "

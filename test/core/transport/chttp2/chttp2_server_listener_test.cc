@@ -611,6 +611,7 @@ TEST(HandshakingConnectionTest, OrphanBeforeStartReleasesQuota) {
           listener_state->Ref(), /*tcp_server=*/nullptr,
           /*accepting_pollset=*/nullptr, /*acceptor=*/nullptr, args);
   auto connection_ref = HandshakingConnectionTestPeer(connection.get()).Ref();
+  HandshakingConnectionTestPeer peer(connection_ref.get());
   std::optional<ChannelArgs> new_args =
       listener_state->AddHandshakingConnection(std::move(connection), args,
                                                /*endpoint=*/nullptr);
@@ -619,17 +620,21 @@ TEST(HandshakingConnectionTest, OrphanBeforeStartReleasesQuota) {
       listener_state->connection_quota()->TestOnlyActiveIncomingConnections(),
       1);
 
-  // Shut down the server so DrainConnectionsLocked() clears
-  // handshaking_connections_ and queues HandshakingConnection::Orphan() on its
-  // WorkSerializer before Start() queues StartLocked(). Passing a null
-  // endpoint also verifies StartLocked() takes the early-return path instead
-  // of invoking DoHandshake().
+  // Shut down the server so DrainConnectionsLocked() posts
+  // HandshakingConnection::Orphan() to the EventEngine. Wait for Orphan() to
+  // run on the WorkSerializer (setting shutdown_ = true) before calling
+  // Start(nullptr, *new_args) so StartLocked() deterministically takes its
+  // early-return path instead of invoking DoHandshake().
   grpc_server_shutdown_and_notify(server->c_ptr(), cq, CqVerifier::tag(-1));
+  absl::Time test_deadline =
+      absl::Now() + absl::Seconds(10) * grpc_test_slowdown_factor();
+  while (!peer.IsShutdown()) {
+    ASSERT_LE(absl::Now(), test_deadline);
+    std::this_thread::yield();
+  }
   connection_ref->Start(/*endpoint=*/nullptr, *new_args);
   connection_ref.reset();
 
-  absl::Time test_deadline =
-      absl::Now() + absl::Seconds(10) * grpc_test_slowdown_factor();
   while (
       listener_state->connection_quota()->TestOnlyActiveIncomingConnections() !=
       0) {
