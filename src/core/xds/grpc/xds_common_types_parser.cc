@@ -511,8 +511,7 @@ std::pair<std::string, std::string> ParseXdsHeader(
   {
     ValidationErrors::ScopedField field(errors, ".key");
     if (key.size() > 16384) errors->AddError("longer than 16384 bytes");
-    if (absl::StartsWith(key, ":") || absl::StartsWith(key, "grpc-") ||
-        key == "host") {
+    if (IsMutationNeverAllowed(key)) {
       errors->AddError(absl::StrCat("header \"", key, "\" not allowed"));
     } else {
       ValidateMetadataResult result = ValidateHeaderKeyIsLegal(key);
