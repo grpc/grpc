@@ -223,6 +223,10 @@ struct inproc_stream {
           GRPC_CHECK_GT(st->in_flight_accept_streams, 0u);
           --st->in_flight_accept_streams;
           if (st->in_flight_accept_streams == 0) {
+            if (st->is_closed) {
+              st->state_tracker.SetState(GRPC_CHANNEL_SHUTDOWN, absl::Status(),
+                                         "close transport");
+            }
             grpc_core::ExecCtx::RunList(DEBUG_LOCATION,
                                         &st->on_accept_stream_cleared);
           }
@@ -1188,30 +1192,36 @@ void close_transport_locked(inproc_transport* t) {
   GRPC_TRACE_LOG(inproc, INFO)
       << "close_transport " << t << " " << t->is_closed;
 
-  t->state_tracker.SetState(GRPC_CHANNEL_SHUTDOWN, absl::Status(),
-                            "close transport");
-  if (grpc_core::IsServerConnectionManagementEnabled()) {
-    t->is_closed = true;
-    t->accept_stream_cb = nullptr;
-    t->registered_method_matcher_cb = nullptr;
-    t->accept_stream_data = nullptr;
-    // Also end all streams on this transport.
-    while (t->stream_list != nullptr) {
-      // cancel_stream_locked also adjusts stream list
-      cancel_stream_locked(t->stream_list,
-                           absl::UnavailableError("Transport closed"));
+  if (!grpc_core::IsServerConnectionManagementEnabled()) {
+    t->state_tracker.SetState(GRPC_CHANNEL_SHUTDOWN, absl::Status(),
+                              "close transport");
+    if (!t->is_closed) {
+      t->is_closed = true;
+      // Also end all streams on this transport
+      while (t->stream_list != nullptr) {
+        // cancel_stream_locked also adjusts stream list
+        cancel_stream_locked(t->stream_list,
+                             absl::UnavailableError("Transport closed"));
+      }
     }
-    if (t->is_client) {
-      close_transport_locked(t->other_side);
-    }
-  } else if (!t->is_closed) {
-    t->is_closed = true;
-    // Also end all streams on this transport
-    while (t->stream_list != nullptr) {
-      // cancel_stream_locked also adjusts stream list
-      cancel_stream_locked(t->stream_list,
-                           absl::UnavailableError("Transport closed"));
-    }
+    return;
+  }
+  if (t->in_flight_accept_streams == 0) {
+    t->state_tracker.SetState(GRPC_CHANNEL_SHUTDOWN, absl::Status(),
+                              "close transport");
+  }
+  t->is_closed = true;
+  t->accept_stream_cb = nullptr;
+  t->registered_method_matcher_cb = nullptr;
+  t->accept_stream_data = nullptr;
+  // Also end all streams on this transport.
+  while (t->stream_list != nullptr) {
+    // cancel_stream_locked also adjusts stream list
+    cancel_stream_locked(t->stream_list,
+                         absl::UnavailableError("Transport closed"));
+  }
+  if (t->is_client) {
+    close_transport_locked(t->other_side);
   }
 }
 
