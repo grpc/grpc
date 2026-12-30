@@ -170,9 +170,25 @@ class SSLSessionCacheTest(unittest.TestCase):
             )
         )
 
+    def testSSLSessionCacheLRUWithCustomSigner(self):
+        def dummy_signer(data, algorithm, on_complete):
+            raise AssertionError("signer should not be called without mTLS")
+
+        self._verify_session_cache_lru(
+            lambda cache: (
+                grpc.experimental.ssl_channel_credentials_with_custom_signer(
+                    private_key_sign_fn=dummy_signer,
+                    root_certificates=_TEST_ROOT_CERTIFICATES,
+                    certificate_chain=_CERTIFICATE_CHAIN,
+                    session_cache=cache,
+                ),
+                _PROPERTY_OPTIONS,
+            )
+        )
+
     def testSSLSessionCacheLRUChannelOptionDeprecated(self):
         with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", DeprecationWarning)
+            warnings.simplefilter("always", FutureWarning)
             self._verify_session_cache_lru(
                 lambda cache: (
                     grpc.ssl_channel_credentials(
@@ -181,13 +197,18 @@ class SSLSessionCacheTest(unittest.TestCase):
                     _PROPERTY_OPTIONS + (("grpc.ssl_session_cache", cache),),
                 )
             )
-        deprecation_warnings = [
-            w for w in caught if issubclass(w.category, DeprecationWarning)
+        session_cache_warnings = [
+            w
+            for w in caught
+            if issubclass(w.category, FutureWarning)
+            and "grpc.ssl_session_cache" in str(w.message)
         ]
         self.assertTrue(
-            any("grpc.ssl_session_cache" in str(w.message) for w in deprecation_warnings),
-            f"Expected DeprecationWarning for grpc.ssl_session_cache, got {caught}",
+            session_cache_warnings,
+            f"Expected FutureWarning for grpc.ssl_session_cache, got {caught}",
         )
+        for warning in session_cache_warnings:
+            self.assertEqual(warning.filename, __file__)
 
     def testSSLSessionCacheCredentialsPrecedenceOverChannelOption(self):
         server, port = start_secure_server()
@@ -203,7 +224,7 @@ class SSLSessionCacheTest(unittest.TestCase):
             ("grpc.ssl_session_cache", zero_cap_cache),
         )
         with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
+            warnings.simplefilter("ignore", FutureWarning)
             self._do_one_shot_client_rpc(
                 creds_working,
                 opts_zero,
@@ -226,7 +247,7 @@ class SSLSessionCacheTest(unittest.TestCase):
             ("grpc.ssl_session_cache", working_cache),
         )
         with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
+            warnings.simplefilter("ignore", FutureWarning)
             self._do_one_shot_client_rpc(
                 creds_zero,
                 opts_working,
@@ -245,6 +266,13 @@ class SSLSessionCacheTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             grpc.experimental.ssl_channel_credentials(
                 root_certificates=_TEST_ROOT_CERTIFICATES,
+                session_cache="not_a_cache",
+            )
+        with self.assertRaises(TypeError):
+            grpc.experimental.ssl_channel_credentials_with_custom_signer(
+                private_key_sign_fn=lambda data, alg, cb: b"",
+                root_certificates=_TEST_ROOT_CERTIFICATES,
+                certificate_chain=_CERTIFICATE_CHAIN,
                 session_cache="not_a_cache",
             )
 

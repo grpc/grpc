@@ -110,10 +110,19 @@ TlsCredentials::create_security_connector(
   std::optional<std::string> overridden_target_name =
       args->GetOwnedString(GRPC_SSL_TARGET_NAME_OVERRIDE_ARG);
   tsi_ssl_session_cache* ssl_session_cache = nullptr;
+  auto* arg_cache = args->GetObject<tsi::SslSessionLRUCache>();
   if (options_->ssl_session_cache() != nullptr) {
     ssl_session_cache = options_->ssl_session_cache()->c_ptr();
-  } else if (auto* arg_cache = args->GetObject<tsi::SslSessionLRUCache>();
-             arg_cache != nullptr) {
+    if (arg_cache != nullptr) {
+      LOG_EVERY_N_SEC(WARNING, 60)
+          << "Both grpc_tls_credentials_options ssl_session_cache and "
+             "GRPC_SSL_SESSION_CACHE_ARG are set; ignoring deprecated "
+             "GRPC_SSL_SESSION_CACHE_ARG.";
+    }
+  } else if (arg_cache != nullptr) {
+    LOG_EVERY_N_SEC(WARNING, 60)
+        << "GRPC_SSL_SESSION_CACHE_ARG is deprecated; use "
+           "grpc_tls_credentials_options_set_ssl_session_cache() instead.";
     ssl_session_cache = arg_cache->c_ptr();
   }
   grpc_core::RefCountedPtr<grpc_channel_security_connector> sc =

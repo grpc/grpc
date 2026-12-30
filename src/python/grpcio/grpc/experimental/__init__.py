@@ -135,6 +135,20 @@ CustomPrivateKeySign = Callable[
 ]
 
 
+def _unwrap_ssl_session_cache(
+    session_cache: Optional["_session_cache.SSLSessionCache"],
+):
+    if session_cache is None:
+        return None
+    from grpc.experimental import session_cache as _session_cache
+
+    if not isinstance(session_cache, _session_cache.SSLSessionCache):
+        raise TypeError(
+            "expected SSLSessionCache, got %s" % (type(session_cache),)
+        )
+    return session_cache._cache
+
+
 @experimental_api
 def ssl_channel_credentials(
     root_certificates: Optional[bytes] = None,
@@ -163,22 +177,12 @@ def ssl_channel_credentials(
     Returns:
       A ChannelCredentials for use with an SSL-enabled Channel.
     """
-    from grpc.experimental import session_cache as _session_cache
-
-    if session_cache is not None and not isinstance(
-        session_cache, _session_cache.SSLSessionCache
-    ):
-        raise TypeError(
-            "expected SSLSessionCache, got %s" % (type(session_cache),)
-        )
     return grpc.ChannelCredentials(
         _cygrpc.SSLChannelCredentials(
             root_certificates,
             private_key,
             certificate_chain,
-            ssl_session_cache=(
-                session_cache._cache if session_cache is not None else None
-            ),
+            ssl_session_cache=_unwrap_ssl_session_cache(session_cache),
         )
     )
 
@@ -189,6 +193,7 @@ def ssl_channel_credentials_with_custom_signer(
     private_key_sign_fn: "CustomPrivateKeySign",
     root_certificates: Optional[bytes] = None,
     certificate_chain: bytes,
+    session_cache: Optional["_session_cache.SSLSessionCache"] = None,
 ) -> grpc.ChannelCredentials:
     """Creates a ChannelCredentials for use with an SSL-enabled Channel with a custom signer.
 
@@ -208,14 +213,20 @@ def ssl_channel_credentials_with_custom_signer(
         or None to retrieve them from a default location chosen by gRPC
         runtime.
       certificate_chain: The PEM-encoded certificate chain as a byte string
-        to use
+        to use.
+      session_cache: An optional `grpc.experimental.session_cache.SSLSessionCache`
+        to use for TLS session resumption, or None to disable session caching.
 
     Returns:
       A ChannelCredentials for use with an SSL-enabled Channel.
     """
     return grpc.ChannelCredentials(
         _cygrpc.SSLChannelCredentials(
-            root_certificates, None, certificate_chain, private_key_sign_fn
+            root_certificates,
+            None,
+            certificate_chain,
+            private_key_sign_fn,
+            ssl_session_cache=_unwrap_ssl_session_cache(session_cache),
         )
     )
 

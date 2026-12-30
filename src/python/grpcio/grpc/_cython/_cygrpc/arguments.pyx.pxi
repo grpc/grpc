@@ -42,8 +42,8 @@ cdef class _ChannelArg:
           "be removed in a future release. Pass the session cache to "
           "grpc.experimental.ssl_channel_credentials(..., session_cache=...) "
           "instead.",
-          DeprecationWarning,
-          stacklevel=2,
+          FutureWarning,
+          stacklevel=3,
       )
     self.c_argument.key = encoded_key
     if isinstance(value, int):
