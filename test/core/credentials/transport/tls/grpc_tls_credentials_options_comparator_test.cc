@@ -27,6 +27,7 @@
 #include "gmock/gmock.h"
 #include "src/core/credentials/transport/xds/xds_credentials.h"
 #include "src/core/credentials/transport/tls/grpc_tls_credentials_options.h"
+#include "src/core/tsi/ssl/session_cache/ssl_session_cache.h"
 #include "test/core/test_util/test_config.h"
 
 namespace grpc_core {
@@ -217,6 +218,16 @@ TEST(TlsCredentialsOptionsComparatorTest, DifferentEkmLength) {
   auto* options_2 = grpc_tls_credentials_options_create();
   options_1->set_exported_keying_material_length(32);
   options_2->set_exported_keying_material_length(64);
+  EXPECT_FALSE(*options_1 == *options_2);
+  EXPECT_FALSE(*options_2 == *options_1);
+  delete options_1;
+  delete options_2;
+}
+TEST(TlsCredentialsOptionsComparatorTest, DifferentSslSessionCache) {
+  auto* options_1 = grpc_tls_credentials_options_create();
+  auto* options_2 = grpc_tls_credentials_options_create();
+  options_1->set_ssl_session_cache(tsi::SslSessionLRUCache::Create(16));
+  options_2->set_ssl_session_cache(tsi::SslSessionLRUCache::Create(16));
   EXPECT_FALSE(*options_1 == *options_2);
   EXPECT_FALSE(*options_2 == *options_1);
   delete options_1;

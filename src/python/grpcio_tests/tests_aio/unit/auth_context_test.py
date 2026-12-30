@@ -18,6 +18,7 @@ import pickle
 import unittest
 
 import grpc
+import grpc.experimental
 from grpc.experimental import aio
 from grpc.experimental import session_cache
 
@@ -228,12 +229,11 @@ class TestAuthContext(AioTestBase):
 
         # Create a cache for TLS session tickets
         cache = session_cache.ssl_session_cache_lru(1)
-        channel_creds = grpc.ssl_channel_credentials(
-            root_certificates=_TEST_ROOT_CERTIFICATES
+        channel_creds = grpc.experimental.ssl_channel_credentials(
+            root_certificates=_TEST_ROOT_CERTIFICATES,
+            session_cache=cache,
         )
-        channel_options = _PROPERTY_OPTIONS + (
-            ("grpc.ssl_session_cache", cache),
-        )
+        channel_options = _PROPERTY_OPTIONS
 
         # Initial connection has no session to resume
         await self._do_one_shot_client_rpc(
