@@ -179,15 +179,19 @@ class XdsMatcherList : public XdsMatcher {
         : predicate(std::move(predicate)), on_match(std::move(on_match)) {}
 
     bool operator==(const FieldMatcher& other) const {
-      return on_match == other.on_match && predicate->Equals(*other.predicate);
+      if (on_match != other.on_match) return false;
+      if (predicate == nullptr) return other.predicate == nullptr;
+      if (other.predicate == nullptr) return false;
+      return predicate->Equals(*other.predicate);
     }
     bool operator!=(const FieldMatcher& other) const {
       return !(*this == other);
     }
 
     std::string ToString() const {
-      return absl::StrCat("{predicate=", predicate->ToString(),
-                          ", on_match=", on_match.ToString(), "}");
+      return absl::StrCat(
+          "{predicate=", predicate == nullptr ? "null" : predicate->ToString(),
+          ", on_match=", on_match.ToString(), "}");
     }
 
     std::unique_ptr<Predicate> predicate;
@@ -202,6 +206,7 @@ class XdsMatcherList : public XdsMatcher {
       std::unique_ptr<Predicate>>
   CreateSinglePredicate(std::unique_ptr<InputType> input,
                         std::unique_ptr<MatcherType> matcher) {
+    if (input == nullptr || matcher == nullptr) return nullptr;
     return std::make_unique<
         XdsMatcherList::SinglePredicate<typename InputType::ProducedType>>(
         std::move(input), std::move(matcher));

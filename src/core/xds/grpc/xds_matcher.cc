@@ -56,11 +56,11 @@ std::string XdsMatcher::OnMatch::ToString() const {
       action,
       [&](const std::unique_ptr<Action>& action) {
         StrAppend(result, "action=");
-        StrAppend(result, action->ToString());
+        StrAppend(result, action == nullptr ? "null" : action->ToString());
       },
       [&](const std::unique_ptr<XdsMatcher>& matcher) {
         StrAppend(result, "matcher=");
-        StrAppend(result, matcher->ToString());
+        StrAppend(result, matcher == nullptr ? "null" : matcher->ToString());
       });
   StrAppend(result, ", keep_matching=");
   StrAppend(result, keep_matching ? "true" : "false");
@@ -73,6 +73,9 @@ bool XdsMatcher::OnMatch::FindMatches(const MatchContext& context,
   // Confusingly, this Match() call has nothing to do with the
   // matching we're doing here -- it's the name of our utility
   // method for accessing fields of std::variant<>.
+  if (std::visit([](const auto& p) { return p == nullptr; }, action)) {
+    return false;
+  }
   return Match(
       action,
       [&](const std::unique_ptr<Action>& action) {
@@ -86,6 +89,7 @@ bool XdsMatcher::OnMatch::FindMatches(const MatchContext& context,
 
 void XdsMatcherList::OnMatch::ForEachAction(
     absl::FunctionRef<void(const Action&)> func) const {
+  if (std::visit([](const auto& p) { return p == nullptr; }, action)) return;
   Match(
       action, [&](const std::unique_ptr<Action>& action) { func(*action); },
       [&](const std::unique_ptr<XdsMatcher>& matcher) {
@@ -126,7 +130,7 @@ std::string XdsMatcherList::ToString() const {
 bool XdsMatcherList::FindMatches(const MatchContext& context,
                                  Result& result) const {
   for (const auto& [predicate, on_match] : matchers_) {
-    if (predicate->Match(context)) {
+    if (predicate != nullptr && predicate->Match(context)) {
       if (on_match.FindMatches(context, result)) return true;
     }
   }
@@ -218,7 +222,11 @@ bool XdsMatcherList::OrPredicate::Match(
 bool XdsMatcherExactMap::Equals(const XdsMatcher& other) const {
   if (type() != other.type()) return false;
   const auto& o = DownCast<const XdsMatcherExactMap&>(other);
-  if (!input_->Equals(*o.input_)) return false;
+  if (input_ == nullptr) {
+    if (o.input_ != nullptr) return false;
+  } else if (o.input_ == nullptr || !input_->Equals(*o.input_)) {
+    return false;
+  }
   if (map_ != o.map_) return false;
   return on_no_match_ == o.on_no_match_;
 }
@@ -229,13 +237,13 @@ namespace {
 // XdsMatcherPrefixMap::ToString().
 ABSL_ATTRIBUTE_NOINLINE std::string MatcherMapToString(
     absl::string_view type,
-    const XdsMatcher::InputValue<absl::string_view>& input,
+    const XdsMatcher::InputValue<absl::string_view>* input,
     std::vector<std::pair<std::string, std::string>> map_entries,
     const std::optional<XdsMatcher::OnMatch>& on_no_match) {
   std::string result;
   StrAppend(result, type);
   StrAppend(result, "{input=");
-  StrAppend(result, input.ToString());
+  StrAppend(result, input == nullptr ? "null" : input->ToString());
   StrAppend(result, ", map={");
   std::sort(map_entries.begin(), map_entries.end());
   bool is_first = true;
@@ -265,13 +273,13 @@ std::string XdsMatcherExactMap::ToString() const {
   for (const auto& [k, v] : map_) {
     map_entries.emplace_back(k, v.ToString());
   }
-  return MatcherMapToString("XdsMatcherExactMap", *input_,
+  return MatcherMapToString("XdsMatcherExactMap", input_.get(),
                             std::move(map_entries), on_no_match_);
 }
 
 bool XdsMatcherExactMap::FindMatches(const MatchContext& context,
                                      Result& result) const {
-  auto input = input_->GetValue(context);
+  auto input = input_ == nullptr ? std::nullopt : input_->GetValue(context);
   // An absent input matches no key, as in Envoy.
   if (input.has_value()) {
     auto it = map_.find(*input);
@@ -312,7 +320,11 @@ XdsMatcherPrefixMap::XdsMatcherPrefixMap(
 bool XdsMatcherPrefixMap::Equals(const XdsMatcher& other) const {
   if (type() != other.type()) return false;
   const auto& o = DownCast<const XdsMatcherPrefixMap&>(other);
-  if (!input_->Equals(*o.input_)) return false;
+  if (input_ == nullptr) {
+    if (o.input_ != nullptr) return false;
+  } else if (o.input_ == nullptr || !input_->Equals(*o.input_)) {
+    return false;
+  }
   if (root_ != o.root_) return false;
   return on_no_match_ == o.on_no_match_;
 }
@@ -322,13 +334,13 @@ std::string XdsMatcherPrefixMap::ToString() const {
   root_.ForEach([&](absl::string_view key, const OnMatch& value) {
     map_entries.emplace_back(std::string(key), value.ToString());
   });
-  return MatcherMapToString("XdsMatcherPrefixMap", *input_,
+  return MatcherMapToString("XdsMatcherPrefixMap", input_.get(),
                             std::move(map_entries), on_no_match_);
 }
 
 bool XdsMatcherPrefixMap::FindMatches(const MatchContext& context,
                                       Result& result) const {
-  auto input = input_->GetValue(context);
+  auto input = input_ == nullptr ? std::nullopt : input_->GetValue(context);
   // An absent input matches no prefix (not even ""), as in Envoy.
   if (input.has_value()) {
     std::vector<const OnMatch*> on_match_results;
