@@ -32,7 +32,7 @@ It should be marked with `PrivateAssets="All"` to prevent it from being included
 ```
 
 Support is provided for the following platforms:
-* Windows (x86, x64, and arm64 via using the x86 binaries)
+* Windows (x86, x64, and arm64)
 * MacOS (x64 and arm64, served by a single universal binary)
 * Linux (x86, x64, and arm64)
 

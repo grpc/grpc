@@ -29,9 +29,18 @@ if "%GRPC_PROTOC_BUILD_COMPILER_JOBS%"=="" (
 
 @rem set cl.exe build environment to build with VS2022 tooling
 @rem this is required for Ninja build to work
-call "%VS170COMNTOOLS%..\..\VC\Auxiliary\Build\vcvarsall.bat" %ARCHITECTURE%
+call "%VS170COMNTOOLS%..\..\VC\Auxiliary\Build\vcvarsall.bat" %ARCHITECTURE% || goto :error
 @rem restore command echo
 echo on
+
+set PLUGIN_TARGETS=plugins
+set CROSS_COMPILE_ARGS=
+if /i "%ARCHITECTURE%"=="x64_arm64" (
+  @rem Cross-compile for Windows ARM64. Only the C# plugin is built because,
+  @rem like protoc, it does not run host code generators or link BoringSSL.
+  set PLUGIN_TARGETS=grpc_csharp_plugin
+  set CROSS_COMPILE_ARGS=-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=ARM64 -DOPENSSL_NO_ASM=ON
+)
 
 @rem Select MSVC compiler (cl.exe) explicitly to make sure we don't end up gcc from mingw or cygwin
 @rem (both are on path in kokoro win workers)
@@ -44,9 +53,10 @@ cmake -G Ninja ^
   -DgRPC_MSVC_STATIC_RUNTIME=ON ^
   -Dprotobuf_MSVC_STATIC_RUNTIME=ON ^
   -DABSL_MSVC_STATIC_RUNTIME=ON ^
+  %CROSS_COMPILE_ARGS% ^
   ../../.. || goto :error
 
-ninja -j%GRPC_PROTOC_BUILD_COMPILER_JOBS% protoc plugins || goto :error
+ninja -j%GRPC_PROTOC_BUILD_COMPILER_JOBS% protoc %PLUGIN_TARGETS% || goto :error
 cd ..\..
 
 xcopy /Y cmake\build\third_party\protobuf\protoc.exe %ARTIFACTS_OUT%\ || goto :error
