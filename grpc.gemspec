@@ -360,6 +360,8 @@ Gem::Specification.new do |s|
   s.files += %w( src/core/credentials/transport/tls/ssl_utils.h )
   s.files += %w( src/core/credentials/transport/tls/tls_credentials.cc )
   s.files += %w( src/core/credentials/transport/tls/tls_credentials.h )
+  s.files += %w( src/core/credentials/transport/tls/tls_handshaker_factory_manager.cc )
+  s.files += %w( src/core/credentials/transport/tls/tls_handshaker_factory_manager.h )
   s.files += %w( src/core/credentials/transport/tls/tls_security_connector.cc )
   s.files += %w( src/core/credentials/transport/tls/tls_security_connector.h )
   s.files += %w( src/core/credentials/transport/tls/tls_utils.cc )

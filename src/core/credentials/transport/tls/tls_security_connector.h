@@ -33,6 +33,7 @@
 #include "src/core/credentials/transport/tls/grpc_tls_certificate_distributor.h"
 #include "src/core/credentials/transport/tls/grpc_tls_certificate_selector.h"
 #include "src/core/credentials/transport/tls/ssl_utils.h"
+#include "src/core/credentials/transport/tls/tls_handshaker_factory_manager.h"
 #include "src/core/handshaker/handshaker.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/iomgr/closure.h"
@@ -67,12 +68,29 @@ class TlsChannelSecurityConnector final
       const char* target_name, const char* overridden_target_name,
       tsi_ssl_session_cache* ssl_session_cache);
 
+  static RefCountedPtr<grpc_channel_security_connector>
+  CreateTlsChannelSecurityConnector(
+      RefCountedPtr<grpc_channel_credentials> channel_creds,
+      RefCountedPtr<grpc_tls_credentials_options> options,
+      RefCountedPtr<TlsClientHandshakerFactoryManager>
+          handshaker_factory_manager,
+      RefCountedPtr<grpc_call_credentials> request_metadata_creds,
+      const char* target_name, const char* overridden_target_name);
+
   TlsChannelSecurityConnector(
       RefCountedPtr<grpc_channel_credentials> channel_creds,
       RefCountedPtr<grpc_tls_credentials_options> options,
       RefCountedPtr<grpc_call_credentials> request_metadata_creds,
       const char* target_name, const char* overridden_target_name,
       tsi_ssl_session_cache* ssl_session_cache);
+
+  TlsChannelSecurityConnector(
+      RefCountedPtr<grpc_channel_credentials> channel_creds,
+      RefCountedPtr<grpc_tls_credentials_options> options,
+      RefCountedPtr<TlsClientHandshakerFactoryManager>
+          handshaker_factory_manager,
+      RefCountedPtr<grpc_call_credentials> request_metadata_creds,
+      const char* target_name, const char* overridden_target_name);
 
   ~TlsChannelSecurityConnector() override;
 
@@ -93,27 +111,36 @@ class TlsChannelSecurityConnector final
       absl::string_view host, grpc_auth_context* auth_context) override;
 
   tsi_ssl_client_handshaker_factory* ClientHandshakerFactoryForTesting() {
-    MutexLock lock(mu_);
-    return client_handshaker_factory_;
-  };
+    if (handshaker_factory_manager_ == nullptr) {
+      MutexLock lock(mu_);
+      return client_handshaker_factory_;
+    }
+    return handshaker_factory_manager_->ClientHandshakerFactoryForTesting();
+  }
 
   std::optional<PemKeyCertPairList> KeyCertPairListForTesting() {
-    MutexLock lock(mu_);
-    std::optional<PemKeyCertPairList> pem_key_cert_pairs;
-    if (key_cert_pairs_or_selector_.has_value()) {
-      Match(
-          *key_cert_pairs_or_selector_,
-          [&pem_key_cert_pairs](const PemKeyCertPairList& key_cert_pairs) {
-            pem_key_cert_pairs = key_cert_pairs;
-          },
-          [](const std::shared_ptr<CertificateSelector>&) {});
+    if (handshaker_factory_manager_ == nullptr) {
+      MutexLock lock(mu_);
+      std::optional<PemKeyCertPairList> pem_key_cert_pairs;
+      if (key_cert_pairs_or_selector_.has_value()) {
+        Match(
+            *key_cert_pairs_or_selector_,
+            [&pem_key_cert_pairs](const PemKeyCertPairList& key_cert_pairs) {
+              pem_key_cert_pairs = key_cert_pairs;
+            },
+            [](const std::shared_ptr<CertificateSelector>&) {});
+      }
+      return pem_key_cert_pairs;
     }
-    return pem_key_cert_pairs;
+    return handshaker_factory_manager_->KeyCertPairListForTesting();
   }
 
   std::shared_ptr<tsi::RootCertInfo> RootCertInfoForTesting() {
-    MutexLock lock(mu_);
-    return root_cert_info_;
+    if (handshaker_factory_manager_ == nullptr) {
+      MutexLock lock(mu_);
+      return root_cert_info_;
+    }
+    return handshaker_factory_manager_->RootCertInfoForTesting();
   }
 
  private:
@@ -175,6 +202,7 @@ class TlsChannelSecurityConnector final
   // would be deadlock errors.
   Mutex verifier_request_map_mu_;
   RefCountedPtr<grpc_tls_credentials_options> options_;
+  RefCountedPtr<TlsClientHandshakerFactoryManager> handshaker_factory_manager_;
   grpc_tls_certificate_distributor::TlsCertificatesWatcherInterface*
       root_certificate_watcher_ = nullptr;
   grpc_tls_certificate_distributor::TlsCertificatesWatcherInterface*
@@ -201,9 +229,21 @@ class TlsServerSecurityConnector final : public grpc_server_security_connector {
       RefCountedPtr<grpc_server_credentials> server_creds,
       RefCountedPtr<grpc_tls_credentials_options> options);
 
+  static RefCountedPtr<grpc_server_security_connector>
+  CreateTlsServerSecurityConnector(
+      RefCountedPtr<grpc_server_credentials> server_creds,
+      RefCountedPtr<grpc_tls_credentials_options> options,
+      RefCountedPtr<TlsServerHandshakerFactoryManager>
+          handshaker_factory_manager);
+
   TlsServerSecurityConnector(
       RefCountedPtr<grpc_server_credentials> server_creds,
       RefCountedPtr<grpc_tls_credentials_options> options);
+  TlsServerSecurityConnector(
+      RefCountedPtr<grpc_server_credentials> server_creds,
+      RefCountedPtr<grpc_tls_credentials_options> options,
+      RefCountedPtr<TlsServerHandshakerFactoryManager>
+          handshaker_factory_manager);
   ~TlsServerSecurityConnector() override;
 
   void add_handshakers(const ChannelArgs& args,
@@ -220,27 +260,36 @@ class TlsServerSecurityConnector final : public grpc_server_security_connector {
   int cmp(const grpc_security_connector* other) const override;
 
   tsi_ssl_server_handshaker_factory* ServerHandshakerFactoryForTesting() {
-    MutexLock lock(mu_);
-    return server_handshaker_factory_;
-  };
+    if (handshaker_factory_manager_ == nullptr) {
+      MutexLock lock(mu_);
+      return server_handshaker_factory_;
+    }
+    return handshaker_factory_manager_->ServerHandshakerFactoryForTesting();
+  }
 
   std::optional<PemKeyCertPairList> KeyCertPairListForTesting() {
-    MutexLock lock(mu_);
-    std::optional<PemKeyCertPairList> pem_key_cert_pairs;
-    if (key_cert_pairs_or_selector_.has_value()) {
-      Match(
-          *key_cert_pairs_or_selector_,
-          [&pem_key_cert_pairs](const PemKeyCertPairList& key_cert_pairs) {
-            pem_key_cert_pairs = key_cert_pairs;
-          },
-          [](const std::shared_ptr<CertificateSelector>&) {});
+    if (handshaker_factory_manager_ == nullptr) {
+      MutexLock lock(mu_);
+      std::optional<PemKeyCertPairList> pem_key_cert_pairs;
+      if (key_cert_pairs_or_selector_.has_value()) {
+        Match(
+            *key_cert_pairs_or_selector_,
+            [&pem_key_cert_pairs](const PemKeyCertPairList& key_cert_pairs) {
+              pem_key_cert_pairs = key_cert_pairs;
+            },
+            [](const std::shared_ptr<CertificateSelector>&) {});
+      }
+      return pem_key_cert_pairs;
     }
-    return pem_key_cert_pairs;
+    return handshaker_factory_manager_->KeyCertPairListForTesting();
   }
 
   std::shared_ptr<tsi::RootCertInfo> RootCertInfoForTesting() {
-    MutexLock lock(mu_);
-    return root_cert_info_;
+    if (handshaker_factory_manager_ == nullptr) {
+      MutexLock lock(mu_);
+      return root_cert_info_;
+    }
+    return handshaker_factory_manager_->RootCertInfoForTesting();
   }
 
  private:
@@ -303,6 +352,7 @@ class TlsServerSecurityConnector final : public grpc_server_security_connector {
   // would be deadlock errors.
   Mutex verifier_request_map_mu_;
   RefCountedPtr<grpc_tls_credentials_options> options_;
+  RefCountedPtr<TlsServerHandshakerFactoryManager> handshaker_factory_manager_;
   grpc_tls_certificate_distributor::TlsCertificatesWatcherInterface*
       root_certificate_watcher_ = nullptr;
   grpc_tls_certificate_distributor::TlsCertificatesWatcherInterface*

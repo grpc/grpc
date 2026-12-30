@@ -384,6 +384,8 @@ let package = Package(
         "src/core/credentials/transport/tls/ssl_utils.h",
         "src/core/credentials/transport/tls/tls_credentials.cc",
         "src/core/credentials/transport/tls/tls_credentials.h",
+        "src/core/credentials/transport/tls/tls_handshaker_factory_manager.cc",
+        "src/core/credentials/transport/tls/tls_handshaker_factory_manager.h",
         "src/core/credentials/transport/tls/tls_security_connector.cc",
         "src/core/credentials/transport/tls/tls_security_connector.h",
         "src/core/credentials/transport/tls/tls_utils.cc",

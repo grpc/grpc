@@ -5023,6 +5023,7 @@ grpc_cc_library(
         "credentials/transport/tls/grpc_tls_certificate_verifier.cc",
         "credentials/transport/tls/grpc_tls_credentials_options.cc",
         "credentials/transport/tls/tls_credentials.cc",
+        "credentials/transport/tls/tls_handshaker_factory_manager.cc",
         "credentials/transport/tls/tls_security_connector.cc",
     ],
     hdrs = [
@@ -5031,6 +5032,7 @@ grpc_cc_library(
         "credentials/transport/tls/grpc_tls_certificate_verifier.h",
         "credentials/transport/tls/grpc_tls_credentials_options.h",
         "credentials/transport/tls/tls_credentials.h",
+        "credentials/transport/tls/tls_handshaker_factory_manager.h",
         "credentials/transport/tls/tls_security_connector.h",
     ],
     external_deps = [
@@ -5051,7 +5053,9 @@ grpc_cc_library(
         "client_channel_args",
         "closure",
         "down_cast",
+        "dual_ref_counted",
         "error",
+        "experiments",
         "grpc_check",
         "grpc_tls_certificate_selector",
         "iomgr_fwd",

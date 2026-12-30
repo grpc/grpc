@@ -3407,6 +3407,13 @@ void tsi_ssl_server_handshaker_factory_unref(
   tsi_ssl_handshaker_factory_unref(&factory->base);
 }
 
+tsi_ssl_server_handshaker_factory* tsi_ssl_server_handshaker_factory_ref(
+    tsi_ssl_server_handshaker_factory* server_factory) {
+  if (server_factory == nullptr) return nullptr;
+  return reinterpret_cast<tsi_ssl_server_handshaker_factory*>(
+      tsi_ssl_handshaker_factory_ref(&server_factory->base));
+}
+
 static void tsi_ssl_server_handshaker_factory_destroy(
     tsi_ssl_handshaker_factory* factory) {
   if (factory == nullptr) return;

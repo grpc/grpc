@@ -231,6 +231,11 @@ const char* const additional_constraints_tcp_frame_size_tuning = "{}";
 const char* const description_tcp_rcv_lowat =
     "Use SO_RCVLOWAT to avoid wakeups on the read path.";
 const char* const additional_constraints_tcp_rcv_lowat = "{}";
+const char* const description_tls_share_handshaker_factory_on_credentials =
+    "Share TSI SSL handshaker factories on TlsCredentials and "
+    "TlsServerCredentials instead of creating one per security connector.";
+const char* const
+    additional_constraints_tls_share_handshaker_factory_on_credentials = "{}";
 const char* const description_tsi_frame_protector_without_locks =
     "Do not hold locks while using the tsi_frame_protector.";
 const char* const additional_constraints_tsi_frame_protector_without_locks =
@@ -413,6 +418,10 @@ const ExperimentMetadata g_experiment_metadata[] = {
      additional_constraints_tcp_frame_size_tuning, nullptr, 0, false, true},
     {"tcp_rcv_lowat", description_tcp_rcv_lowat,
      additional_constraints_tcp_rcv_lowat, nullptr, 0, false, true},
+    {"tls_share_handshaker_factory_on_credentials",
+     description_tls_share_handshaker_factory_on_credentials,
+     additional_constraints_tls_share_handshaker_factory_on_credentials,
+     nullptr, 0, false, true},
     {"tsi_frame_protector_without_locks",
      description_tsi_frame_protector_without_locks,
      additional_constraints_tsi_frame_protector_without_locks, nullptr, 0,
@@ -647,6 +656,11 @@ const char* const additional_constraints_tcp_frame_size_tuning = "{}";
 const char* const description_tcp_rcv_lowat =
     "Use SO_RCVLOWAT to avoid wakeups on the read path.";
 const char* const additional_constraints_tcp_rcv_lowat = "{}";
+const char* const description_tls_share_handshaker_factory_on_credentials =
+    "Share TSI SSL handshaker factories on TlsCredentials and "
+    "TlsServerCredentials instead of creating one per security connector.";
+const char* const
+    additional_constraints_tls_share_handshaker_factory_on_credentials = "{}";
 const char* const description_tsi_frame_protector_without_locks =
     "Do not hold locks while using the tsi_frame_protector.";
 const char* const additional_constraints_tsi_frame_protector_without_locks =
@@ -829,6 +843,10 @@ const ExperimentMetadata g_experiment_metadata[] = {
      additional_constraints_tcp_frame_size_tuning, nullptr, 0, false, true},
     {"tcp_rcv_lowat", description_tcp_rcv_lowat,
      additional_constraints_tcp_rcv_lowat, nullptr, 0, false, true},
+    {"tls_share_handshaker_factory_on_credentials",
+     description_tls_share_handshaker_factory_on_credentials,
+     additional_constraints_tls_share_handshaker_factory_on_credentials,
+     nullptr, 0, false, true},
     {"tsi_frame_protector_without_locks",
      description_tsi_frame_protector_without_locks,
      additional_constraints_tsi_frame_protector_without_locks, nullptr, 0,
@@ -1063,6 +1081,11 @@ const char* const additional_constraints_tcp_frame_size_tuning = "{}";
 const char* const description_tcp_rcv_lowat =
     "Use SO_RCVLOWAT to avoid wakeups on the read path.";
 const char* const additional_constraints_tcp_rcv_lowat = "{}";
+const char* const description_tls_share_handshaker_factory_on_credentials =
+    "Share TSI SSL handshaker factories on TlsCredentials and "
+    "TlsServerCredentials instead of creating one per security connector.";
+const char* const
+    additional_constraints_tls_share_handshaker_factory_on_credentials = "{}";
 const char* const description_tsi_frame_protector_without_locks =
     "Do not hold locks while using the tsi_frame_protector.";
 const char* const additional_constraints_tsi_frame_protector_without_locks =
@@ -1245,6 +1268,10 @@ const ExperimentMetadata g_experiment_metadata[] = {
      additional_constraints_tcp_frame_size_tuning, nullptr, 0, false, true},
     {"tcp_rcv_lowat", description_tcp_rcv_lowat,
      additional_constraints_tcp_rcv_lowat, nullptr, 0, false, true},
+    {"tls_share_handshaker_factory_on_credentials",
+     description_tls_share_handshaker_factory_on_credentials,
+     additional_constraints_tls_share_handshaker_factory_on_credentials,
+     nullptr, 0, false, true},
     {"tsi_frame_protector_without_locks",
      description_tsi_frame_protector_without_locks,
      additional_constraints_tsi_frame_protector_without_locks, nullptr, 0,

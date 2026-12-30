@@ -493,6 +493,10 @@ tsi_result tsi_ssl_server_handshaker_factory_create_handshaker(
     grpc_core::RefCountedPtr<grpc_core::CollectionScope> collection_scope,
     tsi_handshaker** handshaker);
 
+// Increments reference count of the server handshaker factory.
+tsi_ssl_server_handshaker_factory* tsi_ssl_server_handshaker_factory_ref(
+    tsi_ssl_server_handshaker_factory* server_factory);
+
 // Decrements reference count of the handshaker factory. Handshaker factory will
 // be destroyed once no references exist.
 void tsi_ssl_server_handshaker_factory_unref(

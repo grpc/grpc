@@ -110,6 +110,8 @@
   default: false
 - name: tcp_rcv_lowat
   default: false
+- name: tls_share_handshaker_factory_on_credentials
+  default: false
 - name: tsi_frame_protector_without_locks
   default: false
 - name: unconstrained_max_quota_buffer_size

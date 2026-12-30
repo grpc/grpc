@@ -778,6 +778,7 @@ LIBGRPC_SRC = \
     src/core/credentials/transport/tls/spiffe_utils.cc \
     src/core/credentials/transport/tls/ssl_utils.cc \
     src/core/credentials/transport/tls/tls_credentials.cc \
+    src/core/credentials/transport/tls/tls_handshaker_factory_manager.cc \
     src/core/credentials/transport/tls/tls_security_connector.cc \
     src/core/credentials/transport/tls/tls_utils.cc \
     src/core/credentials/transport/transport_credentials.cc \

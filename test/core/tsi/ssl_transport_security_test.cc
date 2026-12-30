@@ -1558,6 +1558,10 @@ TEST(SslTransportSecurityTest, TestServerHandshakerFactoryRefcounting) {
               TSI_OK);
   }
 
+  EXPECT_EQ(tsi_ssl_server_handshaker_factory_ref(nullptr), nullptr);
+  server_handshaker_factory =
+      tsi_ssl_server_handshaker_factory_ref(server_handshaker_factory);
+
   tsi_handshaker_destroy(handshaker[1]);
   ASSERT_FALSE(handshaker_factory_destructor_called);
 
@@ -1568,6 +1572,9 @@ TEST(SslTransportSecurityTest, TestServerHandshakerFactoryRefcounting) {
   ASSERT_FALSE(handshaker_factory_destructor_called);
 
   tsi_handshaker_destroy(handshaker[2]);
+  ASSERT_FALSE(handshaker_factory_destructor_called);
+
+  tsi_ssl_server_handshaker_factory_unref(server_handshaker_factory);
   ASSERT_TRUE(handshaker_factory_destructor_called);
 }
 
