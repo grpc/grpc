@@ -938,6 +938,123 @@ TEST(AltsIovecRecordProtocolTest, AltsIovecRecordProtocolMixOperationsTests) {
   alts_iovec_record_protocol_test_fixture_destroy(fixture_2);
 }
 
+namespace {
+
+grpc_status_code null_error_encrypt_iovec(gsec_aead_crypter*, const uint8_t*,
+                                          size_t, const struct iovec*, size_t,
+                                          const struct iovec*, size_t,
+                                          struct iovec, size_t*, char**) {
+  return GRPC_STATUS_INTERNAL;
+}
+
+grpc_status_code null_error_decrypt_iovec(gsec_aead_crypter*, const uint8_t*,
+                                          size_t, const struct iovec*, size_t,
+                                          const struct iovec*, size_t,
+                                          struct iovec,
+                                          size_t* plaintext_bytes_written,
+                                          char** /*error_details*/) {
+  if (plaintext_bytes_written != nullptr) {
+    *plaintext_bytes_written = 0;
+  }
+  // Intentionally return an error without populating *error_details.
+  return GRPC_STATUS_INTERNAL;
+}
+
+grpc_status_code null_error_max_ciphertext_and_tag_length(
+    const gsec_aead_crypter*, size_t plaintext_length,
+    size_t* max_ciphertext_and_tag_length, char**) {
+  *max_ciphertext_and_tag_length = plaintext_length + kTagLength;
+  return GRPC_STATUS_OK;
+}
+
+grpc_status_code null_error_max_plaintext_length(
+    const gsec_aead_crypter*, size_t ciphertext_and_tag_length,
+    size_t* max_plaintext_length, char**) {
+  *max_plaintext_length = ciphertext_and_tag_length >= kTagLength
+                              ? ciphertext_and_tag_length - kTagLength
+                              : 0;
+  return GRPC_STATUS_OK;
+}
+
+grpc_status_code null_error_nonce_length(const gsec_aead_crypter*,
+                                         size_t* nonce_length, char**) {
+  *nonce_length = kAesGcmNonceLength;
+  return GRPC_STATUS_OK;
+}
+
+grpc_status_code null_error_key_length(const gsec_aead_crypter*,
+                                       size_t* key_length, char**) {
+  *key_length = kAes128GcmKeyLength;
+  return GRPC_STATUS_OK;
+}
+
+grpc_status_code null_error_tag_length(const gsec_aead_crypter*,
+                                       size_t* tag_length, char**) {
+  *tag_length = kTagLength;
+  return GRPC_STATUS_OK;
+}
+
+void null_error_destruct(gsec_aead_crypter*) {}
+
+const gsec_aead_crypter_vtable kNullErrorCrypterVtable = {
+    null_error_encrypt_iovec,
+    null_error_decrypt_iovec,
+    null_error_max_ciphertext_and_tag_length,
+    null_error_max_plaintext_length,
+    null_error_nonce_length,
+    null_error_key_length,
+    null_error_tag_length,
+    null_error_destruct,
+};
+
+gsec_aead_crypter* create_null_error_crypter() {
+  auto* crypter =
+      static_cast<gsec_aead_crypter*>(gpr_zalloc(sizeof(gsec_aead_crypter)));
+  crypter->vtable = &kNullErrorCrypterVtable;
+  return crypter;
+}
+
+}  // namespace
+
+TEST(AltsIovecRecordProtocolTest, UnprotectHandlesNullErrorDetailsFromCrypter) {
+  // Verify integrity-only unprotect handles nullptr *error_details from
+  // gsec_aead_crypter_decrypt_iovec without dereferencing nullptr.
+  alts_iovec_record_protocol* rp = nullptr;
+  ASSERT_EQ(alts_iovec_record_protocol_create(
+                create_null_error_crypter(), /*overflow_size=*/8,
+                /*is_client=*/true, /*is_integrity_only=*/true,
+                /*is_protect=*/false, &rp, /*error_details=*/nullptr),
+            GRPC_STATUS_OK);
+  uint8_t header_buf[8] = {20, 0, 0, 0, 6, 0, 0, 0};  // 4 + 0 + 16
+  uint8_t tag_buf[kTagLength] = {};
+  iovec_t header = {header_buf, sizeof(header_buf)};
+  iovec_t tag = {tag_buf, sizeof(tag_buf)};
+  char* error_details = nullptr;
+  EXPECT_EQ(alts_iovec_record_protocol_integrity_only_unprotect(
+                rp, nullptr, 0, header, tag, &error_details),
+            GRPC_STATUS_INTERNAL);
+  EXPECT_NE(error_details, nullptr);
+  gpr_free(error_details);
+  alts_iovec_record_protocol_destroy(rp);
+
+  // Verify privacy-integrity unprotect handles nullptr *error_details as well.
+  rp = nullptr;
+  ASSERT_EQ(alts_iovec_record_protocol_create(
+                create_null_error_crypter(), /*overflow_size=*/8,
+                /*is_client=*/true, /*is_integrity_only=*/false,
+                /*is_protect=*/false, &rp, /*error_details=*/nullptr),
+            GRPC_STATUS_OK);
+  iovec_t protected_vec = {tag_buf, sizeof(tag_buf)};
+  iovec_t unprotected = {nullptr, 0};
+  error_details = nullptr;
+  EXPECT_EQ(alts_iovec_record_protocol_privacy_integrity_unprotect(
+                rp, header, &protected_vec, 1, unprotected, &error_details),
+            GRPC_STATUS_INTERNAL);
+  EXPECT_NE(error_details, nullptr);
+  gpr_free(error_details);
+  alts_iovec_record_protocol_destroy(rp);
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

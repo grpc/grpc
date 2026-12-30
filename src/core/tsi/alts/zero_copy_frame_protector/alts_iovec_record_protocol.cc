@@ -44,12 +44,17 @@ static void maybe_copy_error_msg(const char* src, char** dst) {
 
 // Appends error message to destination.
 static void maybe_append_error_msg(const char* appendix, char** dst) {
-  if (dst != nullptr && appendix != nullptr) {
-    int dst_len = static_cast<int>(strlen(*dst));
-    *dst = static_cast<char*>(realloc(*dst, dst_len + strlen(appendix) + 1));
-    assert(*dst != nullptr);
-    memcpy(*dst + dst_len, appendix, strlen(appendix) + 1);
+  if (dst == nullptr || appendix == nullptr) {
+    return;
   }
+  if (*dst == nullptr) {
+    maybe_copy_error_msg(appendix, dst);
+    return;
+  }
+  const size_t dst_len = strlen(*dst);
+  const size_t appendix_len = strlen(appendix);
+  *dst = static_cast<char*>(gpr_realloc(*dst, dst_len + appendix_len + 1));
+  memcpy(*dst + dst_len, appendix, appendix_len + 1);
 }
 
 // Use little endian to interpret a string of bytes as uint32_t.
