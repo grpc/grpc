@@ -24,6 +24,7 @@
 #include <grpc/support/string_util.h>
 #include <limits.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -154,16 +155,15 @@ char* gpr_dump(const char* buf, size_t len, uint32_t flags) {
 
 int gpr_parse_bytes_to_uint32(const char* buf, size_t len, uint32_t* result) {
   uint32_t out = 0;
-  uint32_t new_val;
   size_t i;
 
   if (len == 0) return 0;  // must have some bytes
 
   for (i = 0; i < len; i++) {
     if (buf[i] < '0' || buf[i] > '9') return 0;  // bad char
-    new_val = 10 * out + static_cast<uint32_t>(buf[i] - '0');
-    if (new_val < out) return 0;  // overflow
-    out = new_val;
+    const uint32_t digit = static_cast<uint32_t>(buf[i] - '0');
+    if (out > (UINT32_MAX - digit) / 10) return 0;  // overflow
+    out = 10 * out + digit;
   }
 
   *result = out;

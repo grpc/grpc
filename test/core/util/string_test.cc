@@ -95,6 +95,11 @@ TEST(StringTest, ParseUint32) {
   test_pu32_fail("4294967297");
   test_pu32_fail("4294967298");
   test_pu32_fail("4294967299");
+  test_pu32_fail("4772185889");
+  test_pu32_fail("20000000000");
+  test_pu32_fail("99999999999");
+  test_pu32_fail("18446744073709551616");
+  test_pu32_succeed("0004294967295", 4294967295u);
 }
 
 TEST(StringTest, Asprintf) {
