@@ -3042,14 +3042,14 @@ static void read_action_parse_loop_locked(
     grpc_slice_buffer_reset_and_unref(&t->read_buffer);
   }
 
-  // Under memory_optimization_02, the parse loop above may pause early with
-  // unparsed slices still in read_buffer (setting should_reset_buffer = false).
-  // Wait until the initial handshake buffer is fully drained before checking
-  // the handshake SETTINGS timeout, since the peer's SETTINGS ACK may still be
-  // in the remaining unparsed slices.
+  // Arm (or fire) the handshake SETTINGS ACK timeout once the first parse pass
+  // finishes, even if memory_optimization_02 paused the parse loop early with
+  // unparsed slices still in read_buffer (should_reset_buffer == false).
+  // Deferring until should_reset_buffer would leave settings_ack_watchdog
+  // unarmed across write stalls when a peer omits SETTINGS ACK while bursting
+  // induced frames.
   bool checked_handshake_timeout = false;
-  if (should_reset_buffer &&
-      t->handshake_settings_sent_time != grpc_core::Timestamp::InfFuture()) {
+  if (t->handshake_settings_sent_time != grpc_core::Timestamp::InfFuture()) {
     checked_handshake_timeout = true;
     maybe_start_handshake_settings_timeout_locked(
         t.get(), std::exchange(t->handshake_settings_sent_time,
