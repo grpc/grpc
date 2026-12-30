@@ -544,6 +544,12 @@ def targets():
             "x64",
             "debian12",
             ruby_version="ruby_4_0",
+        ),
+        RubyDistribTest(
+            "linux-gnu",
+            "x64",
+            "debian12",
+            ruby_version="ruby_4_1",
             presubmit=True,
         ),
         RubyDistribTest("linux-gnu", "x64", "ubuntu2204", presubmit=True),
@@ -571,6 +577,12 @@ def targets():
             "x64",
             "alpine",
             ruby_version="ruby_4_0",
+        ),
+        RubyDistribTest(
+            "linux-musl",
+            "x64",
+            "alpine",
+            ruby_version="ruby_4_1",
             presubmit=True,
         ),
         # PHP8

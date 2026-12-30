@@ -1,4 +1,4 @@
-FROM us-docker.pkg.dev/grpc-testing/testing-images-public/rake-compiler-dock-image:1.12.0-mri-x64-mingw-ucrt@sha256:6b59384f6a216cf5723949fa71659105bbd0ee0953e21767aec235a1e237f3dc
+FROM ghcr.io/rake-compiler/rake-compiler-dock-image:1.13.0-mri-x64-mingw-ucrt@sha256:699f650af1e0197d37d2d2188c7ed620cf8aef1e7b6cb843ad0ea3d57106a78e
 
 RUN find / -name win32.h | while read f ; do sed -i 's/gettimeofday/rb_gettimeofday/' $f ; done
 

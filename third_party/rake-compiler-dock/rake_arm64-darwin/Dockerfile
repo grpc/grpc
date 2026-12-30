@@ -1,1 +1,1 @@
-FROM us-docker.pkg.dev/grpc-testing/testing-images-public/rake-compiler-dock-image:1.12.0-mri-arm64-darwin@sha256:14c85be4407e1efa45185cf92dbf072b7a393844b7cfc22db9bd04b871b2899a
+FROM ghcr.io/rake-compiler/rake-compiler-dock-image:1.13.0-mri-arm64-darwin@sha256:f43b680414e7610135b089add6000e0ce819b2a50015489e639267770ae95afd
