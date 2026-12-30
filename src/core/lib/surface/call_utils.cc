@@ -52,6 +52,7 @@
 #include "src/core/lib/slice/slice_internal.h"
 #include "src/core/lib/surface/completion_queue.h"
 #include "src/core/lib/surface/validate_metadata.h"
+#include "src/core/util/alloc.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/grpc_check.h"
@@ -70,8 +71,8 @@ void PublishMetadataArray(grpc_metadata_batch* md, grpc_metadata_array* array,
   if (md_count > array->capacity) {
     array->capacity =
         std::max(array->capacity + md->count(), array->capacity * 3 / 2);
-    array->metadata = static_cast<grpc_metadata*>(
-        gpr_realloc(array->metadata, sizeof(grpc_metadata) * array->capacity));
+    array->metadata = static_cast<grpc_metadata*>(gpr_realloc_array(
+        array->metadata, array->capacity, sizeof(grpc_metadata)));
   }
   PublishToAppEncoder encoder(array, md, is_client);
   md->Encode(&encoder);

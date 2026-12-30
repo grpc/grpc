@@ -37,6 +37,7 @@
 #include "src/core/credentials/transport/transport_credentials.h"
 #include "src/core/lib/promise/map.h"
 #include "src/core/lib/transport/status_conversion.h"
+#include "src/core/util/alloc.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/http_client/httpcli_ssl_credentials.h"
 #include "src/core/util/http_client/parser.h"
@@ -229,7 +230,7 @@ void ExternalAccountCredentials::ExternalFetchRequest::ExchangeToken(
             !options().client_id.empty() && !options().client_secret.empty();
         request.hdr_count = add_authorization_header ? 3 : 2;
         auto* headers = static_cast<grpc_http_header*>(
-            gpr_malloc(sizeof(grpc_http_header) * request.hdr_count));
+            gpr_malloc_array(request.hdr_count, sizeof(grpc_http_header)));
         headers[0].key = gpr_strdup("Content-Type");
         headers[0].value = gpr_strdup("application/x-www-form-urlencoded");
         headers[1].key = gpr_strdup("x-goog-api-client");
@@ -340,7 +341,7 @@ void ExternalAccountCredentials::ExternalFetchRequest::
         memset(&request, 0, sizeof(grpc_http_request));
         request.hdr_count = 2;
         grpc_http_header* headers = static_cast<grpc_http_header*>(
-            gpr_malloc(sizeof(grpc_http_header) * request.hdr_count));
+            gpr_malloc_array(request.hdr_count, sizeof(grpc_http_header)));
         headers[0].key = gpr_strdup("Content-Type");
         headers[0].value = gpr_strdup("application/x-www-form-urlencoded");
         std::string str = absl::StrFormat("Bearer %s", access_token);

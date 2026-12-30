@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "src/core/util/alloc.h"
+
 // --- tsi_result common implementation. ---
 
 const char* tsi_result_to_string(tsi_result result) {
@@ -366,7 +368,7 @@ tsi_result tsi_construct_peer(size_t property_count, tsi_peer* peer) {
   memset(peer, 0, sizeof(tsi_peer));
   if (property_count > 0) {
     peer->properties = static_cast<tsi_peer_property*>(
-        gpr_zalloc(property_count * sizeof(tsi_peer_property)));
+        gpr_zalloc_array(property_count, sizeof(tsi_peer_property)));
     peer->property_count = property_count;
   }
   return TSI_OK;

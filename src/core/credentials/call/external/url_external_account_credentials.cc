@@ -31,6 +31,7 @@
 #include "src/core/credentials/transport/transport_credentials.h"
 #include "src/core/lib/iomgr/closure.h"
 #include "src/core/lib/transport/error_utils.h"
+#include "src/core/util/alloc.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/http_client/httpcli_ssl_credentials.h"
 #include "src/core/util/http_client/parser.h"
@@ -147,7 +148,7 @@ UrlExternalAccountCredentials::RetrieveSubjectToken(
         grpc_http_header* headers = nullptr;
         request.hdr_count = headers_.size();
         headers = static_cast<grpc_http_header*>(
-            gpr_malloc(sizeof(grpc_http_header) * request.hdr_count));
+            gpr_malloc_array(request.hdr_count, sizeof(grpc_http_header)));
         int i = 0;
         for (auto const& header : headers_) {
           headers[i].key = gpr_strdup(header.first.c_str());

@@ -27,6 +27,7 @@
 #include <utility>
 
 #include "src/core/lib/slice/slice_internal.h"
+#include "src/core/util/alloc.h"
 #include "absl/log/check.h"
 
 namespace grpc_core {
@@ -105,11 +106,11 @@ static void GPR_ATTRIBUTE_NOINLINE do_embiggen(grpc_slice_buffer* sb,
     sb->capacity = new_capacity;
     if (sb->base_slices == sb->inlined) {
       sb->base_slices = static_cast<grpc_slice*>(
-          gpr_malloc(new_capacity * sizeof(grpc_slice)));
+          gpr_malloc_array(new_capacity, sizeof(grpc_slice)));
       memcpy(sb->base_slices, sb->inlined, slice_count * sizeof(grpc_slice));
     } else {
       sb->base_slices = static_cast<grpc_slice*>(
-          gpr_realloc(sb->base_slices, new_capacity * sizeof(grpc_slice)));
+          gpr_realloc_array(sb->base_slices, new_capacity, sizeof(grpc_slice)));
     }
 
     sb->slices = sb->base_slices + slice_offset;
