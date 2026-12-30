@@ -265,6 +265,23 @@ TEST(URITest, PercentEncodePath) {
             "%5C%3F%25%23%5B%5D%5E");
 }
 
+TEST(URITest, PercentEncodeAllButUnreserved) {
+  EXPECT_EQ(URI::PercentEncodeAllButUnreserved(
+                // These chars are allowed.
+                "abcdefghijklmnopqrstuvwxyz"
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                "0123456789"
+                "-._~"
+                // These chars will be escaped.
+                "/:@!$&'()*+,;=\\?%#[]^ \n"),
+            "abcdefghijklmnopqrstuvwxyz"
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            "0123456789"
+            "-._~"
+            "%2F%3A%40%21%24%26%27%28%29%2A%2B%2C%3B%3D%5C%3F%25%23%5B%5D%5E%20"
+            "%0A");
+}
+
 TEST(URITest, Basic) {
   auto uri = URI::Create("http", "", "server.example.com", "/path/to/file.html",
                          {}, "");

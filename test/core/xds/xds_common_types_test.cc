@@ -2489,6 +2489,14 @@ TEST_F(PopulateHeaderMapTest, MatchersApplyToTraitHeaders) {
                   ::testing::FieldsAre("key1", "", "val1")));
 }
 
+// A te header with an invalid value cannot be encoded, so it is skipped.
+TEST_F(PopulateHeaderMapTest, InvalidTeHeaderSkipped) {
+  Append("key1", "val1");
+  Append("te", "gzip");
+  EXPECT_THAT(Populate(), ::testing::UnorderedElementsAre(
+                              ::testing::FieldsAre("key1", "", "val1")));
+}
+
 TEST_F(PopulateHeaderMapTest, BinaryHeaderValuesAreBase64Encoded) {
   Append("key1", "val1");
   Append("key2-bin", std::string("\x00\x01\xfe\xff", 4));

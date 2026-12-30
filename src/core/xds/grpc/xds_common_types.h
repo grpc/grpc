@@ -53,7 +53,7 @@ struct HeaderMutationRules {
   std::unique_ptr<RE2> allow_expression;
   std::unique_ptr<RE2> disallow_expression;
 
-  bool IsMutationAllowed(const std::string& header_name) const;
+  bool IsMutationAllowed(absl::string_view header_name) const;
 
   std::string ToString() const;
 
@@ -68,6 +68,9 @@ struct HeaderMutationRules {
            is_re_equal(disallow_expression.get(),
                        other.disallow_expression.get()) &&
            is_re_equal(allow_expression.get(), other.allow_expression.get());
+  }
+  bool operator!=(const HeaderMutationRules& other) const {
+    return !(*this == other);
   }
 };
 
