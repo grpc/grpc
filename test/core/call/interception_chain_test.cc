@@ -180,27 +180,31 @@ class TestFailingInterceptor final : public Interceptor {
 };
 
 ///////////////////////////////////////////////////////////////////////////////
-// Test call interceptor - hijacks calls
+// Test call interceptor - creates a child call
 
 template <int I>
-class TestHijackingInterceptor final : public Interceptor {
+class TestChildCallInterceptor final : public Interceptor {
  public:
   void InterceptCall(UnstartedCallHandler unstarted_call_handler) override {
-    unstarted_call_handler.SpawnInfallible(
-        "hijack", [this, unstarted_call_handler]() mutable {
-          return Map(Hijack(std::move(unstarted_call_handler)),
-                     [](ValueOrFailure<HijackedCall> hijacked_call) {
-                       ForwardCall(
-                           hijacked_call.value().original_call_handler(),
-                           hijacked_call.value().MakeCall());
-                     });
+    CallHandler handler = Consume(std::move(unstarted_call_handler));
+    handler.SpawnGuarded(
+        "make_child_call", [self = RefAsSubclass<TestChildCallInterceptor<I>>(),
+                            handler]() mutable {
+          return TrySeq(handler.PullClientInitialMetadata(),
+                        [self = std::move(self),
+                         handler](ClientMetadataHandle metadata) mutable {
+                          ForwardCall(handler, self->MakeChildCall(
+                                                   std::move(metadata),
+                                                   handler.arena()->Ref()));
+                          return StatusFlag(true);
+                        });
         });
   }
   void Orphaned() override {}
-  static absl::StatusOr<RefCountedPtr<TestHijackingInterceptor<I>>> Create(
+  static absl::StatusOr<RefCountedPtr<TestChildCallInterceptor<I>>> Create(
       const ChannelArgs& channel_args, ChannelFilter::Args filter_args) {
     MaybeLogCreation(channel_args, filter_args, I);
-    return MakeRefCounted<TestHijackingInterceptor<I>>();
+    return MakeRefCounted<TestChildCallInterceptor<I>>();
   }
 };
 
@@ -318,9 +322,9 @@ TEST_F(InterceptionChainTest, Consumed) {
   EXPECT_EQ(finished_call.client_metadata, nullptr);
 }
 
-TEST_F(InterceptionChainTest, Hijacked) {
+TEST_F(InterceptionChainTest, MakeChildCall) {
   auto r = InterceptionChainBuilder(ChannelArgs())
-               .Add<TestHijackingInterceptor<1>>(nullptr)
+               .Add<TestChildCallInterceptor<1>>(nullptr)
                .Build(destination());
   ASSERT_TRUE(r.ok()) << r.status();
   auto finished_call = RunCall(r.value().get());
@@ -332,10 +336,10 @@ TEST_F(InterceptionChainTest, Hijacked) {
   EXPECT_NE(finished_call.client_metadata, nullptr);
 }
 
-TEST_F(InterceptionChainTest, FiltersThenHijacked) {
+TEST_F(InterceptionChainTest, FiltersThenMakeChildCall) {
   auto r = InterceptionChainBuilder(ChannelArgs())
                .Add<TestFilter<1>>(nullptr)
-               .Add<TestHijackingInterceptor<2>>(nullptr)
+               .Add<TestChildCallInterceptor<2>>(nullptr)
                .Build(destination());
   ASSERT_TRUE(r.ok()) << r.status();
   auto finished_call = RunCall(r.value().get());

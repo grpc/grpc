@@ -428,28 +428,31 @@ class GatedInterceptor final : public Interceptor {
 
  protected:
   void InterceptCall(UnstartedCallHandler unstarted_call_handler) override {
-    unstarted_call_handler.SpawnGuarded(
-        "gated-hijack", [this, unstarted_call_handler]() mutable {
+    CallHandler call_handler = Consume(std::move(unstarted_call_handler));
+    call_handler.SpawnGuarded(
+        "gated-call",
+        [self = RefAsSubclass<GatedInterceptor>(), call_handler]() mutable {
           return TrySeq(
-              Hijack(std::move(unstarted_call_handler)),
-              [gate = gate_](HijackedCall hijacked_call) {
-                CallHandler call_handler =
-                    hijacked_call.original_call_handler();
-                // While held, this promise keeps the hijacked call -- and so
-                // the party it runs on -- alive. Stop waiting once the call is
-                // done so that cycle is broken even if the gate never opens.
-                return Seq(Race(Map(call_handler.WasCancelled(),
-                                    [](bool) { return false; }),
-                                Map(gate->Wait(), [](Empty) { return true; })),
-                           [hijacked_call =
-                                std::move(hijacked_call)](bool opened) mutable {
-                             if (opened) {
-                               ForwardCall(
-                                   hijacked_call.original_call_handler(),
-                                   hijacked_call.MakeLastCall());
-                             }
-                             return StatusFlag(true);
-                           });
+              call_handler.PullClientInitialMetadata(),
+              [self = std::move(self),
+               call_handler](ClientMetadataHandle metadata) mutable {
+                // While held, this promise keeps the call -- and so the party
+                // it runs on -- alive. Stop waiting once the call is done so
+                // that cycle is broken even if the gate never opens.
+                return Seq(
+                    Race(Map(call_handler.WasCancelled(),
+                             [](bool) { return false; }),
+                         Map(self->gate_->Wait(), [](Empty) { return true; })),
+                    [self = std::move(self), call_handler,
+                     metadata = std::move(metadata)](bool opened) mutable {
+                      if (opened) {
+                        ForwardCall(
+                            call_handler,
+                            self->MakeChildCall(std::move(metadata),
+                                                call_handler.arena()->Ref()));
+                      }
+                      return StatusFlag(true);
+                    });
               });
         });
   }

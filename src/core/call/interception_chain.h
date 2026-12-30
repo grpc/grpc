@@ -31,41 +31,7 @@ namespace grpc_core {
 
 class InterceptionChainBuilder;
 
-// One hijacked call. Using this we can get access to the CallHandler for the
-// call object above us, the processed metadata from any filters/interceptors
-// above us, and also create new CallInterceptor objects that will be handled
-// below.
-class HijackedCall final {
- public:
-  HijackedCall(ClientMetadataHandle metadata,
-               RefCountedPtr<UnstartedCallDestination> destination,
-               CallHandler call_handler)
-      : metadata_(std::move(metadata)),
-        destination_(std::move(destination)),
-        call_handler_(std::move(call_handler)) {}
-
-  // Create a new call and pass it down the stack.
-  // This can be called as many times as needed.
-  CallInitiator MakeCall();
-  // Per MakeCall(), but precludes creating further calls.
-  // Allows us to optimize by not copying initial metadata.
-  CallInitiator MakeLastCall() {
-    return MakeCallWithMetadata(std::move(metadata_));
-  }
-
-  CallHandler& original_call_handler() { return call_handler_; }
-
-  ClientMetadata& client_metadata() { return *metadata_; }
-
- private:
-  CallInitiator MakeCallWithMetadata(ClientMetadataHandle metadata);
-
-  ClientMetadataHandle metadata_;
-  RefCountedPtr<UnstartedCallDestination> destination_;
-  CallHandler call_handler_;
-};
-
-// A delegating UnstartedCallDestination for use as a hijacking filter.
+// A delegating UnstartedCallDestination for use as an intercepting filter.
 //
 // This class provides the final StartCall method, and delegates to the
 // InterceptCall() method for the actual interception. It has the same semantics
@@ -73,20 +39,19 @@ class HijackedCall final {
 // UnstartedCallHandler appropriately.
 //
 // Implementations may look at the unprocessed initial metadata
-// and decide to do one of three things:
+// and decide to do one of two things:
 //
-// 1. It can hijack the call. Returns a HijackedCall object that can
-//    be used to start new calls with the same metadata.
+// 1. It can consume the call by calling `Consume`, and optionally create
+//    zero or more child calls using `MakeChildCall` or `wrapped_destination`.
 //
-// 2. It can consume the call by calling `Consume`.
-//
-// 3. It can pass the call through to the next interceptor by calling
+// 2. It can pass the call through to the next interceptor by calling
 //    `PassThrough`.
 //
 // Upon the StartCall call the UnstartedCallHandler will be from the last
 // *Interceptor* in the call chain (without having been processed by any
 // intervening filters) -- note that this is commonly not useful (not enough
-// guarantees), and so it's usually better to Hijack and examine the metadata.
+// guarantees), and so it's usually better to call Consume() and pull the
+// client initial metadata.
 //
 // TODO(roth, ctiller): Change this API such that it always deals with
 // the client initial metadata after it has been processed by any
@@ -112,26 +77,8 @@ class Interceptor : public UnstartedCallDestination {
 
   virtual void InterceptCall(UnstartedCallHandler unstarted_call_handler) = 0;
 
-  // Returns a promise that resolves to a HijackedCall instance.
-  // Hijacking is the process of taking over a call and starting one or more new
-  // ones.
-  auto Hijack(UnstartedCallHandler unstarted_call_handler) {
-    auto call_handler = unstarted_call_handler.StartCall();
-    return Map(call_handler.PullClientInitialMetadata(),
-               [call_handler, destination = wrapped_destination_](
-                   ValueOrFailure<ClientMetadataHandle> metadata) mutable
-                   -> ValueOrFailure<HijackedCall> {
-                 if (!metadata.ok()) return Failure{};
-                 return HijackedCall(std::move(metadata.value()),
-                                     std::move(destination),
-                                     std::move(call_handler));
-               });
-  }
-
-  // Hijack a call with custom initial metadata.
-  // TODO(ctiller): Evaluate whether this or hijack or some other in-between
-  // API is what we need here (I think we need 2 or 3 more fully worked through
-  // samples) and then reduce this surface to one API.
+  // Creates a child call with custom initial metadata and passes it to the
+  // wrapped destination.
   CallInitiator MakeChildCall(ClientMetadataHandle metadata,
                               RefCountedPtr<Arena> arena);
 
