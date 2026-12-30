@@ -17,6 +17,8 @@
 #include <grpc/grpc_security_constants.h>
 
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "src/core/call/metadata_batch.h"
@@ -31,9 +33,11 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 
 namespace grpc_core {
 
@@ -122,6 +126,45 @@ absl::string_view EvaluateArgs::GetMethod() const {
   return absl::string_view();
 }
 
+namespace {
+
+// Collects the values of one binary header in their base64-encoded form,
+// without padding, as gRPC sends them on the wire.
+class BinaryHeaderEncoder {
+ public:
+  BinaryHeaderEncoder(absl::string_view key, std::string* output)
+      : key_(key), output_(output) {
+    output_->clear();
+  }
+
+  void Encode(const Slice& key, const Slice& value) {
+    if (key.as_string_view() == key_) Append(value.as_string_view());
+  }
+
+  // Headers with traits are not handled here.
+  template <typename Trait, typename Value>
+  void Encode(Trait, const Value&) {}
+
+  void Append(absl::string_view value) {
+    if (found_) output_->push_back(',');
+    found_ = true;
+    std::string encoded = absl::Base64Escape(value);
+    absl::string_view unpadded = encoded;
+    while (absl::ConsumeSuffix(&unpadded, "=")) {
+    }
+    output_->append(unpadded.data(), unpadded.size());
+  }
+
+  bool found() const { return found_; }
+
+ private:
+  absl::string_view key_;
+  std::string* output_;
+  bool found_ = false;
+};
+
+}  // namespace
+
 std::optional<absl::string_view> EvaluateArgs::GetHeaderValue(
     absl::string_view key, std::string* concatenated_value) const {
   if (metadata_ == nullptr) {
@@ -135,7 +178,19 @@ std::optional<absl::string_view> EvaluateArgs::GetHeaderValue(
     if (authority == nullptr) return std::nullopt;
     return authority->as_string_view();
   }
-  return metadata_->GetStringValue(key, concatenated_value);
+  std::optional<absl::string_view> value =
+      metadata_->GetStringValue(key, concatenated_value);
+  if (!value.has_value() || !absl::EndsWith(key, "-bin")) return value;
+  // Per gRFC A41, binary headers are represented in their base64-encoded form.
+  // Every value has to be encoded on its own, so the concatenated value can't
+  // be used.
+  std::string encoded_value;
+  BinaryHeaderEncoder encoder(key, &encoded_value);
+  metadata_->Encode(&encoder);
+  // The header has a trait.
+  if (!encoder.found()) encoder.Append(*value);
+  *concatenated_value = std::move(encoded_value);
+  return *concatenated_value;
 }
 
 grpc_resolved_address EvaluateArgs::GetLocalAddress() const {

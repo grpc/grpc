@@ -73,6 +73,9 @@ class EvaluateArgs final {
   // If the key is present more than once in the batch, constructs a
   // comma-concatenated string of all values in concatenated_value and returns a
   // string_view of that string.
+  // The values of binary headers ("-bin") are returned in their base64-encoded
+  // form without padding, see gRFC A41. They are always stored in
+  // concatenated_value.
   std::optional<absl::string_view> GetHeaderValue(
       absl::string_view key, std::string* concatenated_value) const;
 
