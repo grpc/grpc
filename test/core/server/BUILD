@@ -47,6 +47,7 @@ grpc_cc_test(
     srcs = ["server_connection_management_test.cc"],
     external_deps = [
         "absl/base:core_headers",
+        "absl/container:flat_hash_set",
         "absl/functional:any_invocable",
         "absl/status",
         "absl/status:statusor",
@@ -63,6 +64,7 @@ grpc_cc_test(
         "//:grpc",
         "//:grpc_base",
         "//:grpc_public_hdrs",
+        "//:grpc_security_base",
         "//:iomgr",
         "//:orphanable",
         "//:ref_counted_ptr",
@@ -76,6 +78,7 @@ grpc_cc_test(
         "//src/core:experiments",
         "//src/core:grpc_server_config_selector",
         "//src/core:http2_status",
+        "//src/core:json",
         "//src/core:resolved_address",
         "//src/core:status_helper",
         "//src/core:sync",
