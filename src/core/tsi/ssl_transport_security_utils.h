@@ -25,6 +25,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -171,6 +172,10 @@ absl::StatusOr<std::string> AkidFromCertificate(X509* cert);
 // crl.
 // return: a std::string of the DER encoding of the AKID or a status on failure.
 absl::StatusOr<std::string> AkidFromCrl(X509_CRL* crl);
+
+// Validates that a PEM buffer length fits in the signed int parameter expected
+// by OpenSSL's BIO_new_mem_buf(), returning an InvalidArgumentError otherwise.
+absl::StatusOr<int> PemLengthToBioInt(size_t size, absl::string_view label);
 
 // Returns a vector of X509 instances parsed from the given PEM-encoded
 // certificate chain. Caller takes ownership of the X509 pointers in the output
