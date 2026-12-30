@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <grpc/support/port_platform.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -293,6 +294,132 @@ TEST(SockAddrUtilsTest, UnixSockAddrToUri) {
                   std::string("path_\0with_null", 15), &addr));
   EXPECT_EQ(grpc_sockaddr_to_uri(&addr).value(),
             "unix-abstract:path_%00with_null");
+}
+
+TEST(SockAddrUtilsTest, UnixSockAddrBoundsAndTermination) {
+  constexpr size_t kPathOffset = offsetof(struct sockaddr_un, sun_path);
+
+  // Non-NUL-terminated filesystem path must be rejected rather than reading
+  // past sockaddr_un (and potentially past grpc_resolved_address).
+  {
+    grpc_resolved_address addr;
+    memset(&addr, 'y', sizeof(addr));
+    auto* un = reinterpret_cast<struct sockaddr_un*>(addr.addr);
+    un->sun_family = AF_UNIX;
+    memset(un->sun_path, 'x', sizeof(un->sun_path));
+    addr.len = sizeof(struct sockaddr_un);
+    EXPECT_EQ(grpc_sockaddr_to_uri(&addr).status(),
+              absl::InvalidArgumentError("UDS path is not null-terminated"));
+    EXPECT_EQ(grpc_sockaddr_to_string(&addr, true).status(),
+              absl::InvalidArgumentError("UDS path is not null-terminated"));
+  }
+
+  // Unnamed AF_UNIX address (len == kPathOffset) with stale bytes past len
+  // must not underflow (len - kPathOffset - 1) or read sun_path out of bounds.
+  {
+    grpc_resolved_address addr;
+    memset(&addr, 0, sizeof(addr));
+    auto* un = reinterpret_cast<struct sockaddr_un*>(addr.addr);
+    un->sun_family = AF_UNIX;
+    un->sun_path[0] = '\0';
+    un->sun_path[1] = 'a';
+    addr.len = kPathOffset;
+    auto uri = grpc_sockaddr_to_uri(&addr);
+    ASSERT_TRUE(uri.ok()) << uri.status();
+    EXPECT_EQ(*uri, "unix:");
+    EXPECT_EQ(grpc_sockaddr_to_string(&addr, true).status().code(),
+              absl::StatusCode::kInvalidArgument);
+  }
+
+  // Unnamed AF_UNIX address with non-zero stale sun_path[0] past len must not
+  // read sun_path beyond addr.len.
+  {
+    grpc_resolved_address addr;
+    memset(&addr, 0, sizeof(addr));
+    auto* un = reinterpret_cast<struct sockaddr_un*>(addr.addr);
+    un->sun_family = AF_UNIX;
+    memcpy(un->sun_path, "stale", 6);
+    addr.len = kPathOffset;
+    auto uri = grpc_sockaddr_to_uri(&addr);
+    ASSERT_TRUE(uri.ok()) << uri.status();
+    EXPECT_EQ(*uri, "unix:");
+    EXPECT_EQ(grpc_sockaddr_to_string(&addr, true).status().code(),
+              absl::StatusCode::kInvalidArgument);
+  }
+
+  // 1-byte NUL sun_path (len == kPathOffset + 1) must not inspect sun_path[1]
+  // past addr.len.
+  {
+    grpc_resolved_address addr;
+    memset(&addr, 0, sizeof(addr));
+    auto* un = reinterpret_cast<struct sockaddr_un*>(addr.addr);
+    un->sun_family = AF_UNIX;
+    un->sun_path[0] = '\0';
+    un->sun_path[1] = 'a';
+    addr.len = kPathOffset + 1;
+    auto uri = grpc_sockaddr_to_uri(&addr);
+    ASSERT_TRUE(uri.ok()) << uri.status();
+    EXPECT_EQ(*uri, "unix:");
+  }
+
+  // Truncated length smaller than sa_family must be rejected cleanly.
+  {
+    grpc_resolved_address addr;
+    memset(&addr, 0, sizeof(addr));
+    auto* un = reinterpret_cast<struct sockaddr_un*>(addr.addr);
+    un->sun_family = AF_UNIX;
+    un->sun_path[0] = '\0';
+    un->sun_path[1] = 'a';
+    addr.len = 1;
+    EXPECT_EQ(grpc_sockaddr_to_uri(&addr).status().code(),
+              absl::StatusCode::kInvalidArgument);
+  }
+
+  // Oversized AF_UNIX length (> sizeof(struct sockaddr_un)) must be rejected
+  // cleanly rather than reading past sockaddr_un / grpc_resolved_address.
+  {
+    grpc_resolved_address addr;
+    memset(&addr, 0, sizeof(addr));
+    auto* un = reinterpret_cast<struct sockaddr_un*>(addr.addr);
+    un->sun_family = AF_UNIX;
+    un->sun_path[0] = '\0';
+    un->sun_path[1] = 'a';
+    addr.len = sizeof(struct sockaddr_un) + 1;
+    EXPECT_EQ(grpc_sockaddr_to_uri(&addr).status().code(),
+              absl::StatusCode::kInvalidArgument);
+    EXPECT_EQ(grpc_sockaddr_to_string(&addr, true).status().code(),
+              absl::StatusCode::kInvalidArgument);
+  }
+
+  // Filesystem path without NUL within addr.len (truncated before NUL) must be
+  // rejected rather than reading past addr.len.
+  {
+    grpc_resolved_address addr;
+    memset(&addr, 0, sizeof(addr));
+    auto* un = reinterpret_cast<struct sockaddr_un*>(addr.addr);
+    un->sun_family = AF_UNIX;
+    memcpy(un->sun_path, "abcdef", 7);
+    addr.len = kPathOffset + 3;
+    EXPECT_EQ(grpc_sockaddr_to_uri(&addr).status(),
+              absl::InvalidArgumentError("UDS path is not null-terminated"));
+    EXPECT_EQ(grpc_sockaddr_to_string(&addr, true).status(),
+              absl::InvalidArgumentError("UDS path is not null-terminated"));
+  }
+
+  // Valid maximum-length filesystem and abstract UDS paths still succeed.
+  {
+    grpc_resolved_address addr;
+    std::string max_path(sizeof(sockaddr_un::sun_path) - 1, 'a');
+    ASSERT_EQ(grpc_core::UnixSockaddrPopulate(max_path, &addr),
+              absl::OkStatus());
+    EXPECT_EQ(grpc_sockaddr_to_uri(&addr).value(),
+              absl::StrCat("unix:", max_path));
+
+    ASSERT_EQ(grpc_core::UnixAbstractSockaddrPopulate(max_path, &addr),
+              absl::OkStatus());
+    EXPECT_EQ(grpc_sockaddr_to_uri(&addr).value(),
+              absl::StrCat("unix-abstract:", max_path));
+  }
 }
 
 #endif  // GRPC_HAVE_UNIX_SOCKET
