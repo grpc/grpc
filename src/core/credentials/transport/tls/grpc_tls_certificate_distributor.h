@@ -210,6 +210,12 @@ struct grpc_tls_certificate_distributor
     bool AreRootsEmpty();
   };
 
+  // Returns the current watch state for a certificate name.  Watch status
+  // callbacks are serialized separately from watcher-set updates, so the
+  // state must be sampled when the callback is delivered rather than using a
+  // potentially stale state captured by the initiating operation.
+  std::pair<bool, bool> CurrentWatchStatus(const std::string& cert_name);
+
   grpc_core::Mutex mu_;
   // We need a dedicated mutex for watch_status_callback_ for allowing
   // callers(e.g. Producer) to directly set key materials in the callback

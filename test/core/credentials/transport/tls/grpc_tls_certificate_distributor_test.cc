@@ -19,7 +19,10 @@
 #include <grpc/support/alloc.h>
 #include <grpc/support/string_util.h>
 
+#include <atomic>
+#include <chrono>
 #include <deque>
+#include <future>
 #include <list>
 #include <memory>
 #include <string>
@@ -653,6 +656,95 @@ TEST_F(GrpcTlsCertificateDistributorTest, SetKeyMaterialsInCallback) {
   for (auto& th : threads) {
     th.join();
   }
+}
+
+TEST_F(GrpcTlsCertificateDistributorTest,
+       WatchStatusCallbackUsesCurrentStateAfterConcurrentRegistration) {
+  class SignalWatcher final
+      : public grpc_tls_certificate_distributor::
+            TlsCertificatesWatcherInterface {
+   public:
+    explicit SignalWatcher(std::promise<void>* ready) : ready_(ready) {}
+
+    void OnCertificatesChanged(
+        std::shared_ptr<tsi::RootCertInfo>,
+        std::optional<KeyCertPairsOrSelector>) override {
+      if (ready_ != nullptr) ready_->set_value();
+    }
+
+    void OnError(grpc_error_handle, grpc_error_handle) override {}
+
+   private:
+    std::promise<void>* ready_;
+  };
+
+  // Seed the distributor so the second watcher can signal that its update has
+  // acquired mu_ before it blocks waiting for callback_mu_.
+  distributor_.SetKeyMaterials(
+      kCertName1, GetRootCert1(),
+      MakeCertKeyPairs(kIdentityCert1PrivateKey, kIdentityCert1Contents));
+
+  std::promise<void> cancel_callback_entered;
+  std::shared_future<void> cancel_callback_entered_future =
+      cancel_callback_entered.get_future().share();
+  std::promise<void> release_cancel_callback;
+  std::shared_future<void> release_cancel_callback_future =
+      release_cancel_callback.get_future().share();
+  std::atomic<bool> block_next_cancel_callback{true};
+  distributor_.SetWatchStatusCallback(
+      [this, &cancel_callback_entered, release_cancel_callback_future,
+       &block_next_cancel_callback](std::string cert_name,
+                                    bool root_being_watched,
+                                    bool identity_being_watched) {
+        callback_queue_.emplace_back(cert_name, root_being_watched,
+                                     identity_being_watched);
+        if (!root_being_watched && !identity_being_watched &&
+            block_next_cancel_callback.exchange(false)) {
+          cancel_callback_entered.set_value();
+          release_cancel_callback_future.wait();
+        }
+      });
+
+  auto watcher_a = std::make_unique<SignalWatcher>(nullptr);
+  auto* watcher_a_ptr = watcher_a.get();
+  distributor_.WatchTlsCertificates(std::move(watcher_a), kCertName1,
+                                    kCertName1);
+  EXPECT_THAT(GetCallbackQueue(),
+              ::testing::ElementsAre(CallbackStatus(kCertName1, true, true)));
+
+  std::thread canceller([&] {
+    distributor_.CancelTlsCertificatesWatch(watcher_a_ptr);
+  });
+  ASSERT_EQ(cancel_callback_entered_future.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+
+  std::promise<void> b_registered;
+  std::shared_future<void> b_registered_future =
+      b_registered.get_future().share();
+  grpc_tls_certificate_distributor::TlsCertificatesWatcherInterface*
+      watcher_b_ptr = nullptr;
+  std::thread registrar([&] {
+    auto watcher_b = std::make_unique<SignalWatcher>(&b_registered);
+    watcher_b_ptr = watcher_b.get();
+    distributor_.WatchTlsCertificates(std::move(watcher_b), kCertName1,
+                                      kCertName1);
+  });
+  ASSERT_EQ(b_registered_future.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+
+  // The cancel callback is now delayed while the replacement watcher has
+  // already been added to the distributor's watcher sets.
+  release_cancel_callback.set_value();
+  canceller.join();
+  registrar.join();
+
+  EXPECT_THAT(GetCallbackQueue(),
+              ::testing::ElementsAre(CallbackStatus(kCertName1, true, true),
+                                     CallbackStatus(kCertName1, true, true)));
+
+  distributor_.CancelTlsCertificatesWatch(watcher_b_ptr);
+  EXPECT_THAT(GetCallbackQueue(),
+              ::testing::ElementsAre(CallbackStatus(kCertName1, false, false)));
 }
 
 TEST_F(GrpcTlsCertificateDistributorTest, WatchACertInfoWithValidCredentials) {
