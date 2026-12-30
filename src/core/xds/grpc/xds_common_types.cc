@@ -37,20 +37,14 @@
 
 namespace grpc_core {
 
-//
-// HeaderMutationRules
-//
-
-namespace {
-
-// Headers that are never allowed to be mutated, no matter what the mutation
-// rules say, and even if no mutation rules are configured at all.
 bool IsMutationNeverAllowed(absl::string_view header_name) {
   return absl::StartsWith(header_name, ":") ||
          absl::StartsWith(header_name, "grpc-") || header_name == "host";
 }
 
-}  // namespace
+//
+// HeaderMutationRules
+//
 
 bool HeaderMutationRules::IsMutationAllowed(
     const std::string& header_name) const {

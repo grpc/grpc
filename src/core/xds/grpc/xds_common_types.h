@@ -47,6 +47,11 @@ struct XdsExtension {
   std::vector<ValidationErrors::ScopedField> validation_fields;
 };
 
+// Returns true if header_name is one of the headers that is never allowed to
+// be mutated, no matter what the mutation rules say, and even if no mutation
+// rules are configured at all.
+bool IsMutationNeverAllowed(absl::string_view header_name);
+
 struct HeaderMutationRules {
   bool disallow_all = false;
   bool disallow_is_error = false;
