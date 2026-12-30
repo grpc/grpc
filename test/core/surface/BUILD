@@ -68,6 +68,7 @@ grpc_cc_test(
         "//src/core:call_arena_allocator",
         "//src/core:channel_init",
         "//src/core:channel_stack_type",
+        "//src/core:filter_fusion",
         "//src/core:resource_quota",
         "//test/core/test_util:grpc_test_util",
     ],
