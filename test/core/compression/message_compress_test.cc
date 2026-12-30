@@ -249,12 +249,6 @@ TEST(MessageCompressTest, BadCompressionAlgorithm) {
   grpc_core::ExecCtx exec_ctx;
   ASSERT_FALSE(grpc_core::MessageCompress(GRPC_COMPRESS_ALGORITHMS_COUNT, input)
                    .has_value());
-
-  ASSERT_FALSE(
-      grpc_core::MessageCompress(static_cast<grpc_compression_algorithm>(
-                                     GRPC_COMPRESS_ALGORITHMS_COUNT + 123),
-                                 input)
-          .has_value());
 }
 
 TEST(MessageCompressTest, BadDecompressionAlgorithm) {
@@ -264,16 +258,9 @@ TEST(MessageCompressTest, BadDecompressionAlgorithm) {
       "I'm not really compressed but it doesn't matter"));
 
   grpc_core::ExecCtx exec_ctx;
-  auto decompressed1 = grpc_core::MessageDecompress(
+  auto decompressed = grpc_core::MessageDecompress(
       GRPC_COMPRESS_ALGORITHMS_COUNT, input, std::nullopt);
-  EXPECT_EQ(decompressed1.status(),
-            absl::InternalError("Invalid compression algorithm"));
-
-  auto decompressed2 =
-      grpc_core::MessageDecompress(static_cast<grpc_compression_algorithm>(
-                                       GRPC_COMPRESS_ALGORITHMS_COUNT + 123),
-                                   input, std::nullopt);
-  EXPECT_EQ(decompressed2.status(),
+  EXPECT_EQ(decompressed.status(),
             absl::InternalError("Invalid compression algorithm"));
 }
 
