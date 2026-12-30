@@ -59,9 +59,15 @@ package named :code:`python-dev`).
   $ pip install -r requirements.txt
   $ GRPC_PYTHON_BUILD_WITH_CYTHON=1 pip install .
 
-You cannot currently install Python from source on Windows. Things might work
-out for you in MSYS2 (follow the Linux instructions), but it isn't officially
-supported at the moment.
+To install gRPC Python from source on Windows (x64 or ARM64), install Visual
+Studio 2022 Build Tools (or Visual Studio) with the C++ build tools and a
+Windows SDK with headers and libraries matching your Python architecture.
+Then set the short-build-path environment variable in PowerShell:
+
+::
+
+  $env:GRPC_PYTHON_BUILD_USE_SHORT_TEMP_DIR_NAME = "1"
+  uv pip install grpcio
 
 Troubleshooting
 ~~~~~~~~~~~~~~~
