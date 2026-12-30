@@ -641,4 +641,52 @@ DATA_ENDPOINTS_TEST(DeferredConnectionReceivesQueuedWrites) {
   WaitForAllPendingWork();
 }
 
+TEST(ChaoticGoodSchedulerTest, RandomChannelZeroAndInfiniteWeights) {
+  auto make_delivery_data = [](double start_time, double bps) {
+    chaotic_good::SendRate::DeliveryData dd{};
+    dd.start_time = start_time;
+    dd.bytes_per_second = bps;
+    dd.timestamps.last_scheduled_time = 0.0;
+    dd.timestamps.last_reader_dequeued_time = 0.0;
+    return dd;
+  };
+  chaotic_good::TcpZTraceCollector ztrace_collector;
+  {
+    auto scheduler =
+        chaotic_good::MakeScheduler("spanrr:end_of_burst=random_allowed_bytes");
+    ASSERT_NE(scheduler, nullptr);
+    scheduler->NewStep(100, 10);
+    scheduler->AddChannel(0, true, make_delivery_data(0.0, 1e6));
+    scheduler->AddChannel(1, true, make_delivery_data(0.0, 1e6));
+    scheduler->MakePlan(ztrace_collector);
+    EXPECT_TRUE(scheduler->AllocateMessage(60).has_value());
+    EXPECT_TRUE(scheduler->AllocateMessage(60).has_value());
+    EXPECT_FALSE(scheduler->AllocateMessage(60).has_value());
+  }
+  {
+    auto scheduler =
+        chaotic_good::MakeScheduler("rand:weight=inverse_outstanding_bytes");
+    ASSERT_NE(scheduler, nullptr);
+    scheduler->NewStep(100, 10);
+    scheduler->AddChannel(2, true, make_delivery_data(0.0, 1e6));
+    scheduler->AddChannel(4, true, make_delivery_data(0.0, 1e6));
+    scheduler->MakePlan(ztrace_collector);
+    auto id = scheduler->AllocateMessage(0);
+    ASSERT_TRUE(id.has_value());
+    EXPECT_TRUE(*id == 2u || *id == 4u);
+  }
+  {
+    auto scheduler =
+        chaotic_good::MakeScheduler("rand:weight=inverse_receive_time");
+    ASSERT_NE(scheduler, nullptr);
+    scheduler->NewStep(100, 1);
+    scheduler->AddChannel(0, true, make_delivery_data(1e-308, 1e308));
+    scheduler->AddChannel(1, true, make_delivery_data(1e-308, 1e308));
+    scheduler->MakePlan(ztrace_collector);
+    auto id = scheduler->AllocateMessage(1);
+    ASSERT_TRUE(id.has_value());
+    EXPECT_TRUE(*id == 0u || *id == 1u);
+  }
+}
+
 }  // namespace grpc_core
