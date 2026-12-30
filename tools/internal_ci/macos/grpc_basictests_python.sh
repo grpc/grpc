@@ -16,4 +16,5 @@
 set -ex
 
 export PREPARE_BUILD_INSTALL_DEPS_PYTHON=true
+export PREPARE_BUILD_INSTALL_DEPS_PYTHON_BASIC_TESTS=true
 $(dirname $0)/grpc_run_tests_matrix.sh

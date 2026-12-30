@@ -67,6 +67,24 @@ function at_least_one_installs() {
   return 1
 }
 
+# Installs the wheel of the given project that pip itself would pick from
+# input_artifacts for this interpreter and platform. For example, with stable
+# ABI wheels pip picks cp312-abi3 over cp310-abi3 on Python 3.12+, and
+# cp310-abi3 on Python 3.10/3.11.
+# Picking the wheel uses only input_artifacts (--no-index) and skips
+# dependencies (--no-deps), so a release already on PyPI can't be picked
+# instead. The picked wheel is then installed normally, with its dependencies
+# from PyPI.
+function install_best_wheel() {
+  local project="$1"
+  local pick_dir
+  pick_dir=$(mktemp -d)
+  "$PYTHON" -m pip download --no-index --no-deps --only-binary=:all: \
+      --find-links "$EXTERNAL_GIT_ROOT/input_artifacts" \
+      --dest "$pick_dir" "$project" &&
+    "$PYTHON" -m pip install "$pick_dir"/*.whl
+}
+
 
 #
 # Validate the files in wheel matches their hashes and size in RECORD
@@ -83,12 +101,23 @@ fi
 # Install our distributions in order of dependencies
 #
 
-at_least_one_installs "${ARCHIVES[@]}"
-at_least_one_installs "${TOOLS_ARCHIVES[@]}"
+if [[ "$1" == "binary" ]]; then
+  install_best_wheel grpcio
+  install_best_wheel grpcio-tools
+else
+  at_least_one_installs "${ARCHIVES[@]}"
+  at_least_one_installs "${TOOLS_ARCHIVES[@]}"
+fi
+
 at_least_one_installs "${HEALTH_ARCHIVES[@]}"
 at_least_one_installs "${REFLECTION_ARCHIVES[@]}"
 at_least_one_installs "${TESTING_ARCHIVES[@]}"
-at_least_one_installs "${OBSERVABILITY_ARCHIVES[@]}"
+
+if [[ "$1" == "binary" ]]; then
+  install_best_wheel grpcio-observability
+else
+  at_least_one_installs "${OBSERVABILITY_ARCHIVES[@]}"
+fi
 
 
 #
