@@ -15667,6 +15667,22 @@ targets:
   deps:
   - grpc++_test_config
   - grpc++_test_util
+- name: http2_client_disconnect_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/test_util/fake_udp_and_tcp_server.h
+  src:
+  - test/core/test_util/fake_udp_and_tcp_server.cc
+  - test/core/transport/chttp2/http2_client_disconnect_test.cc
+  deps:
+  - gtest
+  - grpc_test_util
+  platforms:
+  - linux
+  - posix
+  - mac
 - name: http2_client_transport_test
   gtest: true
   build: test
@@ -23529,6 +23545,17 @@ targets:
   - gtest
   - grpc_test_util
   uses_polling: false
+- name: server_connection_management_test
+  gtest: true
+  build: test
+  language: c++
+  headers:
+  - test/core/event_engine/mock_event_engine.h
+  src:
+  - test/core/server/server_connection_management_test.cc
+  deps:
+  - gtest
+  - grpc_test_util
 - name: server_context_test_spouse_test
   gtest: true
   build: test
@@ -28232,6 +28259,8 @@ targets:
   headers:
   - test/core/event_engine/event_engine_test_utils.h
   - test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h
+  - test/core/event_engine/util/delegating_event_engine.h
+  - test/core/event_engine/util/pending_timer_event_engine.h
   - test/core/test_util/scoped_env_var.h
   - test/core/xds/xds_client_test_peer.h
   - test/core/xds/xds_transport_fake.h

@@ -26,8 +26,9 @@ some configuration as environment variables that can be set.
   other Google Cloud credential types in gRPC (such as service account JWT,
   Compute Engine, and external account credentials) do not currently inspect
   this variable. Defaults to `googleapis.com` when unset or empty. Refresh token
-  credentials only support the default universe domain (`googleapis.com`) and
-  will fail creation if this variable is set to another value.
+  credentials only support the default universe domain (`googleapis.com`,
+  matched case-insensitively) and will fail creation if this variable is set to
+  another value.
 
 * GRPC_SSL_CIPHER_SUITES
   A colon separated list of cipher suites to use with OpenSSL

@@ -555,6 +555,108 @@ TEST_F(RingHashTest, FallbackDelayReason) {
                    {address0_attribute});
 }
 
+TEST_F(RingHashTest, RequestConnectionForRemovedEndpoint) {
+  const std::array<absl::string_view, 2> kInitialAddresses = {
+      "ipv4:127.0.0.1:441", "ipv4:127.0.0.1:442"};
+  EXPECT_EQ(ApplyUpdate(BuildUpdate(kInitialAddresses, MakeRingHashConfig()),
+                        lb_policy()),
+            absl::OkStatus());
+  auto picker = ExpectState(GRPC_CHANNEL_IDLE);
+  auto* address1_attribute = MakeHashAttribute(kInitialAddresses[1]);
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address1_attribute});
+  // Remove endpoint 1 before the queued callback executes.
+  const std::array<absl::string_view, 1> kRemainingAddresses = {
+      "ipv4:127.0.0.1:441"};
+  EXPECT_EQ(ApplyUpdate(BuildUpdate(kRemainingAddresses, MakeRingHashConfig()),
+                        lb_policy()),
+            absl::OkStatus());
+  auto updated_picker = ExpectState(GRPC_CHANNEL_IDLE);
+  DrainPendingWork();
+  EXPECT_EQ(FindSubchannel(kInitialAddresses[0]), nullptr);
+  EXPECT_EQ(FindSubchannel(kInitialAddresses[1]), nullptr);
+  // A subsequent pick on the old picker also does not connect removed
+  // endpoints.
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address1_attribute});
+  DrainPendingWork();
+  EXPECT_EQ(FindSubchannel(kInitialAddresses[0]), nullptr);
+  EXPECT_EQ(FindSubchannel(kInitialAddresses[1]), nullptr);
+  // The remaining endpoint connects normally via the updated picker.
+  auto* address0_attribute = MakeHashAttribute(kRemainingAddresses[0]);
+  ExpectPickQueued(
+      updated_picker.get(), "ring_hash: primary endpoint connecting",
+      LoadBalancingPolicy::kDelayTypeConnecting, {address0_attribute});
+  auto* subchannel0 = FindSubchannel(kRemainingAddresses[0]);
+  ASSERT_NE(subchannel0, nullptr);
+  EXPECT_TRUE(subchannel0->ConnectionRequested());
+}
+
+TEST_F(RingHashTest, RequestConnectionForRetainedEndpointAfterUpdate) {
+  const std::array<absl::string_view, 2> kInitialAddresses = {
+      "ipv4:127.0.0.1:441", "ipv4:127.0.0.1:442"};
+  EXPECT_EQ(ApplyUpdate(BuildUpdate(kInitialAddresses, MakeRingHashConfig()),
+                        lb_policy()),
+            absl::OkStatus());
+  auto picker = ExpectState(GRPC_CHANNEL_IDLE);
+  auto* address1_attribute = MakeHashAttribute(kInitialAddresses[1]);
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address1_attribute});
+  // Remove endpoint 0 while retaining endpoint 1.
+  const std::array<absl::string_view, 1> kRemainingAddresses = {
+      "ipv4:127.0.0.1:442"};
+  EXPECT_EQ(ApplyUpdate(BuildUpdate(kRemainingAddresses, MakeRingHashConfig()),
+                        lb_policy()),
+            absl::OkStatus());
+  ExpectState(GRPC_CHANNEL_IDLE);
+  DrainPendingWork();
+  EXPECT_EQ(FindSubchannel(kInitialAddresses[0]), nullptr);
+  auto* subchannel1 = FindSubchannel(kInitialAddresses[1]);
+  ASSERT_NE(subchannel1, nullptr);
+  EXPECT_TRUE(subchannel1->ConnectionRequested());
+}
+
+TEST_F(RingHashTest, RequestConnectionForRemovedEndpointAfterIdle) {
+  const std::array<absl::string_view, 2> kInitialAddresses = {
+      "ipv4:127.0.0.1:441", "ipv4:127.0.0.1:442"};
+  EXPECT_EQ(ApplyUpdate(BuildUpdate(kInitialAddresses, MakeRingHashConfig()),
+                        lb_policy()),
+            absl::OkStatus());
+  auto picker = ExpectState(GRPC_CHANNEL_IDLE);
+  auto* address1_attribute = MakeHashAttribute(kInitialAddresses[1]);
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address1_attribute});
+  auto* subchannel1 = FindSubchannel(kInitialAddresses[1]);
+  ASSERT_NE(subchannel1, nullptr);
+  EXPECT_TRUE(subchannel1->ConnectionRequested());
+  subchannel1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  picker = ExpectState(GRPC_CHANNEL_CONNECTING);
+  subchannel1->SetConnectivityState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  // Transition endpoint 1 back to IDLE before queuing a new connection.
+  subchannel1->SetConnectivityState(GRPC_CHANNEL_IDLE);
+  ExpectReresolutionRequest();
+  picker = ExpectState(GRPC_CHANNEL_IDLE);
+  EXPECT_FALSE(subchannel1->ConnectionRequested());
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address1_attribute});
+  // Remove endpoint 1 before the queued callback executes.
+  const std::array<absl::string_view, 1> kRemainingAddresses = {
+      "ipv4:127.0.0.1:441"};
+  EXPECT_EQ(ApplyUpdate(BuildUpdate(kRemainingAddresses, MakeRingHashConfig()),
+                        lb_policy()),
+            absl::OkStatus());
+  ExpectState(GRPC_CHANNEL_IDLE);
+  DrainPendingWork();
+  EXPECT_FALSE(subchannel1->ConnectionRequested());
+  EXPECT_EQ(FindSubchannel(kInitialAddresses[0]), nullptr);
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace grpc_core
