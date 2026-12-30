@@ -66,6 +66,7 @@ grpc_cc_test(
         "//:grpc",
         "//:grpc_base",
         "//:grpc_public_hdrs",
+        "//:grpc_security_base",
         "//:iomgr",
         "//:orphanable",
         "//:ref_counted_ptr",

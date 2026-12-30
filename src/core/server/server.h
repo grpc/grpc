@@ -348,6 +348,12 @@ class Server : public ServerInterface,
     // OnHandshakeDone() exactly once (passing a null transport if the
     // connection was orphaned before the handshake started).
     //
+    // If the server drains or stops the listener before OnHandshakeDone() is
+    // called, the server will orphan `handshaking_connection` asynchronously
+    // on an EventEngine thread (outside mu_global_).  The caller must still
+    // call OnHandshakeDone() once (either synchronously from inside Orphan()
+    // or asynchronously later).
+    //
     // Upon failure, orphans the connection, releases the quota, and returns
     // nullopt.  The caller must not call OnHandshakeDone().
     //
@@ -361,11 +367,23 @@ class Server : public ServerInterface,
         const ChannelArgs& args, grpc_endpoint* endpoint);
 
     // Tells the server that 'handshaking_connection' is done with
-    // handshaking.  The server will orphan the connection.
+    // handshaking.  If the handle is still tracked by the server, this method
+    // will orphan it synchronously before returning (outside mu_global_), so
+    // Orphan() must not call OnHandshakeDone() again and must not deadlock
+    // with any lock held by the caller.
     //
     // If 'transport' is non-null, the server takes ownership of the
     // transport, sets up the necessary linkage to handle RPCs that come
-    // in on the transport, and tracks it as an active connection.
+    // in on the transport, and tracks it as an active connection.  If
+    // 'handshaking_connection' was already orphaned by a concurrent drain or
+    // stop, this late call will instead gracefully drain the connection (or
+    // close and discard it if shutdown was already published, calls were
+    // cancelled, or the drain grace deadline has already elapsed).
+    //
+    // Returns true if the connection was started (for v1 transports, the
+    // caller must then start reading on the transport); returns false if
+    // 'transport' was null or the server already disposed of the transport
+    // (in which case the caller must not start reading on it).
     //
     // TODO(roth): After the v3 migration, change this to return void.
     bool OnHandshakeDone(Orphanable* handshaking_connection,
@@ -384,13 +402,15 @@ class Server : public ServerInterface,
       return handshaking_connections_.size();
     }
 
-    size_t NumOpenConnectionsLocked()
+    size_t NumActiveConnectionsLocked()
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(&Server::mu_global_) {
       return active_connections_.size();
     }
 
-    // Immediately orphans all handshaking connections, and starts a
-    // graceful drain of all active connections.
+    // Schedules asynchronous orphaning of all handshaking connections on the
+    // EventEngine (outside mu_global_, since an Orphan() implementation may
+    // call OnHandshakeDone() synchronously and acquire mu_global_), and starts
+    // a graceful drain of all active connections.
     void DrainConnectionsLocked(absl::string_view reason, Duration grace_period)
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(&Server::mu_global_);
 
@@ -415,6 +435,7 @@ class Server : public ServerInterface,
       // - kStarted: Start() called, and there is no config fetcher
       // - kAwaitingInitialConfig: Start() called, and there is a config
       //   fetcher
+      // - kStopped: StopLocked() is called
       kInit,
       // Config watcher has been started, waiting for initial config
       // before starting transport listener.
