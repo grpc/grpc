@@ -2126,7 +2126,15 @@ try:
                     )
                     jobs.append(test_job)
 
-    if "java" in servers and (
+    if args.transport_security == "alts" and "java" in servers:
+        # The Java interop server switches to NettyServerBuilder when
+        # --max_concurrent_streams_limit is set, which does not support ALTS
+        # server credentials, so the MCS server fails to start.
+        print(
+            "MCS connection scaling tests will be skipped since they are not "
+            "supported with ALTS transport security."
+        )
+    elif "java" in servers and (
         not args.test_case
         or args.test_case == "max_concurrent_streams_connection_scaling"
     ):
