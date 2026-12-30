@@ -26,6 +26,7 @@
 #include "src/core/config/config_vars.h"
 #include "src/core/credentials/transport/tls/tls_credentials.h"
 #include "src/core/credentials/transport/tls/tls_security_connector.h"
+#include "src/core/tsi/ssl/session_cache/ssl_session_cache.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/tmpfile.h"
 #include "test/core/test_util/test_config.h"
@@ -672,7 +673,77 @@ TEST_F(GrpcTlsCredentialsOptionsTest, SetExportedKeyingMaterialOptions) {
   EXPECT_EQ(options->exported_keying_material_length(), 32);
 }
 
+TEST_F(GrpcTlsCredentialsOptionsTest, SetSslSessionCache) {
+  auto options = MakeRefCounted<grpc_tls_credentials_options>();
+  EXPECT_EQ(options->ssl_session_cache(), nullptr);
+
+  grpc_ssl_session_cache* cache = grpc_ssl_session_cache_create_lru(16);
+  ASSERT_NE(cache, nullptr);
+  grpc_tls_credentials_options_set_ssl_session_cache(options.get(), cache);
+  ASSERT_NE(options->ssl_session_cache(), nullptr);
+  EXPECT_EQ(options->ssl_session_cache()->c_ptr(),
+            reinterpret_cast<tsi_ssl_session_cache*>(cache));
+
+  // Verify copy preserves the session cache reference.
+  grpc_tls_credentials_options* copy =
+      grpc_tls_credentials_options_copy(options.get());
+  ASSERT_NE(copy, nullptr);
+  EXPECT_EQ(copy->ssl_session_cache(), options->ssl_session_cache());
+  grpc_tls_credentials_options_destroy(copy);
+
+  // Destroying the caller's ref must leave the option's ref valid.
+  grpc_ssl_session_cache_destroy(cache);
+  ASSERT_NE(options->ssl_session_cache(), nullptr);
+
+  // Passing nullptr clears the session cache.
+  grpc_tls_credentials_options_set_ssl_session_cache(options.get(), nullptr);
+  EXPECT_EQ(options->ssl_session_cache(), nullptr);
+}
+
+TEST_F(GrpcTlsCredentialsOptionsTest, SslSessionCacheWithClientCredentials) {
+  grpc_tls_credentials_options* options = grpc_tls_credentials_options_create();
+  grpc_ssl_session_cache* cache = grpc_ssl_session_cache_create_lru(16);
+  grpc_tls_credentials_options_set_ssl_session_cache(options, cache);
+  grpc_ssl_session_cache_destroy(cache);
+
+  grpc_channel_credentials* credentials = grpc_tls_credentials_create(options);
+  ASSERT_NE(credentials, nullptr);
+  ChannelArgs new_args;
+  auto connector = credentials->create_security_connector(
+      nullptr, "random targets", &new_args);
+  ASSERT_NE(connector, nullptr);
+  auto* tls_connector =
+      static_cast<TlsChannelSecurityConnector*>(connector.get());
+  EXPECT_NE(tls_connector->ClientHandshakerFactoryForTesting(), nullptr);
+  grpc_channel_credentials_release(credentials);
+}
+
+TEST_F(GrpcTlsCredentialsOptionsTest, SslSessionCacheWithServerCredentials) {
+  grpc_tls_credentials_options* options = grpc_tls_credentials_options_create();
+  auto provider = CreateTestingCertificateProvider(
+      root_cert_, MakeCertKeyPairs(private_key_.c_str(), cert_chain_.c_str()));
+  options->set_identity_certificate_provider(std::move(provider));
+  grpc_ssl_session_cache* cache = grpc_ssl_session_cache_create_lru(16);
+  grpc_tls_credentials_options_set_ssl_session_cache(options, cache);
+  grpc_ssl_session_cache_destroy(cache);
+
+  grpc_server_credentials* credentials =
+      grpc_tls_server_credentials_create(options);
+  ASSERT_NE(credentials, nullptr);
+  auto connector = credentials->create_security_connector(ChannelArgs());
+  ASSERT_NE(connector, nullptr);
+  auto* tls_connector =
+      static_cast<TlsServerSecurityConnector*>(connector.get());
+  EXPECT_NE(tls_connector->ServerHandshakerFactoryForTesting(), nullptr);
+  grpc_server_credentials_release(credentials);
+}
+
 using GrpcTlsCredentialsOptionsDeathTest = GrpcTlsCredentialsOptionsTest;
+
+TEST_F(GrpcTlsCredentialsOptionsDeathTest, SetSslSessionCacheWithNullOptions) {
+  ASSERT_DEATH_IF_SUPPORTED(
+      grpc_tls_credentials_options_set_ssl_session_cache(nullptr, nullptr), "");
+}
 
 TEST_F(GrpcTlsCredentialsOptionsDeathTest,
        SetExportedKeyingMaterialOptionsWithNullLabel) {

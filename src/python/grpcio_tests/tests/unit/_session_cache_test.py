@@ -16,9 +16,11 @@
 import logging
 import pickle
 import unittest
+import warnings
 
 import grpc
 from grpc import _channel
+import grpc.experimental
 from grpc.experimental import session_cache
 
 from tests.unit import resources
@@ -90,16 +92,11 @@ class SSLSessionCacheTest(unittest.TestCase):
         )
         channel.close()
 
-    def testSSLSessionCacheLRU(self):
+    def _verify_session_cache_lru(self, make_creds_and_options):
         server_1, port_1 = start_secure_server()
 
         cache = session_cache.ssl_session_cache_lru(1)
-        channel_creds = grpc.ssl_channel_credentials(
-            root_certificates=_TEST_ROOT_CERTIFICATES
-        )
-        channel_options = _PROPERTY_OPTIONS + (
-            ("grpc.ssl_session_cache", cache),
-        )
+        channel_creds, channel_options = make_creds_and_options(cache)
 
         # Initial connection has no session to resume
         self._do_one_shot_client_rpc(
@@ -161,6 +158,95 @@ class SSLSessionCacheTest(unittest.TestCase):
             expect_ssl_session_reused=[b"true"],
         )
         server_1.stop(None)
+
+    def testSSLSessionCacheLRUOnCredentials(self):
+        self._verify_session_cache_lru(
+            lambda cache: (
+                grpc.experimental.ssl_channel_credentials(
+                    root_certificates=_TEST_ROOT_CERTIFICATES,
+                    session_cache=cache,
+                ),
+                _PROPERTY_OPTIONS,
+            )
+        )
+
+    def testSSLSessionCacheLRUChannelOptionDeprecated(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            self._verify_session_cache_lru(
+                lambda cache: (
+                    grpc.ssl_channel_credentials(
+                        root_certificates=_TEST_ROOT_CERTIFICATES
+                    ),
+                    _PROPERTY_OPTIONS + (("grpc.ssl_session_cache", cache),),
+                )
+            )
+        deprecation_warnings = [
+            w for w in caught if issubclass(w.category, DeprecationWarning)
+        ]
+        self.assertTrue(
+            any("grpc.ssl_session_cache" in str(w.message) for w in deprecation_warnings),
+            f"Expected DeprecationWarning for grpc.ssl_session_cache, got {caught}",
+        )
+
+    def testSSLSessionCacheCredentialsPrecedenceOverChannelOption(self):
+        server, port = start_secure_server()
+        working_cache = session_cache.ssl_session_cache_lru(16)
+        zero_cap_cache = session_cache.ssl_session_cache_lru(0)
+
+        # Working credentials cache overrides zero-capacity channel option.
+        creds_working = grpc.experimental.ssl_channel_credentials(
+            root_certificates=_TEST_ROOT_CERTIFICATES,
+            session_cache=working_cache,
+        )
+        opts_zero = _PROPERTY_OPTIONS + (
+            ("grpc.ssl_session_cache", zero_cap_cache),
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            self._do_one_shot_client_rpc(
+                creds_working,
+                opts_zero,
+                port,
+                expect_ssl_session_reused=[b"false"],
+            )
+            self._do_one_shot_client_rpc(
+                creds_working,
+                opts_zero,
+                port,
+                expect_ssl_session_reused=[b"true"],
+            )
+
+        # Zero-capacity credentials cache overrides working channel option.
+        creds_zero = grpc.experimental.ssl_channel_credentials(
+            root_certificates=_TEST_ROOT_CERTIFICATES,
+            session_cache=zero_cap_cache,
+        )
+        opts_working = _PROPERTY_OPTIONS + (
+            ("grpc.ssl_session_cache", working_cache),
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            self._do_one_shot_client_rpc(
+                creds_zero,
+                opts_working,
+                port,
+                expect_ssl_session_reused=[b"false"],
+            )
+            self._do_one_shot_client_rpc(
+                creds_zero,
+                opts_working,
+                port,
+                expect_ssl_session_reused=[b"false"],
+            )
+        server.stop(None)
+
+    def testSSLSessionCacheInvalidType(self):
+        with self.assertRaises(TypeError):
+            grpc.experimental.ssl_channel_credentials(
+                root_certificates=_TEST_ROOT_CERTIFICATES,
+                session_cache="not_a_cache",
+            )
 
 
 if __name__ == "__main__":

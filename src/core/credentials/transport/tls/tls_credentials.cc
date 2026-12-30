@@ -78,6 +78,10 @@ bool CredentialOptionSanityCheck(grpc_tls_credentials_options* options,
     LOG(ERROR)
         << "Server's credentials options should not set verify_server_cert.";
   }
+  if (!is_client && options->ssl_session_cache() != nullptr) {
+    LOG(ERROR)
+        << "Server's credentials options should not set ssl_session_cache.";
+  }
   // In the following conditions, there could be severe security issues.
   if (is_client && options->certificate_verifier() == nullptr) {
     // If no verifier is specified on the client side, use the hostname verifier
@@ -105,13 +109,19 @@ TlsCredentials::create_security_connector(
     const char* target_name, grpc_core::ChannelArgs* args) {
   std::optional<std::string> overridden_target_name =
       args->GetOwnedString(GRPC_SSL_TARGET_NAME_OVERRIDE_ARG);
-  auto* ssl_session_cache = args->GetObject<tsi::SslSessionLRUCache>();
+  tsi_ssl_session_cache* ssl_session_cache = nullptr;
+  if (options_->ssl_session_cache() != nullptr) {
+    ssl_session_cache = options_->ssl_session_cache()->c_ptr();
+  } else if (auto* arg_cache = args->GetObject<tsi::SslSessionLRUCache>();
+             arg_cache != nullptr) {
+    ssl_session_cache = arg_cache->c_ptr();
+  }
   grpc_core::RefCountedPtr<grpc_channel_security_connector> sc =
       grpc_core::TlsChannelSecurityConnector::CreateTlsChannelSecurityConnector(
           this->Ref(), options_, std::move(call_creds), target_name,
           overridden_target_name.has_value() ? overridden_target_name->c_str()
                                              : nullptr,
-          ssl_session_cache == nullptr ? nullptr : ssl_session_cache->c_ptr());
+          ssl_session_cache);
   if (sc == nullptr) {
     return nullptr;
   }

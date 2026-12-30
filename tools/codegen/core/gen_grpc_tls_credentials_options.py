@@ -277,6 +277,18 @@ _DATA_MEMBERS = [
         test_value_1="32",
         test_value_2="64",
     ),
+    DataMember(
+        name="ssl_session_cache",
+        type="grpc_core::RefCountedPtr<tsi::SslSessionLRUCache>",
+        special_getter_return_type=(
+            "const grpc_core::RefCountedPtr<tsi::SslSessionLRUCache>&"
+        ),
+        setter_move_semantics=True,
+        special_comparator="(ssl_session_cache_ == other.ssl_session_cache_)",
+        test_name="DifferentSslSessionCache",
+        test_value_1="tsi::SslSessionLRUCache::Create(16)",
+        test_value_2="tsi::SslSessionLRUCache::Create(16)",
+    ),
 ]
 
 
@@ -354,6 +366,7 @@ print(
 #include "src/core/credentials/transport/tls/grpc_tls_certificate_provider.h"
 #include "src/core/credentials/transport/tls/grpc_tls_certificate_verifier.h"
 #include "src/core/credentials/transport/tls/ssl_utils.h"
+#include "src/core/tsi/ssl/session_cache/ssl_session_cache.h"
 
 // Contains configurable options specified by callers to configure their certain
 // security features supported in TLS.
@@ -514,6 +527,7 @@ print(
 #include "gmock/gmock.h"
 #include "src/core/credentials/transport/xds/xds_credentials.h"
 #include "src/core/credentials/transport/tls/grpc_tls_credentials_options.h"
+#include "src/core/tsi/ssl/session_cache/ssl_session_cache.h"
 #include "test/core/test_util/test_config.h"
 
 namespace grpc_core {

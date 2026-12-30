@@ -36,6 +36,15 @@ cdef class _ChannelArg:
     cdef bytes encoded_key = _encode(key)
     if encoded_key is not key:
       references.append(encoded_key)
+    if encoded_key == GRPC_SSL_SESSION_CACHE_ARG:
+      warnings.warn(
+          "The 'grpc.ssl_session_cache' channel option is deprecated and will "
+          "be removed in a future release. Pass the session cache to "
+          "grpc.experimental.ssl_channel_credentials(..., session_cache=...) "
+          "instead.",
+          DeprecationWarning,
+          stacklevel=2,
+      )
     self.c_argument.key = encoded_key
     if isinstance(value, int):
       self.c_argument.type = GRPC_ARG_INTEGER

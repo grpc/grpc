@@ -35,6 +35,7 @@
 #include "src/core/credentials/transport/tls/grpc_tls_certificate_provider.h"
 #include "src/core/credentials/transport/tls/grpc_tls_certificate_verifier.h"
 #include "src/core/credentials/transport/tls/ssl_utils.h"
+#include "src/core/tsi/ssl/session_cache/ssl_session_cache.h"
 
 // Contains configurable options specified by callers to configure their certain
 // security features supported in TLS.
@@ -76,6 +77,7 @@ struct grpc_tls_credentials_options
   const std::vector<grpc_tls_signature_algorithm>& signature_algorithms() const { return signature_algorithms_; }
   const std::string& exported_keying_material_label() const { return exported_keying_material_label_; }
   size_t exported_keying_material_length() const { return exported_keying_material_length_; }
+  const grpc_core::RefCountedPtr<tsi::SslSessionLRUCache>& ssl_session_cache() const { return ssl_session_cache_; }
 
   // Setters for member fields.
   void set_cert_request_type(grpc_ssl_client_certificate_request_type cert_request_type) { cert_request_type_ = cert_request_type; }
@@ -101,6 +103,7 @@ struct grpc_tls_credentials_options
   void set_signature_algorithms(std::vector<grpc_tls_signature_algorithm> signature_algorithms) { signature_algorithms_ = std::move(signature_algorithms); }
   void set_exported_keying_material_label(std::string exported_keying_material_label) { exported_keying_material_label_ = std::move(exported_keying_material_label); }
   void set_exported_keying_material_length(size_t exported_keying_material_length) { exported_keying_material_length_ = exported_keying_material_length; }
+  void set_ssl_session_cache(grpc_core::RefCountedPtr<tsi::SslSessionLRUCache> ssl_session_cache) { ssl_session_cache_ = std::move(ssl_session_cache); }
 
   bool operator==(const grpc_tls_credentials_options& other) const {
     return cert_request_type_ == other.cert_request_type_ &&
@@ -121,7 +124,8 @@ struct grpc_tls_credentials_options
       key_exchange_groups_ == other.key_exchange_groups_ &&
       signature_algorithms_ == other.signature_algorithms_ &&
       exported_keying_material_label_ == other.exported_keying_material_label_ &&
-      exported_keying_material_length_ == other.exported_keying_material_length_;
+      exported_keying_material_length_ == other.exported_keying_material_length_ &&
+      (ssl_session_cache_ == other.ssl_session_cache_);
   }
 
   grpc_tls_credentials_options(grpc_tls_credentials_options& other) :
@@ -143,7 +147,8 @@ struct grpc_tls_credentials_options
       key_exchange_groups_(other.key_exchange_groups_),
       signature_algorithms_(other.signature_algorithms_),
       exported_keying_material_label_(other.exported_keying_material_label_),
-      exported_keying_material_length_(other.exported_keying_material_length_)  {}
+      exported_keying_material_length_(other.exported_keying_material_length_),
+      ssl_session_cache_(other.ssl_session_cache_)  {}
 
  private:
   grpc_ssl_client_certificate_request_type cert_request_type_ = GRPC_SSL_DONT_REQUEST_CLIENT_CERTIFICATE;
@@ -165,6 +170,7 @@ struct grpc_tls_credentials_options
   std::vector<grpc_tls_signature_algorithm> signature_algorithms_;
   std::string exported_keying_material_label_;
   size_t exported_keying_material_length_ = 0;
+  grpc_core::RefCountedPtr<tsi::SslSessionLRUCache> ssl_session_cache_;
 };
 
 #endif  // GRPC_SRC_CORE_CREDENTIALS_TRANSPORT_TLS_GRPC_TLS_CREDENTIALS_OPTIONS_H
