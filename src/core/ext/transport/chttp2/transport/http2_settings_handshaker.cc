@@ -177,9 +177,15 @@ void Http2SettingsHandshaker::DoHandshake(
   OnReadDoneLocked(absl::OkStatus());
 }
 
-void Http2SettingsHandshaker::Shutdown(absl::Status /*error*/) {
+void Http2SettingsHandshaker::Shutdown(absl::Status error) {
   MutexLock lock(mu_);
-  if (on_handshake_done_ != nullptr) args_->endpoint.reset();
+  if (on_handshake_done_ != nullptr) {
+    if (status_.ok()) {
+      status_ = error.ok() ? GRPC_ERROR_CREATE("Handshaker shutdown")
+                           : std::move(error);
+    }
+    args_->endpoint.reset();
+  }
 }
 
 // This callback can be invoked inline while already holding onto the mutex. To
@@ -315,19 +321,22 @@ void Http2SettingsHandshaker::StartReadLocked() {
 }
 
 void Http2SettingsHandshaker::HandshakeFailedLocked(absl::Status error) {
-  if (error.ok()) {
-    // If we were shut down after an endpoint operation succeeded but before
-    // the endpoint callback was invoked, generate our own error.
-    error = GRPC_ERROR_CREATE("Handshaker shutdown");
-  } else if (is_client_ && read_buffer_.Length() > 0) {
-    grpc_error_handle http1_error =
-        grpc_chttp2_try_http1_parsing(*read_buffer_.c_slice_buffer());
-    if (!http1_error.ok()) {
-      grpc_error_handle errors[2] = {error, http1_error};
-      error = GRPC_ERROR_CREATE_REFERENCING("Failed parsing HTTP/2", errors, 2);
+  if (status_.ok()) {
+    if (error.ok()) {
+      // If we were shut down after an endpoint operation succeeded but before
+      // the endpoint callback was invoked, generate our own error.
+      error = GRPC_ERROR_CREATE("Handshaker shutdown");
+    } else if (is_client_ && read_buffer_.Length() > 0) {
+      grpc_error_handle http1_error =
+          grpc_chttp2_try_http1_parsing(*read_buffer_.c_slice_buffer());
+      if (!http1_error.ok()) {
+        grpc_error_handle errors[2] = {error, http1_error};
+        error =
+            GRPC_ERROR_CREATE_REFERENCING("Failed parsing HTTP/2", errors, 2);
+      }
     }
+    status_ = std::move(error);
   }
-  if (status_.ok()) status_ = std::move(error);
   args_->endpoint.reset();
   MaybeFinishLocked();
 }
