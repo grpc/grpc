@@ -158,11 +158,24 @@ class TlsCredentialsOptions {
                                             size_t length);
 
   // EXPERIMENTAL: Sets the list of signature algorithms that will be negotiated
-  // during the TLS handshake, in order of preference. If not set, a default
-  // list will be used. This will allow setting the post-quantum ML-DSA
-  // algorithms which should be considered experimental until the associated
-  // RFC, https://datatracker.ietf.org/doc/html/draft-ietf-tls-mldsa, is fully
+  // during the TLS handshake. If not set, a default list will be used. This
+  // will allow setting the post-quantum ML-DSA algorithms which should be
+  // considered experimental until the associated RFC,
+  // https://datatracker.ietf.org/doc/html/draft-ietf-tls-mldsa, is fully
   // approved.
+  //
+  // Note on multi-certificate selection:
+  // - When built with BoringSSL (default), a peer holding multiple compatible
+  //   identity certificates selects the first mutually-supported certificate in
+  //   its configured credential order, treating the remote peer's
+  //   signature_algorithms list as an unordered allowlist (the local list's
+  //   order only applies when choosing between schemes for the same key type).
+  //   To prevent a BoringSSL peer from selecting an algorithm, omit it from
+  //   this list rather than placing it later in the list.
+  // - When built with OpenSSL, credential configuration order is not preserved
+  //   across public-key types; instead, OpenSSL selects a certificate according
+  //   to signature_algorithms preference order (the remote peer's order by
+  //   default).
   void set_signature_algorithms(
       const std::vector<grpc_tls_signature_algorithm>& signature_algorithms);
 

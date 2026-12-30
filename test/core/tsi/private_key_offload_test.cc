@@ -159,7 +159,8 @@ class SslOffloadTsiTestFixture {
         std::make_shared<tsi::RootCertInfo>(ca_cert_);
     client_options.min_tls_version = tls_version_;
     client_options.max_tls_version = tls_version_;
-    client_options.pem_key_cert_pair = &client_pem_key_cert_pair_;
+    client_options.pem_key_cert_pairs =
+        PemKeyCertPairList{client_pem_key_cert_pair_};
     if (!signature_algorithms_.empty()) {
       client_options.signature_algorithms = signature_algorithms_;
     }
