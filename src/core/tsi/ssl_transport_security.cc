@@ -2502,8 +2502,19 @@ static tsi_result ssl_handshaker_result_extract_peer(
   if (!impl->exported_keying_material_label.empty()) new_property_count++;
 #if defined(OPENSSL_IS_BORINGSSL) || OPENSSL_VERSION_NUMBER >= 0x30000000L
   int nid = SSL_get_negotiated_group(impl->ssl);
-  const char* negotiated_group_name =
-      (nid != NID_undef && nid != 0) ? OBJ_nid2sn(nid) : nullptr;
+  const char* negotiated_group_name = nullptr;
+  if (nid != NID_undef && nid != 0) {
+#if !defined(OPENSSL_IS_BORINGSSL)
+    // Groups without an OpenSSL NID (e.g. X25519MLKEM768, MLKEM1024) come back
+    // as TLSEXT_nid_unknown | group_id. Avoid OBJ_nid2sn() for those, as it
+    // pushes OBJ_R_UNKNOWN_NID onto the thread-local OpenSSL error queue.
+    negotiated_group_name = (nid & TLSEXT_nid_unknown) != 0
+                                ? SSL_group_to_name(impl->ssl, nid)
+                                : OBJ_nid2sn(nid);
+#else
+    negotiated_group_name = OBJ_nid2sn(nid);
+#endif
+  }
   if (negotiated_group_name != nullptr) new_property_count++;
 #endif
   tsi_peer_property* new_properties = static_cast<tsi_peer_property*>(
