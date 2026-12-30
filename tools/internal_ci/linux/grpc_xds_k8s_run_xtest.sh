@@ -16,35 +16,55 @@
 ## xDS test server/client Docker images
 readonly IMAGE_REPO="us-docker.pkg.dev/grpc-testing/psm-interop"
 
-find_latest() {
-  gcloud container images list-tags --filter='tags~v1\.\d+\.x' "${IMAGE_REPO}/${1}-${2}" --flatten='tags[]' --format='value(tags)' | sort --version-sort | tail -n 1
-}
-
-find_latest_branch() {
-  local latest_branch=$1
-  if [ "${latest_branch}" == "" ]; then
-    cpp_server=$(find_latest cpp server)
-    cpp_client=$(find_latest cpp client)
-    go_server=$(find_latest go server)
-    go_client=$(find_latest go client)
-    java_server=$(find_latest java server)
-    java_client=$(find_latest java client)
-    latest_branch=$( (printf "%s\n" "${cpp_server}" "${cpp_client}" "${go_server}" "${go_client}" "${java_server}" "${java_client}") | sort --version-sort | head -1)
+# Select the extreme versions common to all six images in the last ten
+# minor releases. Not every language ships every minor version. In particular,
+# when the latest is v1.86.x, C++ has no v1.77.x, so start at v1.78.x.
+select_branches() {
+  if [[ -z "${LATEST_BRANCH:-}" || -z "${OLDEST_BRANCH:-}" ]]; then
+    local image tags tag minor
+    local -a counts=()
+    local latest=-1 oldest=-1
+    for image in {cpp,go,java}-{server,client}; do
+      tags=$(gcloud container images list-tags "${IMAGE_REPO}/${image}" \
+        --filter='tags~v1\.\d+\.x' --flatten='tags[]' --format='value(tags)') || return 1
+      # Count each release at most once per image. The listing can also
+      # include commit hashes and other tags on the same digest.
+      while IFS= read -r tag; do
+        [[ "$tag" =~ ^v1\.(0|[1-9][0-9]*)\.x$ ]] || continue
+        minor=${BASH_REMATCH[1]}
+        counts[minor]=$(( ${counts[minor]:-0} + 1 ))
+      done < <(sort -u <<< "$tags")
+    done
+    for minor in "${!counts[@]}"; do
+      if (( counts[minor] == 6 && minor > latest )); then
+        latest=$minor
+      fi
+    done
+    if [[ -n "${LATEST_BRANCH:-}" ]]; then
+      if [[ ! "$LATEST_BRANCH" =~ ^v1\.([1-9][0-9]*)\.x$ ]]; then
+        echo "Set OLDEST_BRANCH too for a custom LATEST_BRANCH" >&2
+        return 1
+      fi
+      latest=${BASH_REMATCH[1]}
+    fi
+    for minor in "${!counts[@]}"; do
+      if (( counts[minor] == 6 && minor >= latest - 9 && minor < latest &&
+            (oldest < 0 || minor < oldest) )); then
+        oldest=$minor
+      fi
+    done
+    if (( latest < 0 )) || [[ -z "${OLDEST_BRANCH:-}" && $oldest -lt 0 ]]; then
+      echo "Not enough common image tags in the release window" >&2
+      return 1
+    fi
+    LATEST_BRANCH=${LATEST_BRANCH:-v1.$latest.x}
+    OLDEST_BRANCH=${OLDEST_BRANCH:-v1.$oldest.x}
   fi
-  echo ${latest_branch}
-}
-
-find_oldest_branch() {
-  local oldest_branch=$1
-  local latest_branch=$2
-  if [ "${oldest_branch}" == "" ]; then
-    major_branch=$( echo "${latest_branch}" | cut -f 2 -d.)
-    oldest_branch="v1.$(( major_branch - 9)).x"
+  if [[ "$LATEST_BRANCH" == "$OLDEST_BRANCH" ]]; then
+    echo "LATEST_BRANCH and OLDEST_BRANCH must be distinct" >&2
+    return 1
   fi
-  echo ${oldest_branch}
 }
-
-
 
 #######################################
 # Executes the test case
@@ -66,7 +86,7 @@ find_oldest_branch() {
 run_test() {
   if [ "$#" -ne 6 ]; then
     echo "Usage: run_test client_lang client_branch server_lang server_branch cl-branch-fixed srv-branch-fixed" >&2
-    exit 1
+    return 1
   fi
   # Test driver usage:
   # https://github.com/grpc/psm-interop#basic-usage
@@ -79,20 +99,28 @@ run_test() {
   local server_image_name="${IMAGE_REPO}/${server_lang}-server"
   local client_image_name="${IMAGE_REPO}/${client_lang}-client"
 
-  # Check if images exist
-  server_tags="$(gcloud_gcr_list_image_tags "${server_image_name}" "${server_branch}")"
-  echo "${server_tags:?Server image not found}"
-
-  client_tags="$(gcloud_gcr_list_image_tags "${client_image_name}" "${client_branch}")"
-  echo "${client_tags:?Client image not found}"
-
+  # A missing image fails this pair, not the rest of the matrix. Bash's
+  # ${var:?} exits the entire script even when run_test is called in an if.
+  local tags
   local server_image_name_tag="${server_image_name}:${server_branch}"
   local client_image_name_tag="${client_image_name}:${client_branch}"
+  tags=$(gcloud_gcr_list_image_tags "$server_image_name" "$server_branch") || return 1
+  if [[ -z "$tags" ]]; then
+    echo "Server image not found: $server_image_name_tag" >&2
+    return 1
+  fi
+  echo "$tags"
+  tags=$(gcloud_gcr_list_image_tags "$client_image_name" "$client_branch") || return 1
+  if [[ -z "$tags" ]]; then
+    echo "Client image not found: $client_image_name_tag" >&2
+    return 1
+  fi
+  echo "$tags"
 
   local out_dir="${TEST_XML_OUTPUT_DIR}/${client_branch_fixed}-${server_branch_fixed}/${client_lang}-${server_lang}"
-  mkdir -pv "${out_dir}"
+  mkdir -pv "${out_dir}" || return 1
   set -x
-  echo "Client branch='${client_branch}', Server branch='${server_branch}'" > ${out_dir}/sponge_log.log
+  echo "Client branch='${client_branch}', Server branch='${server_branch}'" > "${out_dir}/sponge_log.log"
   python -m "tests.security_test" \
     --flagfile="${TEST_DRIVER_FLAGFILE}" \
     --kube_context="${KUBE_CONTEXT}" \

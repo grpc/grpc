@@ -71,8 +71,7 @@ main() {
   local failed_tests=0
   local successful_string
   local failed_string
-  LATEST_BRANCH=$(find_latest_branch "${LATEST_BRANCH}")
-  OLDEST_BRANCH=$(find_oldest_branch "${OLDEST_BRANCH}" "${LATEST_BRANCH}")
+  select_branches
   # Run cross lang tests: for given cross lang versions
   XLANG_VERSIONS="${MAIN_BRANCH} ${LATEST_BRANCH} ${OLDEST_BRANCH}"
   declare -A FIXED_VERSION_NAMES=( ["${MAIN_BRANCH}"]="${MAIN_BRANCH}" ["${LATEST_BRANCH}"]="latest" ["${OLDEST_BRANCH}"]="oldest")
@@ -98,6 +97,9 @@ main() {
   set +x
   echo "Failed test suites list: ${failed_string}"
   echo "Successful test suites list: ${successful_string}"
+  if (( failed_tests > 0 )); then
+    return 1
+  fi
 }
 
 main "$@"
