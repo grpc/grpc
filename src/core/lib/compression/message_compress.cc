@@ -116,7 +116,7 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<SliceBuffer> ZlibBody(
 }
 
 void* ZallocGpr(void* /*opaque*/, unsigned int items, unsigned int size) {
-  return gpr_malloc(items * size);
+  return gpr_malloc(static_cast<size_t>(items) * size);
 }
 
 void ZFreeGpr(void* /*opaque*/, void* address) { gpr_free(address); }
