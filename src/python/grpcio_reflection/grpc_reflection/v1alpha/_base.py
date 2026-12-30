@@ -83,13 +83,19 @@ class BaseReflectionServicer(_reflection_pb2_grpc.ServerReflectionServicer):
 
     def _file_containing_symbol(self, request, fully_qualified_name):
         try:
-            descriptor = self._pool.FindFileContainingSymbol(
-                fully_qualified_name
-            )
+            descriptor = self._find_file_containing_symbol(fully_qualified_name)
         except KeyError:
             return _not_found_error(request)
         else:
             return _file_descriptor_response(descriptor, request)
+
+    def _find_file_containing_symbol(self, symbol):
+        try:
+            return self._pool.FindFileContainingSymbol(symbol)
+        except KeyError:
+            # upb and pure-python protobuf do not index service methods in
+            # FindFileContainingSymbol; C++ protobuf does. Match C++ reflection.
+            return self._pool.FindMethodByName(symbol).containing_service.file
 
     def _file_containing_extension(
         self, request, containing_type, extension_number
