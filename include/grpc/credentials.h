@@ -1119,7 +1119,9 @@ GRPCAPI grpc_ssl_session_cache* grpc_ssl_session_cache_create_lru(
 /** Destroy SSL session cache. */
 GRPCAPI void grpc_ssl_session_cache_destroy(grpc_ssl_session_cache* cache);
 
-/** Create a channel arg with the given cache object. */
+/** DEPRECATED: Use grpc_tls_credentials_options_set_ssl_session_cache()
+    instead. This function will be removed in a future release.
+    Create a channel arg with the given cache object. */
 GRPCAPI grpc_arg
 grpc_ssl_session_cache_create_channel_arg(grpc_ssl_session_cache* cache);
 
@@ -1308,6 +1310,16 @@ GRPCAPI void grpc_tls_credentials_options_set_exported_keying_material_options(
 GRPCAPI void grpc_tls_credentials_options_set_signature_algorithms(
     grpc_tls_credentials_options* options,
     const grpc_tls_signature_algorithm* algorithms, size_t num_algorithms);
+
+/**
+ * EXPERIMENTAL API - Subject to change
+ *
+ * Sets the SSL session cache to be used for TLS session resumption on the
+ * client side. The |options| will implicitly take a new ref to the |cache|.
+ * Passing NULL clears any previously set session cache.
+ */
+GRPCAPI void grpc_tls_credentials_options_set_ssl_session_cache(
+    grpc_tls_credentials_options* options, grpc_ssl_session_cache* cache);
 
 #ifdef __cplusplus
 }

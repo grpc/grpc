@@ -23,10 +23,10 @@ def ssl_session_cache_lru(capacity):
       capacity: Size of the cache
 
     Returns:
-      An SSLSessionCache with LRU replacement policy that can be passed as a value for
-      the grpc.ssl_session_cache option to a grpc.Channel. SSL session caches are used
-      to store session tickets, which clients can present to resume previous TLS sessions
-      with a server.
+      An SSLSessionCache with LRU replacement policy that can be passed via the
+      `session_cache` argument of `grpc.experimental.ssl_channel_credentials()`.
+      SSL session caches are used to store session tickets, which clients can
+      present to resume previous TLS sessions with a server.
     """
     return SSLSessionCache(_cygrpc.SSLSessionCacheLRU(capacity))
 
@@ -34,8 +34,10 @@ def ssl_session_cache_lru(capacity):
 class SSLSessionCache:
     """An encapsulation of a session cache used for TLS session resumption.
 
-    Instances of this class can be passed to a Channel as values for the
-    grpc.ssl_session_cache option
+    Instances of this class can be passed via the `session_cache` argument of
+    `grpc.experimental.ssl_channel_credentials()`. Passing instances via the
+    `grpc.ssl_session_cache` channel option is deprecated and will be removed
+    in a future release.
     """
 
     def __init__(self, cache):

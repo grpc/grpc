@@ -20,11 +20,14 @@ from __future__ import annotations
 import copy
 import functools
 import sys
-from typing import Callable, Optional, Union
+from typing import TYPE_CHECKING, Callable, Optional, Union
 import warnings
 
 import grpc
 from grpc._cython import cygrpc as _cygrpc
+
+if TYPE_CHECKING:
+    from grpc.experimental import session_cache as _session_cache
 
 _EXPERIMENTAL_APIS_USED = set()
 
@@ -132,12 +135,65 @@ CustomPrivateKeySign = Callable[
 ]
 
 
+def _unwrap_ssl_session_cache(
+    session_cache: Optional["_session_cache.SSLSessionCache"],
+):
+    if session_cache is None:
+        return None
+    from grpc.experimental import session_cache as _session_cache
+
+    if not isinstance(session_cache, _session_cache.SSLSessionCache):
+        raise TypeError(
+            "expected SSLSessionCache, got %s" % (type(session_cache),)
+        )
+    return session_cache._cache
+
+
+@experimental_api
+def ssl_channel_credentials(
+    root_certificates: Optional[bytes] = None,
+    private_key: Optional[bytes] = None,
+    certificate_chain: Optional[bytes] = None,
+    *,
+    session_cache: Optional["_session_cache.SSLSessionCache"] = None,
+) -> grpc.ChannelCredentials:
+    """Creates a ChannelCredentials for use with an SSL-enabled Channel.
+
+    THIS IS AN EXPERIMENTAL API.
+    This API will be removed in a future version and combined with
+    `grpc.ssl_channel_credentials`.
+
+    Args:
+      root_certificates: The PEM-encoded root certificates as a byte string,
+        or None to retrieve them from a default location chosen by gRPC
+        runtime.
+      private_key: The PEM-encoded private key as a byte string, or None if no
+        private key should be used.
+      certificate_chain: The PEM-encoded certificate chain as a byte string
+        to use or None if no certificate chain should be used.
+      session_cache: An optional `grpc.experimental.session_cache.SSLSessionCache`
+        to use for TLS session resumption, or None to disable session caching.
+
+    Returns:
+      A ChannelCredentials for use with an SSL-enabled Channel.
+    """
+    return grpc.ChannelCredentials(
+        _cygrpc.SSLChannelCredentials(
+            root_certificates,
+            private_key,
+            certificate_chain,
+            ssl_session_cache=_unwrap_ssl_session_cache(session_cache),
+        )
+    )
+
+
 @experimental_api
 def ssl_channel_credentials_with_custom_signer(
     *,
     private_key_sign_fn: "CustomPrivateKeySign",
     root_certificates: Optional[bytes] = None,
     certificate_chain: bytes,
+    session_cache: Optional["_session_cache.SSLSessionCache"] = None,
 ) -> grpc.ChannelCredentials:
     """Creates a ChannelCredentials for use with an SSL-enabled Channel with a custom signer.
 
@@ -157,14 +213,20 @@ def ssl_channel_credentials_with_custom_signer(
         or None to retrieve them from a default location chosen by gRPC
         runtime.
       certificate_chain: The PEM-encoded certificate chain as a byte string
-        to use
+        to use.
+      session_cache: An optional `grpc.experimental.session_cache.SSLSessionCache`
+        to use for TLS session resumption, or None to disable session caching.
 
     Returns:
       A ChannelCredentials for use with an SSL-enabled Channel.
     """
     return grpc.ChannelCredentials(
         _cygrpc.SSLChannelCredentials(
-            root_certificates, None, certificate_chain, private_key_sign_fn
+            root_certificates,
+            None,
+            certificate_chain,
+            private_key_sign_fn,
+            ssl_session_cache=_unwrap_ssl_session_cache(session_cache),
         )
     )
 
@@ -197,6 +259,7 @@ __all__ = (
     "UsageError",
     "google_c2p_set_universe_domain",
     "insecure_channel_credentials",
+    "ssl_channel_credentials",
     "ssl_channel_credentials_with_custom_signer",
     "wrap_server_method_handler",
 )

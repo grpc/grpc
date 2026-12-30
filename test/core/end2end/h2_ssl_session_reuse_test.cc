@@ -29,6 +29,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "src/core/config/config_vars.h"
 #include "src/core/lib/channel/channel_args.h"
@@ -108,11 +109,62 @@ grpc_channel* client_create(const char* server_addr,
   return client;
 }
 
-void do_round_trip(grpc_completion_queue* cq, grpc_server* server,
-                   const char* server_addr, grpc_ssl_session_cache* cache,
-                   bool expect_session_reuse) {
-  grpc_channel* client = client_create(server_addr, cache);
+grpc_channel* tls_client_create(const char* server_addr,
+                                grpc_ssl_session_cache* options_cache,
+                                grpc_ssl_session_cache* channel_arg_cache) {
+  std::string ca_cert = grpc_core::testing::GetFileContents(CA_CERT_PATH);
+  std::string client_cert =
+      grpc_core::testing::GetFileContents(CLIENT_CERT_PATH);
+  std::string client_key = grpc_core::testing::GetFileContents(CLIENT_KEY_PATH);
 
+  grpc_tls_certificate_provider* provider =
+      grpc_tls_certificate_provider_in_memory_create();
+  GRPC_CHECK(grpc_tls_certificate_provider_in_memory_set_root_certificate(
+      provider, ca_cert.c_str()));
+  grpc_tls_identity_pairs* pairs = grpc_tls_identity_pairs_create();
+  grpc_tls_identity_pairs_add_pair(pairs, client_key.c_str(),
+                                   client_cert.c_str());
+  GRPC_CHECK(grpc_tls_certificate_provider_in_memory_set_identity_certificate(
+      provider, pairs));
+
+  grpc_tls_credentials_options* options = grpc_tls_credentials_options_create();
+  grpc_tls_credentials_options_set_root_certificate_provider(options, provider);
+  grpc_tls_credentials_options_set_identity_certificate_provider(options,
+                                                                 provider);
+  grpc_tls_certificate_provider_release(provider);
+  if (options_cache != nullptr) {
+    grpc_tls_credentials_options_set_ssl_session_cache(options, options_cache);
+  }
+  grpc_channel_credentials* client_creds = grpc_tls_credentials_create(options);
+  GRPC_CHECK_NE(client_creds, nullptr);
+
+  std::vector<grpc_arg> args;
+  args.push_back(grpc_channel_arg_string_create(
+      const_cast<char*>(GRPC_SSL_TARGET_NAME_OVERRIDE_ARG),
+      const_cast<char*>("waterzooi.test.google.be")));
+  if (channel_arg_cache != nullptr) {
+    args.push_back(
+        grpc_ssl_session_cache_create_channel_arg(channel_arg_cache));
+  }
+  grpc_channel_args* client_args =
+      grpc_channel_args_copy_and_add(nullptr, args.data(), args.size());
+
+  grpc_channel* client =
+      grpc_channel_create(server_addr, client_creds, client_args);
+  GRPC_CHECK_NE(client, nullptr);
+  grpc_channel_credentials_release(client_creds);
+
+  {
+    grpc_core::ExecCtx exec_ctx;
+    grpc_channel_args_destroy(client_args);
+  }
+
+  return client;
+}
+
+void do_round_trip_with_client(grpc_completion_queue* cq, grpc_server* server,
+                               grpc_channel* client,
+                               bool expect_session_reuse) {
   grpc_core::CqVerifier cqv(cq);
   grpc_op ops[6];
   grpc_op* op;
@@ -220,11 +272,48 @@ void do_round_trip(grpc_completion_queue* cq, grpc_server* server,
   grpc_channel_destroy(client);
 }
 
+void do_round_trip(grpc_completion_queue* cq, grpc_server* server,
+                   const char* server_addr, grpc_ssl_session_cache* cache,
+                   bool expect_session_reuse) {
+  do_round_trip_with_client(cq, server, client_create(server_addr, cache),
+                            expect_session_reuse);
+}
+
+void do_tls_round_trip(grpc_completion_queue* cq, grpc_server* server,
+                       const char* server_addr,
+                       grpc_ssl_session_cache* options_cache,
+                       grpc_ssl_session_cache* channel_arg_cache,
+                       bool expect_session_reuse) {
+  do_round_trip_with_client(
+      cq, server,
+      tls_client_create(server_addr, options_cache, channel_arg_cache),
+      expect_session_reuse);
+}
+
 void drain_cq(grpc_completion_queue* cq) {
   grpc_event ev;
   do {
     ev = grpc_completion_queue_next(cq, five_seconds_time(), nullptr);
   } while (ev.type != GRPC_QUEUE_SHUTDOWN);
+}
+
+void shutdown_server_and_cq(grpc_server* server, grpc_completion_queue* cq) {
+  GRPC_CHECK(grpc_completion_queue_next(
+                 cq, grpc_timeout_milliseconds_to_deadline(100), nullptr)
+                 .type == GRPC_QUEUE_TIMEOUT);
+
+  grpc_server_shutdown_and_notify(server, cq, grpc_core::CqVerifier::tag(1000));
+  grpc_event ev;
+  do {
+    ev = grpc_completion_queue_next(cq, grpc_timeout_seconds_to_deadline(5),
+                                    nullptr);
+  } while (ev.type != GRPC_OP_COMPLETE ||
+           ev.tag != grpc_core::CqVerifier::tag(1000));
+  grpc_server_destroy(server);
+
+  grpc_completion_queue_shutdown(cq);
+  drain_cq(cq);
+  grpc_completion_queue_destroy(cq);
 }
 
 TEST(H2SessionReuseTest, SingleReuse) {
@@ -242,23 +331,70 @@ TEST(H2SessionReuseTest, SingleReuse) {
   do_round_trip(cq, server, server_addr.c_str(), cache, true);
 
   grpc_ssl_session_cache_destroy(cache);
+  shutdown_server_and_cq(server, cq);
+}
 
-  GRPC_CHECK(grpc_completion_queue_next(
-                 cq, grpc_timeout_milliseconds_to_deadline(100), nullptr)
-                 .type == GRPC_QUEUE_TIMEOUT);
+TEST(H2SessionReuseTest, TlsCredentialsOptionReuse) {
+  int port = grpc_pick_unused_port_or_die();
+  std::string server_addr = grpc_core::JoinHostPort("127.0.0.1", port);
+  grpc_completion_queue* cq = grpc_completion_queue_create_for_next(nullptr);
+  grpc_ssl_session_cache* cache = grpc_ssl_session_cache_create_lru(16);
+  grpc_server* server = server_create(cq, server_addr.c_str());
 
-  grpc_server_shutdown_and_notify(server, cq, grpc_core::CqVerifier::tag(1000));
-  grpc_event ev;
-  do {
-    ev = grpc_completion_queue_next(cq, grpc_timeout_seconds_to_deadline(5),
-                                    nullptr);
-  } while (ev.type != GRPC_OP_COMPLETE ||
-           ev.tag != grpc_core::CqVerifier::tag(1000));
-  grpc_server_destroy(server);
+  do_tls_round_trip(cq, server, server_addr.c_str(), /*options_cache=*/cache,
+                    /*channel_arg_cache=*/nullptr, false);
+  do_tls_round_trip(cq, server, server_addr.c_str(), /*options_cache=*/cache,
+                    /*channel_arg_cache=*/nullptr, true);
+  do_tls_round_trip(cq, server, server_addr.c_str(), /*options_cache=*/cache,
+                    /*channel_arg_cache=*/nullptr, true);
 
-  grpc_completion_queue_shutdown(cq);
-  drain_cq(cq);
-  grpc_completion_queue_destroy(cq);
+  grpc_ssl_session_cache_destroy(cache);
+  shutdown_server_and_cq(server, cq);
+}
+
+TEST(H2SessionReuseTest, TlsCredentialsChannelArgFallback) {
+  int port = grpc_pick_unused_port_or_die();
+  std::string server_addr = grpc_core::JoinHostPort("127.0.0.1", port);
+  grpc_completion_queue* cq = grpc_completion_queue_create_for_next(nullptr);
+  grpc_ssl_session_cache* cache = grpc_ssl_session_cache_create_lru(16);
+  grpc_server* server = server_create(cq, server_addr.c_str());
+
+  do_tls_round_trip(cq, server, server_addr.c_str(), /*options_cache=*/nullptr,
+                    /*channel_arg_cache=*/cache, false);
+  do_tls_round_trip(cq, server, server_addr.c_str(), /*options_cache=*/nullptr,
+                    /*channel_arg_cache=*/cache, true);
+
+  grpc_ssl_session_cache_destroy(cache);
+  shutdown_server_and_cq(server, cq);
+}
+
+TEST(H2SessionReuseTest, TlsCredentialsOptionPrecedenceOverChannelArg) {
+  int port = grpc_pick_unused_port_or_die();
+  std::string server_addr = grpc_core::JoinHostPort("127.0.0.1", port);
+  grpc_completion_queue* cq = grpc_completion_queue_create_for_next(nullptr);
+  grpc_ssl_session_cache* working_cache = grpc_ssl_session_cache_create_lru(16);
+  grpc_ssl_session_cache* zero_cap_cache = grpc_ssl_session_cache_create_lru(0);
+  grpc_server* server = server_create(cq, server_addr.c_str());
+
+  // Working options cache takes precedence over zero-capacity channel arg.
+  do_tls_round_trip(cq, server, server_addr.c_str(),
+                    /*options_cache=*/working_cache,
+                    /*channel_arg_cache=*/zero_cap_cache, false);
+  do_tls_round_trip(cq, server, server_addr.c_str(),
+                    /*options_cache=*/working_cache,
+                    /*channel_arg_cache=*/zero_cap_cache, true);
+
+  // Zero-capacity options cache takes precedence over working channel arg.
+  do_tls_round_trip(cq, server, server_addr.c_str(),
+                    /*options_cache=*/zero_cap_cache,
+                    /*channel_arg_cache=*/working_cache, false);
+  do_tls_round_trip(cq, server, server_addr.c_str(),
+                    /*options_cache=*/zero_cap_cache,
+                    /*channel_arg_cache=*/working_cache, false);
+
+  grpc_ssl_session_cache_destroy(working_cache);
+  grpc_ssl_session_cache_destroy(zero_cap_cache);
+  shutdown_server_and_cq(server, cq);
 }
 
 }  // namespace

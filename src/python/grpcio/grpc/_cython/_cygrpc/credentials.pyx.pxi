@@ -188,13 +188,23 @@ cdef class SSLSessionCacheLRU:
 
 cdef class SSLChannelCredentials(ChannelCredentials):
 
-  def __cinit__(self, pem_root_certificates, private_key, certificate_chain, private_key_signer=None):
+  def __cinit__(
+      self,
+      pem_root_certificates,
+      private_key,
+      certificate_chain,
+      private_key_signer=None,
+      ssl_session_cache=None,
+  ):
     if pem_root_certificates is not None and not isinstance(pem_root_certificates, bytes):
       raise TypeError('expected certificate to be bytes, got %s' % (type(pem_root_certificates)))
+    if ssl_session_cache is not None and not isinstance(ssl_session_cache, SSLSessionCacheLRU):
+      raise TypeError('expected SSLSessionCacheLRU, got %s' % (type(ssl_session_cache)))
     self._pem_root_certificates = pem_root_certificates
     self._private_key = private_key
     self._certificate_chain = certificate_chain
     self._private_key_signer = private_key_signer
+    self._ssl_session_cache = ssl_session_cache
     # This gets passed around C++, make sure it stays
     if self._private_key_signer is not None:
       Py_INCREF(self._private_key_signer)
@@ -243,6 +253,10 @@ cdef class SSLChannelCredentials(ChannelCredentials):
         grpc_tls_credentials_options_set_identity_certificate_provider(
             c_tls_credentials_options, c_tls_certificate_provider)
       grpc_tls_certificate_provider_release(c_tls_certificate_provider)
+
+    if self._ssl_session_cache is not None:
+      grpc_tls_credentials_options_set_ssl_session_cache(
+          c_tls_credentials_options, self._ssl_session_cache._cache)
 
     with nogil:
       return grpc_tls_credentials_create(c_tls_credentials_options)

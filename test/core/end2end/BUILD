@@ -517,6 +517,9 @@ grpc_cc_test(
         "absl/log:check",
         "gtest",
     ],
+    tags = [
+        "tls_credentials_test",
+    ],
     deps = [
         "cq_verifier",
         "//:channel_arg_names",
@@ -547,6 +550,9 @@ grpc_cc_test(
     external_deps = [
         "absl/log:check",
         "gtest",
+    ],
+    tags = [
+        "tls_credentials_test",
     ],
     deps = [
         "cq_verifier",

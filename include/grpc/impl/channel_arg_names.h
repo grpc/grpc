@@ -219,7 +219,9 @@
     secure channel is an SSL channel). If this parameter is specified and the
     underlying is not an SSL channel, it will just be ignored. */
 #define GRPC_SSL_TARGET_NAME_OVERRIDE_ARG "grpc.ssl_target_name_override"
-/** If non-zero, a pointer to a session cache (a pointer of type
+/** DEPRECATED: Use grpc_tls_credentials_options_set_ssl_session_cache()
+    instead. This channel arg will be removed in a future release.
+    If non-zero, a pointer to a session cache (a pointer of type
     grpc_ssl_session_cache*). (use grpc_ssl_session_cache_arg_vtable() to fetch
     an appropriate pointer arg vtable). */
 #define GRPC_SSL_SESSION_CACHE_ARG "grpc.ssl_session_cache"

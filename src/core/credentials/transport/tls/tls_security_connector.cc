@@ -275,6 +275,39 @@ TlsChannelSecurityConnector::CreateTlsChannelSecurityConnector(
       ssl_session_cache);
 }
 
+RefCountedPtr<grpc_channel_security_connector>
+TlsChannelSecurityConnector::CreateTlsChannelSecurityConnector(
+    RefCountedPtr<grpc_channel_credentials> channel_creds,
+    RefCountedPtr<grpc_tls_credentials_options> options,
+    RefCountedPtr<TlsClientHandshakerFactoryManager> handshaker_factory_manager,
+    RefCountedPtr<grpc_call_credentials> request_metadata_creds,
+    const char* target_name, const char* overridden_target_name) {
+  if (channel_creds == nullptr) {
+    LOG(ERROR) << "channel_creds is nullptr in "
+                  "TlsChannelSecurityConnectorCreate()";
+    return nullptr;
+  }
+  if (options == nullptr) {
+    LOG(ERROR) << "options is nullptr in "
+                  "TlsChannelSecurityConnectorCreate()";
+    return nullptr;
+  }
+  if (handshaker_factory_manager == nullptr) {
+    LOG(ERROR) << "handshaker_factory_manager is nullptr in "
+                  "TlsChannelSecurityConnectorCreate()";
+    return nullptr;
+  }
+  if (target_name == nullptr) {
+    LOG(ERROR) << "target_name is nullptr in "
+                  "TlsChannelSecurityConnectorCreate()";
+    return nullptr;
+  }
+  return MakeRefCounted<TlsChannelSecurityConnector>(
+      std::move(channel_creds), std::move(options),
+      std::move(handshaker_factory_manager), std::move(request_metadata_creds),
+      target_name, overridden_target_name);
+}
+
 TlsChannelSecurityConnector::TlsChannelSecurityConnector(
     RefCountedPtr<grpc_channel_credentials> channel_creds,
     RefCountedPtr<grpc_tls_credentials_options> options,
@@ -340,67 +373,120 @@ TlsChannelSecurityConnector::TlsChannelSecurityConnector(
   }
 }
 
+TlsChannelSecurityConnector::TlsChannelSecurityConnector(
+    RefCountedPtr<grpc_channel_credentials> channel_creds,
+    RefCountedPtr<grpc_tls_credentials_options> options,
+    RefCountedPtr<TlsClientHandshakerFactoryManager> handshaker_factory_manager,
+    RefCountedPtr<grpc_call_credentials> request_metadata_creds,
+    const char* target_name, const char* overridden_target_name)
+    : grpc_channel_security_connector(GRPC_SSL_URL_SCHEME,
+                                      std::move(channel_creds),
+                                      std::move(request_metadata_creds)),
+      options_(std::move(options)),
+      handshaker_factory_manager_(std::move(handshaker_factory_manager)),
+      overridden_target_name_(
+          overridden_target_name == nullptr ? "" : overridden_target_name) {
+  absl::string_view host;
+  absl::string_view port;
+  SplitHostPort(target_name, &host, &port);
+  target_name_ = std::string(host);
+}
+
 TlsChannelSecurityConnector::~TlsChannelSecurityConnector() {
-  if (ssl_session_cache_ != nullptr) {
-    tsi_ssl_session_cache_unref(ssl_session_cache_);
-  }
-  // Cancel all the watchers.
-  grpc_tls_certificate_distributor* root_distributor =
-      options_->root_certificate_distributor();
-  if (root_distributor != nullptr) {
-    root_distributor->CancelTlsCertificatesWatch(root_certificate_watcher_);
-  }
-  grpc_tls_certificate_distributor* identity_distributor =
-      options_->identity_certificate_distributor();
-  if (identity_distributor != nullptr) {
-    identity_distributor->CancelTlsCertificatesWatch(
-        identity_certificate_watcher_);
-  }
-  if (client_handshaker_factory_ != nullptr) {
-    tsi_ssl_client_handshaker_factory_unref(client_handshaker_factory_);
+  if (handshaker_factory_manager_ == nullptr) {
+    if (ssl_session_cache_ != nullptr) {
+      tsi_ssl_session_cache_unref(ssl_session_cache_);
+    }
+    // Cancel all the watchers.
+    grpc_tls_certificate_distributor* root_distributor =
+        options_->root_certificate_distributor();
+    if (root_distributor != nullptr) {
+      root_distributor->CancelTlsCertificatesWatch(root_certificate_watcher_);
+    }
+    grpc_tls_certificate_distributor* identity_distributor =
+        options_->identity_certificate_distributor();
+    if (identity_distributor != nullptr) {
+      identity_distributor->CancelTlsCertificatesWatch(
+          identity_certificate_watcher_);
+    }
+    if (client_handshaker_factory_ != nullptr) {
+      tsi_ssl_client_handshaker_factory_unref(client_handshaker_factory_);
+    }
+    return;
   }
 }
 
 void TlsChannelSecurityConnector::add_handshakers(
     const ChannelArgs& args, grpc_pollset_set* /*interested_parties*/,
     HandshakeManager* handshake_mgr) {
-  MutexLock lock(mu_);
-  tsi_handshaker* tsi_hs = nullptr;
-  if (client_handshaker_factory_ != nullptr) {
-    // Instantiate TSI handshaker.
-    const char* server_name_indication;
-    if (options_->sni_override().has_value()) {
-      if (options_->sni_override()->empty()) {
-        server_name_indication = nullptr;
+  if (handshaker_factory_manager_ == nullptr) {
+    MutexLock lock(mu_);
+    tsi_handshaker* tsi_hs = nullptr;
+    if (client_handshaker_factory_ != nullptr) {
+      // Instantiate TSI handshaker.
+      const char* server_name_indication;
+      if (options_->sni_override().has_value()) {
+        if (options_->sni_override()->empty()) {
+          server_name_indication = nullptr;
+        } else {
+          server_name_indication = options_->sni_override()->c_str();
+        }
       } else {
-        server_name_indication = options_->sni_override()->c_str();
+        server_name_indication = overridden_target_name_.empty()
+                                     ? target_name_.c_str()
+                                     : overridden_target_name_.c_str();
       }
-    } else {
-      server_name_indication = overridden_target_name_.empty()
-                                   ? target_name_.c_str()
-                                   : overridden_target_name_.c_str();
+      auto stats_plugin_group =
+          args.GetObject<GlobalStatsPluginRegistry::StatsPluginGroup>();
+      RefCountedPtr<CollectionScope> collection_scope =
+          stats_plugin_group != nullptr
+              ? stats_plugin_group->GetCollectionScope()
+              : nullptr;
+      std::string backend_service(
+          args.GetString(GRPC_ARG_BACKEND_SERVICE).value_or(""));
+      std::string locality(args.GetString(GRPC_ARG_LB_LOCALITY).value_or(""));
+      std::string target(args.GetString(GRPC_ARG_SERVER_URI).value_or(""));
+      tsi_result result = tsi_ssl_client_handshaker_factory_create_handshaker(
+          client_handshaker_factory_, server_name_indication,
+          /*network_bio_buf_size=*/0,
+          /*ssl_bio_buf_size=*/0,
+          args.GetOwnedString(GRPC_ARG_TRANSPORT_PROTOCOLS),
+          std::move(collection_scope), std::move(target), std::move(locality),
+          std::move(backend_service), &tsi_hs);
+      if (result != TSI_OK) {
+        LOG(ERROR) << "Handshaker creation failed with error "
+                   << tsi_result_to_string(result);
+      }
     }
-    auto stats_plugin_group =
-        args.GetObject<GlobalStatsPluginRegistry::StatsPluginGroup>();
-    RefCountedPtr<CollectionScope> collection_scope =
-        stats_plugin_group != nullptr ? stats_plugin_group->GetCollectionScope()
-                                      : nullptr;
-    std::string backend_service(
-        args.GetString(GRPC_ARG_BACKEND_SERVICE).value_or(""));
-    std::string locality(args.GetString(GRPC_ARG_LB_LOCALITY).value_or(""));
-    std::string target(args.GetString(GRPC_ARG_SERVER_URI).value_or(""));
-    tsi_result result = tsi_ssl_client_handshaker_factory_create_handshaker(
-        client_handshaker_factory_, server_name_indication,
-        /*network_bio_buf_size=*/0,
-        /*ssl_bio_buf_size=*/0,
-        args.GetOwnedString(GRPC_ARG_TRANSPORT_PROTOCOLS),
-        std::move(collection_scope), std::move(target), std::move(locality),
-        std::move(backend_service), &tsi_hs);
-    if (result != TSI_OK) {
-      LOG(ERROR) << "Handshaker creation failed with error "
-                 << tsi_result_to_string(result);
-    }
+    // If tsi_hs is null, this will add a failing handshaker.
+    handshake_mgr->Add(SecurityHandshakerCreate(tsi_hs, this, args));
+    return;
   }
+  const char* server_name_indication;
+  if (options_->sni_override().has_value()) {
+    if (options_->sni_override()->empty()) {
+      server_name_indication = nullptr;
+    } else {
+      server_name_indication = options_->sni_override()->c_str();
+    }
+  } else {
+    server_name_indication = overridden_target_name_.empty()
+                                 ? target_name_.c_str()
+                                 : overridden_target_name_.c_str();
+  }
+  auto stats_plugin_group =
+      args.GetObject<GlobalStatsPluginRegistry::StatsPluginGroup>();
+  RefCountedPtr<CollectionScope> collection_scope =
+      stats_plugin_group != nullptr ? stats_plugin_group->GetCollectionScope()
+                                    : nullptr;
+  std::string backend_service(
+      args.GetString(GRPC_ARG_BACKEND_SERVICE).value_or(""));
+  std::string locality(args.GetString(GRPC_ARG_LB_LOCALITY).value_or(""));
+  std::string target(args.GetString(GRPC_ARG_SERVER_URI).value_or(""));
+  tsi_handshaker* tsi_hs = handshaker_factory_manager_->CreateHandshaker(
+      server_name_indication, args.GetOwnedString(GRPC_ARG_TRANSPORT_PROTOCOLS),
+      std::move(collection_scope), std::move(target), std::move(locality),
+      std::move(backend_service));
   // If tsi_hs is null, this will add a failing handshaker.
   handshake_mgr->Add(SecurityHandshakerCreate(tsi_hs, this, args));
 }
@@ -627,6 +713,32 @@ TlsServerSecurityConnector::CreateTlsServerSecurityConnector(
                                                     std::move(options));
 }
 
+RefCountedPtr<grpc_server_security_connector>
+TlsServerSecurityConnector::CreateTlsServerSecurityConnector(
+    RefCountedPtr<grpc_server_credentials> server_creds,
+    RefCountedPtr<grpc_tls_credentials_options> options,
+    RefCountedPtr<TlsServerHandshakerFactoryManager>
+        handshaker_factory_manager) {
+  if (server_creds == nullptr) {
+    LOG(ERROR) << "server_creds is nullptr in "
+                  "TlsServerSecurityConnectorCreate()";
+    return nullptr;
+  }
+  if (options == nullptr) {
+    LOG(ERROR) << "options is nullptr in "
+                  "TlsServerSecurityConnectorCreate()";
+    return nullptr;
+  }
+  if (handshaker_factory_manager == nullptr) {
+    LOG(ERROR) << "handshaker_factory_manager is nullptr in "
+                  "TlsServerSecurityConnectorCreate()";
+    return nullptr;
+  }
+  return MakeRefCounted<TlsServerSecurityConnector>(
+      std::move(server_creds), std::move(options),
+      std::move(handshaker_factory_manager));
+}
+
 TlsServerSecurityConnector::TlsServerSecurityConnector(
     RefCountedPtr<grpc_server_credentials> server_creds,
     RefCountedPtr<grpc_tls_credentials_options> options)
@@ -669,44 +781,69 @@ TlsServerSecurityConnector::TlsServerSecurityConnector(
   }
 }
 
+TlsServerSecurityConnector::TlsServerSecurityConnector(
+    RefCountedPtr<grpc_server_credentials> server_creds,
+    RefCountedPtr<grpc_tls_credentials_options> options,
+    RefCountedPtr<TlsServerHandshakerFactoryManager> handshaker_factory_manager)
+    : grpc_server_security_connector(GRPC_SSL_URL_SCHEME,
+                                     std::move(server_creds)),
+      options_(std::move(options)),
+      handshaker_factory_manager_(std::move(handshaker_factory_manager)) {}
+
 TlsServerSecurityConnector::~TlsServerSecurityConnector() {
-  // Cancel all the watchers.
-  grpc_tls_certificate_distributor* root_distributor =
-      options_->root_certificate_distributor();
-  if (root_distributor != nullptr) {
-    root_distributor->CancelTlsCertificatesWatch(root_certificate_watcher_);
-  }
-  grpc_tls_certificate_distributor* identity_distributor =
-      options_->identity_certificate_distributor();
-  if (identity_distributor != nullptr) {
-    identity_distributor->CancelTlsCertificatesWatch(
-        identity_certificate_watcher_);
-  }
-  if (server_handshaker_factory_ != nullptr) {
-    tsi_ssl_server_handshaker_factory_unref(server_handshaker_factory_);
+  if (handshaker_factory_manager_ == nullptr) {
+    // Cancel all the watchers.
+    grpc_tls_certificate_distributor* root_distributor =
+        options_->root_certificate_distributor();
+    if (root_distributor != nullptr) {
+      root_distributor->CancelTlsCertificatesWatch(root_certificate_watcher_);
+    }
+    grpc_tls_certificate_distributor* identity_distributor =
+        options_->identity_certificate_distributor();
+    if (identity_distributor != nullptr) {
+      identity_distributor->CancelTlsCertificatesWatch(
+          identity_certificate_watcher_);
+    }
+    if (server_handshaker_factory_ != nullptr) {
+      tsi_ssl_server_handshaker_factory_unref(server_handshaker_factory_);
+    }
+    return;
   }
 }
 
 void TlsServerSecurityConnector::add_handshakers(
     const ChannelArgs& args, grpc_pollset_set* /*interested_parties*/,
     HandshakeManager* handshake_mgr) {
-  MutexLock lock(mu_);
-  tsi_handshaker* tsi_hs = nullptr;
-  if (server_handshaker_factory_ != nullptr) {
-    auto stats_plugin_group =
-        args.GetObject<GlobalStatsPluginRegistry::StatsPluginGroup>();
-    RefCountedPtr<CollectionScope> collection_scope =
-        stats_plugin_group != nullptr ? stats_plugin_group->GetCollectionScope()
-                                      : nullptr;
-    // Instantiate TSI handshaker.
-    tsi_result result = tsi_ssl_server_handshaker_factory_create_handshaker(
-        server_handshaker_factory_, /*network_bio_buf_size=*/0,
-        /*ssl_bio_buf_size=*/0, std::move(collection_scope), &tsi_hs);
-    if (result != TSI_OK) {
-      LOG(ERROR) << "Handshaker creation failed with error "
-                 << tsi_result_to_string(result);
+  if (handshaker_factory_manager_ == nullptr) {
+    MutexLock lock(mu_);
+    tsi_handshaker* tsi_hs = nullptr;
+    if (server_handshaker_factory_ != nullptr) {
+      auto stats_plugin_group =
+          args.GetObject<GlobalStatsPluginRegistry::StatsPluginGroup>();
+      RefCountedPtr<CollectionScope> collection_scope =
+          stats_plugin_group != nullptr
+              ? stats_plugin_group->GetCollectionScope()
+              : nullptr;
+      // Instantiate TSI handshaker.
+      tsi_result result = tsi_ssl_server_handshaker_factory_create_handshaker(
+          server_handshaker_factory_, /*network_bio_buf_size=*/0,
+          /*ssl_bio_buf_size=*/0, std::move(collection_scope), &tsi_hs);
+      if (result != TSI_OK) {
+        LOG(ERROR) << "Handshaker creation failed with error "
+                   << tsi_result_to_string(result);
+      }
     }
+    // If tsi_hs is null, this will add a failing handshaker.
+    handshake_mgr->Add(SecurityHandshakerCreate(tsi_hs, this, args));
+    return;
   }
+  auto stats_plugin_group =
+      args.GetObject<GlobalStatsPluginRegistry::StatsPluginGroup>();
+  RefCountedPtr<CollectionScope> collection_scope =
+      stats_plugin_group != nullptr ? stats_plugin_group->GetCollectionScope()
+                                    : nullptr;
+  tsi_handshaker* tsi_hs = handshaker_factory_manager_->CreateHandshaker(
+      std::move(collection_scope));
   // If tsi_hs is null, this will add a failing handshaker.
   handshake_mgr->Add(SecurityHandshakerCreate(tsi_hs, this, args));
 }

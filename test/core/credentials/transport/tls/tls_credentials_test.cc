@@ -16,6 +16,7 @@
 
 #include "src/core/credentials/transport/tls/tls_credentials.h"
 
+#include <grpc/credentials.h>
 #include <grpc/grpc_security.h>
 
 #include "src/core/credentials/transport/tls/grpc_tls_credentials_options.h"
@@ -81,6 +82,43 @@ TEST(TlsCredentialsTest, WithVerifierCompareFailure) {
   EXPECT_NE(tls_creds_2->cmp(tls_creds_1), 0);
   grpc_channel_credentials_release(tls_creds_1);
   grpc_channel_credentials_release(tls_creds_2);
+}
+
+TEST(TlsCredentialsTest, WithSslSessionCacheCompareSuccess) {
+  grpc_ssl_session_cache* cache = grpc_ssl_session_cache_create_lru(16);
+  auto* options_1 = grpc_tls_credentials_options_create();
+  grpc_tls_credentials_options_set_ssl_session_cache(options_1, cache);
+  auto* tls_creds_1 = grpc_tls_credentials_create(options_1);
+  auto* options_2 = grpc_tls_credentials_options_create();
+  grpc_tls_credentials_options_set_ssl_session_cache(options_2, cache);
+  auto* tls_creds_2 = grpc_tls_credentials_create(options_2);
+  EXPECT_EQ(tls_creds_1->cmp(tls_creds_2), 0);
+  EXPECT_EQ(tls_creds_2->cmp(tls_creds_1), 0);
+  grpc_ssl_session_cache_destroy(cache);
+  grpc_channel_credentials_release(tls_creds_1);
+  grpc_channel_credentials_release(tls_creds_2);
+}
+
+TEST(TlsCredentialsTest, WithSslSessionCacheCompareFailure) {
+  grpc_ssl_session_cache* cache_1 = grpc_ssl_session_cache_create_lru(16);
+  grpc_ssl_session_cache* cache_2 = grpc_ssl_session_cache_create_lru(16);
+  auto* options_1 = grpc_tls_credentials_options_create();
+  grpc_tls_credentials_options_set_ssl_session_cache(options_1, cache_1);
+  auto* tls_creds_1 = grpc_tls_credentials_create(options_1);
+  auto* options_2 = grpc_tls_credentials_options_create();
+  grpc_tls_credentials_options_set_ssl_session_cache(options_2, cache_2);
+  auto* tls_creds_2 = grpc_tls_credentials_create(options_2);
+  auto* tls_creds_no_cache =
+      grpc_tls_credentials_create(grpc_tls_credentials_options_create());
+  EXPECT_NE(tls_creds_1->cmp(tls_creds_2), 0);
+  EXPECT_NE(tls_creds_2->cmp(tls_creds_1), 0);
+  EXPECT_NE(tls_creds_1->cmp(tls_creds_no_cache), 0);
+  EXPECT_NE(tls_creds_no_cache->cmp(tls_creds_1), 0);
+  grpc_ssl_session_cache_destroy(cache_1);
+  grpc_ssl_session_cache_destroy(cache_2);
+  grpc_channel_credentials_release(tls_creds_1);
+  grpc_channel_credentials_release(tls_creds_2);
+  grpc_channel_credentials_release(tls_creds_no_cache);
 }
 
 }  // namespace

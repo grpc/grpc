@@ -71,6 +71,7 @@ EXPERIMENT_ENABLES = {
     "skip_clear_peer_on_cancellation": "skip_clear_peer_on_cancellation",
     "tcp_frame_size_tuning": "tcp_frame_size_tuning",
     "tcp_rcv_lowat": "tcp_rcv_lowat",
+    "tls_share_handshaker_factory_on_credentials": "tls_share_handshaker_factory_on_credentials",
     "tsi_frame_protector_without_locks": "tsi_frame_protector_without_locks",
     "unconstrained_max_quota_buffer_size": "unconstrained_max_quota_buffer_size",
     "use_call_event_engine_in_completion_queue": "use_call_event_engine_in_completion_queue",
@@ -146,6 +147,7 @@ EXPERIMENTS = {
                 "secure_endpoint_offload_large_writes",
                 "secure_endpoint_read_coalescing",
                 "server_connection_management",
+                "tls_share_handshaker_factory_on_credentials",
                 "use_call_event_engine_in_completion_queue",
                 "wildcard_ip_expansion_restriction",
             ],
@@ -186,6 +188,9 @@ EXPERIMENTS = {
             ],
             "secure_endpoint_test": [
                 "pipelined_read_secure_endpoint",
+            ],
+            "tls_credentials_test": [
+                "tls_share_handshaker_factory_on_credentials",
             ],
             "xds_end2end_test": [
                 "ph2_client",

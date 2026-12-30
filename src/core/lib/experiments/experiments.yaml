@@ -379,6 +379,13 @@
   expiry: 2027/01/16
   owner: vigneshbabu@google.com
   test_tags: ["endpoint_test", "flow_control_test"]
+- name: tls_share_handshaker_factory_on_credentials
+  description:
+    Share TSI SSL handshaker factories on TlsCredentials and
+    TlsServerCredentials instead of creating one per security connector.
+  expiry: 2027/06/01
+  owner: roth@google.com
+  test_tags: ["core_end2end_test", "tls_credentials_test"]
 - name: tsi_frame_protector_without_locks
   description: Do not hold locks while using the tsi_frame_protector.
   expiry: 2027/01/16

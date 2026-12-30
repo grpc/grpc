@@ -24,15 +24,27 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <atomic>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
 #include "src/core/config/config_vars.h"
 #include "src/core/credentials/transport/tls/grpc_tls_certificate_provider.h"
 #include "src/core/credentials/transport/tls/grpc_tls_credentials_options.h"
 #include "src/core/credentials/transport/tls/tls_credentials.h"
+#include "src/core/credentials/transport/tls/tls_handshaker_factory_manager.h"
+#include "src/core/handshaker/handshaker.h"
 #include "src/core/lib/channel/channel_args.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/transport/auth_context.h"
+#include "src/core/tsi/ssl/session_cache/ssl_session_cache.h"
 #include "src/core/tsi/transport_security.h"
 #include "src/core/util/crash.h"
 #include "src/core/util/grpc_check.h"
+#include "src/core/util/sync.h"
 #include "src/core/util/unique_type_name.h"
 #include "test/core/test_util/test_call_creds.h"
 #include "test/core/test_util/test_config.h"
@@ -1344,6 +1356,688 @@ TEST_F(TlsSecurityConnectorTest,
   EXPECT_NE(tls_connector->ServerHandshakerFactoryForTesting(), nullptr);
   EXPECT_EQ(tls_connector->RootCertInfoForTesting(), spiffe_bundle_map_0_);
   EXPECT_EQ(tls_connector->KeyCertPairListForTesting(), identity_pairs_0_);
+}
+
+TEST_F(TlsSecurityConnectorTest,
+       CreateChannelSecurityConnectorWithManagerFailNullArgs) {
+  auto options = MakeRefCounted<grpc_tls_credentials_options>();
+  auto creds = MakeRefCounted<TlsCredentials>(options);
+  auto mgr = MakeRefCounted<TlsClientHandshakerFactoryManager>(
+      /*creds=*/nullptr, options, /*ssl_session_cache=*/nullptr);
+  EXPECT_EQ(TlsChannelSecurityConnector::CreateTlsChannelSecurityConnector(
+                nullptr, options, mgr, nullptr, kTargetName, nullptr),
+            nullptr);
+  EXPECT_EQ(TlsChannelSecurityConnector::CreateTlsChannelSecurityConnector(
+                creds, nullptr, mgr, nullptr, kTargetName, nullptr),
+            nullptr);
+  EXPECT_EQ(TlsChannelSecurityConnector::CreateTlsChannelSecurityConnector(
+                creds, options,
+                RefCountedPtr<TlsClientHandshakerFactoryManager>(nullptr),
+                nullptr, kTargetName, nullptr),
+            nullptr);
+  EXPECT_EQ(TlsChannelSecurityConnector::CreateTlsChannelSecurityConnector(
+                creds, options, mgr, nullptr, nullptr, nullptr),
+            nullptr);
+}
+
+TEST_F(TlsSecurityConnectorTest,
+       CreateServerSecurityConnectorWithManagerFailNullArgs) {
+  auto options = MakeRefCounted<grpc_tls_credentials_options>();
+  auto creds = MakeRefCounted<TlsServerCredentials>(options);
+  auto mgr = MakeRefCounted<TlsServerHandshakerFactoryManager>(
+      /*creds=*/nullptr, options);
+  EXPECT_EQ(TlsServerSecurityConnector::CreateTlsServerSecurityConnector(
+                nullptr, options, mgr),
+            nullptr);
+  EXPECT_EQ(TlsServerSecurityConnector::CreateTlsServerSecurityConnector(
+                creds, nullptr, mgr),
+            nullptr);
+  EXPECT_EQ(TlsServerSecurityConnector::CreateTlsServerSecurityConnector(
+                creds, options,
+                RefCountedPtr<TlsServerHandshakerFactoryManager>(nullptr)),
+            nullptr);
+}
+
+TEST_F(TlsSecurityConnectorTest,
+       ClientHandshakerFactorySharedAcrossConnectors) {
+  auto distributor = MakeRefCounted<grpc_tls_certificate_distributor>();
+  distributor->SetKeyMaterials(kRootCertName, root_cert_0_, std::nullopt);
+  distributor->SetKeyMaterials(kIdentityCertName, nullptr, identity_pairs_0_);
+  auto provider = MakeRefCounted<TlsTestCertificateProvider>(distributor);
+  auto options = MakeRefCounted<grpc_tls_credentials_options>();
+  options->set_root_certificate_provider(provider);
+  options->set_identity_certificate_provider(std::move(provider));
+  options->set_root_cert_name(kRootCertName);
+  options->set_identity_cert_name(kIdentityCertName);
+  auto credential = MakeRefCounted<TlsCredentials>(options);
+
+  ChannelArgs args1;
+  auto sc1 = credential->create_security_connector(
+      nullptr, "host-a.example.com:443", &args1);
+  ASSERT_NE(sc1, nullptr);
+  ChannelArgs args2;
+  auto sc2 = credential->create_security_connector(
+      nullptr, "host-b.example.com:443", &args2);
+  ASSERT_NE(sc2, nullptr);
+
+  auto* tls_sc1 = static_cast<TlsChannelSecurityConnector*>(sc1.get());
+  auto* tls_sc2 = static_cast<TlsChannelSecurityConnector*>(sc2.get());
+  auto* factory1 = tls_sc1->ClientHandshakerFactoryForTesting();
+  auto* factory2 = tls_sc2->ClientHandshakerFactoryForTesting();
+  ASSERT_NE(factory1, nullptr);
+  ASSERT_NE(factory2, nullptr);
+  if (IsTlsShareHandshakerFactoryOnCredentialsEnabled()) {
+    EXPECT_EQ(factory1, factory2);
+  } else {
+    EXPECT_NE(factory1, factory2);
+  }
+}
+
+TEST_F(TlsSecurityConnectorTest,
+       ServerHandshakerFactorySharedAcrossConnectors) {
+  auto distributor = MakeRefCounted<grpc_tls_certificate_distributor>();
+  distributor->SetKeyMaterials(kRootCertName, root_cert_0_, std::nullopt);
+  distributor->SetKeyMaterials(kIdentityCertName, nullptr, identity_pairs_0_);
+  auto provider = MakeRefCounted<TlsTestCertificateProvider>(distributor);
+  auto options = MakeRefCounted<grpc_tls_credentials_options>();
+  options->set_root_certificate_provider(provider);
+  options->set_identity_certificate_provider(std::move(provider));
+  options->set_root_cert_name(kRootCertName);
+  options->set_identity_cert_name(kIdentityCertName);
+  auto credential = MakeRefCounted<TlsServerCredentials>(options);
+
+  auto sc1 = credential->create_security_connector(ChannelArgs());
+  ASSERT_NE(sc1, nullptr);
+  auto sc2 = credential->create_security_connector(ChannelArgs());
+  ASSERT_NE(sc2, nullptr);
+
+  auto* tls_sc1 = static_cast<TlsServerSecurityConnector*>(sc1.get());
+  auto* tls_sc2 = static_cast<TlsServerSecurityConnector*>(sc2.get());
+  auto* factory1 = tls_sc1->ServerHandshakerFactoryForTesting();
+  auto* factory2 = tls_sc2->ServerHandshakerFactoryForTesting();
+  ASSERT_NE(factory1, nullptr);
+  ASSERT_NE(factory2, nullptr);
+  if (IsTlsShareHandshakerFactoryOnCredentialsEnabled()) {
+    EXPECT_EQ(factory1, factory2);
+  } else {
+    EXPECT_NE(factory1, factory2);
+  }
+}
+
+TEST_F(TlsSecurityConnectorTest,
+       ClientHandshakerFactoryRotationSharedAndPreservedOnError) {
+  auto distributor = MakeRefCounted<grpc_tls_certificate_distributor>();
+  distributor->SetKeyMaterials(kRootCertName, root_cert_0_, std::nullopt);
+  distributor->SetKeyMaterials(kIdentityCertName, nullptr, identity_pairs_0_);
+  auto provider = MakeRefCounted<TlsTestCertificateProvider>(distributor);
+  auto options = MakeRefCounted<grpc_tls_credentials_options>();
+  options->set_root_certificate_provider(provider);
+  options->set_identity_certificate_provider(std::move(provider));
+  options->set_root_cert_name(kRootCertName);
+  options->set_identity_cert_name(kIdentityCertName);
+  auto credential = MakeRefCounted<TlsCredentials>(options);
+
+  ChannelArgs args1;
+  auto sc1 = credential->create_security_connector(
+      nullptr, "host-a.example.com:443", &args1);
+  ASSERT_NE(sc1, nullptr);
+  ChannelArgs args2;
+  auto sc2 = credential->create_security_connector(
+      nullptr, "host-b.example.com:443", &args2);
+  ASSERT_NE(sc2, nullptr);
+  auto* tls_sc1 = static_cast<TlsChannelSecurityConnector*>(sc1.get());
+  auto* tls_sc2 = static_cast<TlsChannelSecurityConnector*>(sc2.get());
+  auto* initial_factory1 = tls_sc1->ClientHandshakerFactoryForTesting();
+  auto* initial_factory2 = tls_sc2->ClientHandshakerFactoryForTesting();
+  ASSERT_NE(initial_factory1, nullptr);
+  ASSERT_NE(initial_factory2, nullptr);
+
+  distributor->SetKeyMaterials(kRootCertName, root_cert_1_, std::nullopt);
+  distributor->SetKeyMaterials(kIdentityCertName, nullptr, identity_pairs_1_);
+  auto* rotated_factory1 = tls_sc1->ClientHandshakerFactoryForTesting();
+  auto* rotated_factory2 = tls_sc2->ClientHandshakerFactoryForTesting();
+  ASSERT_NE(rotated_factory1, nullptr);
+  ASSERT_NE(rotated_factory2, nullptr);
+  EXPECT_EQ(tls_sc1->RootCertInfoForTesting(), root_cert_1_);
+  EXPECT_EQ(tls_sc2->RootCertInfoForTesting(), root_cert_1_);
+  EXPECT_EQ(tls_sc1->KeyCertPairListForTesting(), identity_pairs_1_);
+  EXPECT_EQ(tls_sc2->KeyCertPairListForTesting(), identity_pairs_1_);
+  if (IsTlsShareHandshakerFactoryOnCredentialsEnabled()) {
+    EXPECT_EQ(rotated_factory1, rotated_factory2);
+    // Rotating malformed root PEM must preserve the previous valid factory.
+    auto bad_roots = std::make_shared<tsi::RootCertInfo>("not a valid pem");
+    distributor->SetKeyMaterials(kRootCertName, std::move(bad_roots),
+                                 std::nullopt);
+    EXPECT_EQ(tls_sc1->ClientHandshakerFactoryForTesting(), rotated_factory1);
+    EXPECT_EQ(tls_sc2->ClientHandshakerFactoryForTesting(), rotated_factory1);
+    // Handshaker creation must still succeed using the preserved valid factory.
+    auto handshake_mgr = MakeRefCounted<HandshakeManager>();
+    tls_sc1->add_handshakers(args1, nullptr, handshake_mgr.get());
+  }
+}
+
+TEST_F(TlsSecurityConnectorTest,
+       ServerHandshakerFactoryRotationSharedAndPreservedOnError) {
+  auto distributor = MakeRefCounted<grpc_tls_certificate_distributor>();
+  distributor->SetKeyMaterials(kRootCertName, root_cert_0_, std::nullopt);
+  distributor->SetKeyMaterials(kIdentityCertName, nullptr, identity_pairs_0_);
+  auto provider = MakeRefCounted<TlsTestCertificateProvider>(distributor);
+  auto options = MakeRefCounted<grpc_tls_credentials_options>();
+  options->set_root_certificate_provider(provider);
+  options->set_identity_certificate_provider(std::move(provider));
+  options->set_root_cert_name(kRootCertName);
+  options->set_identity_cert_name(kIdentityCertName);
+  auto credential = MakeRefCounted<TlsServerCredentials>(options);
+
+  auto sc1 = credential->create_security_connector(ChannelArgs());
+  ASSERT_NE(sc1, nullptr);
+  auto sc2 = credential->create_security_connector(ChannelArgs());
+  ASSERT_NE(sc2, nullptr);
+  auto* tls_sc1 = static_cast<TlsServerSecurityConnector*>(sc1.get());
+  auto* tls_sc2 = static_cast<TlsServerSecurityConnector*>(sc2.get());
+  ASSERT_NE(tls_sc1->ServerHandshakerFactoryForTesting(), nullptr);
+  ASSERT_NE(tls_sc2->ServerHandshakerFactoryForTesting(), nullptr);
+
+  distributor->SetKeyMaterials(kRootCertName, root_cert_1_, std::nullopt);
+  distributor->SetKeyMaterials(kIdentityCertName, nullptr, identity_pairs_1_);
+  auto* rotated_factory1 = tls_sc1->ServerHandshakerFactoryForTesting();
+  auto* rotated_factory2 = tls_sc2->ServerHandshakerFactoryForTesting();
+  ASSERT_NE(rotated_factory1, nullptr);
+  ASSERT_NE(rotated_factory2, nullptr);
+  EXPECT_EQ(tls_sc1->RootCertInfoForTesting(), root_cert_1_);
+  EXPECT_EQ(tls_sc2->RootCertInfoForTesting(), root_cert_1_);
+  EXPECT_EQ(tls_sc1->KeyCertPairListForTesting(), identity_pairs_1_);
+  EXPECT_EQ(tls_sc2->KeyCertPairListForTesting(), identity_pairs_1_);
+  if (IsTlsShareHandshakerFactoryOnCredentialsEnabled()) {
+    EXPECT_EQ(rotated_factory1, rotated_factory2);
+    // Rotating malformed identity PEM must preserve the previous valid factory.
+    PemKeyCertPairList bad_identity;
+    bad_identity.emplace_back("bad key", "bad cert");
+    distributor->SetKeyMaterials(kIdentityCertName, nullptr,
+                                 std::move(bad_identity));
+    EXPECT_EQ(tls_sc1->ServerHandshakerFactoryForTesting(), rotated_factory1);
+    EXPECT_EQ(tls_sc2->ServerHandshakerFactoryForTesting(), rotated_factory1);
+    auto handshake_mgr = MakeRefCounted<HandshakeManager>();
+    tls_sc1->add_handshakers(ChannelArgs(), nullptr, handshake_mgr.get());
+  }
+}
+
+TEST_F(TlsSecurityConnectorTest, ClientSessionCacheOnOptionsSharesFactory) {
+  auto options_cache = tsi::SslSessionLRUCache::Create(16);
+  auto arg_cache = tsi::SslSessionLRUCache::Create(16);
+  auto options = MakeRefCounted<grpc_tls_credentials_options>();
+  options->set_ssl_session_cache(options_cache);
+  auto credential = MakeRefCounted<TlsCredentials>(options);
+
+  ChannelArgs args1;
+  auto sc1 = credential->create_security_connector(
+      nullptr, "host-a.example.com:443", &args1);
+  ASSERT_NE(sc1, nullptr);
+  ChannelArgs args2;
+  auto sc2 = credential->create_security_connector(
+      nullptr, "host-b.example.com:443", &args2);
+  ASSERT_NE(sc2, nullptr);
+  // Setting GRPC_SSL_SESSION_CACHE_ARG when options already has a cache must
+  // still use the options cache and share the factory.
+  grpc_arg arg = grpc_ssl_session_cache_create_channel_arg(
+      reinterpret_cast<grpc_ssl_session_cache*>(arg_cache->c_ptr()));
+  grpc_channel_args c_args = {1, &arg};
+  ChannelArgs args3 = ChannelArgs::FromC(c_args);
+  auto sc3 = credential->create_security_connector(
+      nullptr, "host-c.example.com:443", &args3);
+  ASSERT_NE(sc3, nullptr);
+
+  auto* f1 = static_cast<TlsChannelSecurityConnector*>(sc1.get())
+                 ->ClientHandshakerFactoryForTesting();
+  auto* f2 = static_cast<TlsChannelSecurityConnector*>(sc2.get())
+                 ->ClientHandshakerFactoryForTesting();
+  auto* f3 = static_cast<TlsChannelSecurityConnector*>(sc3.get())
+                 ->ClientHandshakerFactoryForTesting();
+  ASSERT_NE(f1, nullptr);
+  ASSERT_NE(f2, nullptr);
+  ASSERT_NE(f3, nullptr);
+  if (IsTlsShareHandshakerFactoryOnCredentialsEnabled()) {
+    EXPECT_EQ(f1, f2);
+    EXPECT_EQ(f1, f3);
+  } else {
+    EXPECT_NE(f1, f2);
+    EXPECT_NE(f1, f3);
+  }
+}
+
+TEST_F(TlsSecurityConnectorTest,
+       ClientSessionCacheChannelArgFallbackDoesNotShareFactory) {
+  auto arg_cache = tsi::SslSessionLRUCache::Create(16);
+  auto options = MakeRefCounted<grpc_tls_credentials_options>();
+  auto credential = MakeRefCounted<TlsCredentials>(options);
+
+  ChannelArgs shared_args1;
+  auto shared_sc1 = credential->create_security_connector(
+      nullptr, "host-a.example.com:443", &shared_args1);
+  ASSERT_NE(shared_sc1, nullptr);
+  ChannelArgs shared_args2;
+  auto shared_sc2 = credential->create_security_connector(
+      nullptr, "host-b.example.com:443", &shared_args2);
+  ASSERT_NE(shared_sc2, nullptr);
+
+  grpc_arg arg = grpc_ssl_session_cache_create_channel_arg(
+      reinterpret_cast<grpc_ssl_session_cache*>(arg_cache->c_ptr()));
+  grpc_channel_args c_args = {1, &arg};
+  ChannelArgs fallback_args1 = ChannelArgs::FromC(c_args);
+  auto fallback_sc1 = credential->create_security_connector(
+      nullptr, "host-c.example.com:443", &fallback_args1);
+  ASSERT_NE(fallback_sc1, nullptr);
+  ChannelArgs fallback_args2 = ChannelArgs::FromC(c_args);
+  auto fallback_sc2 = credential->create_security_connector(
+      nullptr, "host-d.example.com:443", &fallback_args2);
+  ASSERT_NE(fallback_sc2, nullptr);
+
+  auto* shared_f1 = static_cast<TlsChannelSecurityConnector*>(shared_sc1.get())
+                        ->ClientHandshakerFactoryForTesting();
+  auto* shared_f2 = static_cast<TlsChannelSecurityConnector*>(shared_sc2.get())
+                        ->ClientHandshakerFactoryForTesting();
+  auto* fallback_f1 =
+      static_cast<TlsChannelSecurityConnector*>(fallback_sc1.get())
+          ->ClientHandshakerFactoryForTesting();
+  auto* fallback_f2 =
+      static_cast<TlsChannelSecurityConnector*>(fallback_sc2.get())
+          ->ClientHandshakerFactoryForTesting();
+  ASSERT_NE(shared_f1, nullptr);
+  ASSERT_NE(shared_f2, nullptr);
+  ASSERT_NE(fallback_f1, nullptr);
+  ASSERT_NE(fallback_f2, nullptr);
+  EXPECT_NE(fallback_f1, fallback_f2);
+  EXPECT_NE(fallback_f1, shared_f1);
+  EXPECT_NE(fallback_f2, shared_f1);
+  if (IsTlsShareHandshakerFactoryOnCredentialsEnabled()) {
+    EXPECT_EQ(shared_f1, shared_f2);
+  } else {
+    EXPECT_NE(shared_f1, shared_f2);
+  }
+}
+
+TEST_F(TlsSecurityConnectorTest,
+       ClientHandshakerFactoryWatcherLifecycleAndOrphanedCleanup) {
+  auto distributor = MakeRefCounted<grpc_tls_certificate_distributor>();
+  Mutex callback_mu;
+  bool root_watched = false;
+  bool identity_watched = false;
+  int root_watch_starts = 0;
+  int root_watch_stops = 0;
+  int identity_watch_starts = 0;
+  int identity_watch_stops = 0;
+  distributor->SetWatchStatusCallback([&](std::string cert_name,
+                                          bool root_being_watched,
+                                          bool identity_being_watched) {
+    bool provide_root = false;
+    bool provide_identity = false;
+    {
+      MutexLock lock(callback_mu);
+      if (cert_name == kRootCertName) {
+        if (root_being_watched && !root_watched) ++root_watch_starts;
+        if (!root_being_watched && root_watched) ++root_watch_stops;
+        root_watched = root_being_watched;
+        provide_root = root_being_watched;
+      }
+      if (cert_name == kIdentityCertName) {
+        if (identity_being_watched && !identity_watched) {
+          ++identity_watch_starts;
+        }
+        if (!identity_being_watched && identity_watched) {
+          ++identity_watch_stops;
+        }
+        identity_watched = identity_being_watched;
+        provide_identity = identity_being_watched;
+      }
+    }
+    if (provide_root) {
+      distributor->SetKeyMaterials(kRootCertName, root_cert_0_, std::nullopt);
+    }
+    if (provide_identity) {
+      distributor->SetKeyMaterials(kIdentityCertName, nullptr,
+                                   identity_pairs_0_);
+    }
+  });
+
+  auto provider = MakeRefCounted<TlsTestCertificateProvider>(distributor);
+  auto options = MakeRefCounted<grpc_tls_credentials_options>();
+  options->set_root_certificate_provider(provider);
+  options->set_identity_certificate_provider(std::move(provider));
+  options->set_root_cert_name(kRootCertName);
+  options->set_identity_cert_name(kIdentityCertName);
+  auto credential = MakeRefCounted<TlsCredentials>(options);
+
+  // Lazy init: constructing TlsCredentials must not register watchers yet.
+  EXPECT_FALSE(root_watched);
+  EXPECT_FALSE(identity_watched);
+  EXPECT_EQ(root_watch_starts, 0);
+  EXPECT_EQ(identity_watch_starts, 0);
+
+  ChannelArgs args1;
+  auto sc1 = credential->create_security_connector(
+      nullptr, "host-a.example.com:443", &args1);
+  ASSERT_NE(sc1, nullptr);
+  EXPECT_TRUE(root_watched);
+  EXPECT_TRUE(identity_watched);
+  EXPECT_EQ(root_watch_starts, 1);
+  EXPECT_EQ(identity_watch_starts, 1);
+  auto* f1 = static_cast<TlsChannelSecurityConnector*>(sc1.get())
+                 ->ClientHandshakerFactoryForTesting();
+  ASSERT_NE(f1, nullptr);
+
+  ChannelArgs args2;
+  auto sc2 = credential->create_security_connector(
+      nullptr, "host-b.example.com:443", &args2);
+  ASSERT_NE(sc2, nullptr);
+  EXPECT_EQ(root_watch_starts, 1);
+  EXPECT_EQ(identity_watch_starts, 1);
+  auto* f2 = static_cast<TlsChannelSecurityConnector*>(sc2.get())
+                 ->ClientHandshakerFactoryForTesting();
+  ASSERT_NE(f2, nullptr);
+  if (IsTlsShareHandshakerFactoryOnCredentialsEnabled()) {
+    EXPECT_EQ(f1, f2);
+  }
+
+  // Dropping one connector keeps watches active.
+  sc1.reset();
+  EXPECT_TRUE(root_watched);
+  EXPECT_TRUE(identity_watched);
+  EXPECT_EQ(root_watch_stops, 0);
+  EXPECT_EQ(identity_watch_stops, 0);
+
+  // Dropping the last connector triggers Orphaned() and cancels watches even
+  // while TlsCredentials is still alive.
+  sc2.reset();
+  EXPECT_FALSE(root_watched);
+  EXPECT_FALSE(identity_watched);
+  EXPECT_EQ(root_watch_stops, 1);
+  EXPECT_EQ(identity_watch_stops, 1);
+
+  // Creating a subsequent connector cleanly constructs a new manager.
+  ChannelArgs args3;
+  auto sc3 = credential->create_security_connector(
+      nullptr, "host-c.example.com:443", &args3);
+  ASSERT_NE(sc3, nullptr);
+  EXPECT_TRUE(root_watched);
+  EXPECT_TRUE(identity_watched);
+  EXPECT_EQ(root_watch_starts, 2);
+  EXPECT_EQ(identity_watch_starts, 2);
+  EXPECT_NE(static_cast<TlsChannelSecurityConnector*>(sc3.get())
+                ->ClientHandshakerFactoryForTesting(),
+            nullptr);
+
+  sc3.reset();
+  EXPECT_FALSE(root_watched);
+  EXPECT_FALSE(identity_watched);
+  EXPECT_EQ(root_watch_stops, 2);
+  EXPECT_EQ(identity_watch_stops, 2);
+  distributor->SetWatchStatusCallback(nullptr);
+}
+
+TEST_F(TlsSecurityConnectorTest,
+       ServerHandshakerFactoryWatcherLifecycleAndOrphanedCleanup) {
+  auto distributor = MakeRefCounted<grpc_tls_certificate_distributor>();
+  Mutex callback_mu;
+  bool root_watched = false;
+  bool identity_watched = false;
+  int root_watch_starts = 0;
+  int root_watch_stops = 0;
+  int identity_watch_starts = 0;
+  int identity_watch_stops = 0;
+  distributor->SetWatchStatusCallback([&](std::string cert_name,
+                                          bool root_being_watched,
+                                          bool identity_being_watched) {
+    bool provide_root = false;
+    bool provide_identity = false;
+    {
+      MutexLock lock(callback_mu);
+      if (cert_name == kRootCertName) {
+        if (root_being_watched && !root_watched) ++root_watch_starts;
+        if (!root_being_watched && root_watched) ++root_watch_stops;
+        root_watched = root_being_watched;
+        provide_root = root_being_watched;
+      }
+      if (cert_name == kIdentityCertName) {
+        if (identity_being_watched && !identity_watched) {
+          ++identity_watch_starts;
+        }
+        if (!identity_being_watched && identity_watched) {
+          ++identity_watch_stops;
+        }
+        identity_watched = identity_being_watched;
+        provide_identity = identity_being_watched;
+      }
+    }
+    if (provide_root) {
+      distributor->SetKeyMaterials(kRootCertName, root_cert_0_, std::nullopt);
+    }
+    if (provide_identity) {
+      distributor->SetKeyMaterials(kIdentityCertName, nullptr,
+                                   identity_pairs_0_);
+    }
+  });
+
+  auto provider = MakeRefCounted<TlsTestCertificateProvider>(distributor);
+  auto options = MakeRefCounted<grpc_tls_credentials_options>();
+  options->set_root_certificate_provider(provider);
+  options->set_identity_certificate_provider(std::move(provider));
+  options->set_root_cert_name(kRootCertName);
+  options->set_identity_cert_name(kIdentityCertName);
+  auto credential = MakeRefCounted<TlsServerCredentials>(options);
+
+  EXPECT_FALSE(root_watched);
+  EXPECT_FALSE(identity_watched);
+  EXPECT_EQ(root_watch_starts, 0);
+  EXPECT_EQ(identity_watch_starts, 0);
+
+  auto sc1 = credential->create_security_connector(ChannelArgs());
+  ASSERT_NE(sc1, nullptr);
+  EXPECT_TRUE(root_watched);
+  EXPECT_TRUE(identity_watched);
+  EXPECT_EQ(root_watch_starts, 1);
+  EXPECT_EQ(identity_watch_starts, 1);
+  auto* f1 = static_cast<TlsServerSecurityConnector*>(sc1.get())
+                 ->ServerHandshakerFactoryForTesting();
+  ASSERT_NE(f1, nullptr);
+
+  auto sc2 = credential->create_security_connector(ChannelArgs());
+  ASSERT_NE(sc2, nullptr);
+  EXPECT_EQ(root_watch_starts, 1);
+  EXPECT_EQ(identity_watch_starts, 1);
+  auto* f2 = static_cast<TlsServerSecurityConnector*>(sc2.get())
+                 ->ServerHandshakerFactoryForTesting();
+  ASSERT_NE(f2, nullptr);
+  if (IsTlsShareHandshakerFactoryOnCredentialsEnabled()) {
+    EXPECT_EQ(f1, f2);
+  }
+
+  sc1.reset();
+  EXPECT_TRUE(root_watched);
+  EXPECT_TRUE(identity_watched);
+  EXPECT_EQ(root_watch_stops, 0);
+  EXPECT_EQ(identity_watch_stops, 0);
+
+  sc2.reset();
+  EXPECT_FALSE(root_watched);
+  EXPECT_FALSE(identity_watched);
+  EXPECT_EQ(root_watch_stops, 1);
+  EXPECT_EQ(identity_watch_stops, 1);
+
+  auto sc3 = credential->create_security_connector(ChannelArgs());
+  ASSERT_NE(sc3, nullptr);
+  EXPECT_TRUE(root_watched);
+  EXPECT_TRUE(identity_watched);
+  EXPECT_EQ(root_watch_starts, 2);
+  EXPECT_EQ(identity_watch_starts, 2);
+  EXPECT_NE(static_cast<TlsServerSecurityConnector*>(sc3.get())
+                ->ServerHandshakerFactoryForTesting(),
+            nullptr);
+
+  sc3.reset();
+  EXPECT_FALSE(root_watched);
+  EXPECT_FALSE(identity_watched);
+  EXPECT_EQ(root_watch_stops, 2);
+  EXPECT_EQ(identity_watch_stops, 2);
+  distributor->SetWatchStatusCallback(nullptr);
+}
+
+TEST_F(TlsSecurityConnectorTest, ClientSeparateRootAndIdentityDistributors) {
+  auto root_distributor = MakeRefCounted<grpc_tls_certificate_distributor>();
+  auto identity_distributor =
+      MakeRefCounted<grpc_tls_certificate_distributor>();
+  bool root_dist_watching_root = false;
+  bool root_dist_watching_identity = false;
+  bool identity_dist_watching_root = false;
+  bool identity_dist_watching_identity = false;
+  root_distributor->SetWatchStatusCallback([&](std::string cert_name,
+                                               bool root_being_watched,
+                                               bool identity_being_watched) {
+    if (cert_name == kRootCertName) {
+      root_dist_watching_root = root_being_watched;
+      if (root_being_watched) {
+        root_distributor->SetKeyMaterials(kRootCertName, root_cert_0_,
+                                          std::nullopt);
+      }
+    }
+    if (identity_being_watched) root_dist_watching_identity = true;
+  });
+  identity_distributor->SetWatchStatusCallback(
+      [&](std::string cert_name, bool root_being_watched,
+          bool identity_being_watched) {
+        if (cert_name == kIdentityCertName) {
+          identity_dist_watching_identity = identity_being_watched;
+          if (identity_being_watched) {
+            identity_distributor->SetKeyMaterials(kIdentityCertName, nullptr,
+                                                  identity_pairs_0_);
+          }
+        }
+        if (root_being_watched) identity_dist_watching_root = true;
+      });
+
+  auto options = MakeRefCounted<grpc_tls_credentials_options>();
+  options->set_root_certificate_provider(
+      MakeRefCounted<TlsTestCertificateProvider>(root_distributor));
+  options->set_identity_certificate_provider(
+      MakeRefCounted<TlsTestCertificateProvider>(identity_distributor));
+  options->set_root_cert_name(kRootCertName);
+  options->set_identity_cert_name(kIdentityCertName);
+  auto credential = MakeRefCounted<TlsCredentials>(options);
+
+  ChannelArgs args;
+  auto sc = credential->create_security_connector(nullptr, kTargetName, &args);
+  ASSERT_NE(sc, nullptr);
+  auto* tls_sc = static_cast<TlsChannelSecurityConnector*>(sc.get());
+  EXPECT_NE(tls_sc->ClientHandshakerFactoryForTesting(), nullptr);
+  EXPECT_EQ(tls_sc->RootCertInfoForTesting(), root_cert_0_);
+  EXPECT_EQ(tls_sc->KeyCertPairListForTesting(), identity_pairs_0_);
+  EXPECT_TRUE(root_dist_watching_root);
+  EXPECT_TRUE(identity_dist_watching_identity);
+  if (IsTlsShareHandshakerFactoryOnCredentialsEnabled()) {
+    EXPECT_FALSE(root_dist_watching_identity);
+    EXPECT_FALSE(identity_dist_watching_root);
+  }
+
+  sc.reset();
+  EXPECT_FALSE(root_dist_watching_root);
+  EXPECT_FALSE(identity_dist_watching_identity);
+  root_distributor->SetWatchStatusCallback(nullptr);
+  identity_distributor->SetWatchStatusCallback(nullptr);
+}
+
+TEST_F(TlsSecurityConnectorTest, ClientHandshakerFactoryConcurrentStress) {
+  auto provider = MakeRefCounted<InMemoryCertificateProvider>();
+  ASSERT_TRUE(provider->UpdateRoot(root_cert_0_).ok());
+  ASSERT_TRUE(provider->UpdateIdentityKeyCertPair(identity_pairs_0_).ok());
+  auto options = MakeRefCounted<grpc_tls_credentials_options>();
+  options->set_root_certificate_provider(provider);
+  options->set_identity_certificate_provider(provider);
+  auto credential = MakeRefCounted<TlsCredentials>(options);
+
+  std::atomic<bool> stop{false};
+  std::thread rotator([&]() {
+    int i = 0;
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (i % 2 == 0) {
+        ASSERT_TRUE(provider->UpdateRoot(root_cert_1_).ok());
+        ASSERT_TRUE(
+            provider->UpdateIdentityKeyCertPair(identity_pairs_1_).ok());
+      } else {
+        ASSERT_TRUE(provider->UpdateRoot(root_cert_0_).ok());
+        ASSERT_TRUE(
+            provider->UpdateIdentityKeyCertPair(identity_pairs_0_).ok());
+      }
+      ++i;
+    }
+  });
+
+  constexpr int kNumWorkerThreads = 8;
+  constexpr int kIterationsPerThread = 25;
+  std::vector<std::thread> workers;
+  workers.reserve(kNumWorkerThreads);
+  for (int t = 0; t < kNumWorkerThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      std::string target = "host-" + std::to_string(t) + ".example.com:443";
+      for (int i = 0; i < kIterationsPerThread; ++i) {
+        ChannelArgs args;
+        auto sc = credential->create_security_connector(nullptr, target.c_str(),
+                                                        &args);
+        ASSERT_NE(sc, nullptr);
+        auto handshake_mgr = MakeRefCounted<HandshakeManager>();
+        sc->add_handshakers(args, nullptr, handshake_mgr.get());
+        // Drop sc and handshake_mgr on every iteration to exercise 0-to-1 and
+        // 1-to-0 Orphaned() vs RefIfNonZero() races.
+      }
+    });
+  }
+  for (auto& w : workers) w.join();
+  stop.store(true, std::memory_order_relaxed);
+  rotator.join();
+}
+
+TEST_F(TlsSecurityConnectorTest, ServerHandshakerFactoryConcurrentStress) {
+  auto provider = MakeRefCounted<InMemoryCertificateProvider>();
+  ASSERT_TRUE(provider->UpdateRoot(root_cert_0_).ok());
+  ASSERT_TRUE(provider->UpdateIdentityKeyCertPair(identity_pairs_0_).ok());
+  auto options = MakeRefCounted<grpc_tls_credentials_options>();
+  options->set_root_certificate_provider(provider);
+  options->set_identity_certificate_provider(provider);
+  auto credential = MakeRefCounted<TlsServerCredentials>(options);
+
+  std::atomic<bool> stop{false};
+  std::thread rotator([&]() {
+    int i = 0;
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (i % 2 == 0) {
+        ASSERT_TRUE(provider->UpdateRoot(root_cert_1_).ok());
+        ASSERT_TRUE(
+            provider->UpdateIdentityKeyCertPair(identity_pairs_1_).ok());
+      } else {
+        ASSERT_TRUE(provider->UpdateRoot(root_cert_0_).ok());
+        ASSERT_TRUE(
+            provider->UpdateIdentityKeyCertPair(identity_pairs_0_).ok());
+      }
+      ++i;
+    }
+  });
+
+  constexpr int kNumWorkerThreads = 8;
+  constexpr int kIterationsPerThread = 25;
+  std::vector<std::thread> workers;
+  workers.reserve(kNumWorkerThreads);
+  for (int t = 0; t < kNumWorkerThreads; ++t) {
+    workers.emplace_back([&]() {
+      for (int i = 0; i < kIterationsPerThread; ++i) {
+        ChannelArgs args;
+        auto sc = credential->create_security_connector(args);
+        ASSERT_NE(sc, nullptr);
+        auto handshake_mgr = MakeRefCounted<HandshakeManager>();
+        sc->add_handshakers(args, nullptr, handshake_mgr.get());
+      }
+    });
+  }
+  for (auto& w : workers) w.join();
+  stop.store(true, std::memory_order_relaxed);
+  rotator.join();
 }
 
 }  // namespace testing

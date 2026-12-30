@@ -759,6 +759,9 @@ cdef extern from "grpc/grpc_security.h":
 
   grpc_ssl_session_cache *grpc_ssl_session_cache_create_lru(size_t capacity)
   void grpc_ssl_session_cache_destroy(grpc_ssl_session_cache* cache)
+  void grpc_tls_credentials_options_set_ssl_session_cache(
+    grpc_tls_credentials_options *options,
+    grpc_ssl_session_cache *cache) nogil
 
   void grpc_set_ssl_roots_override_callback(
       grpc_ssl_roots_override_callback cb) nogil

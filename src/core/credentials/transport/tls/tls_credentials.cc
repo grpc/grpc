@@ -30,8 +30,10 @@
 
 #include "src/core/credentials/transport/tls/grpc_tls_certificate_verifier.h"
 #include "src/core/credentials/transport/tls/grpc_tls_credentials_options.h"
+#include "src/core/credentials/transport/tls/tls_handshaker_factory_manager.h"
 #include "src/core/credentials/transport/tls/tls_security_connector.h"
 #include "src/core/lib/channel/channel_args.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/tsi/ssl/session_cache/ssl_session_cache.h"
 #include "src/core/util/useful.h"
 #include "absl/log/log.h"
@@ -78,6 +80,10 @@ bool CredentialOptionSanityCheck(grpc_tls_credentials_options* options,
     LOG(ERROR)
         << "Server's credentials options should not set verify_server_cert.";
   }
+  if (!is_client && options->ssl_session_cache() != nullptr) {
+    LOG(ERROR)
+        << "Server's credentials options should not set ssl_session_cache.";
+  }
   // In the following conditions, there could be severe security issues.
   if (is_client && options->certificate_verifier() == nullptr) {
     // If no verifier is specified on the client side, use the hostname verifier
@@ -99,19 +105,88 @@ TlsCredentials::TlsCredentials(
 
 TlsCredentials::~TlsCredentials() {}
 
+grpc_core::RefCountedPtr<grpc_core::TlsClientHandshakerFactoryManager>
+TlsCredentials::GetHandshakerFactoryManager(
+    tsi::SslSessionLRUCache* arg_session_cache) {
+  if (options_->ssl_session_cache() == nullptr &&
+      arg_session_cache != nullptr) {
+    // Temporary per-connector fallback for GRPC_SSL_SESSION_CACHE_ARG
+    // migration.
+    return grpc_core::MakeRefCounted<
+        grpc_core::TlsClientHandshakerFactoryManager>(
+        /*creds=*/nullptr, options_, arg_session_cache->Ref());
+  }
+  grpc_core::MutexLock lock(mu_);
+  if (handshaker_factory_manager_ != nullptr) {
+    auto mgr = handshaker_factory_manager_->RefIfNonZero();
+    if (mgr != nullptr) return mgr;
+  }
+  auto mgr =
+      grpc_core::MakeRefCounted<grpc_core::TlsClientHandshakerFactoryManager>(
+          RefAsSubclass<TlsCredentials>(), options_,
+          options_->ssl_session_cache());
+  handshaker_factory_manager_ = mgr->WeakRef();
+  return mgr;
+}
+
+void TlsCredentials::UnregisterHandshakerFactoryManager(
+    grpc_core::TlsClientHandshakerFactoryManager* manager) {
+  grpc_core::MutexLock lock(mu_);
+  if (handshaker_factory_manager_.get() == manager) {
+    handshaker_factory_manager_.reset();
+  }
+}
+
 grpc_core::RefCountedPtr<grpc_channel_security_connector>
 TlsCredentials::create_security_connector(
     grpc_core::RefCountedPtr<grpc_call_credentials> call_creds,
     const char* target_name, grpc_core::ChannelArgs* args) {
   std::optional<std::string> overridden_target_name =
       args->GetOwnedString(GRPC_SSL_TARGET_NAME_OVERRIDE_ARG);
-  auto* ssl_session_cache = args->GetObject<tsi::SslSessionLRUCache>();
+  auto* arg_session_cache = args->GetObject<tsi::SslSessionLRUCache>();
+  if (arg_session_cache != nullptr) {
+    if (options_->ssl_session_cache() != nullptr) {
+      LOG_EVERY_N_SEC(WARNING, 60)
+          << "Both grpc_tls_credentials_options ssl_session_cache and "
+             "GRPC_SSL_SESSION_CACHE_ARG are set; ignoring deprecated "
+             "GRPC_SSL_SESSION_CACHE_ARG.";
+    } else {
+      LOG_EVERY_N_SEC(WARNING, 60)
+          << "GRPC_SSL_SESSION_CACHE_ARG is deprecated; use "
+             "grpc_tls_credentials_options_set_ssl_session_cache() instead.";
+    }
+  }
+  if (!grpc_core::IsTlsShareHandshakerFactoryOnCredentialsEnabled()) {
+    tsi_ssl_session_cache* ssl_session_cache = nullptr;
+    if (options_->ssl_session_cache() != nullptr) {
+      ssl_session_cache = options_->ssl_session_cache()->c_ptr();
+    } else if (arg_session_cache != nullptr) {
+      ssl_session_cache = arg_session_cache->c_ptr();
+    }
+    grpc_core::RefCountedPtr<grpc_channel_security_connector> sc = grpc_core::
+        TlsChannelSecurityConnector::CreateTlsChannelSecurityConnector(
+            this->Ref(), options_, std::move(call_creds), target_name,
+            overridden_target_name.has_value() ? overridden_target_name->c_str()
+                                               : nullptr,
+            ssl_session_cache);
+    if (sc == nullptr) {
+      return nullptr;
+    }
+    *args = args->Set(GRPC_ARG_HTTP2_SCHEME, "https");
+    return sc;
+  }
+  if (target_name == nullptr) {
+    LOG(ERROR) << "target_name is nullptr in "
+                  "TlsCredentials::create_security_connector()";
+    return nullptr;
+  }
+  auto factory_manager = GetHandshakerFactoryManager(arg_session_cache);
   grpc_core::RefCountedPtr<grpc_channel_security_connector> sc =
       grpc_core::TlsChannelSecurityConnector::CreateTlsChannelSecurityConnector(
-          this->Ref(), options_, std::move(call_creds), target_name,
+          this->Ref(), options_, std::move(factory_manager),
+          std::move(call_creds), target_name,
           overridden_target_name.has_value() ? overridden_target_name->c_str()
-                                             : nullptr,
-          ssl_session_cache == nullptr ? nullptr : ssl_session_cache->c_ptr());
+                                             : nullptr);
   if (sc == nullptr) {
     return nullptr;
   }
@@ -137,11 +212,39 @@ TlsServerCredentials::TlsServerCredentials(
 
 TlsServerCredentials::~TlsServerCredentials() {}
 
+grpc_core::RefCountedPtr<grpc_core::TlsServerHandshakerFactoryManager>
+TlsServerCredentials::GetHandshakerFactoryManager() {
+  grpc_core::MutexLock lock(mu_);
+  if (handshaker_factory_manager_ != nullptr) {
+    auto mgr = handshaker_factory_manager_->RefIfNonZero();
+    if (mgr != nullptr) return mgr;
+  }
+  auto mgr =
+      grpc_core::MakeRefCounted<grpc_core::TlsServerHandshakerFactoryManager>(
+          RefAsSubclass<TlsServerCredentials>(), options_);
+  handshaker_factory_manager_ = mgr->WeakRef();
+  return mgr;
+}
+
+void TlsServerCredentials::UnregisterHandshakerFactoryManager(
+    grpc_core::TlsServerHandshakerFactoryManager* manager) {
+  grpc_core::MutexLock lock(mu_);
+  if (handshaker_factory_manager_.get() == manager) {
+    handshaker_factory_manager_.reset();
+  }
+}
+
 grpc_core::RefCountedPtr<grpc_server_security_connector>
 TlsServerCredentials::create_security_connector(
     const grpc_core::ChannelArgs& /* args */) {
+  if (!grpc_core::IsTlsShareHandshakerFactoryOnCredentialsEnabled()) {
+    return grpc_core::TlsServerSecurityConnector::
+        CreateTlsServerSecurityConnector(this->Ref(), options_);
+  }
+  auto factory_manager = GetHandshakerFactoryManager();
   return grpc_core::TlsServerSecurityConnector::
-      CreateTlsServerSecurityConnector(this->Ref(), options_);
+      CreateTlsServerSecurityConnector(this->Ref(), options_,
+                                       std::move(factory_manager));
 }
 
 grpc_core::UniqueTypeName TlsServerCredentials::Type() {

@@ -26,6 +26,7 @@
 
 #include "src/core/lib/debug/trace.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
+#include "src/core/tsi/ssl/session_cache/ssl_session_cache.h"
 #include "src/core/tsi/ssl_transport_security.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/grpc_check.h"
@@ -203,4 +204,17 @@ void grpc_tls_credentials_options_set_exported_keying_material_options(
   GRPC_CHECK_GT(length, 0u);
   options->set_exported_keying_material_label(label);
   options->set_exported_keying_material_length(length);
+}
+
+void grpc_tls_credentials_options_set_ssl_session_cache(
+    grpc_tls_credentials_options* options, grpc_ssl_session_cache* cache) {
+  GRPC_CHECK_NE(options, nullptr);
+  if (cache == nullptr) {
+    options->set_ssl_session_cache(nullptr);
+    return;
+  }
+  options->set_ssl_session_cache(
+      tsi::SslSessionLRUCache::FromC(
+          reinterpret_cast<tsi_ssl_session_cache*>(cache))
+          ->Ref());
 }

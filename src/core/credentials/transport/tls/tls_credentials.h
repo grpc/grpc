@@ -28,7 +28,18 @@
 #include "src/core/credentials/transport/transport_credentials.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/util/ref_counted_ptr.h"
+#include "src/core/util/sync.h"
 #include "src/core/util/unique_type_name.h"
+#include "absl/base/thread_annotations.h"
+
+namespace tsi {
+class SslSessionLRUCache;
+}  // namespace tsi
+
+namespace grpc_core {
+class TlsClientHandshakerFactoryManager;
+class TlsServerHandshakerFactoryManager;
+}  // namespace grpc_core
 
 class TlsCredentials final : public grpc_channel_credentials {
  public:
@@ -48,9 +59,20 @@ class TlsCredentials final : public grpc_channel_credentials {
   grpc_tls_credentials_options* options() const { return options_.get(); }
 
  private:
+  friend class grpc_core::TlsClientHandshakerFactoryManager;
+
   int cmp_impl(const grpc_channel_credentials* other) const override;
 
+  grpc_core::RefCountedPtr<grpc_core::TlsClientHandshakerFactoryManager>
+  GetHandshakerFactoryManager(tsi::SslSessionLRUCache* arg_session_cache);
+
+  void UnregisterHandshakerFactoryManager(
+      grpc_core::TlsClientHandshakerFactoryManager* manager);
+
   grpc_core::RefCountedPtr<grpc_tls_credentials_options> options_;
+  grpc_core::Mutex mu_;
+  grpc_core::WeakRefCountedPtr<grpc_core::TlsClientHandshakerFactoryManager>
+      handshaker_factory_manager_ ABSL_GUARDED_BY(mu_);
 };
 
 class TlsServerCredentials final : public grpc_server_credentials {
@@ -69,7 +91,18 @@ class TlsServerCredentials final : public grpc_server_credentials {
   grpc_tls_credentials_options* options() const { return options_.get(); }
 
  private:
+  friend class grpc_core::TlsServerHandshakerFactoryManager;
+
+  grpc_core::RefCountedPtr<grpc_core::TlsServerHandshakerFactoryManager>
+  GetHandshakerFactoryManager();
+
+  void UnregisterHandshakerFactoryManager(
+      grpc_core::TlsServerHandshakerFactoryManager* manager);
+
   grpc_core::RefCountedPtr<grpc_tls_credentials_options> options_;
+  grpc_core::Mutex mu_;
+  grpc_core::WeakRefCountedPtr<grpc_core::TlsServerHandshakerFactoryManager>
+      handshaker_factory_manager_ ABSL_GUARDED_BY(mu_);
 };
 
 #endif  // GRPC_SRC_CORE_CREDENTIALS_TRANSPORT_TLS_TLS_CREDENTIALS_H
