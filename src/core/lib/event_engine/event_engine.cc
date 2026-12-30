@@ -16,12 +16,69 @@
 #include <grpc/support/port_platform.h>
 
 #include <memory>
+#include <vector>
 
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/telemetry/context_list_entry.h"
+#include "src/core/util/sync.h"
+#include "absl/base/no_destructor.h"
 #include "absl/strings/str_cat.h"
 
 namespace grpc_event_engine::experimental {
+
+namespace {
+
+absl::NoDestructor<grpc_core::Mutex> g_fork_handlers_mu;
+absl::NoDestructor<std::vector<detail::EventEngineForkHandlers>> g_fork_handlers
+    ABSL_GUARDED_BY(g_fork_handlers_mu.get());
+
+std::vector<detail::EventEngineForkHandlers> SnapshotForkHandlers() {
+  grpc_core::MutexLock lock(g_fork_handlers_mu.get());
+  return *g_fork_handlers;
+}
+
+}  // namespace
+
+namespace detail {
+
+void RegisterEventEngineForkHandlers(EventEngineForkHandlers handlers) {
+  grpc_core::MutexLock lock(g_fork_handlers_mu.get());
+  for (const auto& existing : *g_fork_handlers) {
+    if (existing.prefork == handlers.prefork &&
+        existing.postfork_parent == handlers.postfork_parent &&
+        existing.postfork_child == handlers.postfork_child) {
+      return;
+    }
+  }
+  g_fork_handlers->push_back(handlers);
+}
+
+}  // namespace detail
+
+void EventEngine::Prefork() {
+  auto handlers = SnapshotForkHandlers();
+  for (auto it = handlers.rbegin(); it != handlers.rend(); ++it) {
+    if (it->prefork != nullptr) {
+      it->prefork();
+    }
+  }
+}
+
+void EventEngine::PostforkParent() {
+  for (const auto& handler : SnapshotForkHandlers()) {
+    if (handler.postfork_parent != nullptr) {
+      handler.postfork_parent();
+    }
+  }
+}
+
+void EventEngine::PostforkChild() {
+  for (const auto& handler : SnapshotForkHandlers()) {
+    if (handler.postfork_child != nullptr) {
+      handler.postfork_child();
+    }
+  }
+}
 
 EventEngine::Endpoint::WriteArgs::~WriteArgs() {
   if (google_specific_ != nullptr) {

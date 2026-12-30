@@ -250,6 +250,7 @@ grpc_cc_library(
         "//:include/grpc/event_engine/slice_buffer.h",
     ],
     external_deps = [
+        "absl/base:no_destructor",
         "absl/container:flat_hash_set",
         "absl/hash",
         "absl/strings",
@@ -264,6 +265,7 @@ grpc_cc_library(
         "slice_buffer",
         "slice_cast",
         "slice_refcount",
+        "sync",
         "//:event_engine_base_hdrs",
         "//:gpr_platform",
     ],

@@ -845,3 +845,22 @@ cdef extern from "src/core/config/config_vars.h" namespace "grpc_core":
   cdef cppclass ConfigVars:
     @staticmethod
     void Reset()
+
+cdef extern from "grpc/fork.h":
+  void grpc_prefork() nogil
+  void grpc_postfork_parent() nogil
+  void grpc_postfork_child() nogil
+
+cdef extern from "src/core/util/fork.h" namespace "grpc_core":
+  cdef cppclass Fork:
+    @staticmethod
+    void SetAutoRegisterForkHandlers(bint enable) nogil
+
+cdef extern from "grpc/event_engine/event_engine.h" namespace "grpc_event_engine::experimental":
+  cdef cppclass EventEngine:
+    @staticmethod
+    void Prefork() nogil
+    @staticmethod
+    void PostforkParent() nogil
+    @staticmethod
+    void PostforkChild() nogil

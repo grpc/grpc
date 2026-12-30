@@ -12,10 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-cdef void __prefork() noexcept nogil
-
-
-cdef void __postfork_parent() noexcept nogil
-
-
-cdef void __postfork_child() noexcept nogil
+# Fork callbacks are registered via os.register_at_fork in fork.pyx.pxi.

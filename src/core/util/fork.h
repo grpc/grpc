@@ -84,11 +84,23 @@ class GPR_DLL Fork {
   // Must be called before grpc_init()
   static void Enable(bool enable);
 
+  // Controls whether grpc_init() automatically installs pthread_atfork fork
+  // handlers. Wrapped languages (e.g. Python) that invoke fork handlers via
+  // language-level hooks disable auto-registration.
+  static void SetAutoRegisterForkHandlers(bool enable);
+  static bool AutoRegisterForkHandlersEnabled();
+
+  // Atomically claims responsibility for installing EventEngine pthread_atfork
+  // handlers. Returns true on the first call and false thereafter.
+  static bool TryClaimEventEngineForkHandlerRegistration();
+
  private:
   static void DoIncExecCtxCount();
   static void DoDecExecCtxCount();
 
   static std::atomic<bool> support_enabled_;
+  static std::atomic<bool> auto_register_fork_handlers_;
+  static std::atomic<bool> ee_fork_handlers_registered_;
   static bool override_enabled_;
   static std::set<child_postfork_func>* reset_child_polling_engine_;
 };

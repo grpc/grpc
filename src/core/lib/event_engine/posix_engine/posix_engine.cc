@@ -57,7 +57,6 @@
 
 #ifdef GRPC_POSIX_SOCKET_TCP
 #include <errno.h>       // IWYU pragma: keep
-#include <pthread.h>     // IWYU pragma: keep
 #include <stdint.h>      // IWYU pragma: keep
 #include <sys/socket.h>  // IWYU pragma: keep
 #include <unistd.h>      // IWYU pragma: keep
@@ -76,7 +75,7 @@ namespace grpc_event_engine::experimental {
 
 namespace {
 
-#if GRPC_ENABLE_FORK_SUPPORT && GRPC_POSIX_FORK_ALLOW_PTHREAD_ATFORK
+#if GRPC_ENABLE_FORK_SUPPORT
 
 // Thread pool can outlive EE but we need to ensure the ordering if both
 // entities are alive.
@@ -119,9 +118,11 @@ std::vector<ForkHandlerPointers<std::shared_ptr>> LockForkHandlers() {
 void PrepareFork() {
   for (const auto& [event_engine, executor, timer_manager] :
        LockForkHandlers()) {
+#ifdef GRPC_POSIX_SOCKET_TCP
     if (event_engine != nullptr) {
       event_engine->BeforeFork();
     }
+#endif  // GRPC_POSIX_SOCKET_TCP
     if (timer_manager != nullptr) {
       timer_manager->PrepareFork();
     }
@@ -140,9 +141,11 @@ void PostForkInParent() {
     if (timer_manager) {
       timer_manager->PostFork();
     }
+#ifdef GRPC_POSIX_SOCKET_TCP
     if (event_engine != nullptr) {
       event_engine->AfterFork(PosixEventEngine::OnForkRole::kParent);
     }
+#endif  // GRPC_POSIX_SOCKET_TCP
   }
 }
 
@@ -155,9 +158,11 @@ void PostForkInChild() {
     if (timer_manager) {
       timer_manager->PostFork();
     }
+#ifdef GRPC_POSIX_SOCKET_TCP
     if (event_engine != nullptr) {
       event_engine->AfterFork(PosixEventEngine::OnForkRole::kChild);
     }
+#endif  // GRPC_POSIX_SOCKET_TCP
   }
 }
 
@@ -179,21 +184,22 @@ void RegisterEventEngineForFork(
                      }),
       fork_handlers->end());
   fork_handlers->emplace_back(posix_engine, executor, timer_manager);
-  static bool handlers_installed = false;
-  if (!handlers_installed) {
-    pthread_atfork(PrepareFork, PostForkInParent, PostForkInChild);
-    handlers_installed = true;
+  static bool handlers_registered = false;
+  if (!handlers_registered) {
+    detail::RegisterEventEngineForkHandlers(
+        {PrepareFork, PostForkInParent, PostForkInChild});
+    handlers_registered = true;
   }
 }
 
-#else  // GRPC_ENABLE_FORK_SUPPORT && GRPC_POSIX_FORK_ALLOW_PTHREAD_ATFORK
+#else  // GRPC_ENABLE_FORK_SUPPORT
 
 void RegisterEventEngineForFork(
     const std::shared_ptr<PosixEventEngine>& /* posix_engine */,
     const std::shared_ptr<ThreadPool>& /* executor */,
     const std::shared_ptr<TimerManager>& /* timer_manager */) {}
 
-#endif  // GRPC_ENABLE_FORK_SUPPORT && GRPC_POSIX_FORK_ALLOW_PTHREAD_ATFORK
+#endif  // GRPC_ENABLE_FORK_SUPPORT
 
 }  // namespace
 
@@ -938,8 +944,7 @@ PosixEventEngine::CreatePosixListener(
 
 #endif  // defined(GRPC_POSIX_SOCKET_TCP)
 
-#if GRPC_POSIX_SOCKET_TCP && GRPC_ENABLE_FORK_SUPPORT && \
-    GRPC_POSIX_FORK_ALLOW_PTHREAD_ATFORK
+#if GRPC_POSIX_SOCKET_TCP && GRPC_ENABLE_FORK_SUPPORT
 
 void PosixEventEngine::AfterFork(OnForkRole on_fork_role) {
   if (on_fork_role == OnForkRole::kChild) {
@@ -980,7 +985,6 @@ void PosixEventEngine::AfterForkInChild() {
 #endif
 }
 
-#endif  // GRPC_POSIX_SOCKET_TCP && GRPC_ENABLE_FORK_SUPPORT &&
-        // GRPC_POSIX_FORK_ALLOW_PTHREAD_ATFORK
+#endif  // GRPC_POSIX_SOCKET_TCP && GRPC_ENABLE_FORK_SUPPORT
 
 }  // namespace grpc_event_engine::experimental

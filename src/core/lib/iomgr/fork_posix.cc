@@ -26,6 +26,7 @@
 #include <pthread.h>
 #endif
 
+#include <grpc/event_engine/event_engine.h>
 #include <grpc/fork.h>
 #include <grpc/grpc.h>
 #include <string.h>
@@ -101,10 +102,19 @@ void grpc_postfork_child() {
 }
 
 void grpc_fork_handlers_auto_register() {
-  if (grpc_core::Fork::Enabled() & !registered_handlers) {
+  if (!grpc_core::Fork::AutoRegisterForkHandlersEnabled()) {
+    return;
+  }
+  if (grpc_core::Fork::Enabled() && !registered_handlers) {
 #ifdef GRPC_POSIX_FORK_ALLOW_PTHREAD_ATFORK
     pthread_atfork(grpc_prefork, grpc_postfork_parent, grpc_postfork_child);
     registered_handlers = true;
+    if (grpc_core::Fork::TryClaimEventEngineForkHandlerRegistration()) {
+      pthread_atfork(
+          grpc_event_engine::experimental::EventEngine::Prefork,
+          grpc_event_engine::experimental::EventEngine::PostforkParent,
+          grpc_event_engine::experimental::EventEngine::PostforkChild);
+    }
 #endif  // GRPC_POSIX_FORK_ALLOW_PTHREAD_ATFORK
   }
 }
