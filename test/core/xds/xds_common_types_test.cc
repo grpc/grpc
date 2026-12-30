@@ -1250,22 +1250,23 @@ class ParseXdsGrpcServiceTest : public XdsCommonTypesTest {
   // For convenience, tests build protos using the protobuf API, and
   // we convert it to a upb object, which is then passed to
   // ParseXdsGrpcService() for testing.
-  absl::StatusOr<GrpcXdsServerTarget> Parse(const GrpcService& proto) {
+  GrpcXdsServerTarget ParseRaw(const GrpcService& proto,
+                               ValidationErrors* errors) {
     // Serialize the protobuf proto.
     std::string serialized_proto;
-    if (!proto.SerializeToString(&serialized_proto)) {
-      return absl::InternalError("protobuf serialization failed");
-    }
+    EXPECT_TRUE(proto.SerializeToString(&serialized_proto));
     // Deserialize as upb proto.
     const auto* upb_proto = envoy_config_core_v3_GrpcService_parse(
         serialized_proto.data(), serialized_proto.size(), upb_arena_.ptr());
-    if (upb_proto == nullptr) {
-      return absl::InternalError("upb parsing failed");
-    }
+    EXPECT_NE(upb_proto, nullptr);
     // Now parse the upb proto.
+    return ParseXdsGrpcService(MakeDecodeContext(), upb_proto, errors);
+  }
+
+  // Same as ParseRaw(), but returns the errors as a status.
+  absl::StatusOr<GrpcXdsServerTarget> Parse(const GrpcService& proto) {
     ValidationErrors errors;
-    GrpcXdsServerTarget target =
-        ParseXdsGrpcService(MakeDecodeContext(), upb_proto, &errors);
+    GrpcXdsServerTarget target = ParseRaw(proto, &errors);
     if (!errors.ok()) {
       return errors.status(absl::StatusCode::kInvalidArgument,
                            "validation failed");
@@ -1509,6 +1510,41 @@ TEST_F(ParseXdsGrpcServiceTest, InvalidTargetUri) {
             absl::InvalidArgumentError(
                 "validation failed: ["
                 "field:google_grpc.target_uri error:invalid target URI]"));
+}
+
+TEST_F(ParseXdsGrpcServiceTest, TrustedXdsServerWithUnparseableCallCreds) {
+  xds_client_ = MakeXdsClient("", /*trusted_xds_server=*/true);
+  GrpcService grpc_service;
+  auto* google_grpc = grpc_service.mutable_google_grpc();
+  google_grpc->set_target_uri("dns:server.example.com");
+  google_grpc->add_channel_credentials_plugin()->PackFrom(
+      envoy::extensions::grpc_service::channel_credentials::insecure::v3::
+          InsecureCredentials());
+  envoy::extensions::grpc_service::call_credentials::access_token::v3::
+      AccessTokenCredentials call_creds;
+  call_creds.set_token("foo");
+  // The first entry has a supported type but an invalid serialized proto.
+  auto* invalid_call_creds = google_grpc->add_call_credentials_plugin();
+  invalid_call_creds->PackFrom(call_creds);
+  invalid_call_creds->set_value(std::string("\0", 1));
+  google_grpc->add_call_credentials_plugin()->PackFrom(call_creds);
+  ValidationErrors errors;
+  GrpcXdsServerTarget target = ParseRaw(grpc_service, &errors);
+  EXPECT_EQ(
+      errors.status(absl::StatusCode::kInvalidArgument, "validation failed"),
+      absl::InvalidArgumentError(
+          "validation failed: ["
+          "field:google_grpc.call_credentials_plugin[0].value["
+          "envoy.extensions.grpc_service.call_credentials.access_token.v3"
+          ".AccessTokenCredentials] "
+          "error:could not parse call credentials config]"));
+  // The invalid entry is omitted, and the valid one is kept.
+  EXPECT_THAT(target.call_creds_configs(),
+              ::testing::ElementsAre(
+                  EqCredsConfig("",
+                                "envoy.extensions.grpc_service.call_credentials"
+                                ".access_token.v3.AccessTokenCredentials",
+                                "{token=\"foo\"}")));
 }
 
 //

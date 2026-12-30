@@ -712,6 +712,41 @@ TEST_F(AutoshardingTest, MissingGrpcService) {
       << result.status();
 }
 
+// The converter calls Key() on the GrpcXdsServerTarget returned by
+// ParseXdsGrpcService() even if there were validation errors.
+TEST_F(AutoshardingTest, UnparseableCallCreds) {
+  ScopedExperimentalEnvVar env_var(kAutoshardingEnvVar);
+  CreateXdsClient("", /*trusted_xds_server=*/true);
+  Autosharding autosharding;
+  auto* google_grpc =
+      autosharding.mutable_grpc_service()->mutable_google_grpc();
+  google_grpc->set_target_uri("dns:///autosharding.example.com");
+  google_grpc->add_channel_credentials_plugin()->PackFrom(
+      InsecureCredentials());
+  auto* call_creds = google_grpc->add_call_credentials_plugin();
+  call_creds->set_type_url(
+      "type.googleapis.com/envoy.extensions.grpc_service.call_credentials"
+      ".access_token.v3.AccessTokenCredentials");
+  call_creds->set_value(std::string("\0", 1));
+  autosharding.set_autosharding_target("target-%s");
+  LoadBalancingPolicyProto policy;
+  policy.add_policies()
+      ->mutable_typed_extension_config()
+      ->mutable_typed_config()
+      ->PackFrom(autosharding);
+  auto result = ConvertXdsPolicy(policy, xds_client_.get());
+  EXPECT_EQ(result.status(),
+            absl::InvalidArgumentError(
+                "validation errors: [field:load_balancing_policy.policies[0]"
+                ".typed_extension_config.typed_config.value["
+                "envoy.extensions.load_balancing_policies.autosharding.v3."
+                "Autosharding].grpc_service.google_grpc"
+                ".call_credentials_plugin[0].value["
+                "envoy.extensions.grpc_service.call_credentials.access_token.v3"
+                ".AccessTokenCredentials] "
+                "error:could not parse call credentials config]"));
+}
+
 TEST_F(AutoshardingTest, RejectedWithoutEnvVar) {
   CreateXdsClient("", /*trusted_xds_server=*/true);
   Autosharding autosharding;

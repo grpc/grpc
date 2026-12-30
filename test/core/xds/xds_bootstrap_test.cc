@@ -1018,6 +1018,27 @@ TEST(XdsBootstrapTest, AllowedGrpcServicesIgnoredWithoutEnvVar) {
   EXPECT_THAT(bootstrap->allowed_grpc_services(), ::testing::ElementsAre());
 }
 
+TEST(XdsBootstrapTest, ParseXdsBootstrapCallCredsOmitsInvalidConfig) {
+  auto json = JsonParse(R"({
+    "call_creds": [
+      {"type": "jwt_token_file"},
+      {"type": "jwt_token_file", "config": {"jwt_token_file": "/path/to/file"}}
+    ]
+  })");
+  ASSERT_TRUE(json.ok()) << json.status();
+  ValidationErrors errors;
+  auto call_creds_configs =
+      ParseXdsBootstrapCallCreds(*json, JsonArgs(), &errors);
+  EXPECT_EQ(
+      errors.status(absl::StatusCode::kInvalidArgument, "validation failed"),
+      absl::InvalidArgumentError("validation failed: ["
+                                 "field:call_creds[0].config.jwt_token_file "
+                                 "error:field not present]"));
+  EXPECT_THAT(call_creds_configs,
+              ::testing::ElementsAre(
+                  EqCredsConfig("jwt_token_file", "{path=\"/path/to/file\"}")));
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace grpc_core
