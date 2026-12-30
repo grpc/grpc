@@ -1569,7 +1569,7 @@ cdef class AioServer:
             if self._status == AIO_SERVER_STATUS_STOPPING:
                 grpc_server_destroy(self._server.c_server)
                 self._server.c_server = NULL
-                self._server.is_shutdown = True
+                self._server.is_shutdown.store(True)
                 self._status = AIO_SERVER_STATUS_STOPPED
                 if self._callback_pool is not None:
                     self._callback_pool.shutdown(wait=False)
