@@ -57,13 +57,10 @@ grpc_core::Transport* grpc_create_chttp2_transport(
 /// If non-null, the endpoint will be removed from
 /// interested_parties_until_recv_settings before
 /// notify_on_receive_settings is invoked.
+///
 /// If \a handshake_settings_sent_time is set, the initial SETTINGS ACK timeout
 /// watchdog is armed (after draining \a read_buffer) relative to that send
 /// timestamp rather than when the transport was constructed.
-//
-// TODO(roth): Remove the notify_on_receive_settings and
-// interested_parties_until_recv_settings parameters as part of removing
-// the server_connection_management experiment.
 void grpc_chttp2_transport_start_reading(
     grpc_core::Transport* transport, grpc_slice_buffer* read_buffer,
     absl::AnyInvocable<void(absl::StatusOr<uint32_t>)>

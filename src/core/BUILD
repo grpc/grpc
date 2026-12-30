@@ -11935,6 +11935,18 @@ grpc_cc_library(
 )
 
 grpc_cc_library(
+    name = "call_connection_context",
+    hdrs = [
+        "call/call_connection_context.h",
+    ],
+    deps = [
+        "arena",
+        "//:connection_hdrs",
+        "//:gpr_platform",
+    ],
+)
+
+grpc_cc_library(
     name = "call_destination",
     hdrs = [
         "call/call_destination.h",
