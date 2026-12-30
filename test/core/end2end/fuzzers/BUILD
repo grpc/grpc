@@ -220,10 +220,52 @@ grpc_fuzz_test(
     ],
 )
 
+grpc_cc_library(
+    name = "server_fuzzer_lib",
+    testonly = True,
+    srcs = ["server_fuzzer.cc"],
+    hdrs = ["server_fuzzer.h"],
+    external_deps = [
+        "absl/functional:function_ref",
+        "absl/log:check",
+        "fuzztest",
+        "fuzztest_main",
+        "gtest",
+    ],
+    deps = [
+        "fuzzer_input_cc_proto",
+        "fuzzing_common",
+        "network_input",
+        "//:config",
+        "//:exec_ctx",
+        "//:gpr",
+        "//:grpc",
+        "//src/core:channel_args",
+        "//src/core:chaotic_good_server",
+        "//src/core:env",
+        "//src/core:event_engine_tcp_socket_utils",
+        "//src/core:experiments",
+        "//src/core:grpc_check",
+        "//src/core:grpc_fake_credentials",
+        "//src/core:notification",
+        "//test/core/end2end/fuzzers:api_fuzzer_cc_proto",
+        "//test/core/event_engine/fuzzing_event_engine",
+        "//test/core/test_util:fuzz_config_vars",
+        "//test/core/test_util:fuzz_config_vars_helpers",
+        "//test/core/test_util:grpc_test_util",
+        "//test/core/test_util:grpc_test_util_base",
+        "@com_google_protobuf//:protobuf",
+    ],
+)
+
 grpc_fuzz_test(
     name = "server_fuzzer",
-    srcs = ["server_fuzzer.cc"],
+    srcs = [
+        "server_fuzzer.cc",
+        "server_fuzzer.h",
+    ],
     external_deps = [
+        "absl/functional:function_ref",
         "absl/log:check",
         "fuzztest",
         "fuzztest_main",
