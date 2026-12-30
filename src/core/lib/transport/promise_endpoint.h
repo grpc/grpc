@@ -242,6 +242,11 @@ class PromiseEndpoint {
     return endpoint_;
   }
 
+  // Returns the number of bytes currently buffered from prior reads and not
+  // yet consumed by Read()/ReadSlice(). Must not be called concurrently with
+  // an in-flight Read()/ReadSlice().
+  size_t BufferedBytes() const { return read_state_->buffer.Length(); }
+
  private:
   std::shared_ptr<grpc_event_engine::experimental::EventEngine::Endpoint>
       endpoint_;
