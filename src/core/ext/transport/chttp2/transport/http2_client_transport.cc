@@ -341,11 +341,11 @@ Http2Status Http2ClientTransport::ProcessIncomingMetadata(T&& frame) {
     // error (Section 5.4.1) of type PROTOCOL_ERROR.
     return read_context_.ParseAndDiscardHeaders(
         std::move(frame.payload), frame.end_headers, Http2Status::Ok(),
-        settings_->acked().max_header_list_size());
+        settings_->max_header_list_size_hard_limit());
   }
 
   Http2Status validation_status = ValidateMetadataFrameState(
-      frame, *stream, read_context_, settings_->acked().max_header_list_size());
+      frame, *stream, read_context_, settings_->max_header_list_size_hard_limit());
   if (!validation_status.IsOk()) {
     return validation_status;
   }
@@ -357,7 +357,7 @@ Http2Status Http2ClientTransport::ProcessIncomingMetadata(T&& frame) {
     // status. We need to process it to keep our in consistent state.
     return read_context_.ParseAndDiscardHeaders(
         std::move(frame.payload), frame.end_headers, std::move(append_result),
-        settings_->acked().max_header_list_size());
+        settings_->max_header_list_size_hard_limit());
   }
 
   Http2Status status = ProcessMetadata(stream);
@@ -366,7 +366,7 @@ Http2Status Http2ClientTransport::ProcessIncomingMetadata(T&& frame) {
     // ParseAndDiscardHeaders with an empty buffer.
     return read_context_.ParseAndDiscardHeaders(
         SliceBuffer(), frame.end_headers, std::move(status),
-        settings_->acked().max_header_list_size());
+        settings_->max_header_list_size_hard_limit());
   }
 
   // Frame payload has either been processed or moved to the HeaderAssembler.
@@ -596,7 +596,7 @@ Http2Status Http2ClientTransport::ProcessMetadata(
             /*max_header_list_size_soft_limit=*/
             read_context_.soft_limit(),
             /*max_header_list_size_hard_limit=*/
-            settings_->acked().max_header_list_size(), stream->GetCallTracer());
+            settings_->max_header_list_size_hard_limit(), stream->GetCallTracer());
     if (read_result.IsOk()) {
       ServerMetadataHandle metadata = TakeValue(std::move(read_result));
       if (read_context_.HeaderHasEndStream()) {
@@ -1410,7 +1410,7 @@ void Http2ClientTransport::HandleStreamStateChange(Stream& stream,
       Http2Status result = read_context_.ParseAndDiscardHeaders(
           SliceBuffer(), /*is_end_headers=*/false,
           /*original_status=*/Http2Status::Ok(),
-          settings_->acked().max_header_list_size());
+          settings_->max_header_list_size_hard_limit());
       if (GPR_UNLIKELY(result.GetType() ==
                        Http2Status::Http2ErrorType::kConnectionError)) {
         GRPC_HTTP2_CLIENT_DLOG
