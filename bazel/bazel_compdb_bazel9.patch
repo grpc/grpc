@@ -19,13 +19,12 @@ diff --git a/aspects.bzl b/aspects.bzl
  load(
      "@bazel_tools//tools/build_defs/cc:action_names.bzl",
      "CPP_COMPILE_ACTION_NAME",
-@@ -30,6 +29,11 @@
+@@ -30,6 +29,10 @@
      "OBJCPP_COMPILE_ACTION_NAME",
      "OBJC_COMPILE_ACTION_NAME",
  )
-+load("@bazel_tools//tools/cpp:toolchain_utils.bzl", "find_cpp_toolchain")
 +load("@build_bazel_apple_support//lib:apple_support.bzl", "apple_support")
-+load("@rules_cc//cc:find_cc_toolchain.bzl", "CC_TOOLCHAIN_ATTRS", "use_cc_toolchain")
++load("@rules_cc//cc:find_cc_toolchain.bzl", "CC_TOOLCHAIN_ATTRS", "use_cc_toolchain", find_cpp_toolchain = "find_cc_toolchain")
 +load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 +load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
  
