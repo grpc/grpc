@@ -101,6 +101,7 @@
 #include "src/core/util/time_precise.h"
 #include "src/core/util/useful.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
@@ -193,8 +194,18 @@ absl::Status Call::InitParent(Call* parent, uint32_t propagation_mask) {
           "Census tracing propagation requested without Census context "
           "propagation");
     }
-    arena()->SetContext<census_context>(
-        parent->arena()->GetContext<census_context>());
+    census_context* census = parent->arena()->GetContext<census_context>();
+    if (census != nullptr) {
+      // Keep parent->arena() alive for the child arena's lifetime: propagated
+      // census_context* points into arena-owned server census tracers
+      // (allocated via arena->ManagedNew on parent->arena()), which child
+      // filters may still read after ClientCall::Orphaned() unpublishes from
+      // parent and drops the parent's internal ref. Non-arena tracers (such as
+      // OpenTelemetry spans) are read synchronously in AddClientCallTracers()
+      // and overwritten on the child arena.
+      arena()->ManagedNew<RefCountedPtr<Arena>>(parent->arena()->Ref());
+    }
+    arena()->SetContext<census_context>(census);
   } else if (propagation_mask & GRPC_PROPAGATE_CENSUS_STATS_CONTEXT) {
     return absl::UnknownError(
         "Census context propagation requested without Census tracing "
@@ -220,6 +231,10 @@ void Call::PublishToParent(Call* parent) {
         cc->sibling_prev->child_->sibling_next = this;
   }
   if (parent->Completed()) {
+    // Safe under child_list_mu: PublishToParent() runs during call construction
+    // before the child is exposed to application batches or callback-CQ
+    // completions, so CancelWithError() cannot re-enter
+    // MaybeUnpublishFromParent().
     CancelWithError(absl::CancelledError("CANCELLED"));
   }
 }
@@ -254,21 +269,32 @@ void Call::CancelWithStatus(grpc_status_code status, const char* description) {
 
 void Call::PropagateCancellationToChildren() {
   ParentCall* pc = parent_call();
-  if (pc != nullptr) {
-    Call* child;
+  if (pc == nullptr) return;
+  // Snapshot matching children under child_list_mu and cancel after releasing
+  // the lock: ClientCall::CancelWithError() can run inline completions (e.g.,
+  // callback CQ with use_call_event_engine_in_completion_queue) that unref the
+  // child and re-enter MaybeUnpublishFromParent().
+  absl::InlinedVector<Call*, 1> children_to_cancel;
+  {
     MutexLock lock(pc->child_list_mu);
-    child = pc->first_child;
+    Call* child = pc->first_child;
     if (child != nullptr) {
       do {
-        Call* next_child_call = child->child_->sibling_next;
         if (child->cancellation_is_inherited_) {
+          // Safe even if the child's strong refcount just hit 0: ClientCall's
+          // DualRefCounted::Unref() keeps a weak ref across Orphaned() ->
+          // MaybeUnpublishFromParent(), so any child in this list has
+          // weak_refs >= 1.
           child->InternalRef("propagate_cancel");
-          child->CancelWithError(absl::CancelledError("CANCELLED"));
-          child->InternalUnref("propagate_cancel");
+          children_to_cancel.push_back(child);
         }
-        child = next_child_call;
+        child = child->child_->sibling_next;
       } while (child != pc->first_child);
     }
+  }
+  for (Call* child : children_to_cancel) {
+    child->CancelWithError(absl::CancelledError("CANCELLED"));
+    child->InternalUnref("propagate_cancel");
   }
 }
 

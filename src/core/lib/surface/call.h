@@ -163,8 +163,7 @@ class Call : public CppImplOf<Call, grpc_call>,
     explicit ChildCall(Call* parent) : parent(parent) {}
     Call* parent;
     /// siblings: children of the same parent form a list, and this list is
-    /// protected under
-    /// parent->mu
+    /// protected under ParentCall::child_list_mu.
     Call* sibling_next = nullptr;
     Call* sibling_prev = nullptr;
   };
