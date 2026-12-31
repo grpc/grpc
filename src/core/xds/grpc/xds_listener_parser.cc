@@ -923,6 +923,14 @@ LdsResourceParseServer(const XdsResourceType::DecodeContext& context,
     ValidationErrors::ScopedField field(&errors, "use_original_dst");
     errors.AddError("field not supported");
   }
+  // listener_filters
+  size_t num_listener_filters = 0;
+  envoy_config_listener_v3_Listener_listener_filters(listener,
+                                                     &num_listener_filters);
+  if (num_listener_filters != 0) {
+    ValidationErrors::ScopedField field(&errors, "listener_filters");
+    errors.AddError("field not supported");
+  }
   // filter_chains
   size_t num_filter_chains = 0;
   {
