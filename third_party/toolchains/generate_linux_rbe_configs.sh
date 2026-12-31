@@ -40,7 +40,7 @@ LINUX_RBE_DOCKERFILE_DIR=tools/dockerfile/test/rbe_ubuntu2004
 LINUX_RBE_DOCKER_IMAGE=$(cat ${LINUX_RBE_DOCKERFILE_DIR}.current_version)
 
 # Bazel version used for configuring
-# Needs to be the oldest of the versions from bazel/supported_versions.txt chosen 
+# Needs to be one of the versions from bazel/supported_versions.txt chosen
 # so that the result is compatible with other supported bazel versions.
 BAZEL_VERSION=9.3.2
 
