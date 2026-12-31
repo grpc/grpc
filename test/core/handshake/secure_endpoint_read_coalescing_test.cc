@@ -22,11 +22,15 @@
 #include <grpc/event_engine/slice_buffer.h>
 #include <grpc/grpc.h>
 #include <grpc/slice.h>
+#include <grpc/support/time.h>
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include "src/core/handshaker/security/secure_endpoint.h"
@@ -38,6 +42,7 @@
 #include "src/core/lib/iomgr/event_engine_shims/endpoint.h"
 #include "src/core/lib/resource_quota/resource_quota.h"
 #include "src/core/tsi/fake_transport_security.h"
+#include "src/core/tsi/transport_security.h"
 #include "src/core/tsi/transport_security_interface.h"
 #include "src/core/util/orphanable.h"
 #include "test/core/test_util/mock_endpoint.h"
@@ -612,6 +617,174 @@ TEST_F(SecureEndpointReadCoalescingTest, InlineReadUnprotectErrorIsReported) {
   read_done.WaitForNotification();
   EXPECT_FALSE(read_status.ok());
   EXPECT_EQ(read_buffer.Length(), 0u);
+}
+
+struct DelayState {
+  std::atomic<bool> called{false};
+  absl::Notification entered;
+  absl::Notification resume;
+  int64_t delay_ms = 5;
+};
+
+struct DelayedFrameProtector {
+  tsi_frame_protector base;
+  tsi_frame_protector* inner;
+  std::shared_ptr<DelayState>* state;
+};
+static_assert(std::is_standard_layout<DelayedFrameProtector>::value);
+
+tsi_result DelayedProtect(tsi_frame_protector* self,
+                          const unsigned char* unprotected_bytes,
+                          size_t* unprotected_bytes_size,
+                          unsigned char* protected_output_frames,
+                          size_t* protected_output_frames_size) {
+  auto* impl = reinterpret_cast<DelayedFrameProtector*>(self);
+  return tsi_frame_protector_protect(
+      impl->inner, unprotected_bytes, unprotected_bytes_size,
+      protected_output_frames, protected_output_frames_size);
+}
+
+tsi_result DelayedProtectFlush(tsi_frame_protector* self,
+                               unsigned char* protected_output_frames,
+                               size_t* protected_output_frames_size,
+                               size_t* still_pending_size) {
+  auto* impl = reinterpret_cast<DelayedFrameProtector*>(self);
+  return tsi_frame_protector_protect_flush(impl->inner, protected_output_frames,
+                                           protected_output_frames_size,
+                                           still_pending_size);
+}
+
+tsi_result DelayedUnprotect(tsi_frame_protector* self,
+                            const unsigned char* protected_frames_bytes,
+                            size_t* protected_frames_bytes_size,
+                            unsigned char* unprotected_bytes,
+                            size_t* unprotected_bytes_size) {
+  auto* impl = reinterpret_cast<DelayedFrameProtector*>(self);
+  if (protected_frames_bytes_size != nullptr &&
+      *protected_frames_bytes_size > 0 &&
+      !(*impl->state)->called.exchange(true)) {
+    (*impl->state)->entered.Notify();
+    (*impl->state)->resume.WaitForNotification();
+    gpr_sleep_until(gpr_time_add(
+        gpr_now(GPR_CLOCK_MONOTONIC),
+        gpr_time_from_millis((*impl->state)->delay_ms, GPR_TIMESPAN)));
+  }
+  return tsi_frame_protector_unprotect(
+      impl->inner, protected_frames_bytes, protected_frames_bytes_size,
+      unprotected_bytes, unprotected_bytes_size);
+}
+
+void DelayedDestroy(tsi_frame_protector* self) {
+  auto* impl = reinterpret_cast<DelayedFrameProtector*>(self);
+  tsi_frame_protector_destroy(impl->inner);
+  delete impl->state;
+  delete impl;
+}
+
+const tsi_frame_protector_vtable kDelayedFrameProtectorVtable = {
+    DelayedProtect,
+    DelayedProtectFlush,
+    DelayedUnprotect,
+    DelayedDestroy,
+};
+
+tsi_frame_protector* CreateDelayedFrameProtector(
+    tsi_frame_protector* inner, std::shared_ptr<DelayState> state) {
+  auto* impl = new DelayedFrameProtector;
+  impl->base.vtable = &kDelayedFrameProtectorVtable;
+  impl->inner = inner;
+  impl->state = new std::shared_ptr<DelayState>(std::move(state));
+  return &impl->base;
+}
+
+TEST_F(SecureEndpointReadCoalescingTest, PartialReadCancelledOnDestroy) {
+  const std::string chunk = Protect(fake_protector_for_encryption_, "hello");
+  for (int i = 0; i < 10; ++i) {
+    auto delay_state = std::make_shared<DelayState>();
+    auto ctrl = MockEndpointController::Create(engine_);
+    ChannelArgs args =
+        ChannelArgs().SetObject(ResourceQuota::Default()).SetObject(engine_);
+    auto secure_ep_grpc = grpc_secure_endpoint_create(
+        CreateDelayedFrameProtector(tsi_create_fake_frame_protector(nullptr),
+                                    delay_state),
+        nullptr, OrphanablePtr<grpc_endpoint>(ctrl->TakeCEndpoint()), nullptr,
+        0, args);
+    auto secure_ep = grpc_event_engine::experimental::
+        grpc_take_wrapped_event_engine_endpoint(secure_ep_grpc.release());
+    auto* ext = grpc_event_engine::experimental::QueryExtension<
+        grpc_event_engine::experimental::ReceiveCoalescingExtension>(
+        secure_ep.get());
+    ASSERT_NE(ext, nullptr);
+    ext->EnableRpcReceiveCoalescing();
+
+    grpc_event_engine::experimental::SliceBuffer read_buffer;
+    EventEngine::Endpoint::ReadArgs read_args;
+    read_args.set_read_hint_bytes(100);
+    absl::Notification read_done;
+    absl::Status read_status;
+    bool immediate = secure_ep->Read(
+        [&](absl::Status s) {
+          read_status = std::move(s);
+          read_done.Notify();
+        },
+        &read_buffer, read_args);
+    ASSERT_FALSE(immediate);
+
+    ctrl->TriggerReadEvent(
+        grpc_event_engine::experimental::Slice::FromCopiedString(chunk));
+    ctrl.reset();
+
+    delay_state->entered.WaitForNotification();
+    delay_state->resume.Notify();
+    secure_ep.reset();
+
+    read_done.WaitForNotification();
+    EXPECT_TRUE(delay_state->called.load());
+    EXPECT_FALSE(read_status.ok());
+    EXPECT_EQ(read_buffer.Length(), 0u);
+  }
+}
+
+TEST_F(SecureEndpointReadCoalescingTest,
+       WrappedEndpointReleasedInReadCallback) {
+  auto ctrl = MockEndpointController::Create(engine_);
+  std::weak_ptr<MockEndpointController> weak_ctrl = ctrl;
+  ChannelArgs args =
+      ChannelArgs().SetObject(ResourceQuota::Default()).SetObject(engine_);
+  auto secure_ep_grpc = grpc_secure_endpoint_create(
+      tsi_create_fake_frame_protector(nullptr), nullptr,
+      OrphanablePtr<grpc_endpoint>(ctrl->TakeCEndpoint()), nullptr, 0, args);
+  auto secure_ep =
+      grpc_event_engine::experimental::grpc_take_wrapped_event_engine_endpoint(
+          secure_ep_grpc.release());
+
+  const std::string plaintext = "hello";
+  const std::string ciphertext =
+      Protect(fake_protector_for_encryption_, plaintext);
+  grpc_event_engine::experimental::SliceBuffer read_buffer;
+  absl::Notification ctrl_released;
+  absl::Notification read_done;
+  absl::Status read_status;
+  bool released_in_callback = false;
+  bool immediate = secure_ep->Read(
+      [&](absl::Status s) {
+        ctrl_released.WaitForNotification();
+        read_status = std::move(s);
+        secure_ep.reset();
+        released_in_callback = weak_ctrl.expired();
+        read_done.Notify();
+      },
+      &read_buffer, EventEngine::Endpoint::ReadArgs());
+  ASSERT_FALSE(immediate);
+
+  ctrl->TriggerReadEvent(
+      grpc_event_engine::experimental::Slice::FromCopiedString(ciphertext));
+  ctrl.reset();
+  ctrl_released.Notify();
+
+  read_done.WaitForNotification();
+  EXPECT_TRUE(read_status.ok());
+  EXPECT_TRUE(released_in_callback);
 }
 
 }  // namespace
