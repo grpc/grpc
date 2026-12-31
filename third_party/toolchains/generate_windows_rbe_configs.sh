@@ -33,10 +33,10 @@ WINDOWS_RBE_DOCKER_IMAGE=us-docker.pkg.dev/grpc-testing/testing-images-public/rb
 # Bazel version used for configuring
 # Needs to be one of the versions from bazel/supported_versions.txt chosen so that the result is compatible
 # with other supported bazel versions.
-BAZEL_VERSION=7.4.1
+BAZEL_VERSION=9.3.2
 
 # Where to store the generated configs (relative to repo root)
-CONFIG_OUTPUT_PATH=third_party/toolchains/rbe_windows_vs2022_bazel7
+CONFIG_OUTPUT_PATH=third_party/toolchains/rbe_windows_vs2022_bazel9
 
 # Delete old generated configs.
 rm -rf "${REPO_ROOT}/${CONFIG_OUTPUT_PATH}"
@@ -53,3 +53,7 @@ ${RBE_CONFIGS_GEN_TOOL_PATH} \
     --exec_os=windows \
     --target_os=windows \
     --generate_java_configs=false
+
+# Replace deprecated @local_config_platform//:host with @platforms//host for Bazel 9 compatibility.
+# https://bazel.build/concepts/platforms#specifying-platforms
+sed -i 's|@local_config_platform//:host|@platforms//host|g' "${REPO_ROOT}/${CONFIG_OUTPUT_PATH}/config/BUILD"

@@ -40,14 +40,14 @@ LINUX_RBE_DOCKERFILE_DIR=tools/dockerfile/test/rbe_ubuntu2004
 LINUX_RBE_DOCKER_IMAGE=$(cat ${LINUX_RBE_DOCKERFILE_DIR}.current_version)
 
 # Bazel version used for configuring
-# Needs to be the oldest of the versions from bazel/supported_versions.txt chosen 
+# Needs to be one of the versions from bazel/supported_versions.txt chosen
 # so that the result is compatible with other supported bazel versions.
-BAZEL_VERSION=7.4.1
+BAZEL_VERSION=9.3.2
 
 # TODO(jtattermusch): experiment with --cpp_env_json to simplify bazel build configuration.
 
 # Where to store the generated configs (relative to repo root)
-CONFIG_OUTPUT_PATH=third_party/toolchains/rbe_ubuntu2004_bazel7
+CONFIG_OUTPUT_PATH=third_party/toolchains/rbe_ubuntu2004_bazel9
 
 # Delete old generated configs.
 rm -rf "${REPO_ROOT}/${CONFIG_OUTPUT_PATH}"
@@ -60,3 +60,10 @@ ${RBE_CONFIGS_GEN_TOOL_PATH} \
     --exec_os=linux \
     --target_os=linux \
     --generate_java_configs=false
+
+# Ensure generated wrapper scripts are executable.
+find "${REPO_ROOT}/${CONFIG_OUTPUT_PATH}" -name "*.sh" -exec chmod +x {} +
+
+# Replace deprecated @local_config_platform//:host with @platforms//host for Bazel 9 compatibility.
+# See https://bazel.build/concepts/platforms#specifying-platforms
+sed -i 's|@local_config_platform//:host|@platforms//host|g' "${REPO_ROOT}/${CONFIG_OUTPUT_PATH}/config/BUILD"
