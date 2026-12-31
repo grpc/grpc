@@ -41,6 +41,7 @@
 
 #include "src/core/call/metadata.h"
 #include "src/core/call/metadata_batch.h"
+#include "src/core/channelz/channelz.h"
 #include "src/core/lib/promise/poll.h"
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/surface/call.h"
@@ -71,8 +72,15 @@ class ServerCall final : public Call, public DualRefCounted<ServerCall> {
         call_handler_(std::move(call_handler)),
         client_initial_metadata_stored_(std::move(client_initial_metadata)),
         cq_(cq),
-        server_(server) {
+        server_(server),
+        channelz_server_(server->channelz_node() == nullptr
+                             ? nullptr
+                             : server->channelz_node()
+                                   ->RefAsSubclass<channelz::ServerNode>()) {
     global_stats().IncrementServerCallsCreated();
+    if (channelz_server_ != nullptr) {
+      channelz_server_->RecordCallStarted();
+    }
     ProcessIncomingInitialMetadata(*client_initial_metadata_stored_);
     PublishMetadataArray(client_initial_metadata_stored_.get(),
                          publish_initial_metadata, false);
@@ -189,6 +197,7 @@ class ServerCall final : public Call, public DualRefCounted<ServerCall> {
 
   void CommitBatch(const grpc_op* ops, size_t nops, void* notify_tag,
                    bool is_notify_tag_closure);
+  void RecordChannelzCallResult(bool was_cancelled);
 
   std::string DebugTag() { return absl::StrFormat("SERVER_CALL[%p]: ", this); }
 
@@ -200,7 +209,14 @@ class ServerCall final : public Call, public DualRefCounted<ServerCall> {
   ClientMetadataHandle client_initial_metadata_stored_;
   grpc_completion_queue* const cq_;
   ServerInterface* const server_;
+  // Null if channelz is disabled. The call holds its own ref because server_ is
+  // not guaranteed to outlive the call.
+  const RefCountedPtr<channelz::ServerNode> channelz_server_;
   std::atomic<bool> saw_was_cancelled_{false};
+  // Closing a call only tells us whether it was cancelled, so channelz needs
+  // this to tell success from failure. Only accessed on the call's party, so it
+  // doesn't need to be atomic.
+  bool sent_status_ok_ = false;
 };
 
 grpc_call* MakeServerCall(CallHandler call_handler,

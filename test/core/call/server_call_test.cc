@@ -177,7 +177,7 @@ class ServerCallTest : public YodelTest {
                handler](ClientMetadataHandle client_initial_metadata) mutable {
                 call_.store(MakeServerCall(std::move(handler),
                                            std::move(client_initial_metadata),
-                                           &test_server_, cq_,
+                                           test_server_.get(), cq_,
                                            &publish_initial_metadata_),
                             std::memory_order_release);
                 return absl::OkStatus();
@@ -272,11 +272,33 @@ class ServerCallTest : public YodelTest {
     cq_verifier_->Verify(timeout.value_or(Duration::Minutes(5)), whence);
   }
 
+  // Without this, calls get a null channelz node, like a server with channelz
+  // disabled.
+  void EnableChannelz() {
+    channelz_node_ = MakeRefCounted<channelz::ServerNode>(0u);
+    test_server_->SetChannelzNode(channelz_node_);
+  }
+
+  void ExpectCallCounts(const int64_t started, const int64_t succeeded,
+                        const int64_t failed) const {
+    const channelz::CallCounts counts = channelz_node_->GetCallCounts();
+    EXPECT_EQ(counts.calls_started, started);
+    EXPECT_EQ(counts.calls_succeeded, succeeded);
+    EXPECT_EQ(counts.calls_failed, failed);
+  }
+
+  void DestroyServer() { test_server_.reset(); }
+
  private:
   class TestServer final : public ServerInterface {
    public:
     const ChannelArgs& channel_args() const override { return channel_args_; }
-    channelz::ServerNode* channelz_node() const override { return nullptr; }
+    channelz::ServerNode* channelz_node() const override {
+      return channelz_node_.get();
+    }
+    void SetChannelzNode(RefCountedPtr<channelz::ServerNode> channelz_node) {
+      channelz_node_ = std::move(channelz_node);
+    }
     ServerCallTracerFactory* server_call_tracer_factory() const override {
       return nullptr;
     }
@@ -290,6 +312,7 @@ class ServerCallTest : public YodelTest {
 
    private:
     ChannelArgs channel_args_;
+    RefCountedPtr<channelz::ServerNode> channelz_node_;
   };
 
   void InitTest() override {
@@ -316,7 +339,8 @@ class ServerCallTest : public YodelTest {
   std::atomic<grpc_call*> call_{nullptr};
   FakeChildCall* child_call_ = nullptr;
   CallInitiator call_initiator_;
-  TestServer test_server_;
+  std::unique_ptr<TestServer> test_server_ = std::make_unique<TestServer>();
+  RefCountedPtr<channelz::ServerNode> channelz_node_;
   grpc_metadata_array publish_initial_metadata_{0, 0, nullptr};
   std::unique_ptr<CqVerifier> cq_verifier_;
   int expectations_ = 0;
@@ -432,6 +456,65 @@ SERVER_CALL_TEST(ChildOutlivesParentExternalRef) {
   UnrefChildCall();
   event_engine()->TickUntilIdle();
   EXPECT_TRUE(parent_arena_destroyed->load(std::memory_order_acquire));
+}
+
+// Channelz also shows calls that are still running, so a call has to count as
+// started right away, not only once it has finished.
+SERVER_CALL_TEST(ChannelzRecordsCallSucceeded) {
+  EnableChannelz();
+  InitCall(MakeClientInitialMetadata({}));
+  // The application hasn't replied yet.
+  ExpectCallCounts(/*started=*/1, /*succeeded=*/0, /*failed=*/0);
+  CompleteServerCall(1, 2);
+  ExpectCallCounts(/*started=*/1, /*succeeded=*/1, /*failed=*/0);
+  WaitForAllPendingWork();
+}
+
+// This call isn't cancelled, so only the status that the application sent shows
+// that it failed.
+SERVER_CALL_TEST(ChannelzRecordsCallFailedOnErrorStatus) {
+  EnableChannelz();
+  InitCall(MakeClientInitialMetadata({}));
+
+  IncomingCloseOnServer close;
+  NewBatch(1)
+      .SendStatusFromServer(GRPC_STATUS_UNIMPLEMENTED, "unimplemented", {})
+      .RecvCloseOnServer(close);
+  Expect(1, true);
+  TickThroughCqExpectations();
+  EXPECT_FALSE(close.was_cancelled());
+  ExpectCallCounts(/*started=*/1, /*succeeded=*/0, /*failed=*/1);
+  WaitForAllPendingWork();
+}
+
+// The application sends OK after the call was cancelled. The client never gets
+// that status, so it must not make the call count as succeeded.
+SERVER_CALL_TEST(ChannelzRecordsCallFailedOnCancel) {
+  EnableChannelz();
+  grpc_call* const call = InitCall(MakeClientInitialMetadata({}));
+  EXPECT_EQ(grpc_call_cancel(call, nullptr), GRPC_CALL_OK);
+  WaitForAllPendingWork();
+
+  IncomingCloseOnServer close;
+  NewBatch(1).SendStatusFromServer(GRPC_STATUS_OK, "ok", {});
+  NewBatch(2).RecvCloseOnServer(close);
+  Expect(1, false);
+  Expect(2, true);
+  TickThroughCqExpectations();
+  EXPECT_TRUE(close.was_cancelled());
+  ExpectCallCounts(/*started=*/1, /*succeeded=*/0, /*failed=*/1);
+  WaitForAllPendingWork();
+}
+
+// The server may be gone by the time the call closes, so the call must not need
+// it to record the result.
+SERVER_CALL_TEST(ChannelzRecordsCallResultAfterServerIsDestroyed) {
+  EnableChannelz();
+  InitCall(MakeClientInitialMetadata({}));
+  DestroyServer();
+  CompleteServerCall(1, 2);
+  ExpectCallCounts(/*started=*/1, /*succeeded=*/1, /*failed=*/0);
+  WaitForAllPendingWork();
 }
 
 }  // namespace grpc_core

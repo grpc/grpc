@@ -18,12 +18,14 @@
 #include <grpc/grpc.h>
 #include <grpc/status.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 
 #include "src/core/call/metadata.h"
+#include "src/core/channelz/channelz.h"
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/surface/call.h"
@@ -139,13 +141,28 @@ class ClientCallTest : public YodelTest {
         nullptr, 0u, cq_, options.GetPath(), options.GetAuthority(),
         options.GetRegisteredMethod(), options.GetTimeout() + Timestamp::Now(),
         options.GetCompressionOptions(), std::move(arena), destination_,
-        options.GetStatsPluginGroup());
+        options.GetStatsPluginGroup(), channelz_node_.get());
     return call_;
   }
 
   const RecordingClientCallTracer& call_tracer() const {
     CHECK_NE(call_tracer_, nullptr);
     return *call_tracer_;
+  }
+
+  // Without this, calls get a null channelz node, like a channel with channelz
+  // disabled.
+  void EnableChannelz() {
+    channelz_node_ = MakeRefCounted<channelz::ChannelNode>(
+        "test_target", 0u, /*is_internal_channel=*/false);
+  }
+
+  void ExpectCallCounts(const int64_t started, const int64_t succeeded,
+                        const int64_t failed) const {
+    const channelz::CallCounts counts = channelz_node_->GetCallCounts();
+    EXPECT_EQ(counts.calls_started, started);
+    EXPECT_EQ(counts.calls_succeeded, succeeded);
+    EXPECT_EQ(counts.calls_failed, failed);
   }
 
   BatchBuilder NewBatch(int tag) {
@@ -232,6 +249,7 @@ class ClientCallTest : public YodelTest {
   std::unique_ptr<CqVerifier> cq_verifier_;
   int expectations_ = 0;
   std::unique_ptr<RecordingClientCallTracer> call_tracer_;
+  RefCountedPtr<channelz::ChannelNode> channelz_node_;
 };
 
 #define CLIENT_CALL_TEST(name) YODEL_TEST(ClientCallTest, name)
@@ -471,6 +489,69 @@ CLIENT_CALL_TEST(NoStatsPluginGroup) {
   EXPECT_EQ(GetClientCallTracerFactory()->GetLastFakeClientCallTracer(),
             nullptr);
   EXPECT_EQ(grpc_call_get_arena(call)->GetContext<CallSpan>(), nullptr);
+}
+
+// Channelz also shows calls that are still running, so a call has to count as
+// started right away, not only once it has finished.
+CLIENT_CALL_TEST(ChannelzRecordsCallSucceeded) {
+  EnableChannelz();
+  InitCall(CallOptions());
+  // Nothing has been sent yet.
+  ExpectCallCounts(/*started=*/1, /*succeeded=*/0, /*failed=*/0);
+
+  IncomingStatusOnClient status;
+  NewBatch(1).SendInitialMetadata({}).RecvStatusOnClient(status);
+  SpawnTestSeq(
+      handler(), "pull-initial-metadata",
+      [this]() { return handler().PullClientInitialMetadata(); },
+      [this](ValueOrFailure<ClientMetadataHandle> md) {
+        EXPECT_TRUE(md.ok());
+        handler().PushServerTrailingMetadata(
+            ServerMetadataFromStatus(absl::OkStatus()));
+        return Immediate(Empty{});
+      });
+  Expect(1, true);
+  TickThroughCqExpectations();
+  EXPECT_EQ(status.status(), GRPC_STATUS_OK);
+  ExpectCallCounts(/*started=*/1, /*succeeded=*/1, /*failed=*/0);
+  WaitForAllPendingWork();
+}
+
+// The server does reply here, but channelz must still show the call as failed
+// because the reply is an error.
+CLIENT_CALL_TEST(ChannelzRecordsCallFailedOnErrorStatus) {
+  EnableChannelz();
+  InitCall(CallOptions());
+
+  IncomingStatusOnClient status;
+  NewBatch(1).SendInitialMetadata({}).RecvStatusOnClient(status);
+  SpawnTestSeq(
+      handler(), "pull-initial-metadata",
+      [this]() { return handler().PullClientInitialMetadata(); },
+      [this](ValueOrFailure<ClientMetadataHandle> md) {
+        EXPECT_TRUE(md.ok());
+        handler().PushServerTrailingMetadata(
+            ServerMetadataFromStatus(GRPC_STATUS_INTERNAL, "test error"));
+        return Immediate(Empty{});
+      });
+  Expect(1, true);
+  TickThroughCqExpectations();
+  EXPECT_EQ(status.status(), GRPC_STATUS_INTERNAL);
+  ExpectCallCounts(/*started=*/1, /*succeeded=*/0, /*failed=*/1);
+  WaitForAllPendingWork();
+}
+
+// This call never reaches the server, so no status comes back. ClientCall ends
+// it on a separate code path, which must count the result too.
+CLIENT_CALL_TEST(ChannelzRecordsCallFailedOnCancelBeforeInvoke) {
+  EnableChannelz();
+  grpc_call_cancel(InitCall(CallOptions()), nullptr);
+  IncomingStatusOnClient status;
+  NewBatch(1).RecvStatusOnClient(status);
+  Expect(1, true);
+  TickThroughCqExpectations();
+  EXPECT_EQ(status.status(), GRPC_STATUS_CANCELLED);
+  ExpectCallCounts(/*started=*/1, /*succeeded=*/0, /*failed=*/1);
 }
 
 TEST(ClientCallTest, NoOpRegression1) {
