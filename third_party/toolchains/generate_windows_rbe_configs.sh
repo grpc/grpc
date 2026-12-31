@@ -53,3 +53,7 @@ ${RBE_CONFIGS_GEN_TOOL_PATH} \
     --exec_os=windows \
     --target_os=windows \
     --generate_java_configs=false
+
+# Replace deprecated @local_config_platform//:host with @platforms//host for Bazel 9 compatibility.
+# https://bazel.build/concepts/platforms#specifying-platforms
+sed -i 's|@local_config_platform//:host|@platforms//host|g' "${REPO_ROOT}/${CONFIG_OUTPUT_PATH}/config/BUILD"

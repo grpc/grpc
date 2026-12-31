@@ -60,3 +60,10 @@ ${RBE_CONFIGS_GEN_TOOL_PATH} \
     --exec_os=linux \
     --target_os=linux \
     --generate_java_configs=false
+
+# Ensure generated wrapper scripts are executable.
+find "${REPO_ROOT}/${CONFIG_OUTPUT_PATH}" -name "*.sh" -exec chmod +x {} +
+
+# Replace deprecated @local_config_platform//:host with @platforms//host for Bazel 9 compatibility.
+# See https://bazel.build/concepts/platforms#specifying-platforms
+sed -i 's|@local_config_platform//:host|@platforms//host|g' "${REPO_ROOT}/${CONFIG_OUTPUT_PATH}/config/BUILD"
