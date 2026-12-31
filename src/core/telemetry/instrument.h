@@ -485,7 +485,7 @@ class CollectionScope : public RefCounted<CollectionScope> {
   };
 
   ChildShard& child_shard(CollectionScope* child) {
-    return child_shards_[absl::HashOf(child) % child_shards_.size()];
+    return child_shards_[absl::HashOf(this, child, 73) % child_shards_.size()];
   }
 
   std::vector<RefCountedPtr<CollectionScope>> parents_;
