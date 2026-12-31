@@ -48,3 +48,4 @@ cdef class _AioCall(GrpcCallWrapper):
     cdef void _maybe_set_client_call_tracer_on_call(self, bytes method) except *
     cdef void _set_status(self, AioRpcStatus status) except *
     cdef void _set_initial_metadata(self, tuple initial_metadata) except *
+    cdef void _release_core_call(self) except *

@@ -65,9 +65,20 @@ cdef class _AioCall(GrpcCallWrapper):
         self._create_grpc_call(deadline, method, call_credentials, registered_call_handle)
 
     def __dealloc__(self):
+        self._release_core_call()
+        shutdown_grpc_aio()
+
+    cdef void _release_core_call(self) except *:
+        """Drops the external reference on the Core call.
+
+        Core keeps the call alive internally until every in-flight batch has
+        completed, and cancels it if it has not reached its final op. Once
+        this returns, this Python object no longer pins the channel, the
+        subchannel, or the TCP connection. Idempotent.
+        """
         if self.call:
             grpc_call_unref(self.call)
-        shutdown_grpc_aio()
+            self.call = NULL
 
     def _repr(self) -> str:
         """Assembles the RPC representation string."""
@@ -239,6 +250,9 @@ cdef class _AioCall(GrpcCallWrapper):
             None,
         ))
 
+        if self.call == NULL:
+            return
+
         details_bytes = str_to_bytes(details)
         self._references.append(details_bytes)
         c_details = <char *>details_bytes
@@ -250,6 +264,10 @@ cdef class _AioCall(GrpcCallWrapper):
             NULL,
         )
         assert error == GRPC_CALL_OK
+        # Release Core's external reference immediately so a still-alive
+        # Python call wrapper (e.g. from a cancelled reader task) cannot pin
+        # the subchannel and TCP connection after channel.close().
+        self._release_core_call()
 
     def done(self):
         """Returns if the RPC call has finished.
@@ -390,6 +408,11 @@ cdef class _AioCall(GrpcCallWrapper):
         cdef ReceiveStatusOnClientOperation op = ReceiveStatusOnClientOperation(_EMPTY_FLAGS)
         cdef tuple ops = (op,)
         await execute_batch(self, ops, self._loop)
+
+        # RECV_STATUS_ON_CLIENT is the final op; Core completes it after every
+        # other op on the call. Drop the external ref now instead of waiting
+        # for __dealloc__.
+        self._release_core_call()
 
         # Halts if the RPC is locally cancelled
         if self._is_locally_cancelled:
