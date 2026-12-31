@@ -3225,6 +3225,8 @@ static tsi_result create_tsi_ssl_handshaker(
         if (preferred_protocol_byte_list != nullptr) {
           gpr_free(preferred_protocol_byte_list);
         }
+        SSL_free(ssl);
+        BIO_free(network_io);
         return TSI_INTERNAL_ERROR;
       }
       if (is_client) {
@@ -3233,6 +3235,8 @@ static tsi_result create_tsi_ssl_handshaker(
                                     preferred_protocol_byte_list_length))) {
           LOG(ERROR) << "Could not set alpn protocol list to session.";
           gpr_free(preferred_protocol_byte_list);
+          SSL_free(ssl);
+          BIO_free(network_io);
           return TSI_INTERNAL_ERROR;
         }
         gpr_free(preferred_protocol_byte_list);
