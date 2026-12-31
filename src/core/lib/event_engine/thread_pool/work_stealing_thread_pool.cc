@@ -275,23 +275,26 @@ void WorkStealingThreadPool::WorkStealingThreadPoolImpl::StartThread() {
 
 void WorkStealingThreadPool::WorkStealingThreadPoolImpl::Quiesce() {
   SetShutdown(true);
-  // Wait until all threads have exited.
-  // Note that if this is a threadpool thread then we won't exit this thread
-  // until all other threads have exited, so we need to wait for just one thread
-  // running instead of zero.
-  bool is_threadpool_thread = g_local_queue != nullptr;
+  // A worker of this pool cannot exit until its call to Quiesce() returns.
+  const size_t remaining_threads =
+      g_local_queue != nullptr && g_local_queue->owner() == this ? 1 : 0;
+  const auto wait_for_workers = [this, remaining_threads] {
+    auto status = living_thread_count_.BlockUntilThreadCount(
+        remaining_threads, "shutting down",
+        g_log_verbose_failures ? kBlockUntilThreadCountTimeout
+                               : grpc_core::Duration::Infinity());
+    if (!status.ok() && g_log_verbose_failures) DumpStacksAndCrash();
+  };
   work_signal()->SignalAll();
-  auto threads_were_shut_down = living_thread_count_.BlockUntilThreadCount(
-      is_threadpool_thread ? 1 : 0, "shutting down",
-      g_log_verbose_failures ? kBlockUntilThreadCountTimeout
-                             : grpc_core::Duration::Infinity());
-  if (!threads_were_shut_down.ok() && g_log_verbose_failures) {
-    DumpStacksAndCrash();
-  }
-  GRPC_CHECK(queue_.Empty());
+  wait_for_workers();
   quiesced_.store(true, std::memory_order_relaxed);
-  grpc_core::MutexLock lock(lifeguard_ptr_mu_);
-  lifeguard_.reset();
+  {
+    grpc_core::MutexLock lock(lifeguard_ptr_mu_);
+    lifeguard_.reset();
+  }
+  // The lifeguard may have started a worker after the first wait returned.
+  wait_for_workers();
+  GRPC_CHECK(queue_.Empty());
 }
 
 bool WorkStealingThreadPool::WorkStealingThreadPoolImpl::SetThrottled(
