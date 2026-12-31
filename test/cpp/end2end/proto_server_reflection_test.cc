@@ -191,6 +191,33 @@ TEST_F(ProtoServerReflectionTest, V1AlphaApiInstalled) {
       << response.DebugString();
 }
 
+TEST_F(ProtoServerReflectionTest, V1AlphaListServicesDoesNotAccumulate) {
+  ResetStub();
+  using Service = reflection::v1alpha::ServerReflection;
+  using Request = reflection::v1alpha::ServerReflectionRequest;
+  using Response = reflection::v1alpha::ServerReflectionResponse;
+  Service::Stub stub(channel_);
+  ClientContext context;
+  auto reader_writer = stub.ServerReflectionInfo(&context);
+
+  for (int i = 0; i < 3; ++i) {
+    Request request;
+    request.set_list_services("*");
+    if (i == 2) {
+      reader_writer->WriteLast(request, WriteOptions());
+    } else {
+      ASSERT_TRUE(reader_writer->Write(request));
+    }
+    Response response;
+    ASSERT_TRUE(reader_writer->Read(&response));
+    EXPECT_THAT(ServicesFromResponse(response),
+                ::testing::UnorderedElementsAre(
+                    reflection::v1alpha::ServerReflection::service_full_name(),
+                    reflection::v1::ServerReflection::service_full_name()));
+  }
+  EXPECT_TRUE(reader_writer->Finish().ok());
+}
+
 TEST_F(ProtoServerReflectionTest, V1ApiInstalled) {
   SKIP_TEST_FOR_PH2_CLIENT(
       "TODO(tjagtap) [PH2][P3][Client] Fix memory leak. The leak is flaky "
@@ -218,6 +245,33 @@ TEST_F(ProtoServerReflectionTest, V1ApiInstalled) {
   ASSERT_TRUE(reader_writer->Read(&response));
   EXPECT_EQ(response.file_descriptor_response().file_descriptor_proto_size(), 1)
       << response.DebugString();
+}
+
+TEST_F(ProtoServerReflectionTest, V1ListServicesDoesNotAccumulate) {
+  ResetStub();
+  using Service = reflection::v1::ServerReflection;
+  using Request = reflection::v1::ServerReflectionRequest;
+  using Response = reflection::v1::ServerReflectionResponse;
+  Service::Stub stub(channel_);
+  ClientContext context;
+  auto reader_writer = stub.ServerReflectionInfo(&context);
+
+  for (int i = 0; i < 3; ++i) {
+    Request request;
+    request.set_list_services("*");
+    if (i == 2) {
+      reader_writer->WriteLast(request, WriteOptions());
+    } else {
+      ASSERT_TRUE(reader_writer->Write(request));
+    }
+    Response response;
+    ASSERT_TRUE(reader_writer->Read(&response));
+    EXPECT_THAT(ServicesFromResponse(response),
+                ::testing::UnorderedElementsAre(
+                    reflection::v1alpha::ServerReflection::service_full_name(),
+                    reflection::v1::ServerReflection::service_full_name()));
+  }
+  EXPECT_TRUE(reader_writer->Finish().ok());
 }
 
 }  // namespace testing
