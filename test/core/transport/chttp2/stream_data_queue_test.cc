@@ -466,6 +466,22 @@ class StreamDataQueueTest : public SimpleQueueTest,
   }
 
  protected:
+  using ClientQueue = StreamDataQueue<ClientMetadataHandle>;
+
+  RefCountedPtr<ClientQueue> MakeFullClientQueue(const uint32_t stream_id) {
+    // The message fills the eight-byte budget (five-byte prefix plus payload).
+    const RefCountedPtr<ClientQueue> queue = MakeRefCounted<ClientQueue>(
+        GetArena(), /*is_client=*/true, /*queue_size=*/8u);
+    queue->SetStreamId(stream_id, /*allow_true_binary_metadata_peer=*/true);
+    EnqueueInitialMetadataAndCheckSuccess(queue, TestClientInitialMetadata(),
+                                          /*expected_writeable_state=*/true,
+                                          WritableStreamPriority::kDefault);
+    EnqueueMessageAndCheckSuccess(
+        queue, TestMessage(SliceBuffer(Slice::FromStaticString("abc")), 0u),
+        /*expected_writeable_state=*/false, WritableStreamPriority::kDefault);
+    return queue;
+  }
+
   template <typename MetadataHandle>
   void EnqueueInitialMetadataAndCheckSuccess(
       RefCountedPtr<StreamDataQueue<MetadataHandle>> queue,
@@ -566,7 +582,7 @@ class StreamDataQueueTest : public SimpleQueueTest,
                              encoder, frame_sender, can_send_reset_stream);
 
     EXPECT_EQ(dequeue_result.flags, expected_flags);
-    EXPECT_EQ(GetWriteCycle().GetRegularFrameCount(), expected_frames.size());
+    ASSERT_EQ(GetWriteCycle().GetRegularFrameCount(), expected_frames.size());
     EXPECT_EQ(dequeue_result.flow_control_tokens_consumed,
               flow_control_tokens_consumed);
     EXPECT_EQ(dequeue_result.is_writable, expected_writable_state);
@@ -1171,6 +1187,44 @@ TEST_P(StreamDataQueueTest, ClientDequeueResetStreamTest) {
                          /*flow_control_tokens_consumed=*/0u,
                          /*expected_writable_state=*/false);
   EXPECT_TRUE(stream_data_queue->TestOnlyIsEmpty());
+}
+
+TEST_P(StreamDataQueueTest, ResetMakesStreamWritableWithoutDataCredit) {
+  // Send the headers but leave the message in the queue with no stream credit.
+  HPackCompressor encoder;
+  constexpr uint32_t kMaxFrameLength = 16384u;
+  const RefCountedPtr<ClientQueue> queue = MakeFullClientQueue(1u);
+  std::vector<Http2Frame> headers;
+  GetExpectedHeaderAndContinuationFrames(kMaxFrameLength, headers,
+                                         kPathDemoServiceStep, false);
+  DequeueAndCheckSuccess(queue, std::move(headers), encoder,
+                         /*can_send_reset_stream=*/false,
+                         DequeueFlags::kInitialMetadataDequeued,
+                         /*max_tokens=*/0u, kMaxFrameLength,
+                         /*flow_control_tokens_consumed=*/0u,
+                         /*expected_writable_state=*/false,
+                         /*stream_fc_tokens=*/0u,
+                         /*expected_is_next_frame_data=*/true);
+  ASSERT_FALSE(queue->TestOnlyIsEmpty());
+
+  // Only the first reset schedules a write. A window update must not change
+  // that decision or restore the pending DATA ahead of the reset.
+  EnqueueResetStreamAndCheckSuccess(queue, true,
+                                    WritableStreamPriority::kStreamClosed);
+  EnqueueResetStreamAndCheckSuccess(queue, false,
+                                    WritableStreamPriority::kStreamClosed);
+  EXPECT_FALSE(queue->ReceivedFlowControlWindowUpdate(0u).became_writable);
+  EXPECT_FALSE(queue->ReceivedFlowControlWindowUpdate(1u).became_writable);
+  std::vector<Http2Frame> reset;
+  reset.emplace_back(Http2RstStreamFrame{/*stream_id=*/1u, /*error_code=*/0u});
+  DequeueAndCheckSuccess(queue, std::move(reset), encoder,
+                         /*can_send_reset_stream=*/true,
+                         DequeueFlags::kResetStreamDequeued,
+                         /*max_tokens=*/0u, kMaxFrameLength,
+                         /*flow_control_tokens_consumed=*/0u,
+                         /*expected_writable_state=*/false,
+                         /*stream_fc_tokens=*/1u);
+  EXPECT_TRUE(queue->TestOnlyIsEmpty());
 }
 
 TEST_P(StreamDataQueueTest, ClientEnqueueBigMessageResetStreamTest) {
