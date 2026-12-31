@@ -64,7 +64,6 @@ void RunOneRequest(CoreEnd2endTest& test, bool request_is_success) {
 }
 
 CORE_END2END_TEST(CoreEnd2endTests, Channelz) {
-  SKIP_IF_V3();
   InitServer(DefaultServerArgs()
                  .Set(GRPC_ARG_MAX_CHANNEL_TRACE_EVENT_MEMORY_PER_NODE, 0)
                  .Set(GRPC_ARG_ENABLE_CHANNELZ, true));
@@ -119,7 +118,6 @@ CORE_END2END_TEST(CoreEnd2endTests, Channelz) {
 }
 
 CORE_END2END_TEST(CoreEnd2endTests, ChannelzWithChannelTrace) {
-  SKIP_IF_V3();
   InitServer(
       DefaultServerArgs()
           .Set(GRPC_ARG_MAX_CHANNEL_TRACE_EVENT_MEMORY_PER_NODE, 1024 * 1024)

@@ -40,6 +40,7 @@
 
 #include "src/core/call/metadata.h"
 #include "src/core/call/metadata_batch.h"
+#include "src/core/channelz/channelz.h"
 #include "src/core/lib/promise/all_ok.h"
 #include "src/core/lib/promise/map.h"
 #include "src/core/lib/promise/poll.h"
@@ -170,6 +171,7 @@ void ServerCall::CommitBatch(const grpc_op* ops, size_t nops, void* notify_tag,
                              true, std::memory_order_release);
                          self->ResetDeadline();
                          *cancelled = result ? 1 : 0;
+                         self->RecordChannelzCallResult(result);
                          // Propagate cancellation to any interested children.
                          self->PropagateCancellationToChildren();
                          return Success{};
@@ -220,6 +222,8 @@ void ServerCall::CommitBatch(const grpc_op* ops, size_t nops, void* notify_tag,
               []() { return Empty{}; }),
           [this, metadata = std::move(metadata)]() mutable -> Poll<StatusFlag> {
             GRPC_CHECK(metadata != nullptr);
+            sent_status_ok_ =
+                metadata->get(GrpcStatusMetadata()) == GRPC_STATUS_OK;
             return call_handler_.PushServerTrailingMetadata(
                 std::move(metadata));
           });
@@ -275,6 +279,16 @@ void ServerCall::CommitBatch(const grpc_op* ops, size_t nops, void* notify_tag,
         TrySeq(AllOk<StatusFlag>(std::move(send_initial_metadata),
                                  std::move(send_message)),
                std::move(send_trailing_metadata)));
+  }
+}
+
+void ServerCall::RecordChannelzCallResult(const bool was_cancelled) {
+  if (channelz_server_ != nullptr) {
+    if (was_cancelled || !sent_status_ok_) {
+      channelz_server_->RecordCallFailed();
+    } else {
+      channelz_server_->RecordCallSucceeded();
+    }
   }
 }
 
