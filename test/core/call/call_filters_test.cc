@@ -1406,6 +1406,29 @@ TEST(CallFiltersTest, PushServerTrailingMetadataFailsIfAlreadyPushed) {
   filters.Finalize(final_info);
 }
 
+// Verifies that a message pushed after half-close fails, and does not replace
+// trailing metadata that was already pushed.
+TEST(CallFiltersTest, PushMessageAfterHalfCloseKeepsTrailingMetadata) {
+  RefCountedPtr<Arena> arena = SimpleArenaAllocator()->MakeArena();
+  CallFilters filters(Arena::MakePooledForOverwrite<ClientMetadata>());
+  filters.Start();
+  promise_detail::Context<Arena> ctx(arena.get());
+  StrictMock<MockActivity> activity;
+  activity.Activate();
+  filters.FinishClientToServerSends();
+  ServerMetadataHandle trailers =
+      Arena::MakePooledForOverwrite<ServerMetadata>();
+  trailers->Set(GrpcStatusMetadata(), GRPC_STATUS_OK);
+  EXPECT_TRUE(filters.PushServerTrailingMetadata(std::move(trailers)).ok());
+  auto push_client_to_server_message = filters.PushClientToServerMessage(
+      Arena::MakePooled<Message>(SliceBuffer(), 0));
+  EXPECT_THAT(push_client_to_server_message(), IsReady(Failure{}));
+  Poll<ServerMetadataHandle> pulled_trailers =
+      filters.PullServerTrailingMetadata()();
+  ASSERT_TRUE(pulled_trailers.ready());
+  EXPECT_EQ(pulled_trailers.value()->get(GrpcStatusMetadata()), GRPC_STATUS_OK);
+}
+
 struct ChannelzFilter1 {
   struct Call {
     char c;

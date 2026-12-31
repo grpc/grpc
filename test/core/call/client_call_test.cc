@@ -329,6 +329,37 @@ CLIENT_CALL_TEST(SendInitialMetadataAndReceiveStatusAfterTimeout) {
   WaitForAllPendingWork();
 }
 
+// A message sent after half-close (e.g. a C++ Write() after WritesDone()) must
+// fail the call, and must not reach the handler.
+CLIENT_CALL_TEST(SendMessageAfterHalfCloseCancelsCall) {
+  InitCall(CallOptions());
+  NewBatch(1).SendInitialMetadata({});
+  Expect(1, true);
+  NewBatch(2).SendCloseFromClient();
+  Expect(2, true);
+  TickThroughCqExpectations();
+  IncomingStatusOnClient status;
+  NewBatch(3).SendMessage("late");
+  Expect(3, false);
+  NewBatch(4).RecvStatusOnClient(status);
+  Expect(4, true);
+  TickThroughCqExpectations();
+  EXPECT_EQ(status.status(), GRPC_STATUS_CANCELLED);
+  EXPECT_EQ(status.message(), "Message sent after client half-close");
+  SpawnTestSeq(
+      handler(), "pull-initial-metadata-then-message",
+      [this]() { return handler().PullClientInitialMetadata(); },
+      [this](ValueOrFailure<ClientMetadataHandle> md) {
+        CHECK(md.ok());
+        return handler().PullMessage();
+      },
+      [](auto msg) {
+        EXPECT_FALSE(msg.ok());
+        return Immediate(Empty{});
+      });
+  WaitForAllPendingWork();
+}
+
 CLIENT_CALL_TEST(CancelBeforeInvoke1) {
   grpc_call_cancel(InitCall(CallOptions()), nullptr);
   IncomingStatusOnClient status;

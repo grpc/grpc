@@ -46,7 +46,10 @@ class CallState {
   // message.
   Poll<StatusFlag> PollPullClientToServerMessageStarted();
 
-  // Begin a message push.
+  // Begin a message push. At most one push may be outstanding.
+  // If the client already half-closed the stream,
+  // PollPushClientToServerMessage returns Failure, and the caller must push
+  // server trailing metadata to end the call.
   void BeginPushClientToServerMessage();
 
   // Poll for the push to be completed (up to FinishPullClientToServerMessage).
@@ -385,8 +388,8 @@ CallState::BeginPushClientToServerMessage() {
                  << GRPC_DUMP_ARGS(client_to_server_push_state_);
       break;
     case ClientToServerPushState::kPushedHalfClose:
-      LOG(FATAL) << "PushClientToServerMessage called after half-close; "
-                 << GRPC_DUMP_ARGS(client_to_server_push_state_);
+      // Makes PollPushClientToServerMessage fail.
+      client_to_server_push_state_ = ClientToServerPushState::kFinished;
       break;
     case ClientToServerPushState::kFinished:
       break;
