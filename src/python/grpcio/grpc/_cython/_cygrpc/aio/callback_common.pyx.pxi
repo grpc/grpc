@@ -83,6 +83,8 @@ async def execute_batch(GrpcCallWrapper grpc_call_wrapper,
                                tuple operations,
                                object loop):
     """The callback version of start batch operations."""
+    if grpc_call_wrapper.call == NULL:
+        raise ExecuteBatchError("Call is already finished")
     cdef _BatchOperationTag batch_operation_tag = _BatchOperationTag(None, operations, None)
     batch_operation_tag.prepare()
 

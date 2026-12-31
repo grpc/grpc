@@ -132,6 +132,36 @@ class TestCloseChannel(AioTestBase):
             self.assertFalse(call1.cancelled())
             self.assertTrue(call2.cancelled())
 
+    async def test_close_stream_stream_with_cancelled_reader(self):
+        channel = aio.insecure_channel(
+            self._server_target,
+            options=[("grpc.use_local_subchannel_pool", 1)],
+        )
+        stub = test_pb2_grpc.TestServiceStub(channel)
+        call = stub.FullDuplexCall()
+
+        async def reader():
+            while True:
+                msg = await call.read()
+                if msg == aio.EOF:
+                    break
+
+        reader_task = asyncio.create_task(reader())
+        await asyncio.sleep(0)
+
+        # Fire-and-forget cancellation followed immediately by channel close
+        # while the reader task still holds a reference to the stream.
+        reader_task.cancel()
+        await channel.close(grace=0)
+
+        self.assertTrue(call.cancelled())
+        # Repeated cancel after the Core call ref has been released must be a no-op.
+        call.cancel()
+        try:
+            await reader_task
+        except (asyncio.CancelledError, grpc.RpcError):
+            pass
+
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.DEBUG)
