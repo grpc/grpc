@@ -49,11 +49,22 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<SliceBuffer> ZlibBody(
   int r = Z_STREAM_END;  // Do not fail on an empty input.
   int flush;
   size_t i;
-  uint32_t remaining_output_size = max_output_size.value_or(UINT32_MAX);
+  // Output budget. It sits one byte above max_output_size so that zlib always
+  // has somewhere to write the first byte past the limit, which is what the
+  // check below keys off.
+  uint32_t remaining_output_size = UINT32_MAX;
+  if (max_output_size.has_value() && *max_output_size < UINT32_MAX) {
+    remaining_output_size = *max_output_size + 1;
+  }
   SliceBuffer output_sb;
   const uInt uint_max = ~uInt{0};
   auto outbuf = MutableSlice::CreateUninitialized(
       std::min<uint32_t>(remaining_output_size, OUTPUT_BLOCK_SIZE));
+  // Charge the first block like every other one. Leaving it uncharged handed
+  // each call an extra OUTPUT_BLOCK_SIZE bytes of output beyond the limit.
+  if (max_output_size.has_value()) {
+    remaining_output_size -= outbuf.length();
+  }
 
   GRPC_CHECK(outbuf.length() <= uint_max);
   zs->avail_out = static_cast<uInt>(outbuf.length());
@@ -76,8 +87,7 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<SliceBuffer> ZlibBody(
         output_sb.AppendIndexed(Slice(std::move(outbuf)));
         outbuf = MutableSlice::CreateUninitialized(
             std::min<uint32_t>(remaining_output_size, OUTPUT_BLOCK_SIZE));
-        // Update remaining output size to reflect the size of the slice we just
-        // filled with compressed / decompressed data.
+        // Charge the block that was just allocated against the budget.
         if (max_output_size.has_value()) {
           remaining_output_size -= outbuf.length();
         }

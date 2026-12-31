@@ -171,6 +171,31 @@ TEST(MessageCompressTest, MaxOutputSizeExceeded) {
                                        "Decompressed message larger than max"));
 }
 
+TEST(MessageCompressTest, MaxOutputSizeIsExact) {
+  grpc_core::SliceBuffer input;
+
+  input.Append(grpc_core::Slice(create_test_value(ONE_KB_A)));
+
+  grpc_core::ExecCtx exec_ctx;
+
+  auto compressed = grpc_core::MessageCompress(GRPC_COMPRESS_GZIP, input);
+  ASSERT_TRUE(compressed.has_value());
+
+  // A message that is exactly as big as the allowed max output size still
+  // decompresses.
+  auto exact =
+      grpc_core::MessageDecompress(GRPC_COMPRESS_GZIP, *compressed, 1024);
+  ASSERT_TRUE(exact.ok()) << exact.status();
+  EXPECT_EQ(exact->Length(), 1024);
+
+  // One byte over the allowed max output size is rejected, even though the
+  // overshoot is smaller than one output block.
+  auto too_big =
+      grpc_core::MessageDecompress(GRPC_COMPRESS_GZIP, *compressed, 1023);
+  EXPECT_EQ(too_big.status(), absl::ResourceExhaustedError(
+                                  "Decompressed message larger than max"));
+}
+
 TEST(MessageCompressTest, BadDecompressionDataCrc) {
   grpc_core::SliceBuffer input;
   size_t idx;
