@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-licenses(["notice"])
-
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+licenses(["notice"])
 
 cc_library(
     name = "inja",
