@@ -38,6 +38,7 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 
 namespace grpc_event_engine::experimental {
 
@@ -61,14 +62,18 @@ class WorkStealingThreadPool final : public ThreadPool {
 #endif  // GRPC_ENABLE_FORK_SUPPORT
 
  private:
+  friend class WorkSignalTest;
+
   // A basic communication mechanism to signal waiting threads that work is
   // available.
   class WorkSignal {
    public:
     void Signal();
     void SignalAll();
-    // Returns whether a timeout occurred.
-    bool WaitWithTimeout(grpc_core::Duration time);
+    // Returns whether a timeout occurred. Skips the wait if stop_waiting()
+    // returns true while holding mu_.
+    bool WaitWithTimeout(grpc_core::Duration time,
+                         absl::FunctionRef<bool()> stop_waiting);
 
    private:
     grpc_core::Mutex mu_;
