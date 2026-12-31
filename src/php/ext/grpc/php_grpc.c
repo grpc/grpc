@@ -42,6 +42,9 @@
 
 ZEND_DECLARE_MODULE_GLOBALS(grpc)
 static PHP_GINIT_FUNCTION(grpc);
+#ifdef PHP_GRPC_ZTS_PLUGIN
+static PHP_RSHUTDOWN_FUNCTION(grpc);
+#endif
 HashTable grpc_persistent_list;
 HashTable grpc_target_upper_bound_map;
 /* {{{ grpc_functions[]
@@ -64,7 +67,11 @@ zend_module_entry grpc_module_entry = {
   PHP_MINIT(grpc),
   PHP_MSHUTDOWN(grpc),
   PHP_RINIT(grpc),
+#ifdef PHP_GRPC_ZTS_PLUGIN
+  PHP_RSHUTDOWN(grpc),
+#else
   NULL,
+#endif
   PHP_MINFO(grpc),
   PHP_GRPC_VERSION,
   PHP_MODULE_GLOBALS(grpc),
@@ -251,6 +258,9 @@ void apply_ini_settings(TSRMLS_D) {
  */
 PHP_MINIT_FUNCTION(grpc) {
   REGISTER_INI_ENTRIES();
+#ifdef PHP_GRPC_ZTS_PLUGIN
+  grpc_php_plugin_init();
+#endif
 
   /* Register call error constants */
   /** everything went ok */
@@ -528,6 +538,9 @@ PHP_MINIT_FUNCTION(grpc) {
 /* {{{ PHP_MSHUTDOWN_FUNCTION
  */
 PHP_MSHUTDOWN_FUNCTION(grpc) {
+#ifdef PHP_GRPC_ZTS_PLUGIN
+  grpc_php_plugin_shutdown();
+#endif
   UNREGISTER_INI_ENTRIES();
   // WARNING: This function IS being called by PHP when the extension
   // is unloaded but the logs were somehow suppressed.
@@ -570,6 +583,13 @@ PHP_RINIT_FUNCTION(grpc) {
   return SUCCESS;
 }
 /* }}} */
+
+#ifdef PHP_GRPC_ZTS_PLUGIN
+static PHP_RSHUTDOWN_FUNCTION(grpc) {
+  grpc_php_plugin_request_shutdown();
+  return SUCCESS;
+}
+#endif
 
 /* {{{ PHP_GINIT_FUNCTION
  */
