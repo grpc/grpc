@@ -35,4 +35,3 @@ RUN python3.10 -m pip install coverage
 
 {% include "../../cmake.include" %}
 {% include "../../ccache.include" %}
-

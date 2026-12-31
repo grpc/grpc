@@ -35,6 +35,7 @@ If Not "%RUN_TESTS_FLAGS%"=="%RUN_TESTS_FLAGS:csharp=%" (
 @rem if RUN_TESTS_FLAGS contains the string "python", make sure python deps are installed.
 If Not "%RUN_TESTS_FLAGS%"=="%RUN_TESTS_FLAGS:python=%" (
     set PREPARE_BUILD_INSTALL_DEPS_PYTHON=true
+    set PREPARE_BUILD_INSTALL_DEPS_PYTHON_BASIC_TESTS=true
 )
 call tools/internal_ci/helper_scripts/prepare_build_windows.bat || exit /b 1
 

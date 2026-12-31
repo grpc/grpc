@@ -14,6 +14,7 @@
 
 #include "metadata_for_wrapped_languages.h"
 
+#include <algorithm>
 #include <fstream>
 #include <initializer_list>
 #include <optional>
@@ -393,8 +394,34 @@ void AddSupportedBazelVersions(nlohmann::json& config) {
 void ExpandSupportedPythonVersions(nlohmann::json& config) {
   auto& settings = config["settings"];
   const auto& supported_python_versions = settings["supported_python_versions"];
+  CHECK(supported_python_versions.is_array() &&
+        !supported_python_versions.empty())
+      << "settings.supported_python_versions must be a non-empty list";
   settings["min_python_version"] = supported_python_versions.front();
   settings["max_python_version"] = supported_python_versions.back();
+
+  // A stable ABI (abi3) wheel built for CPython 3.X works on 3.X and every
+  // later version, so the oldest supported version always needs one. The list
+  // must also be in the same (ascending) order as supported_python_versions.
+  const auto& stable_abi_python_versions =
+      settings["stable_abi_python_versions"];
+  CHECK(stable_abi_python_versions.is_array() &&
+        !stable_abi_python_versions.empty())
+      << "settings.stable_abi_python_versions must be a non-empty list";
+  CHECK(stable_abi_python_versions.front() == supported_python_versions.front())
+      << "settings.stable_abi_python_versions must start with the minimum "
+         "supported Python version "
+      << supported_python_versions.front();
+  auto last_found = supported_python_versions.begin();
+  for (const auto& version : stable_abi_python_versions) {
+    auto found =
+        std::find(last_found, supported_python_versions.end(), version);
+    CHECK(found != supported_python_versions.end())
+        << "Python " << version
+        << " in settings.stable_abi_python_versions is either not listed in "
+           "settings.supported_python_versions or out of order";
+    last_found = std::next(found);
+  }
 }
 }  // namespace
 

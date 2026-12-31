@@ -16,6 +16,13 @@ settings:
   '#12': Protobuf Upgrade
   '#13': IMPORTANT! We need to update 'protobuf_version' manually when upgrading protobuf.
   '#14': The versions below can be retrieved from third_party/protobuf/version.json.
+  '#15': ===
+  '#16': Python versions
+  '#17': supported_python_versions lists every CPython version gRPC Python supports
+    and tests against.
+  '#18': stable_abi_python_versions lists the CPython versions used to build Cython
+    stable ABI (abi3) wheels. It must be a subset of supported_python_versions, in
+    the same order, and start with the minimum supported version.
   core_version: 59.0.0
   csharp_major_version: 2
   g_stands_for: garfield
@@ -23,6 +30,9 @@ settings:
     csharp: 3.35.1
     objectivec: 5.35.1
     python: 7.35.1
+  stable_abi_python_versions:
+  - '3.10'
+  - '3.12'
   supported_python_versions:
   - '3.10'
   - '3.11'

@@ -1,3 +1,5 @@
+# type: ignore
+
 #!/usr/bin/env python3
 # Copyright 2016 gRPC authors.
 #
@@ -12,8 +14,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Definition of targets to build artifacts."""
 
+
+"""Definition of targets to build artifacts."""
 import os.path
 import random
 import string
@@ -21,6 +24,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(".."))
 import python_utils.jobset as jobset
+import python_utils.python_versions as python_versions
 
 _LATEST_MANYLINUX = "manylinux2014"
 
@@ -419,6 +423,48 @@ def _reorder_targets_for_build_speed(targets):
     )
 
 
+def _stable_abi_python_artifacts():
+    """Python artifacts for each of python_versions.STABLE_ABI_PYTHON_VERSIONS.
+
+    The versions are configured in build_handwritten.yaml.
+    """
+    linux_platforms = [
+        ("manylinux2014", "x64"),
+        ("manylinux2014", "x86"),
+        ("manylinux2014", "aarch64"),
+        ("linux_extra", "armv7"),
+        ("musllinux_1_2", "x64"),
+        ("musllinux_1_2", "x86"),
+        ("musllinux_1_2", "aarch64"),
+    ]
+    versions = python_versions.STABLE_ABI_PYTHON_VERSIONS
+    # "3.10" -> "310"
+    nodot_versions = [version.replace(".", "") for version in versions]
+    artifacts = []
+    for platform, arch in linux_platforms:
+        for nodot in nodot_versions:
+            artifacts.append(
+                PythonArtifact(
+                    platform, arch, f"cp{nodot}-cp{nodot}", presubmit=True
+                )
+            )
+    for version in versions:
+        artifacts.append(
+            PythonArtifact("macos", "x64", f"python{version}", presubmit=True)
+        )
+    for nodot in nodot_versions:
+        artifacts.append(
+            PythonArtifact(
+                "windows", "x86", f"Python{nodot}_32bit", presubmit=True
+            )
+        )
+    for nodot in nodot_versions:
+        artifacts.append(
+            PythonArtifact("windows", "x64", f"Python{nodot}", presubmit=True)
+        )
+    return artifacts
+
+
 def targets():
     """Gets list of supported targets"""
     return _reorder_targets_for_build_speed(
@@ -431,94 +477,7 @@ def targets():
             ),  # builds universal binary (x64 + arm64)
             ProtocArtifact("windows", "x64", presubmit=True),
             ProtocArtifact("windows", "x86", presubmit=True),
-            PythonArtifact(
-                "manylinux2014", "x64", "cp310-cp310", presubmit=True
-            ),
-            PythonArtifact("manylinux2014", "x64", "cp311-cp311"),
-            PythonArtifact("manylinux2014", "x64", "cp312-cp312"),
-            PythonArtifact("manylinux2014", "x64", "cp313-cp313"),
-            PythonArtifact("manylinux2014", "x64", "cp314-cp314"),
-            PythonArtifact(
-                "manylinux2014", "x64", "cp315-cp315", presubmit=True
-            ),
-            PythonArtifact(
-                "manylinux2014", "x86", "cp310-cp310", presubmit=True
-            ),
-            PythonArtifact("manylinux2014", "x86", "cp311-cp311"),
-            PythonArtifact("manylinux2014", "x86", "cp312-cp312"),
-            PythonArtifact("manylinux2014", "x86", "cp313-cp313"),
-            PythonArtifact("manylinux2014", "x86", "cp314-cp314"),
-            PythonArtifact(
-                "manylinux2014", "x86", "cp315-cp315", presubmit=True
-            ),
-            PythonArtifact(
-                "manylinux2014", "aarch64", "cp310-cp310", presubmit=True
-            ),
-            PythonArtifact("manylinux2014", "aarch64", "cp311-cp311"),
-            PythonArtifact("manylinux2014", "aarch64", "cp312-cp312"),
-            PythonArtifact("manylinux2014", "aarch64", "cp313-cp313"),
-            PythonArtifact("manylinux2014", "aarch64", "cp314-cp314"),
-            PythonArtifact(
-                "manylinux2014", "aarch64", "cp315-cp315", presubmit=True
-            ),
-            PythonArtifact(
-                "linux_extra", "armv7", "cp310-cp310", presubmit=True
-            ),
-            PythonArtifact("linux_extra", "armv7", "cp311-cp311"),
-            PythonArtifact("linux_extra", "armv7", "cp312-cp312"),
-            PythonArtifact("linux_extra", "armv7", "cp313-cp313"),
-            PythonArtifact("linux_extra", "armv7", "cp314-cp314"),
-            PythonArtifact(
-                "linux_extra", "armv7", "cp315-cp315", presubmit=True
-            ),
-            PythonArtifact(
-                "musllinux_1_2", "x64", "cp310-cp310", presubmit=True
-            ),
-            PythonArtifact("musllinux_1_2", "x64", "cp311-cp311"),
-            PythonArtifact("musllinux_1_2", "x64", "cp312-cp312"),
-            PythonArtifact("musllinux_1_2", "x64", "cp313-cp313"),
-            PythonArtifact("musllinux_1_2", "x64", "cp314-cp314"),
-            PythonArtifact(
-                "musllinux_1_2", "x64", "cp315-cp315", presubmit=True
-            ),
-            PythonArtifact(
-                "musllinux_1_2", "x86", "cp310-cp310", presubmit=True
-            ),
-            PythonArtifact("musllinux_1_2", "x86", "cp311-cp311"),
-            PythonArtifact("musllinux_1_2", "x86", "cp312-cp312"),
-            PythonArtifact("musllinux_1_2", "x86", "cp313-cp313"),
-            PythonArtifact("musllinux_1_2", "x86", "cp314-cp314"),
-            PythonArtifact(
-                "musllinux_1_2", "x86", "cp315-cp315", presubmit=True
-            ),
-            PythonArtifact(
-                "musllinux_1_2", "aarch64", "cp310-cp310", presubmit=True
-            ),
-            PythonArtifact("musllinux_1_2", "aarch64", "cp311-cp311"),
-            PythonArtifact("musllinux_1_2", "aarch64", "cp312-cp312"),
-            PythonArtifact("musllinux_1_2", "aarch64", "cp313-cp313"),
-            PythonArtifact("musllinux_1_2", "aarch64", "cp314-cp314"),
-            PythonArtifact(
-                "musllinux_1_2", "aarch64", "cp315-cp315", presubmit=True
-            ),
-            PythonArtifact("macos", "x64", "python3.10", presubmit=True),
-            PythonArtifact("macos", "x64", "python3.11"),
-            PythonArtifact("macos", "x64", "python3.12"),
-            PythonArtifact("macos", "x64", "python3.13"),
-            PythonArtifact("macos", "x64", "python3.14"),
-            PythonArtifact("macos", "x64", "python3.15", presubmit=True),
-            PythonArtifact("windows", "x86", "Python310_32bit", presubmit=True),
-            PythonArtifact("windows", "x86", "Python311_32bit"),
-            PythonArtifact("windows", "x86", "Python312_32bit"),
-            PythonArtifact("windows", "x86", "Python313_32bit"),
-            PythonArtifact("windows", "x86", "Python314_32bit"),
-            PythonArtifact("windows", "x86", "Python315_32bit", presubmit=True),
-            PythonArtifact("windows", "x64", "Python310", presubmit=True),
-            PythonArtifact("windows", "x64", "Python311"),
-            PythonArtifact("windows", "x64", "Python312"),
-            PythonArtifact("windows", "x64", "Python313"),
-            PythonArtifact("windows", "x64", "Python314"),
-            PythonArtifact("windows", "x64", "Python315", presubmit=True),
+            *_stable_abi_python_artifacts(),
             RubyArtifact("linux", "x86-mingw32", presubmit=True),
             # TODO(weizheyuan, asheshvidyut): Properly install gcc-mingw >= 10
             # (which is required by abseil) and re-enable this test.
