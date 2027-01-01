@@ -15,7 +15,7 @@ interacting with the C core.
 1. Be able to set compression at [channel](#per-channel-settings),
    [call](#per-call-settings) and [message](#per-message-settings) level.
    In principle this API should be based on _compression levels_ as opposed to
-   algorithms. See the discussion [below](#level-vs-algorithms).
+   algorithms. See the discussion [below](#levels-vs-algorithms).
 1. Have unit tests covering [the cases from the
    spec](https://github.com/grpc/grpc/blob/master/doc/compression.md#test-cases).
 1. Interop tests implemented and passing on Jenkins. The two relevant interop
