@@ -40,6 +40,8 @@
 #include <memory>
 #include <vector>
 
+#include "absl/strings/string_view.h"
+
 struct grpc_resource_quota;
 
 namespace grpc {
@@ -127,7 +129,7 @@ class ServerBuilder {
   /// it is successfully bound by BuildAndStart(), 0 otherwise. AddListeningPort
   /// does not modify this pointer.
   ServerBuilder& AddListeningPort(
-      const std::string& addr_uri,
+      absl::string_view addr_uri,
       std::shared_ptr<grpc::ServerCredentials> creds,
       int* selected_port = nullptr);
 
