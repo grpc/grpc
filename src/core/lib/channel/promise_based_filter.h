@@ -1132,10 +1132,10 @@ MakeFilterCall(Derived* derived) {
 // methods have deduced return types (e.g. for FusedFilter types).
 template <typename HookFn, typename HalfCloseFn, typename Derived>
 inline void RunInterceptClientToServerMessage(HookFn, HalfCloseFn,
-                                               FilterCallData<Derived>* call,
-                                               const CallArgs& call_args) {
+                                              FilterCallData<Derived>* call,
+                                              const CallArgs& call_args) {
   InterceptClientToServerMessage<HookFn, HalfCloseFn, Derived>::Run(call,
-                                                                     call_args);
+                                                                    call_args);
 }
 
 template <typename MethodFn, typename Derived>
