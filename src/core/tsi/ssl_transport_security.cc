@@ -1523,6 +1523,7 @@ static tsi_result ssl_ctx_use_engine_private_key(SSL_CTX* context,
   tsi_result result = TSI_OK;
   EVP_PKEY* private_key = nullptr;
   ENGINE* engine = nullptr;
+  bool engine_initialized = false;
   char* engine_name = nullptr;
   // Parse key which is in following format engine:<engine_id>:<key_id>
   do {
@@ -1572,6 +1573,10 @@ static tsi_result ssl_ctx_use_engine_private_key(SSL_CTX* context,
       result = TSI_INVALID_ARGUMENT;
       break;
     }
+    // ENGINE_init() takes a functional reference that must be released with
+    // ENGINE_finish(), independently of the structural reference released by
+    // ENGINE_free().
+    engine_initialized = true;
     private_key = ENGINE_load_private_key(engine, key_id, 0, 0);
     if (private_key == nullptr) {
       LOG(ERROR) << "ENGINE_load_private_key failed";
@@ -1584,8 +1589,11 @@ static tsi_result ssl_ctx_use_engine_private_key(SSL_CTX* context,
       break;
     }
   } while (0);
-  if (engine != nullptr) ENGINE_free(engine);
   if (private_key != nullptr) EVP_PKEY_free(private_key);
+  if (engine != nullptr) {
+    if (engine_initialized) ENGINE_finish(engine);
+    ENGINE_free(engine);
+  }
   if (engine_name != nullptr) gpr_free(engine_name);
   return result;
 }
