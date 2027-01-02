@@ -54,6 +54,7 @@
 #include <openssl/engine.h>
 #endif
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/tls1.h>
 #include <openssl/x509.h>
@@ -1470,6 +1471,14 @@ static tsi_result peer_from_x509(X509* cert, int include_certificate_type,
   return result;
 }
 
+// Returns true if the last PEM_read_bio_* call returned null because there are
+// no more PEM blocks, and false if it found a block that it could not parse.
+static bool IsEndOfPemData() {
+  const auto error = ERR_peek_last_error();
+  return ERR_GET_LIB(error) == ERR_LIB_PEM &&
+         ERR_GET_REASON(error) == PEM_R_NO_START_LINE;
+}
+
 // Loads an in-memory PEM certificate chain into the SSL context.
 static tsi_result ssl_ctx_use_certificate_chain(SSL_CTX* context,
                                                 const char* pem_cert_chain,
@@ -1496,6 +1505,10 @@ static tsi_result ssl_ctx_use_certificate_chain(SSL_CTX* context,
       X509* certificate_authority =
           PEM_read_bio_X509(pem, nullptr, nullptr, const_cast<char*>(""));
       if (certificate_authority == nullptr) {
+        if (!IsEndOfPemData()) {
+          LOG(ERROR) << "Could not parse a certificate in the cert chain.";
+          result = TSI_INVALID_ARGUMENT;
+        }
         ERR_clear_error();
         break;  // Done reading.
       }
@@ -1654,8 +1667,12 @@ static tsi_result x509_store_load_certs(X509_STORE* cert_store,
   while (true) {
     root = PEM_read_bio_X509_AUX(pem, nullptr, nullptr, const_cast<char*>(""));
     if (root == nullptr) {
+      if (!IsEndOfPemData()) {
+        LOG(ERROR) << "Could not parse a root certificate.";
+        result = TSI_INVALID_ARGUMENT;
+      }
       ERR_clear_error();
-      break;  // We're at the end of stream.
+      break;  // We're at the end of stream or at an invalid certificate.
     }
     if (root_names != nullptr) {
       auto* root_subject = X509_get_subject_name(root);

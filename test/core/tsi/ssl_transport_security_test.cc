@@ -1777,6 +1777,79 @@ TEST(SslTransportSecurityTest, DuplicateRootCertificates) {
   tsi_ssl_root_certs_store_destroy(root_store);
 }
 
+// A PEM block with valid delimiters whose contents are not a certificate.
+constexpr absl::string_view kMalformedCert =
+    "-----BEGIN CERTIFICATE-----\n"
+    "bm90IGEgY2VydGlmaWNhdGU=\n"
+    "-----END CERTIFICATE-----\n";
+
+// A PEM block that is cut off before its end line.
+constexpr absl::string_view kTruncatedCert =
+    "-----BEGIN CERTIFICATE-----\n"
+    "bm90IGEgY2VydGlmaWNhdGU=\n";
+
+bool CanLoadRootCerts(absl::string_view pem_roots) {
+  tsi_ssl_root_certs_store* root_store =
+      tsi_ssl_root_certs_store_create(pem_roots);
+  const bool loaded = root_store != nullptr;
+  tsi_ssl_root_certs_store_destroy(root_store);
+  return loaded;
+}
+
+TEST(SslTransportSecurityTest, RootCertificatesWithMalformedEntry) {
+  const std::string ca =
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir, "ca.pem"));
+  const std::string other_ca = GetFileContents(
+      absl::StrCat(kSslTsiTestCredentialsDir, "multi-domain.pem"));
+  // Valid bundles, with and without text that is not part of a PEM block.
+  EXPECT_TRUE(CanLoadRootCerts(ca));
+  EXPECT_TRUE(CanLoadRootCerts(absl::StrCat(ca, other_ca)));
+  EXPECT_TRUE(CanLoadRootCerts(absl::StrCat("# first\n", ca, "\n# last\n\n")));
+  // A malformed entry is rejected wherever it is in the bundle.
+  for (absl::string_view bad : {kMalformedCert, kTruncatedCert}) {
+    EXPECT_FALSE(CanLoadRootCerts(bad));
+    EXPECT_FALSE(CanLoadRootCerts(absl::StrCat(ca, bad)));
+    EXPECT_FALSE(CanLoadRootCerts(absl::StrCat(bad, ca)));
+    EXPECT_FALSE(CanLoadRootCerts(absl::StrCat(ca, bad, other_ca)));
+  }
+}
+
+tsi_result CreateClientFactoryWithCertChain(absl::string_view cert_chain) {
+  const PemKeyCertPair key_cert_pair(
+      GetFileContents(absl::StrCat(kSslTsiTestCredentialsDir,
+                                   "leaf_signed_by_intermediate.key")),
+      cert_chain);
+  tsi_ssl_client_handshaker_options options;
+  options.pem_key_cert_pair = &key_cert_pair;
+  options.skip_server_certificate_verification = true;
+  tsi_ssl_client_handshaker_factory* factory = nullptr;
+  const tsi_result result =
+      tsi_create_ssl_client_handshaker_factory_with_options(&options, &factory);
+  tsi_ssl_client_handshaker_factory_unref(factory);
+  return result;
+}
+
+TEST(SslTransportSecurityTest, CertificateChainWithMalformedEntry) {
+  const std::string leaf = GetFileContents(absl::StrCat(
+      kSslTsiTestCredentialsDir, "leaf_signed_by_intermediate.pem"));
+  const std::string chain = GetFileContents(absl::StrCat(
+      kSslTsiTestCredentialsDir, "leaf_and_intermediate_chain.pem"));
+  // Valid chains, with and without text that is not part of a PEM block.
+  EXPECT_EQ(CreateClientFactoryWithCertChain(leaf), TSI_OK);
+  EXPECT_EQ(CreateClientFactoryWithCertChain(chain), TSI_OK);
+  EXPECT_EQ(CreateClientFactoryWithCertChain(absl::StrCat(chain, "\n# end\n")),
+            TSI_OK);
+  // A malformed entry is rejected wherever it is in the chain.
+  for (absl::string_view bad : {kMalformedCert, kTruncatedCert}) {
+    EXPECT_EQ(CreateClientFactoryWithCertChain(absl::StrCat(bad, leaf)),
+              TSI_INVALID_ARGUMENT);
+    EXPECT_EQ(CreateClientFactoryWithCertChain(absl::StrCat(leaf, bad)),
+              TSI_INVALID_ARGUMENT);
+    EXPECT_EQ(CreateClientFactoryWithCertChain(absl::StrCat(chain, bad)),
+              TSI_INVALID_ARGUMENT);
+  }
+}
+
 TEST(SslTransportSecurityTest, ExtractX509SubjectNames) {
   std::string cert = GetFileContents(
       absl::StrCat(kSslTsiTestCredentialsDir, "multi-domain.pem"));
