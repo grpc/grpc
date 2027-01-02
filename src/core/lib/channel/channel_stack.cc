@@ -94,18 +94,6 @@ grpc_channel_element* grpc_channel_stack_last_element(
   return grpc_channel_stack_element(channel_stack, channel_stack->count - 1);
 }
 
-size_t grpc_channel_stack_filter_instance_number(
-    grpc_channel_stack* channel_stack, grpc_channel_element* elem) {
-  size_t num_found = 0;
-  for (size_t i = 0; i < channel_stack->count; ++i) {
-    grpc_channel_element* element =
-        grpc_channel_stack_element(channel_stack, i);
-    if (element == elem) break;
-    if (element->filter == elem->filter) ++num_found;
-  }
-  return num_found;
-}
-
 grpc_call_element* grpc_call_stack_element(grpc_call_stack* call_stack,
                                            size_t index) {
   return CALL_ELEMS_FROM_STACK(call_stack) + index;
@@ -307,6 +295,9 @@ void grpc_channel_next_get_info(grpc_channel_element* elem,
 
 void grpc_channel_next_op(grpc_channel_element* elem, grpc_transport_op* op) {
   grpc_channel_element* next_elem = elem + 1;
+  GRPC_TRACE_LOG(channel, INFO)
+      << "TRANSPORT OP[" << elem->filter->name << ":" << elem
+      << "]: " << grpc_transport_op_string(op);
   next_elem->filter->start_transport_op(next_elem, op);
 }
 

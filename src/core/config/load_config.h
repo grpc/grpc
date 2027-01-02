@@ -46,6 +46,21 @@ T LoadConfig(const absl::Flag<absl::optional<T>>& flag,
   return LoadConfigFromEnv(environment_variable, default_value);
 }
 
+// Wrapper for double config var flags. Using double directly in ABSL_FLAG
+// links absl::HighPrecision(double) / std::to_chars (~100 KB of lookup tables)
+// into every binary for flag unparsing.
+struct ConfigDoubleFlag {
+  double value = 0.0;
+};
+
+bool AbslParseFlag(absl::string_view text, ConfigDoubleFlag* dst,
+                   std::string* error);
+std::string AbslUnparseFlag(ConfigDoubleFlag val);
+
+double LoadConfig(const absl::Flag<absl::optional<ConfigDoubleFlag>>& flag,
+                  absl::string_view environment_variable,
+                  const absl::optional<double>& override, double default_value);
+
 std::string LoadConfig(const absl::Flag<std::vector<std::string>>& flag,
                        absl::string_view environment_variable,
                        const absl::optional<std::string>& override,

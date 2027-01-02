@@ -16,6 +16,8 @@
 //
 //
 
+#include "src/core/server/xds_server_config_fetcher.h"
+
 #include <grpc/credentials.h>
 #include <grpc/grpc.h>
 #include <grpc/grpc_security.h>
@@ -54,9 +56,6 @@
 #include "src/core/server/server.h"
 #include "src/core/server/server_config_selector.h"
 #include "src/core/server/server_config_selector_filter.h"
-#include "src/core/server/xds_channel_stack_modifier.h"
-#include "src/core/service_config/service_config.h"
-#include "src/core/service_config/service_config_impl.h"
 #include "src/core/util/debug_location.h"
 #include "src/core/util/down_cast.h"
 #include "src/core/util/grpc_check.h"
@@ -101,10 +100,14 @@ using ReadDelayHandle = XdsClient::ReadDelayHandle;
 // annotations and save a bit of memory.
 struct FetcherState final : public RefCounted<FetcherState> {
   RefCountedPtr<GrpcXdsClient> xds_client;
+  RefCountedPtr<XdsResourceNameGenerator> resource_name_generator;
   WorkSerializer work_serializer;
 
-  explicit FetcherState(RefCountedPtr<GrpcXdsClient> xds_client_in)
+  FetcherState(
+      RefCountedPtr<GrpcXdsClient> xds_client_in,
+      RefCountedPtr<XdsResourceNameGenerator> resource_name_generator_in)
       : xds_client(std::move(xds_client_in)),
+        resource_name_generator(std::move(resource_name_generator_in)),
         work_serializer(
             grpc_event_engine::experimental::GetDefaultEventEngine()) {
     GRPC_CHECK(xds_client != nullptr);
@@ -119,8 +122,10 @@ struct FetcherState final : public RefCounted<FetcherState> {
 // listeners from the xDS control plane.
 class XdsServerConfigFetcher final : public ServerConfigFetcher {
  public:
-  XdsServerConfigFetcher(RefCountedPtr<GrpcXdsClient> xds_client,
-                         grpc_server_xds_status_notifier notifier);
+  XdsServerConfigFetcher(
+      RefCountedPtr<GrpcXdsClient> xds_client,
+      grpc_server_xds_status_notifier notifier,
+      RefCountedPtr<XdsResourceNameGenerator> resource_name_generator);
 
   ~XdsServerConfigFetcher() override {
     fetcher_state_.reset(DEBUG_LOCATION, "XdsServerConfigFetcher");
@@ -178,6 +183,8 @@ class XdsServerConfigFetcher::ListenerWatcher final
       RefCountedPtr<ReadDelayHandle> read_delay_handle) override;
 
   const std::string& listening_address() const { return listening_address_; }
+
+  std::string ResourceName() const;
 
  private:
   class XdsConnectionManager;
@@ -334,8 +341,6 @@ class XdsServerConfigFetcher::ListenerWatcher::XdsConnectionManager::
       ABSL_GUARDED_BY(&FetcherState::work_serializer);
 };
 
-namespace {
-
 using FilterInstance =
     std::pair<const XdsHttpFilterFactory*, RefCountedPtr<const FilterConfig>>;
 
@@ -360,8 +365,6 @@ class FilterListBuilder final
   RefCountedPtr<FilterList> filters_;
 };
 
-}  // namespace
-
 // An implementation of ServerConfigSelector that stores parsed xDS filter
 // configs for each route, constructs filter chains for each, and
 // selects the appropriate filter chain for each RPC.
@@ -379,7 +382,7 @@ class XdsServerConfigFetcher::ListenerWatcher::XdsConnectionManager::
   std::unique_ptr<ConnectionState> BuildFilterChains(
       FilterChainBuilder& builder) override;
 
-  absl::StatusOr<CallConfig> GetCallConfig(
+  absl::StatusOr<RefCountedPtr<const FilterChain>> GetCallConfig(
       const ConnectionState* state, grpc_metadata_batch* metadata) override;
 
  private:
@@ -448,20 +451,11 @@ class XdsServerConfigFetcher::ListenerWatcher::XdsConnectionManager::
 
 XdsServerConfigFetcher::XdsServerConfigFetcher(
     RefCountedPtr<GrpcXdsClient> xds_client,
-    grpc_server_xds_status_notifier notifier)
-    : fetcher_state_(MakeRefCounted<FetcherState>(std::move(xds_client))),
+    grpc_server_xds_status_notifier notifier,
+    RefCountedPtr<XdsResourceNameGenerator> resource_name_generator)
+    : fetcher_state_(MakeRefCounted<FetcherState>(
+          std::move(xds_client), std::move(resource_name_generator))),
       serving_status_notifier_(notifier) {}
-
-std::string ListenerResourceName(absl::string_view resource_name_template,
-                                 absl::string_view listening_address) {
-  std::string tmp;
-  if (absl::StartsWith(resource_name_template, "xdstp:")) {
-    tmp = URI::PercentEncodePath(listening_address);
-    listening_address = tmp;
-  }
-  return absl::StrReplaceAll(resource_name_template,
-                             {{"%s", listening_address}});
-}
 
 void XdsServerConfigFetcher::StartWatch(
     std::string listening_address,
@@ -472,20 +466,16 @@ void XdsServerConfigFetcher::StartWatch(
        watcher = std::move(watcher)]()
           ABSL_EXCLUSIVE_LOCKS_REQUIRED(
               &FetcherState::work_serializer) mutable {
-            std::string resource_name = ListenerResourceName(
-                DownCast<const GrpcXdsBootstrap&>(
-                    self->fetcher_state_->xds_client->bootstrap())
-                    .server_listener_resource_name_template(),
-                listening_address);
-            GRPC_TRACE_LOG(xds_server_config_fetcher, INFO)
-                << "[XdsServerConfigFetcher " << self.get()
-                << "]: starting watch for LDS resource " << resource_name;
             ServerConfigFetcher::WatcherInterface* watcher_ptr = watcher.get();
             auto listener_watcher = MakeRefCounted<ListenerWatcher>(
                 self->fetcher_state_.Ref(DEBUG_LOCATION, "ListenerWatcher"),
                 std::move(watcher), self->serving_status_notifier_,
                 listening_address);
             auto* listener_watcher_ptr = listener_watcher.get();
+            std::string resource_name = listener_watcher->ResourceName();
+            GRPC_TRACE_LOG(xds_server_config_fetcher, INFO)
+                << "[XdsServerConfigFetcher " << self.get()
+                << "]: starting watch for LDS resource " << resource_name;
             XdsListenerResourceType::StartWatch(
                 self->fetcher_state_->xds_client.get(), resource_name,
                 std::move(listener_watcher));
@@ -500,18 +490,13 @@ void XdsServerConfigFetcher::CancelWatch(
           ABSL_EXCLUSIVE_LOCKS_REQUIRED(&FetcherState::work_serializer) {
             auto it = self->listener_watchers_.find(watcher);
             if (it == self->listener_watchers_.end()) return;
-            std::string resource_name = ListenerResourceName(
-                DownCast<const GrpcXdsBootstrap&>(
-                    self->fetcher_state_->xds_client->bootstrap())
-                    .server_listener_resource_name_template(),
-                it->second->listening_address());
+            std::string resource_name = it->second->ResourceName();
             GRPC_TRACE_LOG(xds_server_config_fetcher, INFO)
                 << "[XdsServerConfigFetcher " << self.get()
                 << "]: cancelling watch for LDS resource " << resource_name;
             XdsListenerResourceType::CancelWatch(
                 self->fetcher_state_->xds_client.get(), resource_name,
-                it->second,
-                /*delay_unsubscription=*/false);
+                it->second, /*delay_unsubscription=*/false);
             self->listener_watchers_.erase(it);
           });
 }
@@ -536,6 +521,25 @@ XdsServerConfigFetcher::ListenerWatcher::ListenerWatcher(
       << listening_address_;
 }
 
+// Returns true if the listener address matches the address that the
+// server is actually listening on.
+bool ListenerAddressMatches(absl::string_view listener_address,
+                            absl::string_view server_address) {
+  if (listener_address == server_address) return true;
+  absl::string_view listener_host;
+  absl::string_view listener_port;
+  if (!SplitHostPort(listener_address, &listener_host, &listener_port)) {
+    return false;
+  }
+  absl::string_view server_host;
+  absl::string_view server_port;
+  if (!SplitHostPort(server_address, &server_host, &server_port)) {
+    return false;
+  }
+  if (listener_host != server_host) return false;
+  return listener_port == "0" || listener_port == server_port;
+}
+
 void XdsServerConfigFetcher::ListenerWatcher::OnResourceChanged(
     absl::StatusOr<std::shared_ptr<const XdsListenerResource>> listener,
     RefCountedPtr<ReadDelayHandle> read_delay_handle) {
@@ -545,9 +549,9 @@ void XdsServerConfigFetcher::ListenerWatcher::OnResourceChanged(
           ABSL_EXCLUSIVE_LOCKS_REQUIRED(
               &FetcherState::work_serializer) mutable {
             if (!listener.ok()) {
-              self->OnFatalError(absl::Status(
-                  listener.status().code(),
-                  absl::StrCat("LDS resource: ", listener.status().message())));
+              self->OnFatalError(AddMessagePrefix(
+                  absl::StrCat("LDS resource ", self->ResourceName()),
+                  listener.status()));
               return;
             }
             GRPC_TRACE_LOG(xds_server_config_fetcher, INFO)
@@ -559,12 +563,15 @@ void XdsServerConfigFetcher::ListenerWatcher::OnResourceChanged(
                 &(*listener)->listener);
             if (tcp_listener == nullptr) {
               self->OnFatalError(absl::FailedPreconditionError(
-                  "LDS resource is not a TCP listener"));
+                  absl::StrCat("LDS resource ", self->ResourceName(),
+                               " is not a TCP listener")));
               return;
             }
-            if (tcp_listener->address != self->listening_address_) {
+            if (!ListenerAddressMatches(tcp_listener->address,
+                                        self->listening_address_)) {
               self->OnFatalError(absl::FailedPreconditionError(
-                  "Address in LDS update does not match listening address"));
+                  absl::StrCat("LDS resource ", self->ResourceName(),
+                               " address does not match listening address")));
               return;
             }
             if (self->connection_manager_ != nullptr &&
@@ -638,6 +645,24 @@ void XdsServerConfigFetcher::ListenerWatcher::MaybeUpdateConnectionManager(
                 << listening_address_;
     }
   }
+}
+
+std::string XdsServerConfigFetcher::ListenerWatcher::ResourceName() const {
+  if (fetcher_state_->resource_name_generator != nullptr) {
+    return fetcher_state_->resource_name_generator->GetResourceName(
+        listening_address_);
+  }
+  absl::string_view resource_name_template =
+      DownCast<const GrpcXdsBootstrap&>(fetcher_state_->xds_client->bootstrap())
+          .server_listener_resource_name_template();
+  absl::string_view listening_address = listening_address_;
+  std::string tmp;
+  if (absl::StartsWith(resource_name_template, "xdstp:")) {
+    tmp = URI::PercentEncodePath(listening_address);
+    listening_address = tmp;
+  }
+  return absl::StrReplaceAll(resource_name_template,
+                             {{"%s", listening_address}});
 }
 
 //
@@ -815,32 +840,24 @@ const XdsListenerResource::FilterChainData* FindFilterChainDataForSourceType(
             << "\" as socket address: " << source_addr.status();
     return nullptr;
   }
-  // Use kAny only if kSameIporLoopback and kExternal are empty
-  if (source_types_array[static_cast<int>(
-                             XdsListenerResource::FilterChainMap::
-                                 ConnectionSourceType::kSameIpOrLoopback)]
-          .empty() &&
-      source_types_array[static_cast<int>(XdsListenerResource::FilterChainMap::
-                                              ConnectionSourceType::kExternal)]
-          .empty()) {
-    return FindFilterChainDataForSourceIp(
-        source_types_array[static_cast<int>(
-            XdsListenerResource::FilterChainMap::ConnectionSourceType::kAny)],
-        &*source_addr, port);
+  // Use the entry for the connection's source type if it has any filter
+  // chains; otherwise, fall back to the entry for kAny. This matches Envoy's
+  // behavior.
+  using ConnectionSourceType =
+      XdsListenerResource::FilterChainMap::ConnectionSourceType;
+  const ConnectionSourceType connection_source_type =
+      (IsLoopbackIp(&*source_addr) || host == destination_ip)
+          ? ConnectionSourceType::kSameIpOrLoopback
+          : ConnectionSourceType::kExternal;
+  const auto& source_ip_vector =
+      source_types_array[static_cast<int>(connection_source_type)];
+  if (!source_ip_vector.empty()) {
+    return FindFilterChainDataForSourceIp(source_ip_vector, &*source_addr,
+                                          port);
   }
-  if (IsLoopbackIp(&*source_addr) || host == destination_ip) {
-    return FindFilterChainDataForSourceIp(
-        source_types_array[static_cast<int>(
-            XdsListenerResource::FilterChainMap::ConnectionSourceType::
-                kSameIpOrLoopback)],
-        &*source_addr, port);
-  } else {
-    return FindFilterChainDataForSourceIp(
-        source_types_array[static_cast<int>(
-            XdsListenerResource::FilterChainMap::ConnectionSourceType::
-                kExternal)],
-        &*source_addr, port);
-  }
+  return FindFilterChainDataForSourceIp(
+      source_types_array[static_cast<int>(ConnectionSourceType::kAny)],
+      &*source_addr, port);
 }
 
 const XdsListenerResource::FilterChainData* FindFilterChainDataForDestinationIp(
@@ -953,8 +970,7 @@ class XdsServerConfigFetcher::ListenerWatcher::XdsConnectionManager::
     }
   }
 
-  absl::StatusOr<RefCountedPtr<ServerConfigSelector>> Watch(
-      std::shared_ptr<ServerConfigSelectorWatcher> watcher) override {
+  void Watch(std::shared_ptr<ServerConfigSelectorWatcher> watcher) override {
     fetcher_state_->work_serializer.Run(
         [self = WeakRefAsSubclass<XdsServerConfigSelectorProvider>(),
          watcher = std::move(watcher)]()
@@ -963,7 +979,6 @@ class XdsServerConfigFetcher::ListenerWatcher::XdsConnectionManager::
               watcher->OnServerConfigSelectorUpdate(self->config_selector_);
               self->watchers_.insert(std::move(watcher));
             });
-    return nullptr;
   }
 
   void CancelWatch(
@@ -1275,11 +1290,10 @@ XdsServerConfigFetcher::ListenerWatcher::XdsConnectionManager::L4FilterChain::
   return connection_state;
 }
 
-absl::StatusOr<ServerConfigSelector::CallConfig>
+absl::StatusOr<RefCountedPtr<const FilterChain>>
 XdsServerConfigFetcher::ListenerWatcher::XdsConnectionManager::L4FilterChain::
     XdsServerConfigSelector::GetCallConfig(const ConnectionState* state,
                                            grpc_metadata_batch* metadata) {
-  CallConfig call_config;
   if (metadata->get_pointer(HttpPathMetadata()) == nullptr) {
     return absl::InternalError("no path found");
   }
@@ -1314,25 +1328,16 @@ XdsServerConfigFetcher::ListenerWatcher::XdsConnectionManager::L4FilterChain::
   auto it = filter_chains.find(&route);
   if (it == filter_chains.end()) {
     // Should never happen.
-    call_config.filter_chain =
-        absl::InternalError("no filter chain found for route");
-  } else {
-    call_config.filter_chain = it->second;
+    return absl::InternalError("no filter chain found for route");
   }
-  return call_config;
+  return it->second;
 }
 
 }  // namespace
 }  // namespace grpc_core
 
-grpc_server_config_fetcher* grpc_server_config_fetcher_xds_create_legacy(
-    grpc_server_xds_status_notifier notifier, const grpc_channel_args* args);
-
 grpc_server_config_fetcher* grpc_server_config_fetcher_xds_create(
     grpc_server_xds_status_notifier notifier, const grpc_channel_args* args) {
-  if (!grpc_core::IsXdsServerFilterChainPerRouteEnabled()) {
-    return grpc_server_config_fetcher_xds_create_legacy(notifier, args);
-  }
   grpc_core::ExecCtx exec_ctx;
   grpc_core::ChannelArgs channel_args = grpc_core::CoreConfiguration::Get()
                                             .channel_args_preconditioning()
@@ -1349,15 +1354,19 @@ grpc_server_config_fetcher* grpc_server_config_fetcher_xds_create(
     LOG(ERROR) << "Failed to create xds client: " << xds_client.status();
     return nullptr;
   }
-  if (grpc_core::DownCast<const grpc_core::GrpcXdsBootstrap&>(
-          (*xds_client)->bootstrap())
-          .server_listener_resource_name_template()
-          .empty()) {
-    LOG(ERROR) << "server_listener_resource_name_template not provided in "
-                  "bootstrap file.";
-    return nullptr;
+  auto generator =
+      channel_args.GetObjectRef<grpc_core::XdsResourceNameGenerator>();
+  if (generator == nullptr) {
+    if (grpc_core::DownCast<const grpc_core::GrpcXdsBootstrap&>(
+            (*xds_client)->bootstrap())
+            .server_listener_resource_name_template()
+            .empty()) {
+      LOG(ERROR) << "server_listener_resource_name_template not provided in "
+                    "bootstrap file.";
+      return nullptr;
+    }
   }
   return (new grpc_core::XdsServerConfigFetcher(std::move(*xds_client),
-                                                notifier))
+                                                notifier, std::move(generator)))
       ->c_ptr();
 }

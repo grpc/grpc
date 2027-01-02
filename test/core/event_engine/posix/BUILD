@@ -284,6 +284,7 @@ grpc_cc_test(
 grpc_cc_test(
     name = "posix_endpoint_test",
     srcs = ["posix_endpoint_test.cc"],
+    args = ["--grpc_experiments=tcp_rcv_lowat,tcp_frame_size_tuning"],
     external_deps = [
         "absl/log:log",
         "absl/status:statusor",
@@ -497,6 +498,7 @@ grpc_cc_library(
     visibility = ["//visibility:private"],
     deps = [
         "//:event_engine_base_hdrs",
+        "//:gpr",
         "//:gpr_platform",
         "//:grpc++",
         "//src/core:iomgr_port",

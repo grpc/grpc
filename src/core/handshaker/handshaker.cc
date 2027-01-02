@@ -30,6 +30,7 @@
 
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/debug/trace.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/endpoint.h"
 #include "src/core/lib/iomgr/event_engine_shims/endpoint.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
@@ -76,7 +77,7 @@ HandshakeManager::HandshakeManager()
                                                      : nullptr) {}
 
 void HandshakeManager::Add(RefCountedPtr<Handshaker> handshaker) {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   GRPC_TRACE_LOG(handshaker, INFO)
       << "handshake_manager " << this << ": adding handshaker "
       << std::string(handshaker->name()) << " [" << handshaker.get()
@@ -94,7 +95,7 @@ void HandshakeManager::DoHandshake(
   // return from this function, and on_handshake_done might release the
   // last ref to this object.
   auto self = Ref();
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   GRPC_CHECK_EQ(index_, 0u);
   on_handshake_done_ = std::move(on_handshake_done);
   // Construct handshaker args.  These will be passed through all
@@ -133,7 +134,7 @@ void HandshakeManager::DoHandshake(
 }
 
 void HandshakeManager::Shutdown(absl::Status error) {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   if (!is_shutdown_) {
     GRPC_CHANNELZ_LOG(args_.trace_node) << "Shutdown called: " << error;
     is_shutdown_ = true;
@@ -162,7 +163,14 @@ void HandshakeManager::CallNextHandshakerLocked(absl::Status error) {
   // callback.
   if (!error.ok() || is_shutdown_ || args_.exit_early ||
       index_ == handshakers_.size()) {
-    if (error.ok() && is_shutdown_) {
+    // If the last handshaker already succeeded, preserve its OkStatus() result
+    // instead of converting it to a shutdown error (callers must already handle
+    // OkStatus() racing with Shutdown() due to the async hop below).  Still
+    // fail if index_ == 0 (Shutdown() called before DoHandshake() with an empty
+    // handshaker list).
+    if (error.ok() && is_shutdown_ &&
+        (!IsServerConnectionManagementEnabled() || index_ == 0 ||
+         index_ < handshakers_.size())) {
       error = GRPC_ERROR_CREATE("handshaker shutdown");
       args_.endpoint.reset();
     }
@@ -197,7 +205,7 @@ void HandshakeManager::CallNextHandshakerLocked(absl::Status error) {
   }
   ++index_;
   handshaker->DoHandshake(&args_, [self = Ref()](absl::Status error) mutable {
-    MutexLock lock(&self->mu_);
+    MutexLock lock(self->mu_);
     self->CallNextHandshakerLocked(std::move(error));
   });
 }

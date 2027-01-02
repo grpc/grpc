@@ -53,7 +53,10 @@
 // *   **Counter:** A metric that only increases. Uses `RegisterCounter` and
 //     `Storage::Increment`.
 // *   **Histogram:** Tracks the distribution of values. Uses
-//     `RegisterHistogram` and `Storage::Increment`.
+//     *   `DoubleHistogram`: for double values.
+//     *   `Int64Histogram`: for int64_t values.
+//     Uses `RegisterInt64Histogram`, `RegisterDoubleHistogram` and
+//     `Storage::Increment`.
 // *   **Gauges:** Metrics that can go up or down, representing a current value.
 //     *   `DoubleGauge`: for double values.
 //     *   `IntGauge`: for int64_t values.
@@ -205,7 +208,6 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/node_hash_map.h"
-#include "absl/functional/any_invocable.h"
 #include "absl/functional/function_ref.h"
 #include "absl/hash/hash.h"
 #include "absl/log/log.h"
@@ -393,9 +395,11 @@ class InstrumentMetadata {
   struct DoubleGaugeShape {};
   struct IntGaugeShape {};
   struct UintGaugeShape {};
-  using HistogramShape = HistogramBuckets;
+  using Int64HistogramShape = Int64HistogramBuckets;
+  using DoubleHistogramShape = DoubleHistogramBuckets;
 
-  using Shape = std::variant<CounterShape, UpDownCounterShape, HistogramShape,
+  using Shape = std::variant<CounterShape, UpDownCounterShape,
+                             Int64HistogramShape, DoubleHistogramShape,
                              DoubleGaugeShape, IntGaugeShape, UintGaugeShape>;
 
   // A description of a metric.
@@ -422,16 +426,23 @@ class InstrumentMetadata {
 class MetricsQuery;
 class MetricsSink;
 
-// OpenTelemetry has no facility to export histogram data in the API (though
-// there is a facility in the SDK). To cover this gap, if we are accessed via
-// the OpenTelemetry API without the SDK being known to gRPC, we register a hook
-// to be called when histogram data is collected.
-// This comes with a relatively sever performance penalty. We'd like to be able
-// to remove this in the future.
-using HistogramCollectionHook = absl::AnyInvocable<void(
-    const InstrumentMetadata::Description* instrument,
-    absl::Span<const std::string> labels, int64_t value)>;
-void RegisterHistogramCollectionHook(HistogramCollectionHook hook);
+// Interface for dispatching push-based metrics to stats plugins that
+// manage their own instrument instances, such as OpenTelemetry histograms.
+//
+// All non-per-call metrics are accumulated in DomainStorage and pulled
+// asynchronously by MetricsQuery. This interface is passed to
+// Storage::Increment() when updates must also be pushed to plugins
+// that manage their own instruments.
+class InstrumentRecorder {
+ public:
+  virtual ~InstrumentRecorder() = default;
+  virtual void RecordHistogram(
+      const InstrumentMetadata::Description* description, int64_t value,
+      absl::Span<const std::string> label_values) = 0;
+  virtual void RecordHistogram(
+      const InstrumentMetadata::Description* description, double value,
+      absl::Span<const std::string> label_values) = 0;
+};
 
 // Defines a scope for collecting metrics, identified by a set of labels of
 // interest. Metric collection via GetStorage+Increment will be filtered
@@ -490,10 +501,6 @@ class CollectionScope : public RefCounted<CollectionScope> {
 };
 
 namespace instrument_detail {
-
-void CallHistogramCollectionHooks(
-    const InstrumentMetadata::Description* instrument,
-    absl::Span<const std::string> labels, int64_t value);
 
 class GaugeStorage {
  public:
@@ -652,9 +659,12 @@ class QueryableDomain {
   const InstrumentMetadata::Description* AllocateUpDownCounter(
       absl::string_view name, absl::string_view description,
       absl::string_view unit);
-  const InstrumentMetadata::Description* AllocateHistogram(
+  const InstrumentMetadata::Description* AllocateInt64Histogram(
       absl::string_view name, absl::string_view description,
-      absl::string_view unit, HistogramBuckets bounds);
+      absl::string_view unit, Int64HistogramBuckets bounds);
+  const InstrumentMetadata::Description* AllocateDoubleHistogram(
+      absl::string_view name, absl::string_view description,
+      absl::string_view unit, DoubleHistogramBuckets bounds);
   const InstrumentMetadata::Description* AllocateDoubleGauge(
       absl::string_view name, absl::string_view description,
       absl::string_view unit);
@@ -807,10 +817,10 @@ class HighContentionBackend final {
   explicit HighContentionBackend(size_t size);
 
   void Add(size_t index, uint64_t amount) {
-    counters_.this_cpu()[index].fetch_add(amount, std::memory_order_relaxed);
+    Counters()[index].fetch_add(amount, std::memory_order_relaxed);
   }
   void Subtract(size_t index, uint64_t amount) {
-    counters_.this_cpu()[index].fetch_sub(amount, std::memory_order_relaxed);
+    Counters()[index].fetch_sub(amount, std::memory_order_relaxed);
   }
   void Increment(size_t index) { Add(index, 1); }
   void Decrement(size_t index) { Subtract(index, 1); }
@@ -818,10 +828,23 @@ class HighContentionBackend final {
   uint64_t Sum(size_t index);
 
  private:
+  using CounterArray =
+      SingleSetPtr<std::atomic<int64_t>,
+                   std::default_delete<std::atomic<int64_t>[]>>;
+
+  std::atomic<int64_t>* Counters() {
+    auto& shard = counters_.this_cpu();
+    auto* counters = shard.Get();
+    if (GPR_UNLIKELY(counters == nullptr)) {
+      counters = shard.Set(new std::atomic<int64_t>[size_]());
+    }
+    return counters;
+  }
+
+  const size_t size_;
   // Since Increments and Decrements can happen on different CPUs, we need to
   // use a int64_t counter. The sum should still be a uint64_t.
-  PerCpu<std::unique_ptr<std::atomic<int64_t>[]>> counters_{
-      PerCpuOptions().SetMaxShards(16)};
+  PerCpu<CounterArray> counters_{PerCpuOptions().SetMaxShards(16)};
 };
 
 // MetricsSink is an interface for accumulating metrics.
@@ -836,10 +859,16 @@ class MetricsSink {
   virtual void UpDownCounter(InstrumentLabelList label_keys,
                              absl::Span<const std::string> label_values,
                              absl::string_view name, uint64_t value) = 0;
-  virtual void Histogram(InstrumentLabelList label_keys,
-                         absl::Span<const std::string> label_values,
-                         absl::string_view name, HistogramBuckets bounds,
-                         absl::Span<const uint64_t> counts) = 0;
+  virtual void Int64Histogram(InstrumentLabelList label_keys,
+                              absl::Span<const std::string> label_values,
+                              absl::string_view name,
+                              Int64HistogramBuckets bounds,
+                              absl::Span<const uint64_t> counts) = 0;
+  virtual void DoubleHistogram(InstrumentLabelList label_keys,
+                               absl::Span<const std::string> label_values,
+                               absl::string_view name,
+                               DoubleHistogramBuckets bounds,
+                               absl::Span<const uint64_t> counts) = 0;
   virtual void DoubleGauge(InstrumentLabelList label_keys,
                            absl::Span<const std::string> label_values,
                            absl::string_view name, double value) = 0;
@@ -877,6 +906,11 @@ class MetricsQuery {
   }
 
   // Runs the query, outputting the results to `sink`.
+  // Counters and histograms are emitted once per distinct (label values,
+  // metric name) pair, summed over every storage reachable from `scope` that
+  // shares those label values (including storages owned by child scopes).
+  // Gauges are emitted once per storage when no label is collapsed, and are
+  // dropped when labels are collapsed.
   void Run(RefCountedPtr<CollectionScope> scope, MetricsSink& sink) const;
 
  private:
@@ -900,7 +934,8 @@ template <typename Shape, typename... Args>
 Shape* GetMemoizedShape(Args&&... args) {
   // Many histograms are created with the same shape, so we try to deduplicate
   // them.
-  using ShapeCache = absl::node_hash_map<std::tuple<Args...>, Shape*>;
+  using ShapeCache =
+      absl::node_hash_map<std::tuple<std::decay_t<Args>...>, Shape*>;
   static ShapeCache* shape_cache = new ShapeCache();
   auto it =
       shape_cache->find(std::forward_as_tuple(std::forward<Args>(args)...));
@@ -909,8 +944,8 @@ Shape* GetMemoizedShape(Args&&... args) {
     shape = it->second;
   } else {
     shape = new Shape(std::forward<Args>(args)...);
-    shape_cache->emplace(std::forward_as_tuple(std::forward<Args>(args)...),
-                         shape);
+    shape_cache->emplace(
+        std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...), shape);
   }
   return shape;
 }
@@ -1007,17 +1042,35 @@ class InstrumentDomainImpl final : public QueryableDomain {
       }
     }
 
-    template <typename Shape>
-    void Increment(const HistogramHandle<Shape>& handle, int64_t value) {
+    // Records a measurement of `value` into the histogram specified by
+    // `handle`.
+    //
+    // `recorder` is a pointer to an InstrumentRecorder (typically obtained via
+    // `stats_plugin_group->GetInstrumentRecorder()`) to push metric updates to
+    // stats plugins like OpenTelemetry that manage their own Histogram storage.
+    // If the histogram is not used by any such plugin, recorder can be set to
+    // nullptr and external pushes will be skipped.
+    template <typename Shape, typename T>
+    void Increment(const HistogramHandle<Shape>& handle, T value,
+                   InstrumentRecorder* recorder) {
       GRPC_DCHECK_EQ(handle.instrument_domain_, domain());
-      CallHistogramCollectionHooks(handle.description_, label(), value);
       backend_.Add(handle.offset_ + handle.shape_->BucketFor(value), 1);
+      if (recorder != nullptr) {
+        if constexpr (std::is_same_v<Shape, LinearDoubleHistogramShape> ||
+                      std::is_same_v<Shape, ExponentialDoubleHistogramShape>) {
+          recorder->RecordHistogram(handle.description_,
+                                    static_cast<double>(value), label());
+        } else {
+          recorder->RecordHistogram(handle.description_,
+                                    static_cast<int64_t>(value), label());
+        }
+      }
     }
 
     uint64_t SumCounter(size_t offset) override { return backend_.Sum(offset); }
     void FillGaugeStorage(GaugeStorage& storage) override {
       GaugeSink sink(storage);
-      MutexLock lock(&gauge_providers_mu_);
+      MutexLock lock(gauge_providers_mu_);
       for (auto* provider : gauge_providers_) {
         provider->PopulateGaugeData(sink);
       }
@@ -1033,12 +1086,12 @@ class InstrumentDomainImpl final : public QueryableDomain {
           backend_(instrument_domain->allocated_counter_slots()) {}
 
     void RegisterGaugeProvider(GaugeProvider* provider) {
-      MutexLock lock(&gauge_providers_mu_);
+      MutexLock lock(gauge_providers_mu_);
       gauge_providers_.push_back(provider);
     }
 
     void UnregisterGaugeProvider(GaugeProvider* provider) {
-      MutexLock lock(&gauge_providers_mu_);
+      MutexLock lock(gauge_providers_mu_);
       gauge_providers_.erase(std::remove(gauge_providers_.begin(),
                                          gauge_providers_.end(), provider),
                              gauge_providers_.end());
@@ -1078,13 +1131,24 @@ class InstrumentDomainImpl final : public QueryableDomain {
   }
 
   template <typename Shape, typename... Args>
-  HistogramHandle<Shape> RegisterHistogram(absl::string_view name,
-                                           absl::string_view description,
-                                           absl::string_view unit,
-                                           Args&&... args) {
+  HistogramHandle<Shape> RegisterInt64Histogram(absl::string_view name,
+                                                absl::string_view description,
+                                                absl::string_view unit,
+                                                Args&&... args) {
     auto* shape = GetMemoizedShape<Shape>(std::forward<Args>(args)...);
     const auto* desc =
-        AllocateHistogram(name, description, unit, shape->bounds());
+        AllocateInt64Histogram(name, description, unit, shape->bounds());
+    return HistogramHandle<Shape>{this, desc, shape};
+  }
+
+  template <typename Shape, typename... Args>
+  HistogramHandle<Shape> RegisterDoubleHistogram(absl::string_view name,
+                                                 absl::string_view description,
+                                                 absl::string_view unit,
+                                                 Args&&... args) {
+    auto* shape = GetMemoizedShape<Shape>(std::forward<Args>(args)...);
+    const auto* desc =
+        AllocateDoubleHistogram(name, description, unit, shape->bounds());
     return HistogramHandle<Shape>{this, desc, shape};
   }
 
@@ -1152,6 +1216,9 @@ class InstrumentDomain {
   template <typename Shape>
   using HistogramHandle =
       instrument_detail::InstrumentHandle<const Shape*, Derived>;
+  template <typename Shape>
+  using DoubleHistogramHandle =
+      instrument_detail::InstrumentHandle<const Shape*, Derived>;
 
   static auto* Domain() {
     static const auto labels = Derived::Labels();
@@ -1212,10 +1279,18 @@ class InstrumentDomain {
   }
 
   template <typename Shape, typename... Args>
-  static auto RegisterHistogram(absl::string_view name,
-                                absl::string_view description,
-                                absl::string_view unit, Args&&... args) {
-    return Domain()->template RegisterHistogram<Shape>(
+  static auto RegisterInt64Histogram(absl::string_view name,
+                                     absl::string_view description,
+                                     absl::string_view unit, Args&&... args) {
+    return Domain()->template RegisterInt64Histogram<Shape>(
+        name, description, unit, std::forward<Args>(args)...);
+  }
+
+  template <typename Shape, typename... Args>
+  static auto RegisterDoubleHistogram(absl::string_view name,
+                                      absl::string_view description,
+                                      absl::string_view unit, Args&&... args) {
+    return Domain()->template RegisterDoubleHistogram<Shape>(
         name, description, unit, std::forward<Args>(args)...);
   }
 

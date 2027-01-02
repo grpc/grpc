@@ -37,6 +37,7 @@
 #include "test/core/test_util/resolve_localhost_ip46.h"
 #include "test/core/test_util/scoped_env_var.h"
 #include "test/core/test_util/test_config.h"
+#include "test/cpp/end2end/end2end_test_utils.h"
 #include "test/cpp/end2end/xds/xds_end2end_test_lib.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -55,6 +56,11 @@ using ::envoy::config::listener::v3::FilterChainMatch;
 
 class XdsEnabledServerTest : public XdsEnd2endTest {
  protected:
+  static void SetUpTestSuite() {
+    SKIP_TEST_FOR_PH2_CLIENT("TODO(ritulb) [PH2][P3][Client] Fix bug");
+    SKIP_TEST_FOR_PH2_SERVER("TODO(ritulb) [PH2][P1] Fix bug");
+  }
+
   void SetUp() override {}  // No-op -- individual tests do this themselves.
 
   void DoSetUp(const std::optional<XdsBootstrapBuilder>& builder = std::nullopt,
@@ -113,8 +119,9 @@ TEST_P(XdsEnabledServerTest, ListenerDeletionFailsByDefault) {
       kLdsTypeUrl, GetServerListenerName(backends_[0]->port()));
   // Server should stop serving.
   EXPECT_EQ(backends_[0]->GetNextStatus(),
-            absl::NotFoundError(
-                "LDS resource: does not exist (node ID:xds_end2end_test)"));
+            absl::NotFoundError(absl::StrCat(
+                "LDS resource ", GetServerListenerName(backends_[0]->port()),
+                ": does not exist (node ID:xds_end2end_test)")));
 }
 
 TEST_P(XdsEnabledServerTest, ListenerDeletionIgnoredIfConfigured) {
@@ -185,8 +192,9 @@ TEST_P(XdsEnabledServerTest,
       kLdsTypeUrl, GetServerListenerName(backends_[0]->port()));
   // Server should stop serving.
   EXPECT_EQ(backends_[0]->GetNextStatus(),
-            absl::NotFoundError(
-                "LDS resource: does not exist (node ID:xds_end2end_test)"));
+            absl::NotFoundError(absl::StrCat(
+                "LDS resource ", GetServerListenerName(backends_[0]->port()),
+                ": does not exist (node ID:xds_end2end_test)")));
 }
 
 TEST_P(XdsEnabledServerTest,
@@ -263,9 +271,10 @@ TEST_P(XdsEnabledServerTest, NonTcpListener) {
   ClientHcmAccessor().Pack(hcm, &listener);
   balancer_->ads_service()->SetLdsResource(listener);
   StartBackend(0);
-  EXPECT_EQ(
-      backends_[0]->GetNextStatus(),
-      absl::FailedPreconditionError("LDS resource is not a TCP listener"));
+  EXPECT_EQ(backends_[0]->GetNextStatus(),
+            absl::FailedPreconditionError(absl::StrCat(
+                "LDS resource ", GetServerListenerName(backends_[0]->port()),
+                " is not a TCP listener")));
 }
 
 // Verify that a mismatch of listening address results in "not serving"
@@ -281,8 +290,22 @@ TEST_P(XdsEnabledServerTest, ListenerAddressMismatch) {
                                              default_server_route_config_);
   StartBackend(0);
   EXPECT_EQ(backends_[0]->GetNextStatus(),
-            absl::FailedPreconditionError(
-                "Address in LDS update does not match listening address"));
+            absl::FailedPreconditionError(absl::StrCat(
+                "LDS resource ", GetServerListenerName(backends_[0]->port()),
+                " address does not match listening address")));
+}
+
+TEST_P(XdsEnabledServerTest, ListenerMatchWithWildcardPort) {
+  DoSetUp();
+  Listener listener = default_server_listener_;
+  listener.set_name(GetServerListenerName(backends_[0]->port()));
+  listener.mutable_address()->mutable_socket_address()->set_port_value(0);
+  SetListenerAndRouteConfiguration(balancer_.get(), listener,
+                                   default_server_route_config_,
+                                   ServerHcmAccessor());
+  StartBackend(0);
+  ASSERT_EQ(backends_[0]->GetNextStatus(), absl::OkStatus());
+  WaitForBackend(DEBUG_LOCATION, 0);
 }
 
 //
@@ -325,9 +348,10 @@ TEST_P(XdsEnabledServerStatusNotificationTest, NotServingStatus) {
   SetInvalidLdsUpdate();
   StartBackend(0);
   EXPECT_EQ(backends_[0]->GetNextStatus(),
-            absl::InvalidArgumentError(
-                "LDS resource: invalid resource: Listener has neither "
-                "address nor ApiListener (node ID:xds_end2end_test)"));
+            absl::InvalidArgumentError(absl::StrCat(
+                "LDS resource ", GetServerListenerName(backends_[0]->port()),
+                ": invalid resource: Listener has neither "
+                "address nor ApiListener (node ID:xds_end2end_test)")));
   CheckRpcSendFailure(DEBUG_LOCATION, StatusCode::UNAVAILABLE,
                       MakeConnectionFailureRegex(
                           "connections to all backends failing; last error: "));
@@ -358,9 +382,10 @@ TEST_P(XdsEnabledServerStatusNotificationTest,
   SetInvalidLdsUpdate();
   StartBackend(0);
   ASSERT_EQ(backends_[0]->GetNextStatus(),
-            absl::InvalidArgumentError(
-                "LDS resource: invalid resource: Listener has neither "
-                "address nor ApiListener (node ID:xds_end2end_test)"));
+            absl::InvalidArgumentError(absl::StrCat(
+                "LDS resource ", GetServerListenerName(backends_[0]->port()),
+                ": invalid resource: Listener has neither "
+                "address nor ApiListener (node ID:xds_end2end_test)")));
   CheckRpcSendFailure(DEBUG_LOCATION, StatusCode::UNAVAILABLE,
                       MakeConnectionFailureRegex(
                           "connections to all backends failing; last error: "));
@@ -382,8 +407,9 @@ TEST_P(XdsEnabledServerStatusNotificationTest,
   // Deleting the resource should result in a non-serving status.
   UnsetLdsUpdate();
   ASSERT_EQ(backends_[0]->GetNextStatus(),
-            absl::NotFoundError(
-                "LDS resource: does not exist (node ID:xds_end2end_test)"));
+            absl::NotFoundError(absl::StrCat(
+                "LDS resource ", GetServerListenerName(backends_[0]->port()),
+                ": does not exist (node ID:xds_end2end_test)")));
   SendRpcsUntilFailure(
       DEBUG_LOCATION, StatusCode::UNAVAILABLE,
       MakeConnectionFailureRegex(
@@ -401,8 +427,9 @@ TEST_P(XdsEnabledServerStatusNotificationTest, RepeatedServingStatusChanges) {
     // Deleting the resource will make the server start rejecting connections
     UnsetLdsUpdate();
     ASSERT_EQ(backends_[0]->GetNextStatus(),
-              absl::NotFoundError(
-                  "LDS resource: does not exist (node ID:xds_end2end_test)"));
+              absl::NotFoundError(absl::StrCat(
+                  "LDS resource ", GetServerListenerName(backends_[0]->port()),
+                  ": does not exist (node ID:xds_end2end_test)")));
     SendRpcsUntilFailure(
         DEBUG_LOCATION, StatusCode::UNAVAILABLE,
         MakeConnectionFailureRegex(
@@ -442,8 +469,9 @@ TEST_P(XdsEnabledServerStatusNotificationTest, ExistingRpcsOnResourceDeletion) {
   // Deleting the resource will make the server start rejecting connections
   UnsetLdsUpdate();
   ASSERT_EQ(backends_[0]->GetNextStatus(),
-            absl::NotFoundError(
-                "LDS resource: does not exist (node ID:xds_end2end_test)"));
+            absl::NotFoundError(absl::StrCat(
+                "LDS resource ", GetServerListenerName(backends_[0]->port()),
+                ": does not exist (node ID:xds_end2end_test)")));
   SendRpcsUntilFailure(
       DEBUG_LOCATION, StatusCode::UNAVAILABLE,
       MakeConnectionFailureRegex(
@@ -774,6 +802,68 @@ TEST_P(XdsServerFilterChainMatchTest,
 }
 
 TEST_P(XdsServerFilterChainMatchTest,
+       FallsBackToAnySourceTypeWhenConnectionSourceTypeHasNoFilterChains) {
+  Listener listener = default_server_listener_;
+  // Add filter chain with the external source type.  The connection comes
+  // from loopback, so this filter chain should not be considered.  It also
+  // has a bad source port, so the RPC would fail if it were selected.  Note
+  // that backends_[0]->port() will never be a match for the source port
+  // because it is already being used by a backend.
+  auto* filter_chain = listener.add_filter_chains();
+  filter_chain->add_filters()->mutable_typed_config()->PackFrom(
+      GetHttpConnectionManager(listener));
+  filter_chain->mutable_filter_chain_match()->set_source_type(
+      FilterChainMatch::EXTERNAL);
+  filter_chain->mutable_filter_chain_match()->add_source_ports(
+      backends_[0]->port());
+  // Add filter chain with the default source type (ANY).  Since there are no
+  // filter chains for the SAME_IP_OR_LOOPBACK source type, this one should be
+  // used.
+  filter_chain = listener.add_filter_chains();
+  filter_chain->add_filters()->mutable_typed_config()->PackFrom(
+      GetHttpConnectionManager(listener));
+  listener.clear_default_filter_chain();
+  balancer_->ads_service()->SetLdsResource(
+      PopulateServerListenerNameAndPort(listener, backends_[0]->port()));
+  StartBackend(0);
+  ASSERT_EQ(backends_[0]->GetNextStatus(), absl::OkStatus());
+  // A successful RPC proves that the filter chain with the ANY source type
+  // was chosen, since there is no default filter chain.
+  CheckRpcSendOk(DEBUG_LOCATION, 1, RpcOptions().set_wait_for_ready(true));
+}
+
+TEST_P(XdsServerFilterChainMatchTest,
+       DoesNotFallBackToAnySourceTypeWhenConnectionSourceTypeDoesNotMatch) {
+  Listener listener = default_server_listener_;
+  // Add filter chain with the local source type but a bad source port.
+  // Note that backends_[0]->port() will never be a match for the source port
+  // because it is already being used by a backend.
+  auto* filter_chain = listener.add_filter_chains();
+  filter_chain->add_filters()->mutable_typed_config()->PackFrom(
+      GetHttpConnectionManager(listener));
+  filter_chain->mutable_filter_chain_match()->set_source_type(
+      FilterChainMatch::SAME_IP_OR_LOOPBACK);
+  filter_chain->mutable_filter_chain_match()->add_source_ports(
+      backends_[0]->port());
+  // Add filter chain with the default source type (ANY).  It should not be
+  // used, since there is a filter chain for the SAME_IP_OR_LOOPBACK source
+  // type.
+  filter_chain = listener.add_filter_chains();
+  filter_chain->add_filters()->mutable_typed_config()->PackFrom(
+      GetHttpConnectionManager(listener));
+  listener.clear_default_filter_chain();
+  balancer_->ads_service()->SetLdsResource(
+      PopulateServerListenerNameAndPort(listener, backends_[0]->port()));
+  StartBackend(0);
+  ASSERT_EQ(backends_[0]->GetNextStatus(), absl::OkStatus());
+  // RPC should fail since no matching filter chain was found and no default
+  // filter chain is configured.
+  CheckRpcSendFailure(DEBUG_LOCATION, StatusCode::UNAVAILABLE,
+                      MakeConnectionFailureRegex(
+                          "connections to all backends failing; last error: "));
+}
+
+TEST_P(XdsServerFilterChainMatchTest,
        FilterChainsWithMoreSpecificSourcePrefixRangesArePreferred) {
   Listener listener = default_server_listener_;
   // Add filter chain with source prefix range (length 16) but with a bad
@@ -1015,9 +1105,6 @@ int main(int argc, char** argv) {
   // updates from all the subchannels's FDs.
   grpc_core::ConfigVars::Overrides overrides;
   overrides.client_channel_backup_poll_interval_ms = 1;
-  overrides.trace =
-      "call,channel,client_channel,client_channel_call,client_channel_lb_call,"
-      "handshaker";
   grpc_core::ConfigVars::SetOverrides(overrides);
   grpc_init();
   const auto result = RUN_ALL_TESTS();

@@ -63,8 +63,7 @@ class ServerCall final : public Call, public DualRefCounted<ServerCall> {
   ServerCall(ClientMetadataHandle client_initial_metadata,
              CallHandler call_handler, ServerInterface* server,
              grpc_completion_queue* cq,
-             grpc_metadata_array* publish_initial_metadata,
-             RefCountedPtr<Arena> parent_arena = nullptr)
+             grpc_metadata_array* publish_initial_metadata)
       : Call(false,
              client_initial_metadata->get(GrpcTimeoutMetadata())
                  .value_or(Timestamp::InfFuture()),
@@ -74,15 +73,22 @@ class ServerCall final : public Call, public DualRefCounted<ServerCall> {
         cq_(cq),
         server_(server) {
     global_stats().IncrementServerCallsCreated();
-    if (parent_arena != nullptr) {
-      auto* parent_ctx = arena()->New<ParentCallContext>();
-      parent_ctx->arena = std::move(parent_arena);
-      arena()->SetContext<ParentCallContext>(parent_ctx);
-    }
     ProcessIncomingInitialMetadata(*client_initial_metadata_stored_);
     PublishMetadataArray(client_initial_metadata_stored_.get(),
                          publish_initial_metadata, false);
     SourceConstructed();
+  }
+
+  ~ServerCall() override {
+    // Call::ParentCall is the arena-allocated child-list state owned by this
+    // ServerCall when it acts as a parent of child calls (lazily created by
+    // Call::GetOrCreateParentCall()). Destroy it explicitly since arena
+    // allocations do not run destructors, matching
+    // FilterStackCall::DestroyCall(). All children hold InternalRef("child")
+    // until after MaybeUnpublishFromParent() unlocks child_list_mu.
+    if (ParentCall* pc = parent_call(); pc != nullptr) {
+      pc->~ParentCall();
+    }
   }
 
   void CancelWithError(grpc_error_handle error) override {
@@ -139,7 +145,27 @@ class ServerCall final : public Call, public DualRefCounted<ServerCall> {
     return gpr_strdup("unknown");
   }
 
-  bool Completed() final { Crash("unimplemented"); }
+  char* GetLocalAddress() override {
+    Slice local_address_slice = GetLocalAddressString();
+    if (!local_address_slice.empty()) {
+      absl::string_view local_address_string_view =
+          local_address_slice.as_string_view();
+      char* local_address_string =
+          static_cast<char*>(gpr_malloc(local_address_string_view.size() + 1));
+      memcpy(local_address_string, local_address_string_view.data(),
+             local_address_string_view.size());
+      local_address_string[local_address_string_view.size()] = '\0';
+      return local_address_string;
+    }
+    return gpr_strdup("unknown");
+  }
+
+  // True once RECV_CLOSE_ON_SERVER has observed completion, matching
+  // FilterStackCall::Completed(). Reuses saw_was_cancelled_ rather than adding
+  // a second atomic flag.
+  bool Completed() final {
+    return saw_was_cancelled_.load(std::memory_order_acquire);
+  }
   bool failed_before_recv_message() const final {
     return call_handler_.WasCancelledPushed();
   }
@@ -180,8 +206,7 @@ class ServerCall final : public Call, public DualRefCounted<ServerCall> {
 grpc_call* MakeServerCall(CallHandler call_handler,
                           ClientMetadataHandle client_initial_metadata,
                           ServerInterface* server, grpc_completion_queue* cq,
-                          grpc_metadata_array* publish_initial_metadata,
-                          RefCountedPtr<Arena> parent_arena);
+                          grpc_metadata_array* publish_initial_metadata);
 
 }  // namespace grpc_core
 

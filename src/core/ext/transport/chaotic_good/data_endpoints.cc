@@ -41,6 +41,7 @@
 #include "src/core/telemetry/default_tcp_tracer.h"
 #include "src/core/telemetry/tcp_tracer.h"
 #include "src/core/util/dump_args.h"
+#include "src/core/util/grpc_check.h"
 #include "src/core/util/latent_see.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/shared_bit_gen.h"
@@ -67,7 +68,7 @@ const uint64_t kSecurityFramePayloadTag = 0;
 // OutputBuffers
 
 void OutputBuffers::Reader::EndReadNext() {
-  mu_.Lock();
+  mu_.lock();
   reading_ = false;
   if (GPR_UNLIKELY(!frames_.empty())) {
     // Cancellation -- we need to return the frames to the output buffer.
@@ -77,19 +78,19 @@ void OutputBuffers::Reader::EndReadNext() {
     auto frames = std::move(frames_);
     frames_.clear();
     send_rate_.DequeueFromReader(output_buffers_->clock_->Now());
-    mu_.Unlock();
+    mu_.unlock();
     for (auto& frame : frames) {
       output_buffers_->Write(frame.payload_tag, std::move(frame.frame));
     }
   } else {
-    mu_.Unlock();
+    mu_.unlock();
   }
 }
 
 Poll<std::vector<OutputBuffers::QueuedFrame>>
 OutputBuffers::Reader::PollReadNext() {
   GRPC_LATENT_SEE_SCOPE("OutputBuffers::PollReadNext");
-  mu_.Lock();
+  mu_.lock();
   while (true) {
     GRPC_LATENT_SEE_SCOPE("OutputBuffers::PollReadNext::loop");
     if (frames_.empty()) {
@@ -99,7 +100,7 @@ OutputBuffers::Reader::PollReadNext() {
         call_wakeup = true;
       }
       waker_ = GetContext<Activity>()->MakeNonOwningWaker();
-      mu_.Unlock();
+      mu_.unlock();
       if (call_wakeup) {
         output_buffers_->WakeupScheduler();
       }
@@ -109,7 +110,7 @@ OutputBuffers::Reader::PollReadNext() {
     auto frames = std::move(frames_);
     frames_.clear();
     send_rate_.DequeueFromReader(output_buffers_->clock_->Now());
-    mu_.Unlock();
+    mu_.unlock();
     output_buffers_->WakeupScheduler(/*async=*/true);
     return std::move(frames);
   }
@@ -118,14 +119,14 @@ OutputBuffers::Reader::PollReadNext() {
 void OutputBuffers::Reader::SetNetworkMetrics(
     const std::optional<SendRate::NetworkSend>& network_send,
     const SendRate::NetworkMetrics& metrics) {
-  mu_.Lock();
+  mu_.lock();
   send_rate_.SetNetworkMetrics(network_send, metrics);
-  mu_.Unlock();
+  mu_.unlock();
   output_buffers_->WakeupScheduler();
 }
 
 channelz::PropertyList OutputBuffers::Reader::ChannelzProperties() {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   return channelz::PropertyList()
       .Set("reading", reading_)
       .Merge(send_rate_.ChannelzProperties())
@@ -159,62 +160,73 @@ void OutputBuffers::AddData(channelz::DataSink sink) {
 }
 
 RefCountedPtr<OutputBuffers::Reader> OutputBuffers::MakeReader(uint32_t id) {
-  MutexLock lock(&mu_reader_data_);
+  MutexLock lock(mu_reader_data_);
   if (readers_.size() <= id) {
     readers_.resize(id + 1);
   }
   RefCountedPtr<Reader>& reader = readers_[id];
-  DCHECK_EQ(reader.get(), nullptr);
+  GRPC_DCHECK_EQ(reader.get(), nullptr);
   reader = MakeRefCounted<Reader>(Ref(), id);
-  num_readers_.fetch_add(1, std::memory_order_relaxed);
+  num_readers_.fetch_add(1, std::memory_order_release);
   return reader;
 }
 
 void OutputBuffers::DestroyReader(uint32_t id) {
-  mu_reader_data_.Lock();
-  RefCountedPtr<Reader> reader = std::move(readers_[id]);
-  DCHECK_NE(reader.get(), nullptr);
-  mu_reader_data_.Unlock();
-  reader->mu_.Lock();
-  reader->reading_ = false;
-  auto waker = std::move(reader->waker_);
-  reader->mu_.Unlock();
+  RefCountedPtr<Reader> reader;
+  {
+    MutexLock lock(mu_reader_data_);
+    reader = std::move(readers_[id]);
+    GRPC_DCHECK_NE(reader.get(), nullptr);
+    num_readers_.fetch_sub(1, std::memory_order_release);
+  }
+  // Mark the reader dropped and take its unsent frames. The wakeup and the
+  // requeue of those frames happen after the lock is released.
+  std::vector<QueuedFrame> frames;
+  Waker waker;
+  {
+    MutexLock lock(reader->mu_);
+    GRPC_CHECK(!reader->dropped_);
+    reader->dropped_ = true;
+    reader->reading_ = false;
+    frames = std::move(reader->frames_);
+    reader->frames_.clear();
+    waker = std::move(reader->waker_);
+  }
   waker.Wakeup();
-  num_readers_.fetch_sub(1, std::memory_order_relaxed);
+  for (auto& frame : frames) {
+    Write(frame.payload_tag, std::move(frame.frame));
+  }
 }
 
 void OutputBuffers::WakeupScheduler(bool async) {
   GRPC_LATENT_SEE_SCOPE("OutputBuffers::WakeupScheduler");
-  auto state = scheduling_state_.load(std::memory_order_acquire);
-  // CAS's here-in need to be acq-rel, so that we get an acquire on failure (at
-  // which point we may be loading a Waker pointer).
-  while (true) {
-    switch (state) {
-      case kSchedulingProcessing:
-        if (!scheduling_state_.compare_exchange_weak(
-                state, kSchedulingWorkAvailable, std::memory_order_acq_rel)) {
-          continue;
-        }
-        return;
-      case kSchedulingWorkAvailable:
-        return;
-      default: {
-        // Idle: value is a pointer to a waker.
-        Waker* waker = reinterpret_cast<Waker*>(state);
-        if (!scheduling_state_.compare_exchange_weak(
-                state, kSchedulingWorkAvailable, std::memory_order_acq_rel)) {
-          continue;
-        }
-        if (async) {
-          waker->WakeupAsync();
-        } else {
-          waker->Wakeup();
-        }
-        delete waker;
-        return;
+  // Every state transitions to kSchedulingWorkAvailable, so a single
+  // unconditional exchange suffices. It must be an acq_rel RMW, never a plain
+  // load:
+  // - release: publishes our frames_queue_ Push to the scheduler.
+  // - RMW: totally orders us against the scheduler's WorkAvailable->Processing
+  //   transition. With a plain load (store-buffering) we may observe
+  //   WorkAvailable while the scheduler's Peek misses our Push, and the
+  //   scheduler goes idle with a frame queued.
+  // - acquire: synchronizes with the scheduler publishing a Waker pointer.
+  const uintptr_t prev_state = scheduling_state_.exchange(
+      kSchedulingWorkAvailable, std::memory_order_acq_rel);
+  switch (prev_state) {
+    case kSchedulingProcessing:
+    case kSchedulingWorkAvailable:
+      return;
+    default: {
+      // Idle: value is a pointer to a waker. The exchange made us its sole
+      // owner.
+      Waker* waker = reinterpret_cast<Waker*>(prev_state);
+      if (async) {
+        waker->WakeupAsync();
+      } else {
+        waker->Wakeup();
       }
+      delete waker;
+      return;
     }
-    LOG(FATAL) << "Unreachable state: " << state;
   }
 }
 
@@ -236,9 +248,12 @@ Poll<Empty> OutputBuffers::SchedulerPollForWork() {
         return Pending{};
       }
       case kSchedulingWorkAvailable: {
-        // No pointer exchange here, no need for barriers.
-        scheduling_state_.store(kSchedulingProcessing,
-                                std::memory_order_relaxed);
+        // Must be an acq_rel RMW (pairs with the RMW in WakeupScheduler): a
+        // relaxed store here can be reordered after the Peek in Schedule().
+        if (!scheduling_state_.compare_exchange_weak(
+                state, kSchedulingProcessing, std::memory_order_acq_rel)) {
+          continue;
+        }
         return Empty{};
       }
       default:
@@ -256,7 +271,7 @@ void OutputBuffers::Schedule() {
   uint64_t queued_tokens = 0;
   {
     GRPC_LATENT_SEE_SCOPE("OutputBuffers::Schedule::CollectData1");
-    MutexLock lock(&mu_reader_data_);
+    MutexLock lock(mu_reader_data_);
     scheduling_data.reserve(readers_.size());
     for (const auto& reader : readers_) {
       scheduling_data.emplace_back(reader);
@@ -275,10 +290,10 @@ void OutputBuffers::Schedule() {
     for (size_t i = 0; i < scheduling_data.size(); ++i) {
       SchedulingData& scheduling = scheduling_data[i];
       if (scheduling.reader == nullptr) continue;
-      scheduling.reader->mu_.Lock();
+      scheduling.reader->mu_.lock();
       auto delivery_data = scheduling.reader->send_rate_.GetDeliveryData(now);
       bool reading = scheduling.reader->reading_;
-      scheduling.reader->mu_.Unlock();
+      scheduling.reader->mu_.unlock();
       scheduler_->AddChannel(i, reading, delivery_data);
     }
   }
@@ -317,12 +332,12 @@ void OutputBuffers::Schedule() {
       if (scheduling.frames.empty()) continue;
       auto& reader = scheduling.reader;
       DCHECK_NE(reader.get(), nullptr);
-      reader->mu_.Lock();
+      reader->mu_.lock();
       if (reader->dropped_) {
         // Frames were assigned to this reader, but it's not allocated anymore.
         auto frames = std::move(scheduling.frames);
         scheduling.frames.clear();
-        reader->mu_.Unlock();
+        reader->mu_.unlock();
         for (auto& frame : frames) {
           Write(frame.payload_tag, std::move(frame.frame));
         }
@@ -334,7 +349,7 @@ void OutputBuffers::Schedule() {
       }
       reader->reading_ = false;
       auto waker = std::move(reader->waker_);
-      reader->mu_.Unlock();
+      reader->mu_.unlock();
       waker.WakeupAsync();
     }
   }
@@ -346,9 +361,9 @@ void OutputBuffers::Write(uint64_t payload_tag,
   GRPC_TRACE_LOG(chaotic_good, INFO)
       << "CHAOTIC_GOOD: " << this
       << " Queue data frame write, payload_tag=" << payload_tag;
-  mu_write_.Lock();
+  mu_write_.lock();
   frames_queue_.Push(QueuedFrame{payload_tag, std::move(output_buffer)});
-  mu_write_.Unlock();
+  mu_write_.unlock();
   WakeupScheduler();
 }
 
@@ -356,10 +371,16 @@ void OutputBuffers::Write(uint64_t payload_tag,
 // SecureFrameQueue
 
 void SecureFrameQueue::Write(SliceBuffer buffer) {
-  ReleasableMutexLock lock(&mu_);
-  uint32_t frame_length = buffer.Length();
+  ReleasableMutexLock lock(mu_);
+  // The frame header only carries a 32 bit payload length: assert instead
+  // of silently truncating, like the other frame serialization sites do.
+  DCHECK_LE(buffer.Length(), std::numeric_limits<uint32_t>::max());
+  uint32_t frame_length = static_cast<uint32_t>(buffer.Length());
   uint32_t frame_padding =
       DataConnectionPadding(frame_length, encode_alignment_);
+  // Mirror the check in Endpoint::ReadLoop: a payload whose length
+  // overflows once alignment padding is added can never be read back.
+  DCHECK_LE(frame_length, std::numeric_limits<uint32_t>::max() - frame_padding);
   uint32_t header_padding = DataConnectionPadding(
       TcpDataFrameHeader::kFrameHeaderSize, encode_alignment_);
   auto slice = MutableSlice::CreateUninitialized(
@@ -385,7 +406,7 @@ void SecureFrameQueue::Write(SliceBuffer buffer) {
 // InputQueues
 
 InputQueue::ReadTicket InputQueue::Read(uint64_t payload_tag) {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   if (!closed_error_.ok()) {
     return ReadTicket(MakeRefCounted<Completion>(payload_tag, closed_error_),
                       nullptr);
@@ -408,52 +429,52 @@ InputQueue::ReadTicket InputQueue::Read(uint64_t payload_tag) {
 void InputQueue::CompleteRead(uint64_t payload_tag, SliceBuffer buffer) {
   GRPC_LATENT_SEE_SCOPE("InputQueue::CompleteRead");
   if (payload_tag == 0) return;
-  mu_.Lock();
+  mu_.lock();
   if (!closed_error_.ok()) {
-    mu_.Unlock();
+    mu_.unlock();
     return;
   }
   if (read_completed_.Set(payload_tag)) {
-    mu_.Unlock();
+    mu_.unlock();
     return;
   }
   auto c = completions_.extract(payload_tag);
   if (!c.empty()) {
     auto& completion = c.mapped();
-    mu_.Unlock();
-    completion->mu.Lock();
+    mu_.unlock();
+    completion->mu.lock();
     completion->result.emplace(std::move(buffer));
     completion->ready = true;
     auto waker = std::move(completion->waker);
-    completion->mu.Unlock();
+    completion->mu.unlock();
     waker.Wakeup();
     return;
   }
   completions_.emplace(
       payload_tag, MakeRefCounted<Completion>(payload_tag, std::move(buffer)));
-  mu_.Unlock();
+  mu_.unlock();
 }
 
 void InputQueue::Cancel(Completion* completion) {
-  mu_.Lock();
+  mu_.lock();
   GRPC_TRACE_LOG(chaotic_good, INFO)
       << "CHAOTIC_GOOD: Cancel payload_tag #" << completion->payload_tag;
   read_completed_.Set(completion->payload_tag);
   auto c = completions_.extract(completion->payload_tag);
   if (!c.empty()) {
     auto& completion = c.mapped();
-    mu_.Unlock();
-    completion->mu.Lock();
+    mu_.unlock();
+    completion->mu.lock();
     auto waker = std::move(completion->waker);
-    completion->mu.Unlock();
+    completion->mu.unlock();
     waker.Wakeup();
   } else {
-    mu_.Unlock();
+    mu_.unlock();
   }
 }
 
 void InputQueue::AddData(channelz::DataSink sink) {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   sink.AddData("input_queue",
                channelz::PropertyList()
                    .Set("read_requested", absl::StrCat(read_requested_))
@@ -462,9 +483,9 @@ void InputQueue::AddData(channelz::DataSink sink) {
 }
 
 void InputQueue::SetClosed(absl::Status status) {
-  mu_.Lock();
+  mu_.lock();
   if (!closed_error_.ok()) {
-    mu_.Unlock();
+    mu_.unlock();
     return;
   }
   if (status.ok()) status = absl::UnavailableError("transport closed");
@@ -473,18 +494,18 @@ void InputQueue::SetClosed(absl::Status status) {
   auto completions = std::move(completions_);
   completions_.clear();
   Waker await_closed = std::move(await_closed_);
-  mu_.Unlock();
+  mu_.unlock();
   await_closed.Wakeup();
   for (auto& [tag, completion] : completions) {
-    completion->mu.Lock();
+    completion->mu.lock();
     if (!completion->ready) {
       completion->result = error_to_propagate;
       completion->ready = true;
       auto waker = std::move(completion->waker);
-      completion->mu.Unlock();
+      completion->mu.unlock();
       waker.Wakeup();
     } else {
-      completion->mu.Unlock();
+      completion->mu.unlock();
     }
   }
 }
@@ -726,7 +747,7 @@ auto Endpoint::PullDataPayload(RefCountedPtr<EndpointContext> ctx) {
               SliceBuffer, std::vector<std::shared_ptr<TcpCallTracer>>>> {
         if (!queued_frames.ok()) return Failure{};
         GRPC_TRACE_LOG(chaotic_good, INFO)
-            << "CHAOTIC_GOOD: " << ctx->reader.get() << " "
+            << "CHAOTIC_GOOD: " << ctx->reader.Get() << " "
             << ResolvedAddressToString(ctx->endpoint->GetPeerAddress())
                    .value_or("peer-unknown")
             << " Write " << queued_frames->size()
@@ -811,7 +832,7 @@ auto Endpoint::WriteLoop(RefCountedPtr<EndpointContext> ctx) {
                now - ctx->last_metrics_update > kMetricsUpdateInterval)) {
             ctx->last_metrics_update = now;
             write_args.set_metrics_sink(metrics_collector->MakeWriteEventSink(
-                buffer.Length(), ctx->reader, std::move(tracers),
+                buffer.Length(), ctx->reader->Ref(), std::move(tracers),
                 ctx->ztrace_collector));
           }
           return Map(
@@ -832,7 +853,7 @@ auto Endpoint::WriteLoop(RefCountedPtr<EndpointContext> ctx) {
                   return FinishWriteBytesToEndpointTrace{id, status};
                 });
                 GRPC_TRACE_LOG(chaotic_good, INFO)
-                    << "CHAOTIC_GOOD: " << ctx->reader.get() << " "
+                    << "CHAOTIC_GOOD: " << ctx->reader.Get() << " "
                     << "Write done to data endpoint #" << ctx->id
                     << " status: " << status;
                 // This acquires the reader lock, but we don't expect too much
@@ -842,7 +863,7 @@ auto Endpoint::WriteLoop(RefCountedPtr<EndpointContext> ctx) {
                 return status;
               });
         },
-        [id = ctx->id, reader = ctx->reader]() -> LoopCtl<absl::Status> {
+        [id = ctx->id, reader = ctx->reader->Ref()]() -> LoopCtl<absl::Status> {
           GRPC_TRACE_LOG(chaotic_good, INFO)
               << "CHAOTIC_GOOD: " << reader.get() << " "
               << "Write done to data endpoint #" << id;
@@ -927,8 +948,7 @@ void Endpoint::ReceiveSecurityFrame(PromiseEndpoint& endpoint,
 }
 
 void Endpoint::AddData(channelz::DataSink sink) {
-  sink.AddData(
-      absl::StrCat("endpoint", ctx_->id),
+  auto properties =
       channelz::PropertyList()
           .Set("now", ctx_->clock->Now())
           .Set("encode_alignment", ctx_->encode_alignment)
@@ -940,8 +960,11 @@ void Endpoint::AddData(channelz::DataSink sink) {
                  }
                  return ctx_->secure_frame_queue->InstantaneousQueuedBytes();
                }())
-          .Set("enable_tracing", ctx_->enable_tracing)
-          .Merge(ctx_->reader->ChannelzProperties()));
+          .Set("enable_tracing", ctx_->enable_tracing);
+  if (auto* reader = ctx_->reader.Get(); reader != nullptr) {
+    properties.Merge(reader->ChannelzProperties());
+  }
+  sink.AddData(absl::StrCat("endpoint", ctx_->id), std::move(properties));
   party_->ExportToChannelz(absl::StrCat("endpoint_party", ctx_->id), sink);
 }
 
@@ -967,7 +990,6 @@ Endpoint::Endpoint(uint32_t id, uint32_t encode_alignment,
   ep_ctx->arena->SetContext(ctx->event_engine.get());
   ep_ctx->clock = clock;
   ep_ctx->transport_ctx = std::move(ctx);
-  ep_ctx->reader = ep_ctx->output_buffers->MakeReader(ep_ctx->id);
   party_ = Party::Make(ep_ctx->arena);
   party_->Spawn(
       "write",
@@ -1028,8 +1050,8 @@ Endpoint::Endpoint(uint32_t id, uint32_t encode_alignment,
                   GetTransportFramingEndpointExtension(*endpoint);
               if (transport_framing_endpoint_extension != nullptr) {
                 transport_framing_endpoint_extension->SetSendFrameCallback(
-                    [ep_ctx](SliceBuffer* data) {
-                      ep_ctx->secure_frame_queue->Write(std::move(*data));
+                    [ep_ctx](SliceBuffer data) {
+                      ep_ctx->secure_frame_queue->Write(std::move(data));
                     });
               }
               auto read_party = Party::Make(ep_ctx->arena);
@@ -1041,9 +1063,27 @@ Endpoint::Endpoint(uint32_t id, uint32_t encode_alignment,
                         << "CHAOTIC_GOOD: read party done: " << status;
                     ep_ctx->input_queues->SetClosed(std::move(status));
                   });
+              // Register reader only after the data connection is established.
+              auto reader = ep_ctx->output_buffers->MakeReader(ep_ctx->id);
+              ep_ctx->reader.Set(reader);
+              // Drop the reader on WriteLoop exit or cancellation.
+              struct ScopedReader {
+                RefCountedPtr<OutputBuffers::Reader> reader;
+                ScopedReader() = delete;
+                explicit ScopedReader(RefCountedPtr<OutputBuffers::Reader> r)
+                    : reader(std::move(r)) {}
+                ScopedReader(const ScopedReader&) = delete;
+                ScopedReader& operator=(const ScopedReader&) = delete;
+                ScopedReader(ScopedReader&&) = default;
+                ScopedReader& operator=(ScopedReader&&) = default;
+                ~ScopedReader() {
+                  if (reader != nullptr) reader->Drop();
+                }
+              };
               return Map(GRPC_LATENT_SEE_PROMISE("DataEndpointWrite",
                                                  WriteLoop(std::move(ep_ctx))),
-                         [read_party, socket_node = std::move(socket_node)](
+                         [read_party, socket_node = std::move(socket_node),
+                          scoped_reader = ScopedReader(std::move(reader))](
                              auto x) { return x; });
             });
       },
@@ -1089,7 +1129,7 @@ void DataEndpoints::AddData(channelz::DataSink sink) {
     int remaining ABSL_GUARDED_BY(mu) = 0;
     Json::Array endpoints ABSL_GUARDED_BY(mu);
   };
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   for (size_t i = 0; i < endpoints_.size(); ++i) {
     endpoints_[i]->AddData(sink);
   }

@@ -28,11 +28,15 @@
 #include "src/core/lib/promise/inter_activity_latch.h"
 #include "src/core/lib/promise/seq.h"
 #include "src/core/util/postmortem_emit.h"
+#include "src/core/util/ref_counted_ptr.h"
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h"
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.pb.h"
 #include "test/core/transport/chaotic_good/test_frame.h"
 #include "test/core/transport/chaotic_good/test_frame.pb.h"
+#include "test/core/transport/util/mock_promise_endpoint.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_format.h"
 
@@ -315,6 +319,69 @@ auto ParseFrameProto(const std::string& proto) {
   return msg;
 }
 
+// Why: a failed write to the control endpoint used to be swallowed. Reads kept
+// working, so the transport never closed and every later frame (for example a
+// server's replies) was stranded until the peer's deadline.
+// What: a control endpoint write error must close the frame transport and
+// reach the sink, even though the control read is still pending.
+TEST(TcpFrameTransportTest, ControlEndpointWriteErrorClosesTransport) {
+  // Setup: one control endpoint whose first write fails and whose read stays
+  // pending until teardown.
+  grpc_tracer_init();
+  auto engine = std::make_shared<FuzzingEventEngine>(
+      FuzzingEventEngine::Options(), fuzzing_event_engine::Actions());
+  util::testing::MockPromiseEndpoint control_endpoint(1234);
+  auto release_read = control_endpoint.ExpectDelayedReadClose(
+      absl::UnavailableError("test done"), engine.get());
+  EXPECT_CALL(*control_endpoint.endpoint, Write)
+      .WillOnce(::testing::WithArgs<0>(
+          [engine](absl::AnyInvocable<void(absl::Status)> on_writable) {
+            engine->Run([on_writable = std::move(on_writable)]() mutable {
+              on_writable(absl::UnavailableError("sendmsg: Broken pipe"));
+            });
+            return false;
+          }));
+  auto node = MakeTestChannelzSocketNode("server");
+  auto transport = MakeOrphanable<TcpFrameTransport>(
+      TcpFrameTransport::Options(),
+      std::move(control_endpoint.promise_endpoint),
+      std::vector<PendingConnection>(),
+      MakeRefCounted<TransportContext>(
+          std::static_pointer_cast<EventEngine>(engine), node));
+  auto arena = SimpleArenaAllocator()->MakeArena();
+  arena->SetContext(static_cast<EventEngine*>(engine.get()));
+  auto party = Party::Make(arena);
+  MpscReceiver<OutgoingFrame> receiver(1024 * 1024);
+  auto sender = receiver.MakeSender();
+  auto sink =
+      MakeRefCounted<TestSink>(absl::Span<const Frame>(), engine.get(), node);
+  transport->Start(party.get(), std::move(receiver), sink);
+
+  // Execution: send one small frame; it goes over the control endpoint.
+  sender.UnbufferedImmediateSend(
+      UntracedOutgoingFrame(chaotic_good::FrameFromTestFrame(ParseFrameProto(
+          R"pb(settings { alignment: 1 supported_features: UNSPECIFIED })pb"))),
+      1);
+  const Timestamp deadline = Timestamp::Now() + Duration::Minutes(5);
+  while (!sink->closed() && Timestamp::Now() < deadline) {
+    engine->Tick();
+  }
+
+  // Verification: the sink saw the write error.
+  ASSERT_TRUE(sink->closed()) << "transport stayed open after a control "
+                                 "endpoint write error";
+  EXPECT_EQ(sink->closed_status().code(), absl::StatusCode::kUnavailable);
+  EXPECT_THAT(sink->closed_status().message(),
+              ::testing::HasSubstr("CONTROL_CHANNEL: "));
+  EXPECT_THAT(sink->closed_status().message(),
+              ::testing::HasSubstr("Broken pipe"));
+
+  // Teardown.
+  release_read();
+  transport.reset();
+  engine->TickUntilIdle();
+}
+
 TEST(TcpFrameTransportTest, CanSendFramesRegression1) {
   std::vector<Frame> send_on_client_frames;
   send_on_client_frames.emplace_back(
@@ -446,6 +513,100 @@ INSTANTIATE_TEST_SUITE_P(
                                 /*server_max_receive_message_length=*/10000,
                                 /*fail_on_client=*/false,
                                 /*num_data_endpoints=*/4}));
+
+// Verifies that TcpFrameTransport with pick_best/max_unwritten_bytes delivers
+// large frames without stranding when one or all data endpoints stay pending.
+TEST(TcpFrameTransportTest, PickBestSkipsPendingDataEndpoints) {
+  for (const bool include_ready_endpoint : {false, true}) {
+    // Setup.
+    grpc_tracer_init();
+    auto engine = std::make_shared<FuzzingEventEngine>(
+        FuzzingEventEngine::Options(), fuzzing_event_engine::Actions());
+    std::vector<PendingConnection> pending_client;
+    std::vector<PendingConnection> pending_server;
+    auto never_ready_client =
+        std::make_shared<InterActivityLatch<absl::StatusOr<PromiseEndpoint>>>();
+    auto never_ready_server =
+        std::make_shared<InterActivityLatch<absl::StatusOr<PromiseEndpoint>>>();
+    pending_client.emplace_back(
+        "stalled", Map(never_ready_client->Wait(),
+                       [never_ready_client](auto x) { return x; }));
+    pending_server.emplace_back(
+        "stalled", Map(never_ready_server->Wait(),
+                       [never_ready_server](auto x) { return x; }));
+    if (include_ready_endpoint) {
+      auto [c_data, s_data] = CreatePendingConnectionPair(engine, 1);
+      pending_client.emplace_back(std::move(c_data));
+      pending_server.emplace_back(std::move(s_data));
+    }
+    auto [c_ctrl, s_ctrl] = CreatePromiseEndpointPair(engine);
+    auto client_node = MakeTestChannelzSocketNode("client");
+    auto server_node = MakeTestChannelzSocketNode("server");
+    TcpFrameTransport::Options options;
+    options.inlined_payload_size_threshold = 64;
+    options.scheduler_config =
+        "pick_best:cmp=outstanding_bytes_and_dequeued_time"
+        ":filter=max_unwritten_bytes:max_unwritten_bytes=8388608";
+
+    auto client_transport = MakeOrphanable<TcpFrameTransport>(
+        options, std::move(c_ctrl), std::move(pending_client),
+        MakeRefCounted<TransportContext>(
+            std::static_pointer_cast<EventEngine>(engine), client_node));
+    auto server_transport = MakeOrphanable<TcpFrameTransport>(
+        options, std::move(s_ctrl), std::move(pending_server),
+        MakeRefCounted<TransportContext>(
+            std::static_pointer_cast<EventEngine>(engine), server_node));
+
+    auto client_arena = SimpleArenaAllocator()->MakeArena();
+    auto server_arena = SimpleArenaAllocator()->MakeArena();
+    client_arena->SetContext(static_cast<EventEngine*>(engine.get()));
+    server_arena->SetContext(static_cast<EventEngine*>(engine.get()));
+    auto client_party = Party::Make(client_arena);
+    auto server_party = Party::Make(server_arena);
+
+    MpscReceiver<OutgoingFrame> client_receiver(1024 * 1024);
+    MpscReceiver<OutgoingFrame> server_receiver(1024 * 1024);
+    auto client_sender = client_receiver.MakeSender();
+
+    std::vector<Frame> send_frames;
+    send_frames.emplace_back(FrameFromTestFrame(ParseFrameProto(R"pb(
+      message { stream_id: 1 all_zeros_length: 4096 }
+    )pb")));
+    send_frames.emplace_back(FrameFromTestFrame(ParseFrameProto(R"pb(
+      message { stream_id: 2 all_zeros_length: 4096 }
+    )pb")));
+
+    auto client_sink = MakeRefCounted<TestSink>(absl::Span<const Frame>{},
+                                                engine.get(), client_node);
+    auto server_sink =
+        MakeRefCounted<TestSink>(send_frames, engine.get(), server_node);
+    client_transport->Start(client_party.get(), std::move(client_receiver),
+                            client_sink);
+    server_transport->Start(server_party.get(), std::move(server_receiver),
+                            server_sink);
+
+    // Execution: send large frames while endpoint 0 remains unconnected.
+    for (const auto& frame : send_frames) {
+      client_sender.UnbufferedImmediateSend(
+          UntracedOutgoingFrame(CopyFrame(frame)), 4096);
+    }
+    const Timestamp deadline = Timestamp::Now() + Duration::Minutes(1);
+    while (!server_sink->done()) {
+      engine->Tick();
+      ASSERT_LT(Timestamp::Now(), deadline)
+          << "Timed out with include_ready_endpoint=" << include_ready_endpoint;
+    }
+
+    // Verification.
+    EXPECT_TRUE(server_sink->done());
+    EXPECT_FALSE(client_sink->closed());
+    EXPECT_FALSE(server_sink->closed());
+
+    client_transport.reset();
+    server_transport.reset();
+    engine->TickUntilIdle();
+  }
+}
 
 }  // namespace
 }  // namespace chaotic_good

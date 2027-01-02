@@ -23,6 +23,7 @@
 #include <grpcpp/server_context.h>
 
 #include <atomic>
+#include <memory>
 
 #include "src/core/util/host_port.h"
 #include "src/proto/grpc/testing/benchmark_service.grpc.pb.h"
@@ -172,6 +173,9 @@ class BenchmarkCallbackServiceImpl final
 class CallbackServer final : public grpc::testing::Server {
  public:
   explicit CallbackServer(const ServerConfig& config) : Server(config) {
+    if (config.use_session()) {
+      LOG(FATAL) << "use_session is no longer supported";
+    }
     std::unique_ptr<ServerBuilder> builder = CreateQpsServerBuilder();
 
     auto port_num = port();

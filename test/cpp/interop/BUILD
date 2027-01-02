@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:grpc_build_system.bzl", "grpc_cc_binary", "grpc_cc_library", "grpc_cc_test", "grpc_package")
 
 licenses(["notice"])
@@ -95,6 +96,28 @@ grpc_cc_binary(
 )
 
 grpc_cc_library(
+    name = "otel_helper_lib",
+    srcs = [
+        "otel_helper.cc",
+    ],
+    hdrs = [
+        "otel_helper.h",
+    ],
+    external_deps = [
+        "absl/flags:flag",
+        "absl/log",
+        "otel/api",
+        "otel/exporters/otlp:otlp_grpc_exporter",
+        "otel/sdk/src/trace",
+        "otel/sdk:headers",
+    ],
+    deps = [
+        "//:grpc++",
+        "//src/cpp/ext/otel:otel_plugin",
+    ],
+)
+
+grpc_cc_library(
     name = "interop_server_lib",
     srcs = [
         "interop_server.cc",
@@ -105,6 +128,7 @@ grpc_cc_library(
         "absl/log:check",
     ],
     deps = [
+        ":otel_helper_lib",
         ":server_helper_lib",
         "//:gpr",
         "//:grpc",
@@ -167,13 +191,17 @@ grpc_cc_library(
     ],
     external_deps = [
         "absl/flags:flag",
+        "absl/flags:parse",
         "absl/log",
+        "absl/status",
     ],
     deps = [
         ":client_helper_lib",
+        ":otel_helper_lib",
         "//:gpr",
         "//:grpc",
         "//:grpc++",
+        "//:grpc++_google_c2p",
         "//test/core/test_util:grpc_test_util",
         "//test/cpp/util:test_config",
     ],
@@ -784,5 +812,30 @@ grpc_cc_library(
         "//src/core:json_args",
         "//src/core:json_object_loader",
         "//src/core:pollset_set",
+    ],
+)
+
+grpc_cc_binary(
+    name = "otlp_collector",
+    srcs = [
+        "otlp_collector.cc",
+    ],
+    external_deps = [
+        "absl/flags:flag",
+        "absl/flags:parse",
+        "absl/log:log",
+        "protobuf",
+        "protobuf_headers",
+    ],
+    tags = [
+        "grpc:broken-internally",
+        "nobuilder",
+    ],
+    deps = [
+        "//:gpr",
+        "//:grpc++",
+        "//:grpc++_config_proto",
+        "@opentelemetry_proto//:trace_service_grpc_cc",
+        "@opentelemetry_proto//:trace_service_proto_cc",
     ],
 )

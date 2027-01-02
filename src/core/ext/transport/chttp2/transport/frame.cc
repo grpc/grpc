@@ -33,9 +33,6 @@
 #include "absl/log/log.h"
 #include "absl/strings/str_cat.h"
 
-// TODO(tjagtap) TODO(akshitpatel): [PH2][P4] : Write micro benchmarks for
-// framing code
-
 using grpc_core::http2::Http2ErrorCode;
 using grpc_core::http2::Http2Status;
 using grpc_core::http2::ValueOrHttp2Status;
@@ -59,7 +56,7 @@ bool IsUnknownSetting(const uint16_t setting_id) {
 
 Http2Status ValidateSettingsValues(
     std::vector<Http2SettingsFrame::Setting>& list) {
-  for (const auto& setting : list) {
+  for (const Http2SettingsFrame::Setting& setting : list) {
     if (GPR_UNLIKELY(setting.id == Http2Settings::kInitialWindowSizeWireId &&
                      setting.value > RFC9113::kMaxSize31Bit)) {
       LOG(ERROR)
@@ -212,6 +209,8 @@ class SerializeExtraBytesRequired {
 };
 
 class SerializeHeaderAndPayload {
+  // TODO(tjagtap) [PH2][P2] : Plumb this with settings.peer().max_frame_size()
+  // to make sure that we never send a bad frame.
  public:
   SerializeHeaderAndPayload(size_t extra_bytes, SliceBuffer& out,
                             SerializeReturn& serialize_return)
@@ -224,7 +223,7 @@ class SerializeHeaderAndPayload {
         << "SerializeHeaderAndPayload Http2DataFrame Type:0 { stream_id:"
         << frame.stream_id << ", end_stream:" << frame.end_stream
         << ", payload_length:" << frame.payload.Length() << "}";
-    auto hdr = extra_bytes_.TakeFirst(kFrameHeaderSize);
+    MutableSlice hdr = extra_bytes_.TakeFirst(kFrameHeaderSize);
     Http2FrameHeader{static_cast<uint32_t>(frame.payload.Length()),
                      static_cast<uint8_t>(FrameType::kData),
                      MaybeFlag(frame.end_stream, kFlagEndStream),
@@ -241,7 +240,7 @@ class SerializeHeaderAndPayload {
         << frame.stream_id << ", end_headers:" << frame.end_headers
         << ", end_stream:" << frame.end_stream
         << ", payload_length:" << frame.payload.Length() << "}";
-    auto hdr = extra_bytes_.TakeFirst(kFrameHeaderSize);
+    MutableSlice hdr = extra_bytes_.TakeFirst(kFrameHeaderSize);
     Http2FrameHeader{
         static_cast<uint32_t>(frame.payload.Length()),
         static_cast<uint8_t>(FrameType::kHeader),
@@ -261,7 +260,7 @@ class SerializeHeaderAndPayload {
                           << ", end_headers:" << frame.end_headers
                           << ", payload_length:" << frame.payload.Length()
                           << "}";
-    auto hdr = extra_bytes_.TakeFirst(kFrameHeaderSize);
+    MutableSlice hdr = extra_bytes_.TakeFirst(kFrameHeaderSize);
     Http2FrameHeader{
         static_cast<uint32_t>(frame.payload.Length()),
         static_cast<uint8_t>(FrameType::kContinuation),
@@ -277,7 +276,7 @@ class SerializeHeaderAndPayload {
     GRPC_HTTP2_FRAME_DLOG
         << "SerializeHeaderAndPayload Http2RstStreamFrame Type:3 { stream_id:"
         << frame.stream_id << ", error_code:" << frame.error_code << "}";
-    auto hdr_and_payload = extra_bytes_.TakeFirst(kFrameHeaderSize + 4);
+    MutableSlice hdr_and_payload = extra_bytes_.TakeFirst(kFrameHeaderSize + 4);
     Http2FrameHeader{4, static_cast<uint8_t>(FrameType::kRstStream), 0,
                      frame.stream_id}
         .Serialize(hdr_and_payload.begin());
@@ -292,14 +291,14 @@ class SerializeHeaderAndPayload {
         << DebugStringSettings(frame.settings) << "] }";
     // Six bytes per setting (u16 id, u32 value)
     const size_t payload_size = 6 * frame.settings.size();
-    auto hdr_and_payload =
+    MutableSlice hdr_and_payload =
         extra_bytes_.TakeFirst(kFrameHeaderSize + payload_size);
     Http2FrameHeader{static_cast<uint32_t>(payload_size),
                      static_cast<uint8_t>(FrameType::kSettings),
                      MaybeFlag(frame.ack, kFlagAck), 0}
         .Serialize(hdr_and_payload.begin());
     size_t offset = kFrameHeaderSize;
-    for (auto& setting : frame.settings) {
+    for (const Http2SettingsFrame::Setting& setting : frame.settings) {
       Write2b(setting.id, hdr_and_payload.begin() + offset);
       Write4b(setting.value, hdr_and_payload.begin() + offset + 2);
       offset += 6;
@@ -311,7 +310,7 @@ class SerializeHeaderAndPayload {
     GRPC_HTTP2_FRAME_DLOG
         << "SerializeHeaderAndPayload Http2PingFrame Type:6 { ack:" << frame.ack
         << ", opaque:" << frame.opaque << "}";
-    auto hdr_and_payload = extra_bytes_.TakeFirst(kFrameHeaderSize + 8);
+    MutableSlice hdr_and_payload = extra_bytes_.TakeFirst(kFrameHeaderSize + 8);
     Http2FrameHeader{8, static_cast<uint8_t>(FrameType::kPing),
                      MaybeFlag(frame.ack, kFlagAck), 0}
         .Serialize(hdr_and_payload.begin());
@@ -320,12 +319,22 @@ class SerializeHeaderAndPayload {
   }
 
   void operator()(Http2GoawayFrame& frame) {
+    // Cap debug data so the serialized GOAWAY payload fits in 24 bits.
+    if (GPR_UNLIKELY(frame.debug_data.length() >
+                     RFC9113::kMaxGoawayDebugDataLength)) {
+      LOG(ERROR) << "Http2GoawayFrame debug_data length ("
+                 << frame.debug_data.length() << ") exceeds max ("
+                 << RFC9113::kMaxGoawayDebugDataLength << "). Truncating.";
+      frame.debug_data =
+          frame.debug_data.TakeSubSlice(0u, RFC9113::kMaxGoawayDebugDataLength);
+    }
     GRPC_HTTP2_FRAME_DLOG
         << "SerializeHeaderAndPayload Http2GoawayFrame Type:7 { last_stream_id:"
         << frame.last_stream_id << ", error_code:" << frame.error_code
         << ", debug_data:" << frame.debug_data.as_string_view() << "}";
-    auto hdr_and_fixed_payload = extra_bytes_.TakeFirst(kFrameHeaderSize + 8);
-    Http2FrameHeader{static_cast<uint32_t>(8 + frame.debug_data.length()),
+    MutableSlice hdr_and_fixed_payload =
+        extra_bytes_.TakeFirst(kFrameHeaderSize + 8);
+    Http2FrameHeader{static_cast<uint32_t>(8u + frame.debug_data.length()),
                      static_cast<uint8_t>(FrameType::kGoaway), 0, 0}
         .Serialize(hdr_and_fixed_payload.begin());
     if (GPR_UNLIKELY(frame.last_stream_id > RFC9113::kMaxStreamId31Bit)) {
@@ -345,7 +354,7 @@ class SerializeHeaderAndPayload {
                              "Type:8 { stream_id:"
                           << frame.stream_id
                           << ", increment:" << frame.increment << "}";
-    auto hdr_and_payload = extra_bytes_.TakeFirst(kFrameHeaderSize + 4);
+    MutableSlice hdr_and_payload = extra_bytes_.TakeFirst(kFrameHeaderSize + 4);
     Http2FrameHeader{4, static_cast<uint8_t>(FrameType::kWindowUpdate), 0,
                      frame.stream_id}
         .Serialize(hdr_and_payload.begin());
@@ -363,7 +372,7 @@ class SerializeHeaderAndPayload {
     GRPC_HTTP2_FRAME_DLOG << "SerializeHeaderAndPayload Http2SecurityFrame "
                              "Type:200 { payload_length:"
                           << frame.payload.Length() << ", payload: redacted}";
-    auto hdr = extra_bytes_.TakeFirst(kFrameHeaderSize);
+    MutableSlice hdr = extra_bytes_.TakeFirst(kFrameHeaderSize);
     Http2FrameHeader{static_cast<uint32_t>(frame.payload.Length()),
                      static_cast<uint8_t>(FrameType::kCustomSecurity), 0, 0}
         .Serialize(hdr.begin());
@@ -381,7 +390,7 @@ class SerializeHeaderAndPayload {
   std::string DebugStringSettings(
       const std::vector<Http2SettingsFrame::Setting>& settings) {
     std::string settings_str;
-    for (const auto& setting : settings) {
+    for (const Http2SettingsFrame::Setting& setting : settings) {
       absl::StrAppend(&settings_str, " {id:", setting.id,
                       ", value:", setting.value, "}");
     }
@@ -532,28 +541,53 @@ ValueOrHttp2Status<Http2Frame> ParseRstStreamFrame(const Http2FrameHeader& hdr,
       Http2RstStreamFrame{hdr.stream_id, Read4b(buffer)});
 }
 
-ValueOrHttp2Status<Http2Frame> ParseSettingsFrame(const Http2FrameHeader& hdr,
-                                                  SliceBuffer& payload) {
+Http2Status ValidateSettingsFrameHeaderFields(const Http2FrameHeader& hdr) {
   if (GPR_UNLIKELY(hdr.stream_id != 0)) {
     return Http2Status::Http2ConnectionError(
         Http2ErrorCode::kProtocolError,
         absl::StrCat(RFC9113::kSettingsStreamIdMustBeZero, hdr.ToString()));
   }
 
-  if (hdr.flags & kFlagAck) {
-    if (GPR_UNLIKELY(payload.Length() != 0)) {
+  if (ExtractFlag(hdr.flags, kFlagAck)) {
+    if (GPR_UNLIKELY(hdr.length != 0)) {
       return Http2Status::Http2ConnectionError(
           Http2ErrorCode::kFrameSizeError,
           absl::StrCat(RFC9113::kSettingsLength0, hdr.ToString()));
     }
-    return ValueOrHttp2Status<Http2Frame>(
-        Http2SettingsFrame{/*ack=*/true, /*settings=*/{}});
+    return Http2Status::Ok();
   }
 
-  if (GPR_UNLIKELY(payload.Length() % 6 != 0)) {
+  if (GPR_UNLIKELY(hdr.length % 6 != 0)) {
     return Http2Status::Http2ConnectionError(
         Http2ErrorCode::kFrameSizeError,
         absl::StrCat(RFC9113::kSettingsLength6x, hdr.ToString()));
+  }
+
+  return Http2Status::Ok();
+}
+
+Http2Status ValidateMaxFrameSize(const Http2FrameHeader& hdr,
+                                 const uint32_t max_frame_size_setting) {
+  if (GPR_UNLIKELY(hdr.length > max_frame_size_setting)) {
+    return Http2Status::Http2ConnectionError(
+        Http2ErrorCode::kFrameSizeError,
+        absl::StrCat(RFC9113::kFrameSizeLargerThanMaxFrameSizeSetting,
+                     ", Current Size = ", hdr.length,
+                     ", Max Size = ", max_frame_size_setting));
+  }
+  return Http2Status::Ok();
+}
+
+ValueOrHttp2Status<Http2Frame> ParseSettingsFrame(const Http2FrameHeader& hdr,
+                                                  SliceBuffer& payload) {
+  Http2Status status = ValidateSettingsFrameHeaderFields(hdr);
+  if (GPR_UNLIKELY(!status.IsOk())) {
+    return status;
+  }
+
+  if (ExtractFlag(hdr.flags, kFlagAck)) {
+    return ValueOrHttp2Status<Http2Frame>(
+        Http2SettingsFrame{/*ack=*/true, /*settings=*/{}});
   }
 
   Http2SettingsFrame frame{/*ack=*/false, /*settings=*/{}};
@@ -709,14 +743,14 @@ std::string Http2FrameHeader::ToString() const {
 SerializeReturn Serialize(absl::Span<Http2Frame> frames, SliceBuffer& out) {
   size_t buffer_needed = 0;
   SerializeReturn serialize_return{/*should_reset_ping_clock=*/false};
-  for (auto& frame : frames) {
+  for (const Http2Frame& frame : frames) {
     // Bytes needed for framing
     buffer_needed += kFrameHeaderSize;
     // Bytes needed for frame payload
     buffer_needed += std::visit(SerializeExtraBytesRequired(), frame);
   }
   SerializeHeaderAndPayload serialize(buffer_needed, out, serialize_return);
-  for (auto& frame : frames) {
+  for (Http2Frame& frame : frames) {
     std::visit(serialize, frame);
   }
 
@@ -824,6 +858,25 @@ void AppendGrpcHeaderToSliceBuffer(SliceBuffer& payload, const uint32_t flags,
   Write4b(length, frame_hdr + 1);
 }
 
+Http2Status ValidateInitialSettingsFrameHeader(
+    const Http2FrameHeader& hdr, const uint32_t max_frame_size_setting,
+    const bool is_client) {
+  const bool is_settings_frame =
+      (hdr.type == static_cast<uint8_t>(FrameType::kSettings) &&
+       !ExtractFlag(hdr.flags, kFlagAck));
+  if (GPR_UNLIKELY(!is_settings_frame)) {
+    return Http2Status::Http2ConnectionError(
+        Http2ErrorCode::kProtocolError,
+        std::string(is_client ? RFC9113::kFirstSettingsFrameClient
+                              : RFC9113::kFirstSettingsFrameServer));
+  }
+  Http2Status status = ValidateMaxFrameSize(hdr, max_frame_size_setting);
+  if (GPR_UNLIKELY(!status.IsOk())) {
+    return status;
+  }
+  return ValidateSettingsFrameHeaderFields(hdr);
+}
+
 Http2Status ValidateFrameHeader(const uint32_t max_frame_size_setting,
                                 const bool incoming_header_in_progress,
                                 const uint32_t incoming_header_stream_id,
@@ -842,24 +895,17 @@ Http2Status ValidateFrameHeader(const uint32_t max_frame_size_setting,
   if (GPR_UNLIKELY(!is_first_settings_processed)) {
     // This check works only because we pause the read loop after reading the
     // first SETTINGS frame.
-    const bool is_settings_frame =
-        (current_frame_header.type ==
-             static_cast<uint8_t>(FrameType::kSettings) &&
-         !ExtractFlag(current_frame_header.flags, kFlagAck));
-    if (GPR_UNLIKELY(!is_settings_frame)) {
-      return Http2Status::Http2ConnectionError(
-          Http2ErrorCode::kProtocolError,
-          std::string(is_client ? RFC9113::kFirstSettingsFrameClient
-                                : RFC9113::kFirstSettingsFrameServer));
+    Http2Status status = ValidateInitialSettingsFrameHeader(
+        current_frame_header, max_frame_size_setting, is_client);
+    if (GPR_UNLIKELY(!status.IsOk())) {
+      return status;
     }
-  }
-
-  if (GPR_UNLIKELY(current_frame_header.length > max_frame_size_setting)) {
-    return Http2Status::Http2ConnectionError(
-        Http2ErrorCode::kFrameSizeError,
-        absl::StrCat(RFC9113::kFrameSizeLargerThanMaxFrameSizeSetting,
-                     ", Current Size = ", current_frame_header.length,
-                     ", Max Size = ", max_frame_size_setting));
+  } else {
+    Http2Status status =
+        ValidateMaxFrameSize(current_frame_header, max_frame_size_setting);
+    if (GPR_UNLIKELY(!status.IsOk())) {
+      return status;
+    }
   }
 
   if (GPR_UNLIKELY(current_frame_header.type ==
@@ -919,7 +965,7 @@ Http2Status ValidateFrameHeader(const uint32_t max_frame_size_setting,
     if (GPR_UNLIKELY(tracker.noop_continuation_frames >=
                      kMaxNoopContinuationFrames)) {
       return Http2Status::Http2ConnectionError(
-          Http2ErrorCode::kInternalError,
+          Http2ErrorCode::kEnhanceYourCalm,
           std::string(GrpcErrors::kTooManyZeroLengthContinuationFrames));
     }
   }
@@ -929,13 +975,11 @@ Http2Status ValidateFrameHeader(const uint32_t max_frame_size_setting,
     tracker.noop_data_frames++;
     if (GPR_UNLIKELY(tracker.noop_data_frames >= kMaxNoopDataFrames)) {
       return Http2Status::Http2ConnectionError(
-          Http2ErrorCode::kInternalError,
+          Http2ErrorCode::kEnhanceYourCalm,
           std::string(GrpcErrors::kTooManyZeroLengthDataFrames));
     }
   }
 
-  // TODO(tjagtap) : [PH2][P2]:Consider validating MAX_CONCURRENT_STREAMS here
-  // for server.
   return Http2Status::Ok();
 }
 }  // namespace grpc_core
@@ -983,5 +1027,13 @@ Payload Size Limits and Chunking
    MUST treat this as a CONNECTION ERROR of type FRAME_SIZE_ERROR. By enforcing
 a hard 16 KB upper bound, we guarantee that the frame will safely fit within any
 compliant peer's single-frame receive buffer without requiring payload chunking.
+
+Frame Count Limits
+
+   The current implementation enforces a limit of 64 incoming SECURITY frames
+   per read cycle (kCurrentCycleMaxSecurityFrames) because SECURITY frames are
+   intended for infrequent transport-level security updates (e.g., periodic key
+   rotation). If a peer exceeds this limit, the endpoint MUST treat this as a
+   CONNECTION ERROR of type ENHANCE_YOUR_CALM.
 
 */

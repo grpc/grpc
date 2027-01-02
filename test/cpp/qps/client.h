@@ -515,6 +515,9 @@ class ClientImpl : public Client {
         std::function<std::unique_ptr<StubType>(std::shared_ptr<Channel>)>
             create_stub,
         int shard) {
+      if (config.use_session()) {
+        LOG(FATAL) << "use_session is no longer supported";
+      }
       ChannelArguments args;
       args.SetInt("shard_to_ensure_no_subchannel_merges", shard);
       set_channel_args(config, &args);
@@ -555,6 +558,7 @@ class ClientImpl : public Client {
       }
       stub_ = create_stub(channel_);
     }
+
     Channel* get_channel() { return channel_.get(); }
     StubType* get_stub() { return stub_.get(); }
     bool is_inproc() { return is_inproc_; }

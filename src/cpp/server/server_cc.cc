@@ -503,11 +503,10 @@ class Server::SyncRequest final : public grpc::internal::CompletionQueueTag {
   SyncRequest(Server* server, grpc::internal::RpcServiceMethod* method)
       : server_(server),
         method_(method),
-        has_request_payload_(
-            method->method_type() == grpc::internal::RpcMethod::NORMAL_RPC ||
-            method->method_type() ==
-                grpc::internal::RpcMethod::SERVER_STREAMING ||
-            method->method_type() == grpc::internal::RpcMethod::SESSION_RPC),
+        has_request_payload_(method->method_type() ==
+                                 grpc::internal::RpcMethod::NORMAL_RPC ||
+                             method->method_type() ==
+                                 grpc::internal::RpcMethod::SERVER_STREAMING),
         cq_(grpc_completion_queue_create_for_pluck(nullptr)) {}
 
   template <class CallAllocation>
@@ -563,11 +562,10 @@ class Server::CallbackRequest final
                   grpc_core::Server::RegisteredCallAllocation* data)
       : server_(server),
         method_(method),
-        has_request_payload_(
-            method->method_type() == grpc::internal::RpcMethod::NORMAL_RPC ||
-            method->method_type() ==
-                grpc::internal::RpcMethod::SERVER_STREAMING ||
-            method->method_type() == grpc::internal::RpcMethod::SESSION_RPC),
+        has_request_payload_(method->method_type() ==
+                                 grpc::internal::RpcMethod::NORMAL_RPC ||
+                             method->method_type() ==
+                                 grpc::internal::RpcMethod::SERVER_STREAMING),
         cq_(cq),
         tag_(this),
         ctx_(server_->context_allocator() != nullptr
@@ -976,7 +974,7 @@ Server::Server(
 
 Server::~Server() {
   {
-    grpc::internal::ReleasableMutexLock lock(&mu_);
+    grpc::internal::ReleasableMutexLock lock(mu_);
     if (started_ && !shutdown_) {
       lock.Release();
       Shutdown();
@@ -1039,7 +1037,6 @@ static grpc_server_register_method_payload_handling PayloadHandlingForMethod(
     grpc::internal::RpcServiceMethod* method) {
   switch (method->method_type()) {
     case grpc::internal::RpcMethod::NORMAL_RPC:
-    case grpc::internal::RpcMethod::SESSION_RPC:
     case grpc::internal::RpcMethod::SERVER_STREAMING:
       return GRPC_SRM_PAYLOAD_READ_INITIAL_BYTE_BUFFER;
     case grpc::internal::RpcMethod::CLIENT_STREAMING:
@@ -1051,7 +1048,7 @@ static grpc_server_register_method_payload_handling PayloadHandlingForMethod(
 
 bool Server::RegisterService(const std::string* addr, grpc::Service* service) {
   bool has_async_methods = service->has_async_methods();
-  if (has_async_methods || service->is_virtual_service_) {
+  if (has_async_methods) {
     GRPC_CHECK_EQ(service->server_, nullptr)
         << "Can only register an asynchronous service against one server.";
     service->server_ = this;
@@ -1149,7 +1146,7 @@ void Server::UnrefWithPossibleNotify() {
                        1, std::memory_order_acq_rel) == 1)) {
     // No refs outstanding means that shutdown has been initiated and no more
     // callback requests are outstanding.
-    grpc::internal::MutexLock lock(&mu_);
+    grpc::internal::MutexLock lock(mu_);
     GRPC_CHECK(shutdown_);
     shutdown_done_ = true;
     shutdown_done_cv_.Signal();
@@ -1248,7 +1245,7 @@ void Server::Start(grpc::ServerCompletionQueue** cqs, size_t num_cqs) {
 }
 
 void Server::ShutdownInternal(gpr_timespec deadline) {
-  grpc::internal::MutexLock lock(&mu_);
+  grpc::internal::MutexLock lock(mu_);
   if (shutdown_) {
     return;
   }
@@ -1328,7 +1325,7 @@ void Server::ShutdownInternal(gpr_timespec deadline) {
 }
 
 void Server::Wait() {
-  grpc::internal::MutexLock lock(&mu_);
+  grpc::internal::MutexLock lock(mu_);
   while (started_ && !shutdown_notified_) {
     shutdown_cv_.Wait(&mu_);
   }
@@ -1374,7 +1371,7 @@ grpc::CompletionQueue* Server::CallbackCQ() {
   }
   // The callback_cq_ wasn't already set, so grab a lock and set it up exactly
   // once for this server.
-  grpc::internal::MutexLock l(&mu_);
+  grpc::internal::MutexLock l(mu_);
   callback_cq = callback_cq_.load(std::memory_order_relaxed);
   if (callback_cq != nullptr) {
     return callback_cq;

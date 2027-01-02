@@ -86,7 +86,8 @@ class RingHashJsonArgs final : public JsonArgs {
   bool IsEnabled(absl::string_view key) const override {
     if (key == "request_hash_header") {
       return IsExperimentEnvVarEnabled(
-          "GRPC_EXPERIMENTAL_RING_HASH_SET_REQUEST_HASH_KEY");
+          "GRPC_EXPERIMENTAL_RING_HASH_SET_REQUEST_HASH_KEY",
+          /*default_value=*/true);
     }
     return true;
   }
@@ -105,7 +106,9 @@ class RingHashLbConfig final : public LoadBalancingPolicy::Config {
   absl::string_view name() const override { return kRingHash; }
   size_t min_ring_size() const { return min_ring_size_; }
   size_t max_ring_size() const { return max_ring_size_; }
-  absl::string_view request_hash_header() const { return request_hash_header_; }
+  const RefCountedStringValue& request_hash_header() const {
+    return request_hash_header_;
+  }
 
   static const JsonLoaderInterface* JsonLoader(const JsonArgs&) {
     static const auto* loader =
@@ -142,7 +145,7 @@ class RingHashLbConfig final : public LoadBalancingPolicy::Config {
  private:
   uint64_t min_ring_size_ = 1024;
   uint64_t max_ring_size_ = 4096;
-  std::string request_hash_header_;
+  RefCountedStringValue request_hash_header_;
 };
 
 //
@@ -230,6 +233,7 @@ class RingHash final : public LoadBalancingPolicy {
     OrphanablePtr<LoadBalancingPolicy> child_policy_;
 
     grpc_connectivity_state connectivity_state_ = GRPC_CHANNEL_IDLE;
+    bool orphaned_ = false;
     absl::Status status_;
     RefCountedPtr<SubchannelPicker> picker_;
   };
@@ -253,34 +257,8 @@ class RingHash final : public LoadBalancingPolicy {
     PickResult Pick(PickArgs args) override;
 
    private:
-    // A fire-and-forget class that schedules endpoint connection attempts
-    // on the control plane WorkSerializer.
-    class EndpointConnectionAttempter final {
-     public:
-      EndpointConnectionAttempter(RefCountedPtr<RingHash> ring_hash,
-                                  RefCountedPtr<RingHashEndpoint> endpoint)
-          : ring_hash_(std::move(ring_hash)), endpoint_(std::move(endpoint)) {
-        // Hop into ExecCtx, so that we're not holding the data plane mutex
-        // while we run control-plane code.
-        GRPC_CLOSURE_INIT(&closure_, RunInExecCtx, this, nullptr);
-        ExecCtx::Run(DEBUG_LOCATION, &closure_, absl::OkStatus());
-      }
-
-     private:
-      static void RunInExecCtx(void* arg, grpc_error_handle /*error*/) {
-        auto* self = static_cast<EndpointConnectionAttempter*>(arg);
-        self->ring_hash_->work_serializer()->Run([self]() {
-          if (!self->ring_hash_->shutdown_) {
-            self->endpoint_->RequestConnectionLocked();
-          }
-          delete self;
-        });
-      }
-
-      RefCountedPtr<RingHash> ring_hash_;
-      RefCountedPtr<RingHashEndpoint> endpoint_;
-      grpc_closure closure_;
-    };
+    void RequestConnectionForEndpoint(
+        const RefCountedPtr<RingHashEndpoint>& endpoint);
 
     RefCountedPtr<RingHash> ring_hash_;
     RefCountedPtr<Ring> ring_;
@@ -293,6 +271,8 @@ class RingHash final : public LoadBalancingPolicy {
   ~RingHash() override;
 
   void ShutdownLocked() override;
+
+  absl::Status LegacyUpdateLocked(UpdateArgs args);
 
   // Updates the aggregate policy's connectivity state based on the
   // number of endpoints in each state, creating a new picker.
@@ -385,12 +365,13 @@ RingHash::PickResult RingHash::Picker::Pick(PickArgs args) {
         case GRPC_CHANNEL_READY:
           return endpoint_info.picker->Pick(args);
         case GRPC_CHANNEL_IDLE:
-          new EndpointConnectionAttempter(
-              ring_hash_.Ref(DEBUG_LOCATION, "EndpointConnectionAttempter"),
-              endpoint_info.endpoint);
+          RequestConnectionForEndpoint(endpoint_info.endpoint);
           [[fallthrough]];
         case GRPC_CHANNEL_CONNECTING:
-          return PickResult::Queue();
+          return PickResult::Queue(
+              kDelayTypeConnecting,
+              i == 0 ? "ring_hash: primary endpoint connecting"
+                     : "ring_hash: fallback endpoint connecting");
         default:
           break;
       }
@@ -406,13 +387,14 @@ RingHash::PickResult RingHash::Picker::Pick(PickArgs args) {
         return endpoint_info.picker->Pick(args);
       }
       if (!requested_connection && endpoint_info.state == GRPC_CHANNEL_IDLE) {
-        new EndpointConnectionAttempter(
-            ring_hash_.Ref(DEBUG_LOCATION, "EndpointConnectionAttempter"),
-            endpoint_info.endpoint);
+        RequestConnectionForEndpoint(endpoint_info.endpoint);
         requested_connection = true;
       }
     }
-    if (requested_connection) return PickResult::Queue();
+    if (requested_connection) {
+      return PickResult::Queue(kDelayTypeConnecting,
+                               "ring_hash: random endpoint connecting");
+    }
   }
   std::string message = absl::StrCat(
       "ring hash cannot find a connected endpoint; first failure: ",
@@ -421,6 +403,15 @@ RingHash::PickResult RingHash::Picker::Pick(PickArgs args) {
     absl::StrAppend(&message, " (", resolution_note_, ")");
   }
   return PickResult::Fail(absl::UnavailableError(message));
+}
+
+void RingHash::Picker::RequestConnectionForEndpoint(
+    const RefCountedPtr<RingHashEndpoint>& endpoint) {
+  ring_hash_->work_serializer()->Run([ring_hash = ring_hash_, endpoint]() {
+    if (!ring_hash->shutdown_) {
+      endpoint->RequestConnectionLocked();
+    }
+  });
 }
 
 //
@@ -502,19 +493,20 @@ RingHash::Ring::Ring(RingHash* ring_hash, RingHashLbConfig* config) {
     const std::string& hash_key = endpoint_weights[i].hash_key;
     hash_key_buffer.assign(hash_key.begin(), hash_key.end());
     hash_key_buffer.emplace_back('_');
-    auto offset_start = hash_key_buffer.end();
+    const size_t offset_start = hash_key_buffer.size();
     target_hashes += scale * endpoint_weights[i].normalized_weight;
     size_t count = 0;
     while (current_hashes < target_hashes) {
       const std::string count_str = absl::StrCat(count);
-      hash_key_buffer.insert(offset_start, count_str.begin(), count_str.end());
+      hash_key_buffer.insert(hash_key_buffer.end(), count_str.begin(),
+                             count_str.end());
       absl::string_view hash_key(hash_key_buffer.data(),
                                  hash_key_buffer.size());
       const uint64_t hash = XXH64(hash_key.data(), hash_key.size(), 0);
       ring_.push_back({hash, i});
       ++count;
       ++current_hashes;
-      hash_key_buffer.erase(offset_start, hash_key_buffer.end());
+      hash_key_buffer.resize(offset_start);
     }
     min_hashes_per_host =
         std::min(static_cast<uint64_t>(i), min_hashes_per_host);
@@ -558,6 +550,7 @@ class RingHash::RingHashEndpoint::Helper final
 //
 
 void RingHash::RingHashEndpoint::Orphan() {
+  orphaned_ = true;
   if (child_policy_ != nullptr) {
     // Remove pollset_set linkage.
     grpc_pollset_set_del_pollset_set(child_policy_->interested_parties(),
@@ -579,6 +572,7 @@ void RingHash::RingHashEndpoint::ResetBackoffLocked() {
 }
 
 void RingHash::RingHashEndpoint::RequestConnectionLocked() {
+  if (orphaned_) return;
   if (child_policy_ == nullptr) {
     CreateChildPolicy();
   } else {
@@ -642,6 +636,7 @@ absl::Status RingHash::RingHashEndpoint::UpdateChildPolicyLocked() {
 void RingHash::RingHashEndpoint::OnStateUpdate(
     grpc_connectivity_state new_state, const absl::Status& status,
     RefCountedPtr<SubchannelPicker> picker) {
+  if (orphaned_ || child_policy_ == nullptr) return;
   GRPC_TRACE_LOG(ring_hash_lb, INFO)
       << "[RH " << ring_hash_.get() << "] connectivity changed for endpoint "
       << this << " (" << ring_hash_->endpoints_[index_].ToString()
@@ -649,7 +644,6 @@ void RingHash::RingHashEndpoint::OnStateUpdate(
       << "): prev_state=" << ConnectivityStateName(connectivity_state_)
       << " new_state=" << ConnectivityStateName(new_state) << " (" << status
       << ")";
-  if (child_policy_ == nullptr) return;  // Already orphaned.
   // Update state.
   connectivity_state_ = new_state;
   status_ = status;
@@ -684,6 +678,95 @@ void RingHash::ResetBackoffLocked() {
 }
 
 absl::Status RingHash::UpdateLocked(UpdateArgs args) {
+  if (!IsRingHashUpdateCleanupEnabled()) {
+    return LegacyUpdateLocked(std::move(args));
+  }
+  // Save channel args.
+  args_ = std::move(args.args);
+  // Save config.
+  auto* config = DownCast<RingHashLbConfig*>(args.config.get());
+  request_hash_header_ = RefCountedStringValue(config->request_hash_header());
+  // Update resolution note.
+  resolution_note_ = std::move(args.resolution_note);
+  // Update endpoint list.
+  absl::Status status;
+  if (!args.addresses.ok()) {
+    GRPC_TRACE_LOG(ring_hash_lb, INFO)
+        << "[RH " << this << "] received update with addresses error: "
+        << args.addresses.status();
+    status = args.addresses.status();
+    // If we already have an endpoint list, then we keep using it.
+  } else {
+    GRPC_TRACE_LOG(ring_hash_lb, INFO) << "[RH " << this << "] received update";
+    // De-dup endpoints, taking weight into account.
+    endpoints_.clear();
+    std::map<EndpointAddressSet, OrphanablePtr<RingHashEndpoint>> endpoint_map;
+    std::vector<std::string> errors;
+    (*args.addresses)->ForEach([&](const EndpointAddresses& endpoint) {
+      const EndpointAddressSet key(endpoint.addresses());
+      auto& rh_endpoint = endpoint_map[key];
+      // If we've already seen this key, combine weights and skip the dup.
+      // Note: We will already have created or updated the RingHashEndpoint
+      // object when we saw the first endpoint with this key.  However,
+      // nothing inside of RingHashEndpoint uses the weight, so that's okay.
+      if (rh_endpoint != nullptr) {
+        EndpointAddresses& prev_endpoint = endpoints_[rh_endpoint->index()];
+        int weight_arg =
+            endpoint.args().GetInt(GRPC_ARG_ADDRESS_WEIGHT).value_or(1);
+        int prev_weight_arg =
+            prev_endpoint.args().GetInt(GRPC_ARG_ADDRESS_WEIGHT).value_or(1);
+        GRPC_TRACE_LOG(ring_hash_lb, INFO)
+            << "[RH " << this << "] merging duplicate endpoint for "
+            << key.ToString() << ", combined weight "
+            << weight_arg + prev_weight_arg;
+        prev_endpoint = EndpointAddresses(
+            prev_endpoint.addresses(),
+            prev_endpoint.args().Set(GRPC_ARG_ADDRESS_WEIGHT,
+                                     weight_arg + prev_weight_arg));
+        return;
+      }
+      // Have not yet seen this key, so add a new endpoint.
+      const size_t index = endpoints_.size();
+      endpoints_.push_back(endpoint);
+      // If present in old map, retain it; otherwise, create a new one.
+      auto it = endpoint_map_.find(key);
+      if (it != endpoint_map_.end()) {
+        absl::Status status = it->second->UpdateLocked(index);
+        if (!status.ok()) {
+          errors.emplace_back(absl::StrCat("endpoint ", key.ToString(), ": ",
+                                           status.ToString()));
+        }
+        rh_endpoint = std::move(it->second);
+      } else {
+        rh_endpoint =
+            MakeOrphanable<RingHashEndpoint>(RefAsSubclass<RingHash>(), index);
+      }
+    });
+    endpoint_map_ = std::move(endpoint_map);
+    if (!errors.empty()) {
+      status = absl::UnavailableError(absl::StrCat(
+          "errors from children: [", absl::StrJoin(errors, "; "), "]"));
+    }
+  }
+  // If the address list is empty, report TRANSIENT_FAILURE.
+  if (endpoints_.empty()) {
+    if (status.ok()) {
+      status = absl::UnavailableError(
+          absl::StrCat("empty address list: ", resolution_note_));
+    }
+    channel_control_helper()->UpdateState(
+        GRPC_CHANNEL_TRANSIENT_FAILURE, status,
+        MakeRefCounted<TransientFailurePicker>(status));
+  } else {
+    // Build new ring.
+    ring_ = MakeRefCounted<Ring>(this, config);
+    // Return a new picker.
+    UpdateAggregatedConnectivityStateLocked(absl::OkStatus());
+  }
+  return status;
+}
+
+absl::Status RingHash::LegacyUpdateLocked(UpdateArgs args) {
   // Check address list.
   if (args.addresses.ok()) {
     GRPC_TRACE_LOG(ring_hash_lb, INFO) << "[RH " << this << "] received update";
@@ -724,7 +807,7 @@ absl::Status RingHash::UpdateLocked(UpdateArgs args) {
   args_ = std::move(args.args);
   // Save config.
   auto* config = DownCast<RingHashLbConfig*>(args.config.get());
-  request_hash_header_ = RefCountedStringValue(config->request_hash_header());
+  request_hash_header_ = config->request_hash_header();
   // Build new ring.
   ring_ = MakeRefCounted<Ring>(this, config);
   // Update endpoint map.

@@ -24,6 +24,7 @@
 
 #include "src/core/ext/transport/chaotic_good/send_rate.h"
 #include "src/core/ext/transport/chaotic_good/tcp_ztrace_collector.h"
+#include "src/core/util/grpc_check.h"
 #include "src/core/util/shared_bit_gen.h"
 #include "absl/log/log.h"
 #include "absl/strings/numbers.h"
@@ -95,10 +96,7 @@ class ParseConfig {
 // override ChooseChannel.
 class SimpleScheduler : public Scheduler {
  public:
-  void NewStep(double, double) override {
-    channels_.clear();
-    scheduled_bytes_per_channel_.clear();
-  }
+  void NewStep(double, double) override { channels_.clear(); }
 
   void SetConfig(absl::string_view name, absl::string_view value) override {
     LOG(ERROR) << "SimpleScheduler::SetConfig: " << name << "=" << value;
@@ -106,8 +104,7 @@ class SimpleScheduler : public Scheduler {
 
   void AddChannel(uint32_t id, bool ready,
                   const SendRate::DeliveryData& delivery_data) override {
-    channels_.emplace_back(Channel{id, ready, delivery_data});
-    scheduled_bytes_per_channel_.push_back(0);
+    channels_.emplace_back(Channel{id, ready, delivery_data, 0u});
   }
 
   void MakePlan(TcpZTraceCollector&) override {
@@ -120,7 +117,9 @@ class SimpleScheduler : public Scheduler {
     const Channel* c = ChooseChannel(bytes);
 
     if (c == nullptr) return std::nullopt;
-    scheduled_bytes_per_channel_[c->id] += bytes;
+    GRPC_DCHECK_GE(c, channels_.data());
+    GRPC_DCHECK_LT(c, channels_.data() + channels_.size());
+    channels_[c - channels_.data()].scheduled_bytes += bytes;
     return c->id;
   }
 
@@ -129,6 +128,7 @@ class SimpleScheduler : public Scheduler {
     uint32_t id;
     bool ready;
     SendRate::DeliveryData delivery_data;
+    uint64_t scheduled_bytes = 0u;
   };
 
   virtual const Channel* ChooseChannel(uint64_t bytes) = 0;
@@ -144,16 +144,11 @@ class SimpleScheduler : public Scheduler {
   size_t num_ready() const { return num_ready_; }
   size_t num_channels() const { return channels_.size(); }
 
-  uint64_t scheduled_bytes_per_channel(uint32_t id) const {
-    return scheduled_bytes_per_channel_[id];
-  }
-
   std::string BaseConfig() const { return ""; }
 
  private:
   size_t num_ready_;
   std::vector<Channel> channels_;
-  std::vector<uint64_t> scheduled_bytes_per_channel_;
 };
 
 // Choose a random channel from the given list of channels.
@@ -272,7 +267,7 @@ class PickBestScheduler : public SimpleScheduler {
         return c->ready;
       case FilterFn::kMaxUnWrittenBytes:
         return (c->delivery_data.queued_bytes.reader_outstanding_bytes +
-                scheduled_bytes_per_channel(c->id)) < max_unwritten_bytes_;
+                c->scheduled_bytes) < max_unwritten_bytes_;
     }
     return false;
   }
@@ -281,7 +276,7 @@ class PickBestScheduler : public SimpleScheduler {
     return std::tuple(
         c->delivery_data.queued_bytes.reader_outstanding_bytes +
             c->delivery_data.queued_bytes.endpoint_outstanding_bytes +
-            scheduled_bytes_per_channel(c->id),
+            c->scheduled_bytes,
         c->delivery_data.timestamps.last_scheduled_time);
   }
 
@@ -289,7 +284,7 @@ class PickBestScheduler : public SimpleScheduler {
     return std::tuple(
         c->delivery_data.queued_bytes.reader_outstanding_bytes +
             c->delivery_data.queued_bytes.endpoint_outstanding_bytes +
-            scheduled_bytes_per_channel(c->id),
+            c->scheduled_bytes,
         c->delivery_data.timestamps.last_reader_dequeued_time);
   }
 
@@ -382,11 +377,11 @@ class RandomChoiceScheduler final : public SimpleScheduler {
             });
       case WeightFn::kInverseOutstandingBytes:
         return RandomChannel(
-            channels(), bytes, [this](const Channel* c, uint64_t bytes) {
+            channels(), bytes, [](const Channel* c, uint64_t bytes) {
               return 1.0 /
                      (c->delivery_data.queued_bytes.reader_outstanding_bytes +
                       c->delivery_data.queued_bytes.endpoint_outstanding_bytes +
-                      scheduled_bytes_per_channel(c->id) + bytes);
+                      c->scheduled_bytes + bytes);
             });
     }
     return nullptr;

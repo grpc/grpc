@@ -35,6 +35,7 @@
 #include "src/core/lib/iomgr/error.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/shared_bit_gen.h"
 #include "src/core/util/status_helper.h"
@@ -53,10 +54,6 @@ namespace http2 {
 // If the peer sent some bad data, we fail with the appropriate Http2Status.
 
 #define ASSEMBLER_LOG DVLOG(3)
-
-constexpr absl::string_view kAssemblerHpackError =
-    "RFC9113 : A decoding error in a field block MUST be treated as a "
-    "connection error of type COMPRESSION_ERROR.";
 
 // RFC9113
 // https://www.rfc-editor.org/rfc/rfc9113.html#name-field-section-compression-a
@@ -146,7 +143,8 @@ class HeaderAssembler {
   ValueOrHttp2Status<Arena::PoolPtr<grpc_metadata_batch>> ReadMetadata(
       HPackParser& parser, bool is_initial_metadata,
       const uint32_t max_header_list_size_soft_limit,
-      const uint32_t max_header_list_size_hard_limit) {
+      const uint32_t max_header_list_size_hard_limit,
+      CallSpan* const call_tracer) {
     ASSEMBLER_LOG << "HeaderAssembler::ReadMetadata " << buffer_.Length()
                   << " Bytes.";
 
@@ -179,6 +177,7 @@ class HeaderAssembler {
             /*max_header_list_size_soft_limit=*/max_header_list_size_soft_limit,
             /*max_header_list_size_hard_limit=*/max_header_list_size_hard_limit,
             /*stream_id=*/stream_id_,
+            /*call_tracer=*/call_tracer,
         });
     Cleanup();
     if (!status.IsOk()) {
@@ -212,14 +211,17 @@ class HeaderAssembler {
               /*max_header_list_size_hard_limit=*/
               max_header_list_size_hard_limit,
               /*stream_id=*/stream_id_,
+              /*call_tracer=*/nullptr,
           });
       Cleanup();
       return status;
     }
 
-    GRPC_DCHECK(!is_ready_);
-    GRPC_DCHECK(buffer_.Length() == 0);
-    GRPC_DCHECK(!header_in_progress_);
+    // A zero-length HEADERS frame sets header_in_progress_ while leaving
+    // buffer_ empty. Clean up assembler state even when there are no buffered
+    // bytes to parse.
+    GRPC_DCHECK_EQ(buffer_.Length(), 0u);
+    Cleanup();
     return Http2Status::Ok();
   }
 
@@ -263,12 +265,27 @@ class HeaderAssembler {
 
   // HPACK parser helpers
   struct ParseHeaderArgs {
+    ParseHeaderArgs() = delete;
+    explicit constexpr ParseHeaderArgs(
+        const bool is_initial_metadata, const bool is_end_headers,
+        const bool is_client, const uint32_t max_header_list_size_soft_limit,
+        const uint32_t max_header_list_size_hard_limit,
+        const uint32_t stream_id, CallSpan* const call_tracer)
+        : is_initial_metadata(is_initial_metadata),
+          is_end_headers(is_end_headers),
+          is_client(is_client),
+          max_header_list_size_soft_limit(max_header_list_size_soft_limit),
+          max_header_list_size_hard_limit(max_header_list_size_hard_limit),
+          stream_id(stream_id),
+          call_tracer(call_tracer) {}
+
     bool is_initial_metadata;
     bool is_end_headers;
     bool is_client;
     uint32_t max_header_list_size_soft_limit;
     uint32_t max_header_list_size_hard_limit;
     uint32_t stream_id;
+    CallSpan* call_tracer;
 
     std::string DebugString() const {
       return absl::StrCat(
@@ -283,7 +300,7 @@ class HeaderAssembler {
   static Http2Status ParseHeader(HPackParser& parser, SliceBuffer&& buffer,
                                  grpc_metadata_batch* grpc_metadata_batch,
                                  const ParseHeaderArgs args) {
-    // TODO(alishananda): Propagate mitigation engine here.
+    // TODO(alishananda) [PH2][P1] Propagate mitigation engine here.
     parser.BeginFrame(
         /*grpc_metadata_batch*/ grpc_metadata_batch,
         args.max_header_list_size_soft_limit,
@@ -300,9 +317,9 @@ class HeaderAssembler {
     // allow_true_binary_metadata or not. Will need changes to HPack code.
     absl::Status stream_error = absl::OkStatus();
     for (size_t i = 0; i < buffer.Count(); i++) {
-      absl::Status result = parser.Parse(
-          buffer.c_slice_at(i), i == buffer.Count() - 1, SharedBitGen(),
-          /*call_tracer=*/nullptr);
+      absl::Status result =
+          parser.Parse(buffer.c_slice_at(i), i == buffer.Count() - 1,
+                       SharedBitGen(), args.call_tracer);
       if (GPR_UNLIKELY(!result.ok())) {
         parser.StopBufferingFrame();
         intptr_t unused;

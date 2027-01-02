@@ -44,6 +44,7 @@
 #include "src/core/lib/promise/poll.h"
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/lib/transport/call_final_info.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/sync.h"
@@ -111,7 +112,7 @@ class SimpleQueue {
   }
 
   std::optional<uint32_t> GetNextEntryTokens() {
-    Entry* front = queue_.Peek();
+    const Entry* const front = queue_.Peek();
     return front == nullptr ? std::nullopt : std::make_optional(front->tokens);
   }
 
@@ -172,7 +173,7 @@ class SimpleQueue {
     std::optional<Entry> entry = queue_.Pop();
     GRPC_DCHECK(entry.has_value());
     tokens_consumed_ -= entry->tokens;
-    auto waker = std::move(waker_);
+    Waker waker = std::move(waker_);
     GRPC_STREAM_DATA_QUEUE_DEBUG
         << "Dequeue successful. Data tokens released: " << entry->tokens
         << " Current tokens consumed: " << tokens_consumed_;
@@ -306,7 +307,7 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
   // 4. This function is thread safe.
   absl::StatusOr<StreamWritabilityUpdate> EnqueueInitialMetadata(
       MetadataHandle&& metadata) {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     GRPC_DCHECK(!is_initial_metadata_queued_);
     GRPC_DCHECK(!is_trailing_metadata_or_half_close_queued_);
     GRPC_DCHECK(metadata != nullptr);
@@ -338,7 +339,7 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
   // 3. This function is thread safe.
   absl::StatusOr<StreamWritabilityUpdate> EnqueueTrailingMetadata(
       MetadataHandle&& metadata) {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     GRPC_DCHECK(metadata != nullptr);
     GRPC_DCHECK(!is_client_);
     GRPC_DCHECK(!is_trailing_metadata_or_half_close_queued_);
@@ -369,7 +370,6 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
   // 2. MUST not be called after trailing metadata is enqueued.
   // 3. This function is thread safe.
   auto EnqueueMessage(MessageHandle&& message) {
-    GRPC_DCHECK(is_initial_metadata_queued_);
     GRPC_DCHECK(message != nullptr);
     GRPC_DCHECK_LE(
         message->payload()->Length(),
@@ -380,7 +380,16 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
         message->payload()->Length() + kGrpcHeaderSizeInBytes;
     return [self = this->Ref(), entry = QueueEntry{std::move(message)},
             tokens]() mutable -> Poll<absl::StatusOr<StreamWritabilityUpdate>> {
-      MutexLock lock(&self->mu_);
+      MutexLock lock(self->mu_);
+      // State validation under the lock:
+      // Either metadata was enqueued, or the stream enqueue was already
+      // closed/reset.
+      // In normal operation, initial metadata must precede messages, and no
+      // messages can follow trailing metadata/half-close. However, if the
+      // stream is cancelled early or encounters an error while a message is in
+      // flight, IsEnqueueClosed() will be true and the message will be safely
+      // dropped by the check below.
+      GRPC_DCHECK(self->is_initial_metadata_queued_ || self->IsEnqueueClosed());
       if (GPR_UNLIKELY(self->IsEnqueueClosed())) {
         GRPC_STREAM_DATA_QUEUE_DEBUG << "Enqueue closed";
         return StreamWritabilityUpdate{/*became_writable=*/false,
@@ -405,7 +414,7 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
   // 2. MUST be called only for a client.
   // 3. This function is thread safe.
   absl::StatusOr<StreamWritabilityUpdate> EnqueueHalfClosed() {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     GRPC_DCHECK(is_initial_metadata_queued_);
     GRPC_DCHECK(is_client_);
 
@@ -441,7 +450,7 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
   //    ignored.
   absl::StatusOr<StreamWritabilityUpdate> EnqueueResetStream(
       const uint32_t error_code) {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
 
     // This can happen when the transport tries to close the stream and the
     // stream is cancelled from the call stack.
@@ -473,6 +482,8 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
     size_t flow_control_tokens_consumed = 0u;
     // Bitmask of the dequeue flags.
     DequeueFlags flags;
+    bool is_next_frame_data = false;
+    grpc_transport_one_way_stats outgoing_stats{};
 
     // Returns true if the reset stream was dequeued.
     bool IsResetStreamDequeued() const { return flags.IsResetStreamDequeued(); }
@@ -515,7 +526,7 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
                               HPackCompressor& encoder,
                               FrameSender& frame_sender,
                               const bool can_send_reset_stream) {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     GRPC_STREAM_DATA_QUEUE_DEBUG
         << "Dequeueing frames. Max fc tokens: " << max_fc_tokens
         << " Max frame length: " << max_frame_length
@@ -562,7 +573,9 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
         priority_,
         /*flow_control_tokens_consumed=*/
         handle_dequeue.GetFlowControlTokensConsumed(),
-        /*flags=*/handle_dequeue.GetDequeueFlags()};
+        /*flags=*/handle_dequeue.GetDequeueFlags(),
+        /*is_next_frame_data=*/AreNextBytesDataLocked(),
+        /*outgoing_stats=*/handle_dequeue.GetOutgoingStats()};
   }
 
   // Needs to be invoked when the peer sends stream flow control window update.
@@ -570,7 +583,7 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
   // intial_window_size.
   StreamWritabilityUpdate ReceivedFlowControlWindowUpdate(
       const uint32_t stream_fc_tokens) {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     GRPC_STREAM_DATA_QUEUE_DEBUG
         << "Received flow control window update. stream_fc_tokens: "
         << stream_fc_tokens;
@@ -583,7 +596,7 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
 
   // Returns true if the queue is empty. This function is thread safe.
   bool TestOnlyIsEmpty() {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     return queue_.IsEmpty();
   }
 
@@ -627,6 +640,10 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
 
     void operator()(MessageHandle message) {
       GRPC_STREAM_DATA_QUEUE_DEBUG << "Preparing message for sending";
+      // Counted here because DATA frames emitted after batching no longer
+      // separate the gRPC header from payload bytes.
+      outgoing_stats_.framing_bytes += kGrpcHeaderSizeInBytes;
+      outgoing_stats_.data_bytes += message->payload()->Length();
       stream_data_queue_.message_disassembler_.PrepareBatchedMessageForSending(
           std::move(message));
     }
@@ -654,6 +671,9 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
       return flow_control_tokens_consumed_;
     }
     DequeueFlags GetDequeueFlags() const { return dequeue_flags_; }
+    grpc_transport_one_way_stats GetOutgoingStats() const {
+      return outgoing_stats_;
+    }
 
    private:
     void MaybeAppendInitialMetadataFrames() {
@@ -766,7 +786,28 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
       dequeue_flags_.set_reset_stream_dequeued();
     }
 
+    struct FrameStatsVisitor {
+      grpc_transport_one_way_stats& stats;
+      void operator()(const Http2HeaderFrame& header_frame) const {
+        stats.framing_bytes += kFrameHeaderSize;
+        stats.header_bytes += header_frame.payload.Length();
+      }
+      void operator()(const Http2ContinuationFrame& continuation_frame) const {
+        stats.framing_bytes += kFrameHeaderSize;
+        stats.header_bytes += continuation_frame.payload.Length();
+      }
+      void operator()(const Http2DataFrame&) const {
+        stats.framing_bytes += kFrameHeaderSize;
+      }
+      void operator()(const Http2RstStreamFrame&) const {
+        stats.framing_bytes += kRstStreamFrameSize;
+      }
+      template <typename T>
+      void operator()(const T&) const {}
+    };
+
     void AppendFrame(Http2Frame&& frame) {
+      std::visit(FrameStatsVisitor{outgoing_stats_}, frame);
       // FrameSender automatically accounts for the frame size in write quota.
       // We do tend to overestimate the bytes consumed here but should be good
       // enough for our purposes.
@@ -780,6 +821,7 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
     HPackCompressor& encoder_;
     FrameSender& frame_sender_;
     DequeueFlags dequeue_flags_;
+    grpc_transport_one_way_stats outgoing_stats_;
   };
 
   // Updates the writable state and priority of the stream. MUST only be called
@@ -814,7 +856,8 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
     if (!is_writable_ && became_non_empty) {
       is_writable_ = true;
       GRPC_STREAM_DATA_QUEUE_DEBUG
-          << "UpdateWritableStateLocked became writable with priority: "
+          << "UpdateWritableStateAndPriorityEnqueueLocked became writable with "
+             "priority: "
           << GetWritableStreamPriorityString(priority_);
       return StreamWritabilityUpdate{/*became_writable=*/true, priority_};
     }
@@ -846,20 +889,26 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
     is_writable_ = (!queue_.IsEmpty());
 
     // Next bytes to write are part of a gRPC message.
-    if (message_disassembler_.GetBufferedLength() > 0 ||
-        IsNextQueueEntryMessage()) {
-      is_writable_ = (available_stream_fc_tokens > 0);
+    if (AreNextBytesDataLocked()) {
+      is_writable_ = (available_stream_fc_tokens > 0u);
     }
 
-    GRPC_STREAM_DATA_QUEUE_DEBUG << "UpdateWritableStateLocked with priority: "
-                                 << GetWritableStreamPriorityString(priority_)
-                                 << " is_writable: " << is_writable_;
+    GRPC_STREAM_DATA_QUEUE_DEBUG
+        << "UpdateWritableStateDequeueLocked with priority: "
+        << GetWritableStreamPriorityString(priority_)
+        << " is_writable: " << is_writable_;
     return is_writable_;
   }
 
-  bool IsNextQueueEntryMessage() {
-    std::optional<size_t> next_entry_tokens = queue_.GetNextEntryTokens();
-    return next_entry_tokens.has_value() && *next_entry_tokens > 0;
+  bool AreNextBytesDataLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    return message_disassembler_.GetBufferedLength() > 0u ||
+           IsNextQueueEntryMessageLocked();
+  }
+
+  bool IsNextQueueEntryMessageLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    const std::optional<uint32_t> next_entry_tokens =
+        queue_.GetNextEntryTokens();
+    return next_entry_tokens.has_value() && *next_entry_tokens > 0u;
   }
 
   // Handles the case where a reset stream is queued.
@@ -875,24 +924,33 @@ class StreamDataQueue : public RefCounted<StreamDataQueue<MetadataHandle>> {
             << "Reset stream is already dequeued. Returning empty frames.";
         GRPC_DCHECK(queue_.IsEmpty());
         is_writable_ = false;
-        return DequeueResult{is_writable_, priority_,
+        return DequeueResult{is_writable_,
+                             priority_,
                              /*flow_control_tokens_consumed=*/0u,
-                             /*flags=*/DequeueFlags{}};
+                             /*flags=*/DequeueFlags{},
+                             /*is_next_frame_data=*/false,
+                             /*outgoing_stats=*/grpc_transport_one_way_stats{}};
       case ResetStreamState::kQueued: {
         GRPC_STREAM_DATA_QUEUE_DEBUG
             << "Reset stream is queued. Skipping all frames (if any) for "
                "dequeuing.";
         is_writable_ = false;
         DequeueFlags flags;
+        grpc_transport_one_way_stats outgoing_stats;
         if (can_send_reset_stream) {
           frame_sender.AddRegularFrame(
               Http2RstStreamFrame{stream_id_, reset_stream_error_code_});
           flags.set_reset_stream_dequeued();
+          outgoing_stats.framing_bytes = kRstStreamFrameSize;
         }
         queue_.Clear();
         reset_stream_state_ = ResetStreamState::kDequeued;
-        return DequeueResult{is_writable_, priority_,
-                             /*flow_control_tokens_consumed=*/0u, flags};
+        return DequeueResult{is_writable_,
+                             priority_,
+                             /*flow_control_tokens_consumed=*/0u,
+                             flags,
+                             /*is_next_frame_data=*/false,
+                             outgoing_stats};
       }
       case ResetStreamState::kNotQueued:
         return std::nullopt;

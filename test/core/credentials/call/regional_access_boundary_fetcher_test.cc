@@ -35,6 +35,7 @@
 #include "src/core/util/wait_for_single_owner.h"
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h"
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.pb.h"
+#include "test/core/test_util/scoped_env_var.h"
 #include "test/core/test_util/test_config.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -48,35 +49,35 @@
 
 namespace grpc_core {
 
-class RegionalAccessBoundaryFetcherTest : public ::testing::Test {
+class RegionalAccessBoundaryFetcherTestBase : public ::testing::Test {
  protected:
   using RegionalAccessBoundary =
       RegionalAccessBoundaryFetcher::RegionalAccessBoundary;
   static constexpr Duration kRegionalAccessBoundarySoftCacheGraceDuration =
       Duration::Hours(1);
   bool has_cache(RegionalAccessBoundaryFetcher* fetcher) {
-    MutexLock lock(&fetcher->cache_mu_);
+    MutexLock lock(fetcher->cache_mu_);
     return fetcher->cache_.has_value();
   }
   bool has_cache() { return has_cache(fetcher_.get()); }
 
   std::string cached_encoded_locations() {
-    MutexLock lock(&fetcher_->cache_mu_);
+    MutexLock lock(fetcher_->cache_mu_);
     return std::string(fetcher_->cache_->encoded_locations.as_string_view());
   }
   void set_cache(RegionalAccessBoundary cache) {
-    MutexLock lock(&fetcher_->cache_mu_);
+    MutexLock lock(fetcher_->cache_mu_);
     fetcher_->cache_ = std::move(cache);
   }
 
   bool fetch_in_flight(RegionalAccessBoundaryFetcher* fetcher) {
-    MutexLock lock(&fetcher->cache_mu_);
+    MutexLock lock(fetcher->cache_mu_);
     return fetcher->pending_request_ != nullptr;
   }
   bool fetch_in_flight() { return fetch_in_flight(fetcher_.get()); }
 
   Timestamp next_fetch_time() {
-    MutexLock lock(&fetcher_->cache_mu_);
+    MutexLock lock(fetcher_->cache_mu_);
     return fetcher_->next_fetch_time_;
   }
 
@@ -85,12 +86,12 @@ class RegionalAccessBoundaryFetcherTest : public ::testing::Test {
   }
 
   bool is_shutdown(RegionalAccessBoundaryFetcher* fetcher) {
-    MutexLock lock(&fetcher->cache_mu_);
+    MutexLock lock(fetcher->cache_mu_);
     return fetcher->shutdown_;
   }
 
   bool check_pending_request_is_null(RegionalAccessBoundaryFetcher* fetcher) {
-    MutexLock lock(&fetcher->cache_mu_);
+    MutexLock lock(fetcher->cache_mu_);
     return fetcher->pending_request_ == nullptr;
   }
 
@@ -135,7 +136,20 @@ class RegionalAccessBoundaryFetcherTest : public ::testing::Test {
       fuzzing_event_engine_;
 };
 
+class RegionalAccessBoundaryFetcherTest
+    : public RegionalAccessBoundaryFetcherTestBase {
+ protected:
+  testing::ScopedExperimentalEnvVar env_{
+      "GRPC_EXPERIMENTAL_REGIONAL_ACCESS_BOUNDARY_LOOKUP"};
+};
+
 namespace {
+
+// This uses RegionalAccessBoundaryFetcherTestBase instead of
+// RegionalAccessBoundaryFetcherTest, so the experimental env var is not set.
+TEST_F(RegionalAccessBoundaryFetcherTestBase, DisabledByDefault) {
+  EXPECT_EQ(fetcher_, nullptr);
+}
 
 grpc_closure* g_stalled_on_done = nullptr;
 grpc_http_response* g_stalled_response = nullptr;
@@ -626,7 +640,7 @@ TEST_F(RegionalAccessBoundaryFetcherTest, CacheSoftExpirationTriggersRefresh) {
   EXPECT_EQ(cached_encoded_locations(), "us-west1");
 }
 
-class EmailFetcherTest : public ::testing::Test {
+class EmailFetcherTestBase : public ::testing::Test {
  protected:
   void SetUp() override {
     fuzzing_event_engine_ =
@@ -635,7 +649,7 @@ class EmailFetcherTest : public ::testing::Test {
             fuzzing_event_engine::Actions());
     grpc_timer_manager_set_start_threaded(false);
     grpc_init();
-    email_fetcher_ = MakeRefCounted<EmailFetcher>(fuzzing_event_engine_);
+    email_fetcher_ = EmailFetcher::Create(fuzzing_event_engine_);
     arena_ = SimpleArenaAllocator()->MakeArena();
     metadata_ = arena_->MakePooled<ClientMetadata>();
     HttpRequest::SetOverride(nullptr, nullptr, nullptr);
@@ -659,6 +673,16 @@ class EmailFetcherTest : public ::testing::Test {
   ClientMetadataHandle metadata_;
   std::shared_ptr<grpc_event_engine::experimental::FuzzingEventEngine>
       fuzzing_event_engine_;
+};
+
+TEST_F(EmailFetcherTestBase, DisabledByDefault) {
+  EXPECT_EQ(email_fetcher_, nullptr);
+}
+
+class EmailFetcherTest : public EmailFetcherTestBase {
+ protected:
+  testing::ScopedExperimentalEnvVar env_{
+      "GRPC_EXPERIMENTAL_REGIONAL_ACCESS_BOUNDARY_LOOKUP"};
 };
 
 int httpcli_get_email_success(const grpc_http_request* /*request*/,

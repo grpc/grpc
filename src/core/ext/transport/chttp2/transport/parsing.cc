@@ -23,6 +23,7 @@
 #include <inttypes.h>
 #include <string.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <initializer_list>
@@ -53,7 +54,6 @@
 #include "src/core/ext/transport/chttp2/transport/legacy_frame.h"
 #include "src/core/ext/transport/chttp2/transport/ping_rate_policy.h"
 #include "src/core/lib/debug/trace.h"
-#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/closure.h"
 #include "src/core/lib/iomgr/combiner.h"
 #include "src/core/lib/iomgr/endpoint.h"
@@ -183,6 +183,7 @@ std::string FrameTypeString(uint8_t frame_type, uint8_t flags) {
           "HEADERS", flags,
           {{GRPC_CHTTP2_DATA_FLAG_END_STREAM, "END_STREAM"},
            {GRPC_CHTTP2_DATA_FLAG_END_HEADERS, "END_HEADERS"},
+           {GRPC_CHTTP2_DATA_FLAG_PADDED, "PADDED"},
            {GRPC_CHTTP2_FLAG_HAS_PRIORITY, "PRIORITY"}});
     case GRPC_CHTTP2_FRAME_CONTINUATION:
       return MakeFrameTypeString(
@@ -430,6 +431,13 @@ static grpc_error_handle init_frame_parser(grpc_chttp2_transport* t,
         t->incoming_frame_type));
   }
   t->is_first_frame = false;
+
+  if (t->incoming_frame_size > t->settings.acked().max_frame_size()) {
+    return GRPC_ERROR_CREATE(absl::StrFormat(
+        "Frame size %d is larger than max frame size %d",
+        t->incoming_frame_size, t->settings.acked().max_frame_size()));
+  }
+
   if (t->expect_continuation_stream_id != 0) {
     if (t->incoming_frame_type != GRPC_CHTTP2_FRAME_CONTINUATION) {
       return GRPC_ERROR_CREATE(
@@ -442,8 +450,7 @@ static grpc_error_handle init_frame_parser(grpc_chttp2_transport* t,
           "grpc_chttp2_stream %08x",
           t->expect_continuation_stream_id, t->incoming_stream_id));
     }
-    if (GPR_UNLIKELY(grpc_core::IsOptimization02Enabled() &&
-                     t->incoming_frame_size == 0u &&
+    if (GPR_UNLIKELY(t->incoming_frame_size == 0u &&
                      (t->incoming_frame_flags &
                       GRPC_CHTTP2_DATA_FLAG_END_HEADERS) == 0u)) {
       t->noop_continuation_frames++;
@@ -454,7 +461,7 @@ static grpc_error_handle init_frame_parser(grpc_chttp2_transport* t,
                 "Too many zero length continuation frames without "
                 "end_headers flag set"),
             grpc_core::StatusIntProperty::kHttp2Error,
-            static_cast<intptr_t>(Http2ErrorCode::kInternalError));
+            static_cast<intptr_t>(Http2ErrorCode::kEnhanceYourCalm));
       }
     }
 
@@ -536,7 +543,8 @@ static grpc_error_handle init_header_skip_frame_parser(
       t->settings.acked().max_header_list_size(),
       hpack_boundary_type(t, is_eoh), priority_type,
       hpack_parser_log_info(t, HPackParser::LogInfo::kDontKnow),
-      t->mitigation_engine.get());
+      t->mitigation_engine.get(), t->peer_string.as_string_view(),
+      t->auth_context);
   return absl::OkStatus();
 }
 
@@ -576,7 +584,7 @@ static grpc_error_handle init_data_frame_parser(grpc_chttp2_transport* t) {
   grpc_chttp2_stream* s =
       grpc_chttp2_parsing_lookup_stream(t, t->incoming_stream_id);
   absl::Status status = absl::OkStatus();
-  if (!grpc_core::IsOptimization01Enabled() || t->incoming_frame_size > 0u) {
+  if (t->incoming_frame_size > 0u) {
     // Received data frame with size 0 can happen when the peer wants to send an
     // END_STREAM. It is a legitimate data frame.
     grpc_core::chttp2::FlowControlAction action;
@@ -592,8 +600,7 @@ static grpc_error_handle init_data_frame_parser(grpc_chttp2_transport* t) {
       action = upd.MakeAction();
     }
     grpc_chttp2_act_on_flowctl_action(action, t, s);
-  } else if (grpc_core::IsOptimization02Enabled() &&
-             t->incoming_frame_size == 0u &&
+  } else if (t->incoming_frame_size == 0u &&
              (t->incoming_frame_flags & GRPC_CHTTP2_DATA_FLAG_END_STREAM) ==
                  0u) {
     t->noop_data_frames++;
@@ -640,6 +647,32 @@ static grpc_error_handle init_header_frame_parser(grpc_chttp2_transport* t,
                                                   size_t& requests_started) {
   const bool is_eoh =
       (t->incoming_frame_flags & GRPC_CHTTP2_DATA_FLAG_END_HEADERS) != 0;
+  // Per RFC 9113, PADDED (0x08) and PRIORITY (0x20) apply only to HEADERS
+  // frames and must be ignored on CONTINUATION frames. Padding is per-frame
+  // (a leading 1-byte Pad Length before any 5-byte PRIORITY block, plus
+  // trailing padding at the end of this frame), so reset state on every frame.
+  const bool is_padded =
+      !is_continuation &&
+      (t->incoming_frame_flags & GRPC_CHTTP2_DATA_FLAG_PADDED) != 0;
+  const bool has_priority =
+      !is_continuation &&
+      (t->incoming_frame_flags & GRPC_CHTTP2_FLAG_HAS_PRIORITY) != 0;
+
+  t->incoming_header_pad_length_pending = false;
+  t->incoming_header_pad_length = 0;
+  if (GPR_UNLIKELY(is_padded)) {
+    const uint32_t min_frame_size = 1u + (has_priority ? 5u : 0u);
+    if (GPR_UNLIKELY(t->incoming_frame_size < min_frame_size)) {
+      return grpc_error_set_int(
+          GRPC_ERROR_CREATE(absl::StrFormat(
+              "Invalid padded HEADERS frame size %u (minimum %u)",
+              t->incoming_frame_size, min_frame_size)),
+          grpc_core::StatusIntProperty::kHttp2Error,
+          static_cast<intptr_t>(Http2ErrorCode::kProtocolError));
+    }
+    t->incoming_header_pad_length_pending = true;
+  }
+
   grpc_chttp2_stream* s;
 
   // TODO(ctiller): when to increment header_frames_received?
@@ -656,10 +689,8 @@ static grpc_error_handle init_header_frame_parser(grpc_chttp2_transport* t,
         (t->incoming_frame_flags & GRPC_CHTTP2_DATA_FLAG_END_STREAM) != 0;
   }
 
-  const auto priority_type = !is_continuation && (t->incoming_frame_flags &
-                                                  GRPC_CHTTP2_FLAG_HAS_PRIORITY)
-                                 ? HPackParser::Priority::Included
-                                 : HPackParser::Priority::None;
+  const auto priority_type = has_priority ? HPackParser::Priority::Included
+                                          : HPackParser::Priority::None;
 
   t->ping_rate_policy.ReceivedDataFrame();
 
@@ -886,7 +917,8 @@ static grpc_error_handle init_header_frame_parser(grpc_chttp2_transport* t,
                              t->settings.acked().max_header_list_size(),
                              hpack_boundary_type(t, is_eoh), priority_type,
                              hpack_parser_log_info(t, frame_type),
-                             t->mitigation_engine.get());
+                             t->mitigation_engine.get(),
+                             t->peer_string.as_string_view(), t->auth_context);
   return absl::OkStatus();
 }
 
@@ -960,6 +992,7 @@ static grpc_error_handle init_settings_frame_parser(grpc_chttp2_transport* t) {
     if (!t->settings.AckLastSend()) {
       return GRPC_ERROR_CREATE("Received unexpected settings ack");
     }
+    t->handshake_settings_sent_time = grpc_core::Timestamp::InfFuture();
     t->hpack_parser.hpack_table()->SetMaxBytes(
         t->settings.acked().header_table_size());
     grpc_chttp2_act_on_flowctl_action(
@@ -976,6 +1009,9 @@ static grpc_error_handle init_settings_frame_parser(grpc_chttp2_transport* t) {
     // effictively removes the limit for the rest of the connection.
     t->num_incoming_streams_before_settings_ack =
         std::numeric_limits<uint32_t>::max();
+    if (t->settings.local() != t->settings.acked()) {
+      grpc_chttp2_initiate_write(t, GRPC_CHTTP2_INITIATE_WRITE_SEND_SETTINGS);
+    }
   }
   t->parser = grpc_chttp2_transport::Parser{
       "settings", grpc_chttp2_settings_parser_parse, &t->simple.settings};
@@ -1044,6 +1080,67 @@ static void force_client_rst_stream(void* sp, grpc_error_handle /*error*/) {
   GRPC_CHTTP2_STREAM_UNREF(s, "final_rst");
 }
 
+// Validates and strips RFC 9113 PADDED HEADERS framing across slice boundaries
+// before HPACK parsing: strips the leading 1-byte Pad Length (preceding any
+// 5-byte PRIORITY block) and `pad_length` trailing padding bytes from this
+// frame, failing the connection with PROTOCOL_ERROR if bounds are violated.
+static grpc_error_handle parse_padded_header_slice(
+    grpc_core::HPackParser* parser, grpc_chttp2_transport* t,
+    const grpc_slice& slice, bool is_last, absl::BitGenRef bitsrc,
+    grpc_core::CallSpan* call_tracer) {
+  GRPC_DCHECK_EQ(t->incoming_frame_type, GRPC_CHTTP2_FRAME_HEADER);
+  const size_t slice_len = GRPC_SLICE_LENGTH(slice);
+  size_t start_offset = 0;
+  if (t->incoming_header_pad_length_pending) {
+    if (GPR_UNLIKELY(slice_len == 0)) {
+      return is_last
+                 ? grpc_error_set_int(
+                       GRPC_ERROR_CREATE("Empty padded HEADERS frame"),
+                       grpc_core::StatusIntProperty::kHttp2Error,
+                       static_cast<intptr_t>(Http2ErrorCode::kProtocolError))
+                 : absl::OkStatus();
+    }
+    const uint8_t pad_length = GRPC_SLICE_START_PTR(slice)[0];
+    const uint32_t min_overhead =
+        1u + ((t->incoming_frame_flags & GRPC_CHTTP2_FLAG_HAS_PRIORITY) != 0
+                  ? 5u
+                  : 0u);
+    if (GPR_UNLIKELY(uint32_t{pad_length} + min_overhead >
+                     t->incoming_frame_size)) {
+      return grpc_error_set_int(
+          GRPC_ERROR_CREATE(
+              absl::StrFormat("Invalid HEADERS pad length %u for frame size %u",
+                              pad_length, t->incoming_frame_size)),
+          grpc_core::StatusIntProperty::kHttp2Error,
+          static_cast<intptr_t>(Http2ErrorCode::kProtocolError));
+    }
+    t->incoming_header_pad_length_pending = false;
+    t->incoming_header_pad_length = pad_length;
+    start_offset = 1;
+  }
+  // incoming_frame_size still includes this slice; exclude trailing padding.
+  const uint32_t non_padding_remaining =
+      t->incoming_frame_size > t->incoming_header_pad_length
+          ? t->incoming_frame_size - t->incoming_header_pad_length
+          : 0;
+  const size_t end_offset = std::min<size_t>(slice_len, non_padding_remaining);
+  grpc_error_handle error;
+  if (start_offset == 0 && end_offset == slice_len) {
+    error = parser->Parse(slice, is_last, bitsrc, call_tracer);
+  } else if (start_offset < end_offset) {
+    error =
+        parser->Parse(grpc_slice_sub_no_ref(slice, start_offset, end_offset),
+                      is_last, bitsrc, call_tracer);
+  } else {
+    // Still invoke Parse on padding-only slices so is_last/boundary checks run.
+    error = parser->Parse(grpc_empty_slice(), is_last, bitsrc, call_tracer);
+  }
+  if (is_last) {
+    t->incoming_header_pad_length = 0;
+  }
+  return error;
+}
+
 grpc_error_handle grpc_chttp2_header_parser_parse(void* hpack_parser,
                                                   grpc_chttp2_transport* t,
                                                   grpc_chttp2_stream* s,
@@ -1058,7 +1155,11 @@ grpc_error_handle grpc_chttp2_header_parser_parse(void* hpack_parser,
   }
   grpc_core::SharedBitGen g;
   grpc_error_handle error =
-      parser->Parse(slice, is_last != 0, absl::BitGenRef(g), call_tracer);
+      GPR_UNLIKELY(t->incoming_header_pad_length_pending ||
+                   t->incoming_header_pad_length > 0)
+          ? parse_padded_header_slice(parser, t, slice, is_last != 0,
+                                      absl::BitGenRef(g), call_tracer)
+          : parser->Parse(slice, is_last != 0, absl::BitGenRef(g), call_tracer);
   if (!error.ok()) {
     return error;
   }

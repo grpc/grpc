@@ -251,6 +251,13 @@ GRPCAPI grpc_call_error grpc_call_start_batch(grpc_call* call,
     functionality. Instead, use grpc_auth_context. */
 GRPCAPI char* grpc_call_get_peer(grpc_call* call);
 
+/** Returns a newly allocated string containing the local address of the
+    connection that this call is using.
+    Currently only guaranteed to be populated for server calls; client calls
+    may return "unknown".
+    The returned string should be disposed of with gpr_free(). */
+GRPCAPI char* grpc_call_get_local_address(grpc_call* call);
+
 struct census_context;
 
 /** Set census context for a call; Must be called before first call to
@@ -319,6 +326,9 @@ GRPCAPI grpc_channel* grpc_lame_client_channel_create(
 
 /** Close and destroy a grpc channel */
 GRPCAPI void grpc_channel_destroy(grpc_channel* channel);
+
+/** Returns a vtable for storing grpc_channel_args in a channel arg. */
+GRPCAPI const grpc_arg_pointer_vtable* grpc_channel_args_arg_vtable(void);
 
 /** Error handling for grpc_call
    Most grpc_call functions return a grpc_error. If the error is not GRPC_OK
@@ -535,6 +545,25 @@ GRPCAPI void grpc_resource_quota_set_max_outstanding_streams(
 /** EXPERIMENTAL.  Dumps xDS configs as a serialized ClientConfig proto.
     The full name of the proto is envoy.service.status.v3.ClientConfig. */
 GRPCAPI grpc_slice grpc_dump_xds_configs(void);
+
+/**
+ * EXPERIMENTAL - Subject to change.
+ * Inform the gRPC library of the universe domain in which the process is
+ * running (for example, "googleapis.com"). It is the caller's responsibility
+ * to ensure that this is correct. This setting is used by the "google-c2p"
+ * resolver to configure its dependencies. If a gRPC channel is created with
+ * the "google-c2p" URI scheme and this API has not yet been invoked, then gRPC
+ * configures the universe domain as "googleapis.com".
+ *
+ * Returns GRPC_STATUS_OK if either:
+ *   a) The universe domain has not yet been configured.
+ *   b) The universe domain has been configured to the same value.
+ * Otherwise returns a non-OK status code; if error_message is non-NULL, sets
+ * *error_message to a newly allocated error string that the caller must free
+ * with gpr_free().
+ */
+GRPCAPI grpc_status_code grpc_google_c2p_set_universe_domain(
+    const char* universe_domain, char** error_message);
 
 /** Fetch a vtable for a grpc_channel_arg that points to a grpc_resource_quota
  */

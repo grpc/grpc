@@ -95,6 +95,19 @@ class TlsSecurityConnectorTest : public ::testing::Test {
     }
   }
 
+  static tsi_peer MakePeerWithAlpnAndProperty(const char* property_name,
+                                              absl::string_view value) {
+    tsi_peer peer;
+    GRPC_CHECK(tsi_construct_peer(2, &peer) == TSI_OK);
+    GRPC_CHECK(tsi_construct_string_peer_property(
+                   TSI_SSL_ALPN_SELECTED_PROTOCOL, "h2", strlen("h2"),
+                   &peer.properties[0]) == TSI_OK);
+    GRPC_CHECK(tsi_construct_string_peer_property(
+                   property_name, value.data(), value.size(),
+                   &peer.properties[1]) == TSI_OK);
+    return peer;
+  }
+
   std::shared_ptr<tsi::RootCertInfo> root_cert_1_;
   std::shared_ptr<tsi::RootCertInfo> root_cert_0_;
   PemKeyCertPairList identity_pairs_1_;
@@ -748,6 +761,79 @@ TEST_F(TlsSecurityConnectorTest,
   ChannelArgs args;
   tls_connector->check_peer(peer, nullptr, args, &auth_context,
                             on_peer_checked);
+}
+
+TEST_F(TlsSecurityConnectorTest,
+       ChannelSecurityConnectorRejectsEmbeddedNullInPeerProperties) {
+  RefCountedPtr<grpc_tls_credentials_options> options =
+      MakeRefCounted<grpc_tls_credentials_options>();
+  options->set_verify_server_cert(true);
+  options->set_certificate_verifier(hostname_certificate_verifier_.Ref());
+  options->set_check_call_host(false);
+  RefCountedPtr<TlsCredentials> credential =
+      MakeRefCounted<TlsCredentials>(options);
+  ChannelArgs new_args;
+  RefCountedPtr<grpc_channel_security_connector> connector =
+      credential->create_security_connector(nullptr, kTargetName, &new_args);
+  ASSERT_NE(connector, nullptr);
+
+  constexpr char kNullHost[] = "foo.bar.com\0.example.test";
+  constexpr char kNullUri[] = "spiffe://foo.bar\0/other";
+  const struct {
+    const char* property_name;
+    absl::string_view value;
+    const char* expected_error;
+  } kCases[] = {
+      {TSI_X509_DNS_PEER_PROPERTY,
+       absl::string_view(kNullHost, sizeof(kNullHost) - 1),
+       "Peer property x509_dns contains an embedded null byte."},
+      {TSI_X509_SUBJECT_COMMON_NAME_PEER_PROPERTY,
+       absl::string_view(kNullHost, sizeof(kNullHost) - 1),
+       "Peer property x509_subject_common_name contains an embedded null "
+       "byte."},
+      {TSI_X509_URI_PEER_PROPERTY,
+       absl::string_view(kNullUri, sizeof(kNullUri) - 1),
+       "Peer property x509_uri contains an embedded null byte."},
+  };
+  for (const auto& test_case : kCases) {
+    SCOPED_TRACE(test_case.property_name);
+    tsi_peer peer =
+        MakePeerWithAlpnAndProperty(test_case.property_name, test_case.value);
+    RefCountedPtr<grpc_auth_context> auth_context;
+    ExecCtx exec_ctx;
+    grpc_closure* on_peer_checked = GRPC_CLOSURE_CREATE(
+        VerifyExpectedErrorCallback,
+        const_cast<char*>(test_case.expected_error), grpc_schedule_on_exec_ctx);
+    connector->check_peer(peer, nullptr, new_args, &auth_context,
+                          on_peer_checked);
+  }
+}
+
+TEST_F(TlsSecurityConnectorTest,
+       ServerSecurityConnectorRejectsEmbeddedNullInDnsSan) {
+  auto* sync_verifier = new SyncExternalVerifier(true);
+  ExternalCertificateVerifier core_external_verifier(sync_verifier->base());
+  RefCountedPtr<grpc_tls_credentials_options> options =
+      MakeRefCounted<grpc_tls_credentials_options>();
+  options->set_cert_request_type(GRPC_SSL_DONT_REQUEST_CLIENT_CERTIFICATE);
+  options->set_certificate_verifier(core_external_verifier.Ref());
+  options->set_identity_certificate_provider(
+      MakeRefCounted<InMemoryCertificateProvider>());
+  auto credentials = MakeRefCounted<TlsServerCredentials>(options);
+  auto connector = credentials->create_security_connector(ChannelArgs());
+  constexpr char kNullDnsSan[] = "foo.bar.com\0.example.test";
+  tsi_peer peer = MakePeerWithAlpnAndProperty(
+      TSI_X509_DNS_PEER_PROPERTY,
+      absl::string_view(kNullDnsSan, sizeof(kNullDnsSan) - 1));
+  RefCountedPtr<grpc_auth_context> auth_context;
+  const char* expected_error_msg =
+      "Peer property x509_dns contains an embedded null byte.";
+  ExecCtx exec_ctx;
+  grpc_closure* on_peer_checked = GRPC_CLOSURE_CREATE(
+      VerifyExpectedErrorCallback, const_cast<char*>(expected_error_msg),
+      grpc_schedule_on_exec_ctx);
+  ChannelArgs args;
+  connector->check_peer(peer, nullptr, args, &auth_context, on_peer_checked);
 }
 
 //

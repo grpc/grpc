@@ -22,6 +22,7 @@
 
 #include "src/core/call/security_context.h"
 #include "src/core/config/core_configuration.h"
+#include "src/core/credentials/call/composite/composite_call_credentials.h"
 #include "src/core/credentials/call/gcp_service_account_identity/gcp_service_account_identity_credentials.h"
 #include "src/core/lib/channel/channel_stack.h"
 #include "src/core/lib/promise/context.h"
@@ -30,6 +31,7 @@
 #include "src/core/resolver/xds/xds_resolver_attributes.h"
 #include "src/core/service_config/service_config_call_data.h"
 #include "src/core/util/grpc_check.h"
+#include "src/core/util/ref_counted_ptr.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 
@@ -117,8 +119,11 @@ absl::Status GcpAuthenticationFilter::Call::OnClientInitialMetadata(
   if (security_ctx == nullptr) {
     security_ctx = arena->New<grpc_client_security_context>(std::move(creds));
     arena->SetContext<SecurityContext>(security_ctx);
-  } else {
+  } else if (security_ctx->creds == nullptr) {
     security_ctx->creds = std::move(creds);
+  } else {
+    security_ctx->creds = MakeRefCounted<grpc_composite_call_credentials>(
+        std::move(security_ctx->creds), std::move(creds));
   }
   return absl::OkStatus();
 }
@@ -134,14 +139,14 @@ UniqueTypeName GcpAuthenticationFilter::CallCredentialsCache::Type() {
 
 void GcpAuthenticationFilter::CallCredentialsCache::SetMaxSize(
     size_t max_size) {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   cache_.SetMaxSize(max_size);
 }
 
 RefCountedPtr<grpc_call_credentials>
 GcpAuthenticationFilter::CallCredentialsCache::Get(
     const std::string& audience) {
-  MutexLock lock(&mu_);
+  MutexLock lock(mu_);
   return cache_.GetOrInsert(audience, [](const std::string& audience) {
     return MakeRefCounted<GcpServiceAccountIdentityCallCredentials>(audience);
   });

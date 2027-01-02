@@ -26,6 +26,7 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -38,6 +39,7 @@
 #include "src/core/lib/resource_quota/arena.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
+#include "src/core/telemetry/call_tracer.h"
 #include "src/core/util/grpc_check.h"
 #include "test/core/transport/chttp2/http2_common_test_inputs.h"
 #include "gtest/gtest.h"
@@ -51,6 +53,10 @@ namespace testing {
 
 using ::testing::Combine;
 using ::testing::ValuesIn;
+
+static_assert(
+    !std::is_default_constructible_v<HeaderAssembler::ParseHeaderArgs>);
+static_assert(std::is_trivially_copyable_v<HeaderAssembler::ParseHeaderArgs>);
 
 //  headers: generated from simple_request.headers
 constexpr absl::string_view kSimpleRequestEncoded =
@@ -180,7 +186,8 @@ void ValidateOneHeader(const uint32_t stream_id, HPackParser& parser,
                                /*max_header_list_size_soft_limit=*/
                                default_settings.max_header_list_size(),
                                /*max_header_list_size_hard_limit=*/
-                               default_settings.max_header_list_size());
+                               default_settings.max_header_list_size(),
+                               /*call_tracer=*/nullptr);
     EXPECT_TRUE(result.IsOk());
     Arena::PoolPtr<grpc_metadata_batch> metadata = TakeValue(std::move(result));
     EXPECT_TRUE(ValidateMetadataContents(metadata.get()));
@@ -232,7 +239,8 @@ TEST_P(HeaderAssemblerDisassemblerTest, InvalidAssemblerNotReady1) {
                                        /*max_header_list_size_soft_limit=*/
                                        default_settings.max_header_list_size(),
                                        /*max_header_list_size_hard_limit=*/
-                                       default_settings.max_header_list_size());
+                                       default_settings.max_header_list_size(),
+                                       /*call_tracer=*/nullptr);
       },
       "");
 #endif
@@ -279,7 +287,8 @@ void ValidateOneHeaderTwoContinuation(const uint32_t stream_id,
                              /*max_header_list_size_soft_limit=*/
                              default_settings.max_header_list_size(),
                              /*max_header_list_size_hard_limit=*/
-                             default_settings.max_header_list_size());
+                             default_settings.max_header_list_size(),
+                             /*call_tracer=*/nullptr);
 
   EXPECT_TRUE(result.IsOk());
   Arena::PoolPtr<grpc_metadata_batch> metadata = TakeValue(std::move(result));
@@ -339,7 +348,8 @@ TEST_P(HeaderAssemblerDisassemblerTest, InvalidAssemblerNotReady2) {
                                        /*max_header_list_size_soft_limit=*/
                                        default_settings.max_header_list_size(),
                                        /*max_header_list_size_hard_limit=*/
-                                       default_settings.max_header_list_size());
+                                       default_settings.max_header_list_size(),
+                                       /*call_tracer=*/nullptr);
       },
       "");
 #endif
@@ -432,7 +442,8 @@ Arena::PoolPtr<grpc_metadata_batch> GenerateMetadata(
                              /*max_header_list_size_soft_limit=*/
                              default_settings.max_header_list_size(),
                              /*max_header_list_size_hard_limit=*/
-                             default_settings.max_header_list_size());
+                             default_settings.max_header_list_size(),
+                             /*call_tracer=*/nullptr);
   Arena::PoolPtr<grpc_metadata_batch> metadata = TakeValue(std::move(result));
   EXPECT_TRUE(ValidateMetadataContents(metadata.get()));
   return metadata;
@@ -671,7 +682,8 @@ TEST_P(HeaderAssemblerDisassemblerTest, Reversibility) {
                                /*max_header_list_size_soft_limit=*/
                                default_settings.max_header_list_size(),
                                /*max_header_list_size_hard_limit=*/
-                               default_settings.max_header_list_size());
+                               default_settings.max_header_list_size(),
+                               /*call_tracer=*/nullptr);
     EXPECT_TRUE(result.IsOk());
     Arena::PoolPtr<grpc_metadata_batch> metadata_new =
         TakeValue(std::move(result));
@@ -695,6 +707,57 @@ TEST(HeaderAssemblerTest, MaybeSetAllowTrueBinaryMetadataAcked) {
   // Third set with DIFFERENT value should also be ignored (value remains true).
   assembler.MaybeSetAllowTrueBinaryMetadataAcked(false);
   EXPECT_TRUE(*assembler.TestOnlyAllowTrueBinaryMetadataAcked());
+}
+
+namespace {
+
+class TestCallSpan final : public CallSpan {
+ public:
+  TestCallSpan() = delete;
+  explicit TestCallSpan(CallTracerAnnotationInterface* const interface)
+      : CallSpan(interface) {}
+
+  TestCallSpan(const TestCallSpan&) = delete;
+  TestCallSpan& operator=(const TestCallSpan&) = delete;
+  TestCallSpan(TestCallSpan&&) = delete;
+  TestCallSpan& operator=(TestCallSpan&&) = delete;
+
+  ~TestCallSpan() = default;
+};
+
+}  // namespace
+
+// Verifies that ReadMetadata forwards CallSpan to HPackParser::Parse so
+// MetadataSizesAnnotation is recorded for sampled calls and skipped for
+// unsampled calls.
+TEST(HeaderAssemblerTest, ReadMetadataRecordsMetadataSizesAnnotation) {
+  const uint32_t stream_id = 1u;
+  const Http2Settings default_settings;
+
+  auto run_case = [&](const bool is_sampled, const size_t expected_count) {
+    HPackParser parser;
+    HeaderAssembler assembler(/*is_client=*/true);
+    assembler.SetStreamId(stream_id);
+    Http2HeaderFrame header = GenerateHeaderFrame(
+        kSimpleRequestEncoded, stream_id, /*end_headers=*/true,
+        /*end_stream=*/false);
+    ASSERT_TRUE(assembler.AppendFrame(header).IsOk());
+
+    TestClientCallAttemptTracer tracer(is_sampled);
+    TestCallSpan call_span(&tracer);
+    ValueOrHttp2Status<Arena::PoolPtr<grpc_metadata_batch>> result =
+        assembler.ReadMetadata(parser, /*is_initial_metadata=*/true,
+                               default_settings.max_header_list_size(),
+                               default_settings.max_header_list_size(),
+                               &call_span);
+    ASSERT_TRUE(result.IsOk());
+    EXPECT_EQ(tracer.GetMetadataSizesAnnotationCount(), expected_count);
+  };
+
+  // Step 1: Sampled CallSpan records MetadataSizesAnnotation on ReadMetadata.
+  run_case(/*is_sampled=*/true, /*expected_count=*/1u);
+  // Step 2: Unsampled CallSpan records zero MetadataSizesAnnotations.
+  run_case(/*is_sampled=*/false, /*expected_count=*/0u);
 }
 
 INSTANTIATE_TEST_SUITE_P(HeaderAssemblerTest, HeaderAssemblerDisassemblerTest,

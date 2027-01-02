@@ -93,12 +93,12 @@ class TlsChannelSecurityConnector final
       absl::string_view host, grpc_auth_context* auth_context) override;
 
   tsi_ssl_client_handshaker_factory* ClientHandshakerFactoryForTesting() {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     return client_handshaker_factory_;
   };
 
   std::optional<PemKeyCertPairList> KeyCertPairListForTesting() {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     std::optional<PemKeyCertPairList> pem_key_cert_pairs;
     if (key_cert_pairs_or_selector_.has_value()) {
       Match(
@@ -112,7 +112,7 @@ class TlsChannelSecurityConnector final
   }
 
   std::shared_ptr<tsi::RootCertInfo> RootCertInfoForTesting() {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     return root_cert_info_;
   }
 
@@ -150,6 +150,11 @@ class TlsChannelSecurityConnector final
 
     grpc_tls_custom_verification_check_request* request() { return &request_; }
 
+    // Non-OK if the peer could not be converted into a verification request
+    // (e.g. a peer property contains an embedded null byte). In that case the
+    // request must not be started and should be deleted by the caller.
+    const absl::Status& init_status() const { return init_status_; }
+
    private:
     void OnVerifyDone(bool run_callback_inline, absl::Status status);
     // The request will keep a reference of the security connector to make sure
@@ -157,6 +162,7 @@ class TlsChannelSecurityConnector final
     RefCountedPtr<TlsChannelSecurityConnector> security_connector_;
     grpc_tls_custom_verification_check_request request_;
     grpc_closure* on_peer_checked_;
+    absl::Status init_status_;
   };
 
   // Updates |client_handshaker_factory_| when the certificates that
@@ -214,12 +220,12 @@ class TlsServerSecurityConnector final : public grpc_server_security_connector {
   int cmp(const grpc_security_connector* other) const override;
 
   tsi_ssl_server_handshaker_factory* ServerHandshakerFactoryForTesting() {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     return server_handshaker_factory_;
   };
 
   std::optional<PemKeyCertPairList> KeyCertPairListForTesting() {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     std::optional<PemKeyCertPairList> pem_key_cert_pairs;
     if (key_cert_pairs_or_selector_.has_value()) {
       Match(
@@ -233,7 +239,7 @@ class TlsServerSecurityConnector final : public grpc_server_security_connector {
   }
 
   std::shared_ptr<tsi::RootCertInfo> RootCertInfoForTesting() {
-    MutexLock lock(&mu_);
+    MutexLock lock(mu_);
     return root_cert_info_;
   }
 
@@ -272,6 +278,11 @@ class TlsServerSecurityConnector final : public grpc_server_security_connector {
 
     grpc_tls_custom_verification_check_request* request() { return &request_; }
 
+    // Non-OK if the peer could not be converted into a verification request
+    // (e.g. a peer property contains an embedded null byte). In that case the
+    // request must not be started and should be deleted by the caller.
+    const absl::Status& init_status() const { return init_status_; }
+
    private:
     void OnVerifyDone(bool run_callback_inline, absl::Status status);
     // The request will keep a reference of the security connector to make sure
@@ -279,6 +290,7 @@ class TlsServerSecurityConnector final : public grpc_server_security_connector {
     RefCountedPtr<TlsServerSecurityConnector> security_connector_;
     grpc_tls_custom_verification_check_request request_;
     grpc_closure* on_peer_checked_;
+    absl::Status init_status_;
   };
 
   // Updates |server_handshaker_factory_| when the certificates that

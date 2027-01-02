@@ -45,6 +45,7 @@
 #include "src/core/lib/promise/map.h"
 #include "src/core/lib/promise/promise.h"
 #include "src/core/lib/transport/error_utils.h"
+#include "src/core/util/env.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/http_client/httpcli_ssl_credentials.h"
 #include "src/core/util/json/json.h"
@@ -56,6 +57,8 @@
 #include "src/core/util/uri.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/strings/escaping.h"
+#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -64,13 +67,20 @@
 
 using grpc_core::Json;
 
+namespace {
+
+constexpr absl::string_view kDefaultUniverseDomain = "googleapis.com";
+constexpr char kUniverseDomainEnvVar[] = "GOOGLE_CLOUD_UNIVERSE_DOMAIN";
+
+}  // namespace
+
 //
 // Auth Refresh Token.
 //
 
 int grpc_auth_refresh_token_is_valid(
     const grpc_auth_refresh_token* refresh_token) {
-  return (refresh_token != nullptr) &&
+  return (refresh_token != nullptr) && (refresh_token->type != nullptr) &&
          strcmp(refresh_token->type, GRPC_AUTH_JSON_TYPE_INVALID) != 0;
 }
 
@@ -102,6 +112,18 @@ grpc_auth_refresh_token grpc_auth_refresh_token_create_from_json(
       !grpc_copy_json_string_property(json, "refresh_token",
                                       &result.refresh_token)) {
     goto end;
+  }
+  {
+    auto it = json.object().find("universe_domain");
+    if (it != json.object().end()) {
+      if (it->second.type() != Json::Type::kString ||
+          it->second.string().empty() ||
+          absl::StrContains(it->second.string(), '\0')) {
+        LOG(ERROR) << "Invalid universe_domain property in refresh token JSON.";
+        goto end;
+      }
+      result.universe_domain = gpr_strdup(it->second.string().c_str());
+    }
   }
   success = 1;
 
@@ -136,6 +158,10 @@ void grpc_auth_refresh_token_destruct(grpc_auth_refresh_token* refresh_token) {
   if (refresh_token->refresh_token != nullptr) {
     gpr_free(refresh_token->refresh_token);
     refresh_token->refresh_token = nullptr;
+  }
+  if (refresh_token->universe_domain != nullptr) {
+    gpr_free(refresh_token->universe_domain);
+    refresh_token->universe_domain = nullptr;
   }
 }
 
@@ -220,33 +246,20 @@ UniqueTypeName Oauth2TokenFetcherCredentials::type() const {
   return kFactory.Create();
 }
 
-OrphanablePtr<TokenFetcherCredentials::FetchRequest>
-Oauth2TokenFetcherCredentials::FetchToken(
-    Timestamp deadline,
-    absl::AnyInvocable<
-        void(absl::StatusOr<RefCountedPtr<TokenFetcherCredentials::Token>>)>
-        on_done) {
-  return MakeOrphanable<HttpTokenFetcherCredentials::HttpFetchRequest>(
-      this, deadline,
-      [on_done = std::move(on_done)](
-          absl::StatusOr<grpc_http_response> response) mutable {
-        if (!response.ok()) {
-          on_done(response.status());
-          return;
-        }
-        // Parse oauth2 token.
-        std::optional<Slice> access_token_value;
-        Duration token_lifetime;
-        grpc_credentials_status status =
-            grpc_oauth2_token_fetcher_credentials_parse_server_response(
-                &(*response), &access_token_value, &token_lifetime);
-        if (status != GRPC_CREDENTIALS_OK) {
-          on_done(absl::UnavailableError("error parsing oauth2 token"));
-          return;
-        }
-        on_done(MakeRefCounted<Token>(std::move(*access_token_value),
-                                      Timestamp::Now() + token_lifetime));
-      });
+absl::StatusOr<RefCountedPtr<TokenFetcherCredentials::Token>>
+Oauth2TokenFetcherCredentials::ExtractToken(
+    const grpc_http_response& response) {
+  // Parse oauth2 token.
+  std::optional<Slice> access_token_value;
+  Duration token_lifetime;
+  grpc_credentials_status status =
+      grpc_oauth2_token_fetcher_credentials_parse_server_response(
+          &response, &access_token_value, &token_lifetime);
+  if (status != GRPC_CREDENTIALS_OK) {
+    return absl::UnavailableError("error parsing oauth2 token");
+  }
+  return MakeRefCounted<Token>(std::move(*access_token_value),
+                               Timestamp::Now() + token_lifetime);
 }
 
 }  // namespace grpc_core
@@ -268,7 +281,9 @@ class TokenWithEmail final : public grpc_core::TokenFetcherCredentials::Token {
   void AddTokenToClientInitialMetadata(
       grpc_core::ClientMetadata& metadata) override {
     Token::AddTokenToClientInitialMetadata(metadata);
-    email_fetcher_->Fetch(token().as_string_view(), metadata);
+    if (email_fetcher_ != nullptr) {
+      email_fetcher_->Fetch(token().as_string_view(), metadata);
+    }
   }
 
  private:
@@ -279,10 +294,10 @@ class grpc_compute_engine_token_fetcher_credentials
     : public grpc_core::HttpTokenFetcherCredentials {
  public:
   grpc_compute_engine_token_fetcher_credentials()
-      : email_fetcher_(grpc_core::MakeRefCounted<grpc_core::EmailFetcher>()) {}
+      : email_fetcher_(grpc_core::EmailFetcher::Create()) {}
   explicit grpc_compute_engine_token_fetcher_credentials(
       std::vector<grpc_core::URI::QueryParam> query_params)
-      : email_fetcher_(grpc_core::MakeRefCounted<grpc_core::EmailFetcher>()),
+      : email_fetcher_(grpc_core::EmailFetcher::Create()),
         query_params_(std::move(query_params)) {}
 
   std::string debug_string() override {
@@ -298,6 +313,7 @@ class grpc_compute_engine_token_fetcher_credentials
   grpc_core::OrphanablePtr<grpc_core::HttpRequest> StartHttpRequest(
       grpc_polling_entity* pollent, grpc_core::Timestamp deadline,
       grpc_http_response* response, grpc_closure* on_complete) override {
+    if (email_fetcher_ != nullptr) email_fetcher_->StartEmailFetch();
     memset(response, 0, sizeof(*response));
     grpc_http_header header = {const_cast<char*>("Metadata-Flavor"),
                                const_cast<char*>("Google")};
@@ -322,39 +338,25 @@ class grpc_compute_engine_token_fetcher_credentials
     return http_request;
   }
 
-  grpc_core::OrphanablePtr<FetchRequest> FetchToken(
-      grpc_core::Timestamp deadline,
-      absl::AnyInvocable<void(absl::StatusOr<grpc_core::RefCountedPtr<
-                                  TokenFetcherCredentials::Token>>)>
-          on_done) override {
-    email_fetcher_->StartEmailFetch();
-    return grpc_core::MakeOrphanable<HttpFetchRequest>(
-        this, deadline,
-        [email_fetcher = email_fetcher_, on_done = std::move(on_done)](
-            absl::StatusOr<grpc_http_response> response) mutable {
-          if (!response.ok()) {
-            on_done(response.status());
-            return;
-          }
-          std::optional<grpc_core::Slice> access_token_value;
-          grpc_core::Duration token_lifetime;
-          grpc_credentials_status status =
-              grpc_oauth2_token_fetcher_credentials_parse_server_response(
-                  &(*response), &access_token_value, &token_lifetime);
-          if (status != GRPC_CREDENTIALS_OK) {
-            on_done(absl::UnavailableError("error parsing oauth2 token"));
-            return;
-          }
-          on_done(grpc_core::MakeRefCounted<TokenWithEmail>(
-              std::move(*access_token_value),
-              grpc_core::Timestamp::Now() + token_lifetime,
-              std::move(email_fetcher)));
-        });
+  absl::StatusOr<grpc_core::RefCountedPtr<Token>> ExtractToken(
+      const grpc_http_response& response) final {
+    std::optional<grpc_core::Slice> access_token_value;
+    grpc_core::Duration token_lifetime;
+    grpc_credentials_status status =
+        grpc_oauth2_token_fetcher_credentials_parse_server_response(
+            &response, &access_token_value, &token_lifetime);
+    if (status != GRPC_CREDENTIALS_OK) {
+      return absl::UnavailableError("error parsing oauth2 token");
+    }
+    return grpc_core::MakeRefCounted<TokenWithEmail>(
+        std::move(*access_token_value),
+        grpc_core::Timestamp::Now() + token_lifetime, email_fetcher_);
   }
 
   grpc_core::RefCountedPtr<grpc_core::EmailFetcher> email_fetcher_;
   std::vector<grpc_core::URI::QueryParam> query_params_;
 };
+
 }  // namespace
 
 grpc_call_credentials* grpc_google_compute_engine_credentials_create(
@@ -420,6 +422,29 @@ grpc_refresh_token_credentials_create_from_auth_refresh_token(
     grpc_auth_refresh_token refresh_token) {
   if (!grpc_auth_refresh_token_is_valid(&refresh_token)) {
     LOG(ERROR) << "Invalid input for refresh token credentials creation";
+    grpc_auth_refresh_token_destruct(&refresh_token);
+    return nullptr;
+  }
+  if (refresh_token.universe_domain != nullptr &&
+      !absl::EqualsIgnoreCase(refresh_token.universe_domain,
+                              kDefaultUniverseDomain)) {
+    LOG(ERROR) << "Refresh token credentials only support the default universe "
+                  "domain ("
+               << kDefaultUniverseDomain << "), got \""
+               << absl::CEscape(refresh_token.universe_domain)
+               << "\" in credential JSON";
+    grpc_auth_refresh_token_destruct(&refresh_token);
+    return nullptr;
+  }
+  auto env_universe_domain = grpc_core::GetEnv(kUniverseDomainEnvVar);
+  if (env_universe_domain.has_value() && !env_universe_domain->empty() &&
+      !absl::EqualsIgnoreCase(*env_universe_domain, kDefaultUniverseDomain)) {
+    LOG(ERROR) << "Refresh token credentials only support the default universe "
+                  "domain ("
+               << kDefaultUniverseDomain << "), got \""
+               << absl::CEscape(*env_universe_domain) << "\" from "
+               << kUniverseDomainEnvVar;
+    grpc_auth_refresh_token_destruct(&refresh_token);
     return nullptr;
   }
   return grpc_core::MakeRefCounted<grpc_google_refresh_token_credentials>(
@@ -469,21 +494,20 @@ namespace grpc_core {
 
 namespace {
 
-void MaybeAddToBody(const char* field_name, const char* field,
+void MaybeAddToBody(absl::string_view field_name, absl::string_view field,
                     std::vector<std::string>* body) {
-  if (field == nullptr || strlen(field) == 0) return;
+  if (field.empty()) return;
   body->push_back(absl::StrFormat("&%s=%s", field_name, field));
 }
 
-grpc_error_handle LoadTokenFile(const char* path, grpc_slice* token) {
-  auto slice = LoadFile(path, /*add_null_terminator=*/true);
+absl::StatusOr<Slice> LoadTokenFile(const char* path) {
+  auto slice = LoadFile(path);
   if (!slice.ok()) return slice.status();
   if (slice->empty()) {
     LOG(ERROR) << "Token file " << path << " is empty";
     return GRPC_ERROR_CREATE("Token file is empty.");
   }
-  *token = slice->TakeCSlice();
-  return absl::OkStatus();
+  return slice;
 }
 
 class StsTokenFetcherCredentials : public Oauth2TokenFetcherCredentials {
@@ -543,43 +567,33 @@ class StsTokenFetcherCredentials : public Oauth2TokenFetcherCredentials {
   grpc_error_handle FillBody(char** body, size_t* body_length) {
     *body = nullptr;
     std::vector<std::string> body_parts;
-    grpc_slice subject_token = grpc_empty_slice();
-    grpc_slice actor_token = grpc_empty_slice();
-    grpc_error_handle err;
 
-    auto cleanup = [&body, &body_length, &body_parts, &subject_token,
-                    &actor_token, &err]() {
+    auto cleanup = [&body, &body_length, &body_parts](absl::Status err) {
       if (err.ok()) {
         std::string body_str = absl::StrJoin(body_parts, "");
         *body = gpr_strdup(body_str.c_str());
         *body_length = body_str.size();
       }
-      CSliceUnref(subject_token);
-      CSliceUnref(actor_token);
       return err;
     };
 
-    err = LoadTokenFile(subject_token_path_.get(), &subject_token);
-    if (!err.ok()) return cleanup();
+    auto subject_token = LoadTokenFile(subject_token_path_.get());
+    if (!subject_token.ok()) return cleanup(subject_token.status());
     body_parts.push_back(absl::StrFormat(
         GRPC_STS_POST_MINIMAL_BODY_FORMAT_STRING,
-        reinterpret_cast<const char*>(GRPC_SLICE_START_PTR(subject_token)),
-        subject_token_type_.get()));
+        subject_token->as_string_view(), subject_token_type_.get()));
     MaybeAddToBody("resource", resource_.get(), &body_parts);
     MaybeAddToBody("audience", audience_.get(), &body_parts);
     MaybeAddToBody("scope", scope_.get(), &body_parts);
     MaybeAddToBody("requested_token_type", requested_token_type_.get(),
                    &body_parts);
     if ((actor_token_path_ != nullptr) && *actor_token_path_ != '\0') {
-      err = LoadTokenFile(actor_token_path_.get(), &actor_token);
-      if (!err.ok()) return cleanup();
-      MaybeAddToBody(
-          "actor_token",
-          reinterpret_cast<const char*>(GRPC_SLICE_START_PTR(actor_token)),
-          &body_parts);
+      auto actor_token = LoadTokenFile(actor_token_path_.get());
+      if (!actor_token.ok()) return cleanup(actor_token.status());
+      MaybeAddToBody("actor_token", actor_token->as_string_view(), &body_parts);
       MaybeAddToBody("actor_token_type", actor_token_type_.get(), &body_parts);
     }
-    return cleanup();
+    return cleanup(absl::OkStatus());
   }
 
   URI sts_url_;

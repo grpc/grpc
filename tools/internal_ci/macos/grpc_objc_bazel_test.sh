@@ -60,8 +60,17 @@ TEST_TARGETS=(
   //src/objective-c/tests:InteropTestsLocalCleartext
   //src/objective-c/tests:InteropTestsLocalSSL
   //src/objective-c/tests:InteropTestsRemote
-  //src/objective-c/tests:MacTests
-  //src/objective-c/tests:UnitTests
+  //src/objective-c/tests:APIv2Tests
+  //src/objective-c/tests:ChannelPoolTest
+  //src/objective-c/tests:ChannelTests
+  //src/objective-c/tests:GRPCBasicUnitTests
+  //src/objective-c/tests:GRPCClientTests
+  //src/objective-c/tests:NSErrorUnitTests
+  //src/objective-c/tests:RxLibraryUnitTests
+  //src/objective-c/tests:MacStressTests
+  //src/objective-c/tests:MacInteropTestsLocalCleartext
+  //src/objective-c/tests:MacInteropTestsLocalSSL
+  //src/objective-c/tests:MacInteropTestsRemote
   #//src/objective-c/tests:PerfTests
   //src/objective-c/tests:CFStreamTests
   # Needs oracle engine, which doesn't work with GRPC_IOS_EVENT_ENGINE_CLIENT=1
@@ -116,6 +125,7 @@ python3 tools/run_tests/python_utils/bazel_report_helper.py --report_path objc_b
 # The below configuration runs all the tests with --test_env=GRPC_VERBOSITY=debug, which makes
 # the test logs much more useful.
 objc_bazel_tests/bazel_wrapper \
+  --output_base=.bazel_rbe \
   --bazelrc=tools/remote_build/include/test_locally_with_resultstore_results.bazelrc \
   test \
   --google_credentials="${KOKORO_GFILE_DIR}/GrpcTesting-d0eeee2db331.json" \
@@ -134,8 +144,17 @@ EVENT_ENGINE_TEST_TARGETS=(
   //src/objective-c/tests:InteropTestsLocalCleartext
   //src/objective-c/tests:InteropTestsLocalSSL
   //src/objective-c/tests:InteropTestsRemote
-  //src/objective-c/tests:MacTests
-  //src/objective-c/tests:UnitTests
+  //src/objective-c/tests:APIv2Tests
+  //src/objective-c/tests:ChannelPoolTest
+  //src/objective-c/tests:ChannelTests
+  //src/objective-c/tests:GRPCBasicUnitTests
+  //src/objective-c/tests:GRPCClientTests
+  //src/objective-c/tests:NSErrorUnitTests
+  //src/objective-c/tests:RxLibraryUnitTests
+  //src/objective-c/tests:MacStressTests
+  //src/objective-c/tests:MacInteropTestsLocalCleartext
+  //src/objective-c/tests:MacInteropTestsLocalSSL
+  //src/objective-c/tests:MacInteropTestsRemote
   //src/objective-c/tests:EventEngineUnitTests
   //src/objective-c/tests:CFStreamTests
   //src/objective-c/tests:tvtests_build_test
@@ -144,6 +163,7 @@ EVENT_ENGINE_TEST_TARGETS=(
 python3 tools/run_tests/python_utils/bazel_report_helper.py --report_path objc_event_engine_bazel_tests
 
 objc_event_engine_bazel_tests/bazel_wrapper \
+  --output_base=.bazel_rbe \
   --bazelrc=tools/remote_build/include/test_locally_with_resultstore_results.bazelrc \
   test \
   --google_credentials="${KOKORO_GFILE_DIR}/GrpcTesting-d0eeee2db331.json" \

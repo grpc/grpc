@@ -62,6 +62,7 @@ struct grpc_auth_refresh_token {
   char* client_id;
   char* client_secret;
   char* refresh_token;
+  char* universe_domain;
 };
 /// Returns 1 if the object is valid, 0 otherwise.
 int grpc_auth_refresh_token_is_valid(
@@ -95,11 +96,8 @@ class Oauth2TokenFetcherCredentials : public HttpTokenFetcherCredentials {
 
   UniqueTypeName type() const override;
 
-  OrphanablePtr<FetchRequest> FetchToken(
-      Timestamp deadline,
-      absl::AnyInvocable<
-          void(absl::StatusOr<RefCountedPtr<TokenFetcherCredentials::Token>>)>
-          on_done) final;
+  absl::StatusOr<RefCountedPtr<Token>> ExtractToken(
+      const grpc_http_response& response) final;
 
  private:
   int cmp_impl(const grpc_call_credentials* other) const override {

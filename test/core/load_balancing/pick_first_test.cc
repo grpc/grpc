@@ -47,8 +47,8 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 
 namespace grpc_core {
@@ -107,7 +107,9 @@ class PickFirstTest : public LoadBalancingPolicyTest {
       // If this is the first subchannel being attempted, expect a CONNECTING
       // update.
       if (subchannels.size() == addresses.size()) {
-        ExpectConnectingUpdate();
+        ExpectConnectingUpdate(absl::StrCat(
+            "pick_first: connecting to ", out_address_order->back(),
+            " (subchannel 1 of ", addresses.size(), ")"));
       }
       if (subchannels.size() > 1) {
         // Not the last subchannel in the list.  Connection attempt should fail.
@@ -156,7 +158,8 @@ TEST_F(PickFirstTest, FirstAddressWorks) {
   // This causes the subchannel to start to connect, so it reports CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 2)"));
   // The second subchannel should not be connecting.
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   // When the first subchannel becomes connected, it reports READY.
@@ -190,7 +193,8 @@ TEST_F(PickFirstTest, FirstAddressFails) {
   // CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 2)"));
   // The second subchannel should not be connecting.
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   // The first subchannel's connection attempt fails.
@@ -201,6 +205,10 @@ TEST_F(PickFirstTest, FirstAddressFails) {
   // This causes the subchannel to start to connect, so it reports
   // CONNECTING.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(
+      absl::StrCat("pick_first: connecting to ", kAddresses[1],
+                   " (subchannel 2 of 2); last attempt failure: UNAVAILABLE: "
+                   "failed to connect"));
   // The connection attempt succeeds.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_READY);
   // The LB policy will report CONNECTING some number of times (doesn't
@@ -239,7 +247,9 @@ TEST_F(PickFirstTest, FlattensEndpointAddressesList) {
   // CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kEndpoint1Addresses[0],
+                                      " (subchannel 1 of 3)"));
   // The other subchannels should not be connecting.
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   EXPECT_FALSE(subchannel3->ConnectionRequested());
@@ -304,7 +314,10 @@ TEST_F(PickFirstTest, FirstTwoAddressesInTransientFailureAtStart) {
   // CONNECTING.
   subchannel3->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(
+      absl::StrCat("pick_first: connecting to ", kAddresses[2],
+                   " (subchannel 3 of 3); last attempt failure: UNAVAILABLE: "
+                   "failed to connect"));
   // The connection attempt succeeds.
   subchannel3->SetConnectivityState(GRPC_CHANNEL_READY);
   // The LB policy will report CONNECTING some number of times (doesn't
@@ -438,7 +451,8 @@ TEST_F(PickFirstTest, ResolverUpdateBeforeLeavingIdle) {
   // This causes the subchannel to start to connect, so it reports CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 2)"));
   // The second subchannel should not be connecting.
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   // When the first subchannel becomes connected, it reports READY.
@@ -460,27 +474,10 @@ TEST_F(PickFirstTest, ResolverUpdateBeforeLeavingIdle) {
   // can get the initial connectivity state notifications for those
   // subchannels (i.e., before it can transition from IDLE to CONNECTING),
   // we send a new update.
-  absl::Notification notification;
-  work_serializer_->Run([&]() {
-    // Inject second update into WorkSerializer queue before we
-    // exit idle, so that the second update gets run before the initial
-    // subchannel connectivity state notifications from the first update
-    // are delivered.
-    work_serializer_->Run([&]() {
-      // Second update.
-      absl::Status status = lb_policy()->UpdateLocked(
-          BuildUpdate(kNewAddresses, MakePickFirstConfig(false)));
-      EXPECT_TRUE(status.ok()) << status;
-      // Trigger notification once all connectivity state
-      // notifications have been delivered.
-      work_serializer_->Run([&]() { notification.Notify(); });
-    });
-    // Exit idle.
-    lb_policy()->ExitIdleLocked();
-  });
-  while (!notification.HasBeenNotified()) {
-    fuzzing_ee_->Tick();
-  }
+  ExitIdle();
+  status = ApplyUpdate(BuildUpdate(kNewAddresses, MakePickFirstConfig(false)),
+                       lb_policy());
+  EXPECT_TRUE(status.ok()) << status;
   // The LB policy should have created subchannels for the new addresses.
   auto* subchannel3 = FindSubchannel(kNewAddresses[0]);
   ASSERT_NE(subchannel3, nullptr);
@@ -495,7 +492,8 @@ TEST_F(PickFirstTest, ResolverUpdateBeforeLeavingIdle) {
   // The subchannel starts a connection attempt.
   subchannel3->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // The LB policy should now report CONNECTING.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat(
+      "pick_first: connecting to ", kNewAddresses[0], " (subchannel 1 of 2)"));
   // The connection attempt succeeds.
   subchannel3->SetConnectivityState(GRPC_CHANNEL_READY);
   // The LB policy will report CONNECTING some number of times (doesn't
@@ -529,7 +527,8 @@ TEST_F(PickFirstTest, HappyEyeballs) {
   // CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 3)"));
   // The second subchannel should not be connecting.
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   // The timer fires before the connection attempt completes.
@@ -583,7 +582,8 @@ TEST_F(PickFirstTest, HappyEyeballsCompletesWithoutSuccess) {
   // CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 3)"));
   // The second subchannel should not be connecting.
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   // The timer fires before the connection attempt completes.
@@ -701,7 +701,8 @@ TEST_F(PickFirstTest,
   // CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 2)"));
   // The second subchannel should not be connecting.
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   // The timer fires before the connection attempt completes.
@@ -778,7 +779,8 @@ TEST_F(PickFirstTest, HappyEyeballsAddressInterleaving) {
   EXPECT_TRUE(subchannel_ipv4_1->ConnectionRequested());
   subchannel_ipv4_1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 6)"));
   // No other subchannels should be connecting.
   EXPECT_FALSE(subchannel_ipv4_2->ConnectionRequested());
   EXPECT_FALSE(subchannel_ipv4_3->ConnectionRequested());
@@ -792,7 +794,9 @@ TEST_F(PickFirstTest, HappyEyeballsAddressInterleaving) {
   EXPECT_TRUE(subchannel_ipv6_1->ConnectionRequested());
   subchannel_ipv6_1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      subchannel_ipv6_1->address(),
+                                      " (subchannel 2 of 6)"));
   // No other subchannels should be connecting.
   EXPECT_FALSE(subchannel_ipv4_2->ConnectionRequested());
   EXPECT_FALSE(subchannel_ipv4_3->ConnectionRequested());
@@ -805,7 +809,8 @@ TEST_F(PickFirstTest, HappyEyeballsAddressInterleaving) {
   EXPECT_TRUE(subchannel_ipv4_2->ConnectionRequested());
   subchannel_ipv4_2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[1], " (subchannel 3 of 6)"));
   // No other subchannels should be connecting.
   EXPECT_FALSE(subchannel_ipv4_3->ConnectionRequested());
   EXPECT_FALSE(subchannel_ipv4_4->ConnectionRequested());
@@ -817,7 +822,9 @@ TEST_F(PickFirstTest, HappyEyeballsAddressInterleaving) {
   EXPECT_TRUE(subchannel_ipv6_2->ConnectionRequested());
   subchannel_ipv6_2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      subchannel_ipv6_2->address(),
+                                      " (subchannel 4 of 6)"));
   // No other subchannels should be connecting.
   EXPECT_FALSE(subchannel_ipv4_3->ConnectionRequested());
   EXPECT_FALSE(subchannel_ipv4_4->ConnectionRequested());
@@ -828,7 +835,8 @@ TEST_F(PickFirstTest, HappyEyeballsAddressInterleaving) {
   EXPECT_TRUE(subchannel_ipv4_3->ConnectionRequested());
   subchannel_ipv4_3->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[2], " (subchannel 5 of 6)"));
   // No other subchannels should be connecting.
   EXPECT_FALSE(subchannel_ipv4_4->ConnectionRequested());
   // The timer fires before the connection attempt completes.
@@ -838,7 +846,8 @@ TEST_F(PickFirstTest, HappyEyeballsAddressInterleaving) {
   EXPECT_TRUE(subchannel_ipv4_4->ConnectionRequested());
   subchannel_ipv4_4->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[3], " (subchannel 6 of 6)"));
 }
 
 TEST_F(PickFirstTest,
@@ -870,7 +879,9 @@ TEST_F(PickFirstTest,
   EXPECT_TRUE(subchannel_ipv6_1->ConnectionRequested());
   subchannel_ipv6_1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      subchannel_ipv6_1->address(),
+                                      " (subchannel 1 of 6)"));
   // No other subchannels should be connecting.
   EXPECT_FALSE(subchannel_ipv6_2->ConnectionRequested());
   EXPECT_FALSE(subchannel_ipv4_1->ConnectionRequested());
@@ -884,7 +895,8 @@ TEST_F(PickFirstTest,
   EXPECT_TRUE(subchannel_ipv4_1->ConnectionRequested());
   subchannel_ipv4_1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[2], " (subchannel 2 of 6)"));
   // No other subchannels should be connecting.
   EXPECT_FALSE(subchannel_ipv6_2->ConnectionRequested());
   EXPECT_FALSE(subchannel_ipv4_2->ConnectionRequested());
@@ -897,7 +909,9 @@ TEST_F(PickFirstTest,
   EXPECT_TRUE(subchannel_ipv6_2->ConnectionRequested());
   subchannel_ipv6_2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      subchannel_ipv6_2->address(),
+                                      " (subchannel 3 of 6)"));
   // No other subchannels should be connecting.
   EXPECT_FALSE(subchannel_ipv4_2->ConnectionRequested());
   EXPECT_FALSE(subchannel_ipv4_3->ConnectionRequested());
@@ -909,7 +923,8 @@ TEST_F(PickFirstTest,
   EXPECT_TRUE(subchannel_ipv4_2->ConnectionRequested());
   subchannel_ipv4_2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[3], " (subchannel 4 of 6)"));
   // No other subchannels should be connecting.
   EXPECT_FALSE(subchannel_ipv4_3->ConnectionRequested());
   EXPECT_FALSE(subchannel_ipv4_4->ConnectionRequested());
@@ -920,7 +935,8 @@ TEST_F(PickFirstTest,
   EXPECT_TRUE(subchannel_ipv4_3->ConnectionRequested());
   subchannel_ipv4_3->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[4], " (subchannel 5 of 6)"));
   // No other subchannels should be connecting.
   EXPECT_FALSE(subchannel_ipv4_4->ConnectionRequested());
   // The timer fires before the connection attempt completes.
@@ -930,7 +946,8 @@ TEST_F(PickFirstTest,
   EXPECT_TRUE(subchannel_ipv4_4->ConnectionRequested());
   subchannel_ipv4_4->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[5], " (subchannel 6 of 6)"));
 }
 
 TEST_F(PickFirstTest, FirstAddressGoesIdleBeforeSecondOneFails) {
@@ -952,7 +969,8 @@ TEST_F(PickFirstTest, FirstAddressGoesIdleBeforeSecondOneFails) {
   // CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 2)"));
   // The second subchannel should not be connecting.
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   // The first subchannel's connection attempt fails.
@@ -964,7 +982,10 @@ TEST_F(PickFirstTest, FirstAddressGoesIdleBeforeSecondOneFails) {
   // CONNECTING.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(
+      absl::StrCat("pick_first: connecting to ", kAddresses[1],
+                   " (subchannel 2 of 2); last attempt failure: UNAVAILABLE: "
+                   "failed to connect"));
   // Before the second subchannel's attempt completes, the first
   // subchannel reports IDLE.
   subchannel->SetConnectivityState(GRPC_CHANNEL_IDLE);
@@ -1012,7 +1033,8 @@ TEST_F(PickFirstTest, GoesIdleWhenConnectionFailsThenCanReconnect) {
   // This causes the subchannel to start to connect, so it reports CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 2)"));
   // The second subchannel should not be connecting.
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   // When the first subchannel becomes connected, it reports READY.
@@ -1030,22 +1052,18 @@ TEST_F(PickFirstTest, GoesIdleWhenConnectionFailsThenCanReconnect) {
   // We should see a re-resolution request.
   ExpectReresolutionRequest();
   // LB policy reports IDLE with a queueing picker.
-  ExpectStateAndQueuingPicker(GRPC_CHANNEL_IDLE);
+  ExpectStateAndQueuingPicker(GRPC_CHANNEL_IDLE,
+                              "pick_first: connection closed; waiting for "
+                              "exit-idle signal to reconnect");
   // By checking the picker, we told the LB policy to trigger a new
   // connection attempt, so it should start over with the first
   // subchannel.
-  // Note that the picker will have enqueued the ExitIdle() call in the
-  // WorkSerializer, so the first flush will execute that call.  But
-  // executing that call will result in enqueueing subchannel
-  // connectivity state notifications, so we need to flush again to make
-  // sure all of that work is done before we continue.
-  WaitForWorkSerializerToFlush();
-  WaitForWorkSerializerToFlush();
   EXPECT_TRUE(subchannel->ConnectionRequested());
   // The subchannel starts connecting.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 2)"));
   // Subchannel succeeds in connecting.
   subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
   // LB policy reports READY.
@@ -1075,7 +1093,8 @@ TEST_F(PickFirstTest, GoesConnectingWhenSelectedSubchannelGoesConnecting) {
   // This causes the subchannel to start to connect, so it reports CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 2)"));
   // The second subchannel should not be connecting.
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   // Subchannel fails to connect.
@@ -1102,7 +1121,9 @@ TEST_F(PickFirstTest, GoesConnectingWhenSelectedSubchannelGoesConnecting) {
   // We should see a re-resolution request.
   ExpectReresolutionRequest();
   // LB policy reports CONNECTNG with a queueing picker.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(
+      absl::StrCat("pick_first: connection to ", kAddresses[1],
+                   " disconnected (CONNECTING, OK); attempting to reconnect"));
   // LB policy asks the first subchannel to connect.
   EXPECT_TRUE(subchannel->ConnectionRequested());
   // First subchannel reports CONNECTING.
@@ -1139,7 +1160,8 @@ TEST_F(PickFirstTest,
   // This causes the subchannel to start to connect, so it reports CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 2)"));
   // The second subchannel should not be connecting.
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   // Subchannel fails to connect.
@@ -1167,7 +1189,10 @@ TEST_F(PickFirstTest,
   // We should see a re-resolution request.
   ExpectReresolutionRequest();
   // LB policy reports CONNECTNG with a queueing picker.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(
+      absl::StrCat("pick_first: connection to ", kAddresses[1],
+                   " disconnected (TRANSIENT_FAILURE, UNAVAILABLE: "
+                   "failed); attempting to reconnect"));
   // LB policy asks the first subchannel to connect.
   EXPECT_TRUE(subchannel->ConnectionRequested());
   // First subchannel reports CONNECTING.
@@ -1210,7 +1235,8 @@ TEST_F(PickFirstTest, AddressUpdateRemovedSelectedAddress) {
   // This causes the subchannel to start to connect, so it reports CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 2)"));
   // The second subchannel should not be connecting.
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   // When the first subchannel becomes connected, it reports READY.
@@ -1228,22 +1254,19 @@ TEST_F(PickFirstTest, AddressUpdateRemovedSelectedAddress) {
                        lb_policy());
   EXPECT_TRUE(status.ok()) << status;
   // LB policy reports IDLE with a queueing picker.
-  ExpectStateAndQueuingPicker(GRPC_CHANNEL_IDLE);
+  ExpectStateAndQueuingPicker(GRPC_CHANNEL_IDLE,
+                              "pick_first: resolver update removed connected "
+                              "address; waiting for exit-idle "
+                              "signal to reconnect");
   // By checking the picker, we told the LB policy to trigger a new
   // connection attempt, so it should start one on the subchannel for
   // the remaining address.
-  // Note that the picker will have enqueued the ExitIdle() call in the
-  // WorkSerializer, so the first flush will execute that call.  But
-  // executing that call will result in enqueueing subchannel
-  // connectivity state notifications, so we need to flush again to make
-  // sure all of that work is done before we continue.
-  WaitForWorkSerializerToFlush();
-  WaitForWorkSerializerToFlush();
   EXPECT_TRUE(subchannel2->ConnectionRequested());
   // The subchannel starts connecting.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[1], " (subchannel 1 of 1)"));
   // Subchannel succeeds in connecting.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_READY);
   // LB policy reports READY.
@@ -1273,7 +1296,8 @@ TEST_F(PickFirstTest, AddressUpdateRetainsSelectedAddress) {
   // This causes the subchannel to start to connect, so it reports CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 2)"));
   // The second subchannel should not be connecting.
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   // When the first subchannel becomes connected, it reports READY.
@@ -1322,7 +1346,8 @@ TEST_F(PickFirstTest, SubchannelNotificationAfterShutdown) {
   // This causes the subchannel to start to connect, so it reports CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 2)"));
   // The following things happen in order:
   // 1. We enqueue a READY notification for the subchannel in the
   //    WorkSerializer, but do not yet execute it.
@@ -1340,20 +1365,22 @@ TEST_F(PickFirstTest, SubchannelNotificationAfterShutdown) {
   //    is a no-op, because the LB policy has already been shut down,
   //    but it will release the last ref to the subchannel list.
   //
-  // To get the ordering right here, we need to do steps 2 and 3
-  // inside the WorkSerializer, after the READY notification has been
-  // enqueued but before we drain the WorkSerializer queue.
-  subchannel->SetConnectivityState(
-      GRPC_CHANNEL_READY, /*status=*/absl::OkStatus(),
-      /*validate_state_transition=*/true,
-      /*run_before_flush=*/[&]() {
-        // Step 2: Trigger the timer.  The callback will be enqueued in
-        // the WorkSerializer, but we don't drain it yet.
-        IncrementTimeBy(Duration::Milliseconds(250),
-                        /*flush_work_serializer=*/false);
-        // Step 3: Shut down the LB policy.
-        lb_policy_.reset();
-      });
+  // To get the ordering right here, we enqueue steps 1, 2, and 3 from
+  // inside a WorkSerializer callback so that neither the READY
+  // notification nor the Happy Eyeballs timer callback runs until after
+  // the LB policy has been shut down.
+  work_serializer_->Run([&]() {
+    // Step 1: Enqueue READY notification for the subchannel in the
+    // WorkSerializer.
+    subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
+    // Step 2: Trigger the timer.  The callback will be enqueued in
+    // the WorkSerializer behind the READY notification.
+    IncrementTimeBy(Duration::Milliseconds(250));
+    // Step 3: Shut down the LB policy.
+    lb_policy_.reset();
+  });
+  // Steps 4 & 5: Drain the WorkSerializer queue.
+  DrainPendingWork();
   // Now the subchannel reports IDLE.  Before the bug fix, this
   // triggered a crash.
   subchannel->SetConnectivityState(GRPC_CHANNEL_IDLE);
@@ -1384,7 +1411,10 @@ TEST_F(PickFirstTest,
   // This causes the subchannel to start to connect, so it reports CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(
+      absl::StrCat("pick_first: connecting to ", kAddresses[0],
+                   " (subchannel 1 of 2); last attempt failure: UNAVAILABLE: "
+                   "failed to connect"));
   // Second subchannel finishes backoff.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_IDLE);
   // No connection attempt triggered on the second subchannel yet.
@@ -1396,7 +1426,10 @@ TEST_F(PickFirstTest,
   // This causes the subchannel to start to connect, so it reports CONNECTING.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(
+      absl::StrCat("pick_first: connecting to ", kAddresses[1],
+                   " (subchannel 2 of 2); last attempt failure: UNAVAILABLE: "
+                   "failed to connect"));
   // Second subchannel fails immediately.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
                                     absl::UnavailableError("ugh"));
@@ -1442,7 +1475,8 @@ TEST_F(PickFirstTest,
   // This causes the subchannel to start to connect, so it reports CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 2)"));
   // Second subchannel reports TF.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
                                     absl::UnavailableError("failed to connect"),
@@ -1457,7 +1491,9 @@ TEST_F(PickFirstTest,
   // This causes the subchannel to start to connect, so it reports CONNECTING.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat(
+      "pick_first: connecting to ", kAddresses[1],
+      " (subchannel 2 of 2); last attempt failure: UNAVAILABLE: ugh"));
   // First subchannel finishes backoff.
   subchannel->SetConnectivityState(GRPC_CHANNEL_IDLE);
   // Second subchannel fails.
@@ -1629,29 +1665,30 @@ TEST_F(PickFirstTest, MetricValues) {
   // CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ",
+                                      kAddresses[0], " (subchannel 1 of 2)"));
   // The second subchannel should not be connecting.
   EXPECT_FALSE(subchannel2->ConnectionRequested());
   // The first subchannel's connection attempt fails.
   subchannel->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
                                    absl::UnavailableError("failed to connect"));
+  // The LB policy will start a connection attempt on the second subchannel.
+  EXPECT_TRUE(subchannel2->ConnectionRequested());
   EXPECT_THAT(stats_plugin->GetUInt64CounterValue(kConnectionAttemptsFailed,
                                                   kLabelValues, {}),
               ::testing::Optional(1));
-  // The LB policy will start a connection attempt on the second subchannel.
-  EXPECT_TRUE(subchannel2->ConnectionRequested());
   // This causes the subchannel to start to connect, so it reports
   // CONNECTING.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // The connection attempt succeeds.
   subchannel2->SetConnectivityState(GRPC_CHANNEL_READY);
-  EXPECT_THAT(stats_plugin->GetUInt64CounterValue(kConnectionAttemptsSucceeded,
-                                                  kLabelValues, {}),
-              ::testing::Optional(1));
   // The LB policy will report CONNECTING some number of times (doesn't
   // matter how many) and then report READY.
   auto picker = WaitForConnected();
   ASSERT_NE(picker, nullptr);
+  EXPECT_THAT(stats_plugin->GetUInt64CounterValue(kConnectionAttemptsSucceeded,
+                                                  kLabelValues, {}),
+              ::testing::Optional(1));
   // Picker should return the same subchannel repeatedly.
   for (size_t i = 0; i < 3; ++i) {
     EXPECT_EQ(ExpectPickComplete(picker.get()), kAddresses[1]);
@@ -1687,7 +1724,8 @@ TEST_F(PickFirstHealthCheckingEnabledTest, UpdateWithReadyChannel) {
   // This causes the subchannel to start to connect, so it reports CONNECTING.
   subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
   // LB policy should have reported CONNECTING state.
-  ExpectConnectingUpdate();
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ", kAddress,
+                                      " (subchannel 1 of 1)"));
   // When the subchannel becomes connected, it reports READY.
   subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
   // The LB policy will report CONNECTING some number of times (doesn't

@@ -16,21 +16,23 @@
 //
 //
 
-#include <grpc/event_engine/endpoint_config.h>
 #include <grpc/event_engine/event_engine.h>
-#include <grpc/event_engine/memory_allocator.h>
 #include <grpc/event_engine/slice.h>
 #include <grpc/grpc.h>
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
 #include "src/core/ext/transport/chttp2/transport/frame.h"
 #include "src/core/ext/transport/chttp2/transport/frame_security.h"
+#include "src/core/ext/transport/chttp2/transport/http2_status.h"
+#include "src/core/ext/transport/chttp2/transport/http2_transport_stats.h"
 #include "src/core/ext/transport/chttp2/transport/security_frame.h"
 #include "src/core/ext/transport/chttp2/transport/write_cycle.h"
+#include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/promise/activity.h"
 #include "src/core/lib/promise/context.h"
@@ -51,12 +53,12 @@
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/ref_counted_ptr.h"
+#include "test/core/transport/util/mock_promise_endpoint.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
-#include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 
@@ -65,25 +67,23 @@ namespace http2 {
 
 namespace testing {
 
-using ::grpc_event_engine::experimental::EndpointConfig;
 using ::grpc_event_engine::experimental::EventEngine;
 using ::grpc_event_engine::experimental::GetDefaultEventEngine;
-using ::grpc_event_engine::experimental::MemoryAllocatorFactory;
 
 class MockTransportFramingEndpointExtension
     : public TransportFramingEndpointExtension {
  public:
   void SetSendFrameCallback(
-      absl::AnyInvocable<void(SliceBuffer*)> send_frame_callback) override {
+      absl::AnyInvocable<void(SliceBuffer)> send_frame_callback) override {
     LOG(INFO) << "MockTransportFramingEndpointExtension::SetSendFrameCallback";
     send_frame_callback_ = std::move(send_frame_callback);
   }
 
-  void TriggerSendFrameCallback(SliceBuffer* data) {
+  void TriggerSendFrameCallback(SliceBuffer data) {
     LOG(INFO)
         << "MockTransportFramingEndpointExtension::TriggerSendFrameCallback";
     GRPC_CHECK(send_frame_callback_ != nullptr);
-    send_frame_callback_(data);
+    send_frame_callback_(std::move(data));
   }
 
   void ReceiveFrame(SliceBuffer payload) override {
@@ -92,84 +92,20 @@ class MockTransportFramingEndpointExtension
     last_received_payload_.Swap(&payload);
   }
 
-  absl::AnyInvocable<void(SliceBuffer*)> send_frame_callback_ = nullptr;
+  absl::AnyInvocable<void(SliceBuffer)> send_frame_callback_ = nullptr;
   SliceBuffer last_received_payload_;
-};
-
-// We need this class only to get QueryExtension working from inside
-// SecurityFrameHandler::Initialize()
-// This is a simple wrapper class for EventEngine which just has some additional
-// logic for QueryExtension function.
-class ExtensionInjectingEventEngine : public EventEngine {
- public:
-  explicit ExtensionInjectingEventEngine(
-      MockTransportFramingEndpointExtension* extension)
-      : wrapped_(GetDefaultEventEngine()), extension_(extension) {}
-
-  void* QueryExtension(absl::string_view id) override {
-    if (id == TransportFramingEndpointExtension::EndpointExtensionName()) {
-      return extension_;
-    }
-    return wrapped_->QueryExtension(id);
-  }
-
-  absl::StatusOr<std::unique_ptr<Listener>> CreateListener(
-      Listener::AcceptCallback on_accept,
-      absl::AnyInvocable<void(absl::Status)> on_shutdown,
-      const EndpointConfig& config,
-      std::unique_ptr<MemoryAllocatorFactory> memory_allocator_factory)
-      override {
-    return wrapped_->CreateListener(std::move(on_accept),
-                                    std::move(on_shutdown), config,
-                                    std::move(memory_allocator_factory));
-  }
-
-  ConnectionHandle Connect(
-      OnConnectCallback on_connect, const ResolvedAddress& addr,
-      const EndpointConfig& args, MemoryAllocator memory_allocator,
-      grpc_event_engine::experimental::EventEngine::Duration timeout) override {
-    return wrapped_->Connect(std::move(on_connect), addr, args,
-                             std::move(memory_allocator), timeout);
-  }
-
-  bool CancelConnect(ConnectionHandle handle) override {
-    return wrapped_->CancelConnect(handle);
-  }
-
-  bool IsWorkerThread() override { return wrapped_->IsWorkerThread(); }
-
-  absl::StatusOr<std::unique_ptr<DNSResolver>> GetDNSResolver(
-      const DNSResolver::ResolverOptions& options) override {
-    return wrapped_->GetDNSResolver(options);
-  }
-
-  void Run(Closure* closure) override { wrapped_->Run(closure); }
-  void Run(absl::AnyInvocable<void()> closure) override {
-    wrapped_->Run(std::move(closure));
-  }
-  TaskHandle RunAfter(Duration when, Closure* closure) override {
-    return wrapped_->RunAfter(when, closure);
-  }
-  TaskHandle RunAfter(Duration when,
-                      absl::AnyInvocable<void()> closure) override {
-    return wrapped_->RunAfter(when, std::move(closure));
-  }
-  bool Cancel(TaskHandle handle) override { return wrapped_->Cancel(handle); }
-
-  std::shared_ptr<EventEngine> wrapped_;
-
- private:
-  MockTransportFramingEndpointExtension* extension_;
 };
 
 class SimulatedTransport : public RefCounted<SimulatedTransport> {
  public:
   explicit SimulatedTransport(bool is_client)
       : security_frame_handler_(MakeRefCounted<SecurityFrameHandler>()),
+        event_engine_(GetDefaultEventEngine()),
         transport_write_context_(is_client) {
-    event_engine_ =
-        std::make_shared<ExtensionInjectingEventEngine>(&mock_extension_);
-    EXPECT_TRUE(security_frame_handler_->Initialize(event_engine_).is_set);
+    mock_extension_ =
+        endpoint_.AddExtension<MockTransportFramingEndpointExtension>();
+    EXPECT_TRUE(
+        security_frame_handler_->Initialize(&endpoint_, event_engine_).is_set);
     transport_write_context_.StartWriteCycle();
     // Discard the connection preface
     MaybeFlushWriteBuffer();
@@ -202,18 +138,19 @@ class SimulatedTransport : public RefCounted<SimulatedTransport> {
     });
   }
 
-  void MaybeAppendSecurityFrame() {
+  Http2Status MaybeAppendSecurityFrame() {
     LOG(INFO) << "SimulatedTransport::MaybeAppendSecurityFrame";
-    const uint32_t previous_length = output_buffer.Length();
     WriteCycle& write_cycle = transport_write_context_.GetWriteCycle();
     http2::FrameSender frame_sender = write_cycle.GetFrameSender();
-    security_frame_handler_->MaybeAppendSecurityFrame(frame_sender);
-    if (write_cycle.CanSerializeRegularFrames()) {
+    Http2Status status =
+        security_frame_handler_->MaybeAppendSecurityFrame(frame_sender);
+    if (status.IsOk() && write_cycle.CanSerializeRegularFrames()) {
       bool unused = false;
-      SliceBuffer serialized = write_cycle.SerializeRegularFrames({unused});
+      SliceBuffer serialized =
+          write_cycle.SerializeRegularFrames({unused, http2_transport_stats_});
       output_buffer.Append(serialized);
     }
-    EXPECT_GE(output_buffer.Length(), previous_length);
+    return status;
   }
 
   void ProcessHttp2SecurityFrame(SliceBuffer&& payload) {
@@ -225,16 +162,19 @@ class SimulatedTransport : public RefCounted<SimulatedTransport> {
     WriteCycle& write_cycle = transport_write_context_.GetWriteCycle();
     if (write_cycle.CanSerializeRegularFrames()) {
       bool unused = false;
-      SliceBuffer serialized = write_cycle.SerializeRegularFrames({unused});
+      SliceBuffer serialized =
+          write_cycle.SerializeRegularFrames({unused, http2_transport_stats_});
     }
   }
 
   SliceBuffer output_buffer;
-  MockTransportFramingEndpointExtension mock_extension_;
+  util::testing::MockEndpoint endpoint_;
+  MockTransportFramingEndpointExtension* mock_extension_ = nullptr;
   RefCountedPtr<SecurityFrameHandler> security_frame_handler_;
   std::shared_ptr<EventEngine> event_engine_;
   Waker waker_;
   TransportWriteContext transport_write_context_;
+  Http2TransportStats http2_transport_stats_{ChannelArgs()};
 };
 
 }  // namespace testing
@@ -278,7 +218,7 @@ TEST_P(SecurityFrameHandlerTest, SendFrameCallbackFactoryTest) {
   payload.Append(Slice::FromCopiedString("test_data"));
 
   // Run the callback
-  callback(&payload);
+  callback(std::move(payload));
 
   n.WaitForNotification();
   // Verify payload is received
@@ -291,20 +231,20 @@ TEST_P(SecurityFrameHandlerTest, ProcessPayloadTest) {
   SliceBuffer payload1;
   payload1.Append(Slice::FromCopiedString("Hello"));
   transport->ProcessHttp2SecurityFrame(std::move(payload1));
-  EXPECT_EQ(transport->mock_extension_.last_received_payload_.JoinIntoString(),
+  EXPECT_EQ(transport->mock_extension_->last_received_payload_.JoinIntoString(),
             "Hello");
 
   SliceBuffer payload2;
   payload2.Append(Slice::FromCopiedString("World"));
   transport->ProcessHttp2SecurityFrame(std::move(payload2));
-  EXPECT_EQ(transport->mock_extension_.last_received_payload_.JoinIntoString(),
+  EXPECT_EQ(transport->mock_extension_->last_received_payload_.JoinIntoString(),
             "World");
 
   SliceBuffer payload3;
   payload3.Append(Slice::FromCopiedString("Hello"));
   transport->OnTransportClosed();
   transport->ProcessHttp2SecurityFrame(std::move(payload3));
-  EXPECT_EQ(transport->mock_extension_.last_received_payload_.JoinIntoString(),
+  EXPECT_EQ(transport->mock_extension_->last_received_payload_.JoinIntoString(),
             "World");
 }
 
@@ -314,16 +254,28 @@ TEST_P(SecurityFrameHandlerTest, OnTransportClosedPreventsSending) {
               ::testing::HasSubstr("payload_length=0"));
   EXPECT_THAT(transport->security_frame_handler_->TestOnlyDebugString(),
               ::testing::HasSubstr("transport_closed_=false"));
+  // OnTransportClosed unregisters the callback. However, if setting the
+  // callback to null races with calling it, the callback is still a no-op.
+  absl::AnyInvocable<void(SliceBuffer)> in_flight_callback =
+      std::move(transport->mock_extension_->send_frame_callback_);
+  ASSERT_NE(in_flight_callback, nullptr);
   transport->OnTransportClosed();
   SliceBuffer payload;
   payload.Append(Slice::FromCopiedString("hello"));
-  transport->mock_extension_.TriggerSendFrameCallback(&payload);
+  in_flight_callback(std::move(payload));
   // Give event engine time to run
   absl::SleepFor(absl::Seconds(1));
   EXPECT_THAT(transport->security_frame_handler_->TestOnlyDebugString(),
               ::testing::HasSubstr("payload_length=0"));
   EXPECT_THAT(transport->security_frame_handler_->TestOnlyDebugString(),
               ::testing::HasSubstr("transport_closed_=true"));
+}
+
+TEST_P(SecurityFrameHandlerTest, OnTransportClosedUnregistersCallback) {
+  ExecCtx exec_ctx;
+  EXPECT_NE(transport->mock_extension_->send_frame_callback_, nullptr);
+  transport->OnTransportClosed();
+  EXPECT_EQ(transport->mock_extension_->send_frame_callback_, nullptr);
 }
 
 TEST_P(SecurityFrameHandlerTest,
@@ -333,13 +285,13 @@ TEST_P(SecurityFrameHandlerTest,
   EXPECT_EQ(transport->security_frame_handler_->TestOnlySleepState(),
             SecurityFrameHandler::SleepState::kWaitingForFrame);
   // Must be a NOOP if in kWaitingForFrame state.
-  transport->MaybeAppendSecurityFrame();
+  EXPECT_TRUE(transport->MaybeAppendSecurityFrame().IsOk());
   EXPECT_EQ(transport->output_buffer.JoinIntoString(), "existing");
   EXPECT_EQ(transport->security_frame_handler_->TestOnlySleepState(),
             SecurityFrameHandler::SleepState::kWaitingForFrame);
   transport->OnTransportClosed();
   // Must be a NOOP if transport is closed.
-  transport->MaybeAppendSecurityFrame();
+  EXPECT_TRUE(transport->MaybeAppendSecurityFrame().IsOk());
   EXPECT_EQ(transport->output_buffer.JoinIntoString(), "existing");
   EXPECT_EQ(transport->security_frame_handler_->TestOnlySleepState(),
             SecurityFrameHandler::SleepState::kTransportClosed);
@@ -348,10 +300,12 @@ TEST_P(SecurityFrameHandlerTest,
 TEST_P(SecurityFrameHandlerTest, ExtensionNullTest) {
   // Check if member functions of SecurityFrameHandler are safe to call when
   // endpoint_extension_ is null.
-  auto handler = MakeRefCounted<SecurityFrameHandler>();
-  auto event_engine =
-      std::make_shared<testing::ExtensionInjectingEventEngine>(nullptr);
-  EXPECT_FALSE(handler->Initialize(event_engine).is_set);
+  RefCountedPtr<SecurityFrameHandler> handler =
+      MakeRefCounted<SecurityFrameHandler>();
+  util::testing::MockEndpoint endpoint_without_extension;
+  EXPECT_FALSE(
+      handler->Initialize(&endpoint_without_extension, transport->event_engine_)
+          .is_set);
 
   EXPECT_THAT(handler->TestOnlyDebugString(),
               ::testing::HasSubstr("endpoint_extension_=null"));
@@ -364,10 +318,11 @@ TEST_P(SecurityFrameHandlerTest, ExtensionNullTest) {
 
   SliceBuffer outbuf;
   http2::FrameSender frame_sender = GetWriteCycle().GetFrameSender();
-  handler->MaybeAppendSecurityFrame(frame_sender);
+  EXPECT_TRUE(handler->MaybeAppendSecurityFrame(frame_sender).IsOk());
   if (GetWriteCycle().CanSerializeRegularFrames()) {
     bool should_reset = false;
-    outbuf.Append(GetWriteCycle().SerializeRegularFrames({should_reset}));
+    outbuf.Append(GetWriteCycle().SerializeRegularFrames(
+        {should_reset, transport->http2_transport_stats_}));
   }
   EXPECT_EQ(outbuf.Length(), 0);
 
@@ -398,7 +353,7 @@ TEST_P(SecurityFrameHandlerTest, MaybeAppendSecurityFrameWithPayload) {
             EXPECT_THAT(
                 transport->security_frame_handler_->TestOnlyDebugString(),
                 ::testing::HasSubstr("payload_length=5"));
-            transport->MaybeAppendSecurityFrame();
+            EXPECT_TRUE(transport->MaybeAppendSecurityFrame().IsOk());
             EXPECT_EQ(transport->security_frame_handler_->TestOnlySleepState(),
                       SecurityFrameHandler::SleepState::kWaitingForFrame);
             EXPECT_THAT(
@@ -432,9 +387,74 @@ TEST_P(SecurityFrameHandlerTest, MaybeAppendSecurityFrameWithPayload) {
   // Send a frame to trigger payload.
   SliceBuffer payload;
   payload.Append(Slice::FromCopiedString("Hello"));
-  transport->mock_extension_.TriggerSendFrameCallback(&payload);
+  transport->mock_extension_->TriggerSendFrameCallback(std::move(payload));
 
   n.WaitForNotification();
+}
+
+TEST_P(SecurityFrameHandlerTest, MaybeAppendSecurityFrameMaxSizeLimit) {
+  // Verify outgoing SECURITY frames enforce the 16 KB
+  // GrpcErrors::kMaxSecurityFrameSize limit and fail with a
+  // FailedPrecondition connection error when exceeded.
+  auto send_security_frame = [this](const std::string& payload_str) {
+    RefCountedPtr<Party> party = MakeParty(transport.get());
+    Notification done;
+    std::optional<Http2Status> status;
+    party->Spawn(
+        "SendSecurityFrame",
+        Seq(transport->security_frame_handler_->WaitForSecurityFrameSending(),
+            [this]() {
+              EXPECT_FALSE(transport->security_frame_handler_
+                               ->TriggerWriteSecurityFrame()
+                               .terminate);
+              return transport->MaybeAppendSecurityFrame();
+            }),
+        [&done, &status](Http2Status result) {
+          status.emplace(std::move(result));
+          done.Notify();
+        });
+
+    SliceBuffer payload;
+    payload.Append(Slice::FromCopiedString(payload_str));
+    transport->mock_extension_->TriggerSendFrameCallback(std::move(payload));
+    done.WaitForNotification();
+    GRPC_CHECK(status.has_value());
+    return std::move(*status);
+  };
+
+  // Verify an exact 16 KB payload is accepted and serialized.
+  const Http2Status ok_status =
+      send_security_frame(std::string(GrpcErrors::kMaxSecurityFrameSize, 'a'));
+  EXPECT_TRUE(ok_status.IsOk());
+  EXPECT_EQ(transport->security_frame_handler_->TestOnlySleepState(),
+            SecurityFrameHandler::SleepState::kWaitingForFrame);
+  EXPECT_THAT(transport->security_frame_handler_->TestOnlyDebugString(),
+              ::testing::HasSubstr("payload_length=0"));
+  EXPECT_EQ(transport->output_buffer.Length(),
+            kFrameHeaderSize + GrpcErrors::kMaxSecurityFrameSize);
+  uint8_t header_buf[kFrameHeaderSize];
+  transport->output_buffer.MoveFirstNBytesIntoBuffer(kFrameHeaderSize,
+                                                     header_buf);
+  const Http2FrameHeader header = Http2FrameHeader::Parse(header_buf);
+  EXPECT_EQ(header.length, GrpcErrors::kMaxSecurityFrameSize);
+
+  // Verify a 16 KB + 1 byte payload is dropped without queuing a frame and
+  // returns a FailedPrecondition connection error.
+  const Http2Status oversized_status = send_security_frame(
+      std::string(GrpcErrors::kMaxSecurityFrameSize + 1u, 'a'));
+  EXPECT_FALSE(oversized_status.IsOk());
+  EXPECT_EQ(oversized_status.GetType(),
+            Http2Status::Http2ErrorType::kConnectionError);
+  const absl::Status absl_status = oversized_status.GetAbslConnectionError();
+  EXPECT_EQ(absl_status.code(), absl::StatusCode::kFailedPrecondition);
+  EXPECT_EQ(absl_status.message(),
+            "gRPC Transport Error : Security frame is larger than the "
+            "maximum allowed size : 16384, Payload size : 16385");
+  EXPECT_EQ(transport->security_frame_handler_->TestOnlySleepState(),
+            SecurityFrameHandler::SleepState::kWaitingForFrame);
+  EXPECT_THAT(transport->security_frame_handler_->TestOnlyDebugString(),
+              ::testing::HasSubstr("payload_length=0"));
+  EXPECT_FALSE(GetWriteCycle().CanSerializeRegularFrames());
 }
 
 TEST_P(SecurityFrameHandlerTest, SimulatorTest) {
@@ -478,7 +498,7 @@ TEST_P(SecurityFrameHandlerTest, SimulatorTest) {
               LOG(INFO) << "Transport: MaybeAppendSecurityFrame";
               EXPECT_EQ(self->security_frame_handler_->TestOnlySleepState(),
                         SecurityFrameHandler::SleepState::kScheduledWrite);
-              self->MaybeAppendSecurityFrame();
+              EXPECT_TRUE(self->MaybeAppendSecurityFrame().IsOk());
               EXPECT_EQ(self->security_frame_handler_->TestOnlySleepState(),
                         SecurityFrameHandler::SleepState::kWaitingForFrame);
               EXPECT_EQ(self->output_buffer.Length(), 4 + 9 + 5);
@@ -498,7 +518,7 @@ TEST_P(SecurityFrameHandlerTest, SimulatorTest) {
             [self]() {
               EXPECT_EQ(self->security_frame_handler_->TestOnlySleepState(),
                         SecurityFrameHandler::SleepState::kScheduledWrite);
-              self->MaybeAppendSecurityFrame();
+              EXPECT_TRUE(self->MaybeAppendSecurityFrame().IsOk());
               EXPECT_EQ(self->security_frame_handler_->TestOnlySleepState(),
                         SecurityFrameHandler::SleepState::kWaitingForFrame);
               EXPECT_EQ(self->output_buffer.Length(), 9 + 5);
@@ -522,7 +542,8 @@ TEST_P(SecurityFrameHandlerTest, SimulatorTest) {
               SliceBuffer payload;
               payload.Append(Slice::FromCopiedString("Hello"));
               LOG(INFO) << "OtherParty: TriggerSendFrameCallback with 'Hello'";
-              self->mock_extension_.TriggerSendFrameCallback(&payload);
+              self->mock_extension_->TriggerSendFrameCallback(
+                  std::move(payload));
               return Empty{};
             },
             [&write_to_endpoint_key]() {
@@ -533,7 +554,8 @@ TEST_P(SecurityFrameHandlerTest, SimulatorTest) {
               SliceBuffer payload;
               payload.Append(Slice::FromCopiedString("world"));
               LOG(INFO) << "OtherParty: TriggerSendFrameCallback with 'world'";
-              self->mock_extension_.TriggerSendFrameCallback(&payload);
+              self->mock_extension_->TriggerSendFrameCallback(
+                  std::move(payload));
               return Empty{};
             });
       },
@@ -546,29 +568,26 @@ TEST_P(SecurityFrameHandlerTest, SimulatorTest) {
 INSTANTIATE_TEST_SUITE_P(IsClient, SecurityFrameHandlerTest, ::testing::Bool());
 
 TEST(SecurityFrameParserTest, Chttp2SecurityFrame16KBLimits) {
-  if (IsCustomFrameCheckEnabled()) {
-    // Purpose: Verify that CHTTP2 security frame parser accepts frames up to
-    // exactly 16KB and rejects frames exceeding 16KB.
+  // Purpose: Verify that CHTTP2 security frame parser accepts frames up to
+  // exactly 16KB and rejects frames exceeding 16KB.
 
-    // Step 1: Verify exactly 16KB (16384 bytes) frame is accepted.
-    grpc_chttp2_security_frame_parser parser_valid;
-    const absl::Status status_valid =
-        grpc_chttp2_security_frame_parser_begin_frame(&parser_valid, 16384u,
-                                                      16384u);
-    EXPECT_TRUE(status_valid.ok());
+  // Step 1: Verify exactly 16KB (16384 bytes) frame is accepted.
+  grpc_chttp2_security_frame_parser parser_valid;
+  const absl::Status status_valid =
+      grpc_chttp2_security_frame_parser_begin_frame(&parser_valid, 16384u,
+                                                    16384u);
+  EXPECT_TRUE(status_valid.ok());
 
-    // Step 2: Verify 16KB + 1 byte (16385 bytes) frame is rejected.
-    grpc_chttp2_security_frame_parser parser_invalid;
-    const absl::Status status_invalid =
-        grpc_chttp2_security_frame_parser_begin_frame(&parser_invalid, 16385u,
-                                                      16384u);
-    EXPECT_FALSE(status_invalid.ok());
-    EXPECT_THAT(
-        status_invalid.message(),
-        ::testing::HasSubstr(
-            "Security frame is larger than the maximum allowed size : 16384, "
-            "Received size : 16385"));
-  }
+  // Step 2: Verify 16KB + 1 byte (16385 bytes) frame is rejected.
+  grpc_chttp2_security_frame_parser parser_invalid;
+  const absl::Status status_invalid =
+      grpc_chttp2_security_frame_parser_begin_frame(&parser_invalid, 16385u,
+                                                    16384u);
+  EXPECT_FALSE(status_invalid.ok());
+  EXPECT_THAT(status_invalid.message(),
+              ::testing::HasSubstr(
+                  "Security frame is larger than the maximum allowed size : "
+                  "16384, Received size : 16385"));
 }
 
 }  // namespace http2

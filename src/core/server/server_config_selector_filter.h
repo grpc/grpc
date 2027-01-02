@@ -29,8 +29,6 @@
 
 namespace grpc_core {
 
-extern const grpc_channel_filter kLegacyServerConfigSelectorFilter;
-
 // This filter handles injection of dynamic filters for server connections.
 //
 // This filter will get the ServerConfigSelectorProvider from channel
@@ -71,14 +69,19 @@ class ServerConfigSelectorInterceptor final
 
   void Orphaned() override;
 
+  void Init(const ChannelArgs& args) override;
+
   void OnConfigSelectorUpdate(
       absl::StatusOr<RefCountedPtr<ServerConfigSelector>> config_selector);
 
   void InterceptCall(UnstartedCallHandler unstarted_call_handler) override;
 
-  ChannelArgs args_;
-  RefCountedPtr<ServerConfigSelectorProvider> server_config_selector_provider_;
-  std::shared_ptr<Watcher> watcher_;
+  Mutex mu_;
+  ChannelArgs args_ ABSL_GUARDED_BY(mu_);
+  RefCountedPtr<ServerConfigSelectorProvider> server_config_selector_provider_
+      ABSL_GUARDED_BY(mu_);
+  std::shared_ptr<Watcher> watcher_ ABSL_GUARDED_BY(mu_);
+  bool shutdown_ ABSL_GUARDED_BY(mu_) = false;
 
   Observable<absl::StatusOr<RefCountedPtr<ConfigSelectorState>>>
       config_selector_;

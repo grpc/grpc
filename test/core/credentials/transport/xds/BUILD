@@ -28,12 +28,18 @@ grpc_cc_test(
     name = "xds_credentials_test",
     srcs = ["xds_credentials_test.cc"],
     external_deps = [
+        "absl/status",
+        "absl/strings:string_view",
         "gtest",
     ],
     deps = [
         "//:gpr",
         "//:grpc",
+        "//:grpc_core_credentials_header",
+        "//:ref_counted_ptr",
         "//src/core:grpc_fake_credentials",
+        "//src/core:grpc_matchers",
+        "//src/core:xds_certificate_provider",
         "//src/core:xds_credentials",
         "//test/core/test_util:grpc_test_util",
         "//test/core/test_util:grpc_test_util_base",

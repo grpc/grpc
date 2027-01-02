@@ -628,7 +628,10 @@ RefCountedPtr<LoadBalancingPolicy::SubchannelPicker>
 PriorityLb::ChildPriority::GetPicker() {
   if (picker_ == nullptr) {
     return MakeRefCounted<QueuePicker>(
-        priority_policy_->Ref(DEBUG_LOCATION, "QueuePicker"));
+        priority_policy_->Ref(DEBUG_LOCATION, "QueuePicker"),
+        kDelayTypeConnecting,
+        absl::StrCat("priority: waiting for initial picker from child ",
+                     name_));
   }
   return picker_;
 }

@@ -29,6 +29,7 @@
 
 #include "src/core/call/metadata_batch.h"
 #include "src/core/ext/transport/chaotic_good/chaotic_good_frame.pb.h"
+#include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/iomgr/timer_manager.h"
 #include "src/core/lib/promise/seq.h"
 #include "src/core/lib/resource_quota/arena.h"
@@ -36,6 +37,9 @@
 #include "src/core/lib/resource_quota/resource_quota.h"
 #include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/lib/slice/slice_internal.h"
+#include "src/core/lib/transport/connectivity_state.h"
+#include "src/core/lib/transport/transport.h"
+#include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.h"
 #include "test/core/event_engine/fuzzing_event_engine/fuzzing_event_engine.pb.h"
@@ -208,6 +212,220 @@ TEST_F(TransportTest, ReadAndWriteOneMessage) {
        server_trailing_metadata.Copy()},
       nullptr);
   // Wait until ClientTransport's internal activities to finish.
+  event_engine()->TickUntilIdle();
+  ::testing::Mock::VerifyAndClearExpectations(control_endpoint.endpoint);
+  ::testing::Mock::VerifyAndClearExpectations(data_endpoint.endpoint);
+  event_engine()->UnsetGlobalHooks();
+}
+
+class RecordingConnectivityWatcher final
+    : public ConnectivityStateWatcherInterface {
+ public:
+  explicit RecordingConnectivityWatcher(
+      std::vector<std::pair<grpc_connectivity_state, absl::Status>>* states)
+      : states_(states) {}
+
+  void Notify(grpc_connectivity_state new_state,
+              const absl::Status& status) override {
+    states_->emplace_back(new_state, status);
+  }
+
+ private:
+  std::vector<std::pair<grpc_connectivity_state, absl::Status>>* states_;
+};
+
+TEST_F(TransportTest, PerformOpGoawayRejectsNewStreams) {
+  MockPromiseEndpoint control_endpoint(1);
+  MockPromiseEndpoint data_endpoint(2);
+  auto server_connection_factory =
+      MakeRefCounted<StrictMock<MockServerConnectionFactory>>();
+  auto call_destination = MakeRefCounted<StrictMock<MockCallDestination>>();
+  EXPECT_CALL(*call_destination, Orphaned()).Times(1);
+  EXPECT_CALL(*call_destination, StartCall(_)).Times(0);
+
+  auto control_address =
+      grpc_event_engine::experimental::URIToResolvedAddress("ipv4:1.2.3.4:5678")
+          .value();
+  EXPECT_CALL(*control_endpoint.endpoint, GetPeerAddress)
+      .WillRepeatedly(
+          [&control_address]() -> const grpc_event_engine::experimental::
+                                   EventEngine::ResolvedAddress& {
+                                     return control_address;
+                                   });
+  EXPECT_CALL(*control_endpoint.endpoint, GetLocalAddress)
+      .WillRepeatedly(
+          [&control_address]() -> const grpc_event_engine::experimental::
+                                   EventEngine::ResolvedAddress& {
+                                     return control_address;
+                                   });
+
+  absl::AnyInvocable<void(absl::Status)> saved_on_read;
+  grpc_event_engine::experimental::SliceBuffer* saved_buffer = nullptr;
+  EXPECT_CALL(*control_endpoint.endpoint, Read)
+      .WillOnce([&](absl::AnyInvocable<void(absl::Status)> on_read,
+                    grpc_event_engine::experimental::SliceBuffer* buffer,
+                    grpc_event_engine::experimental::EventEngine::Endpoint::
+                        ReadArgs) {
+        saved_on_read = std::move(on_read);
+        saved_buffer = buffer;
+        return false;
+      });
+
+  auto channel_args = MakeChannelArgs(event_engine());
+  auto transport = MakeOrphanable<ChaoticGoodServerTransport>(
+      channel_args, std::move(control_endpoint.promise_endpoint),
+      MakeConfig(channel_args, std::move(data_endpoint.promise_endpoint)),
+      server_connection_factory);
+  transport->SetCallDestination(call_destination);
+  event_engine()->TickUntilIdle();
+  ASSERT_TRUE(saved_on_read != nullptr);
+
+  std::vector<std::pair<grpc_connectivity_state, absl::Status>> states;
+  {
+    ExecCtx exec_ctx;
+    grpc_transport_op* watch_op = grpc_make_transport_op(nullptr);
+    watch_op->start_connectivity_watch_state = GRPC_CHANNEL_READY;
+    watch_op->start_connectivity_watch =
+        MakeOrphanable<RecordingConnectivityWatcher>(&states);
+    transport->PerformOp(watch_op);
+
+    grpc_transport_op* goaway_op = grpc_make_transport_op(nullptr);
+    goaway_op->goaway_error = absl::UnavailableError("server shutdown");
+    transport->PerformOp(goaway_op);
+  }
+  ASSERT_EQ(states.size(), 1u);
+  EXPECT_EQ(states[0].first, GRPC_CHANNEL_SHUTDOWN);
+
+  // Deliver a brand-new stream frame while transport is not yet orphaned; it
+  // must be rejected without invoking call_destination->StartCall().
+  const auto client_initial_metadata =
+      EncodeProto<chaotic_good_frame::ClientMetadata>(
+          "path: '/demo.Service/Step'");
+  saved_buffer->Append(SerializedFrameHeader(FrameType::kClientInitialMetadata,
+                                             0, 1,
+                                             client_initial_metadata.length()));
+  saved_buffer->Append(client_initial_metadata.Copy());
+  {
+    ExecCtx exec_ctx;
+    saved_on_read(absl::OkStatus());
+  }
+  event_engine()->TickUntilIdle();
+
+  {
+    ExecCtx exec_ctx;
+    transport.reset();
+  }
+  event_engine()->TickUntilIdle();
+  ::testing::Mock::VerifyAndClearExpectations(control_endpoint.endpoint);
+  ::testing::Mock::VerifyAndClearExpectations(data_endpoint.endpoint);
+  event_engine()->UnsetGlobalHooks();
+}
+
+TEST_F(TransportTest, PerformOpGoawayBeforeSetCallDestinationDoesNotRead) {
+  MockPromiseEndpoint control_endpoint(1);
+  MockPromiseEndpoint data_endpoint(2);
+  auto server_connection_factory =
+      MakeRefCounted<StrictMock<MockServerConnectionFactory>>();
+  auto call_destination = MakeRefCounted<StrictMock<MockCallDestination>>();
+  EXPECT_CALL(*call_destination, Orphaned()).Times(1);
+  EXPECT_CALL(*call_destination, StartCall(_)).Times(0);
+
+  auto control_address =
+      grpc_event_engine::experimental::URIToResolvedAddress("ipv4:1.2.3.4:5678")
+          .value();
+  EXPECT_CALL(*control_endpoint.endpoint, GetPeerAddress)
+      .WillRepeatedly(
+          [&control_address]() -> const grpc_event_engine::experimental::
+                                   EventEngine::ResolvedAddress& {
+                                     return control_address;
+                                   });
+  EXPECT_CALL(*control_endpoint.endpoint, GetLocalAddress)
+      .WillRepeatedly(
+          [&control_address]() -> const grpc_event_engine::experimental::
+                                   EventEngine::ResolvedAddress& {
+                                     return control_address;
+                                   });
+  // Reader loop must never be resurrected to read from the endpoint.
+  EXPECT_CALL(*control_endpoint.endpoint, Read).Times(0);
+
+  auto channel_args = MakeChannelArgs(event_engine());
+  auto transport = MakeOrphanable<ChaoticGoodServerTransport>(
+      channel_args, std::move(control_endpoint.promise_endpoint),
+      MakeConfig(channel_args, std::move(data_endpoint.promise_endpoint)),
+      server_connection_factory);
+
+  std::vector<std::pair<grpc_connectivity_state, absl::Status>> states;
+  {
+    ExecCtx exec_ctx;
+    grpc_transport_op* watch_op = grpc_make_transport_op(nullptr);
+    watch_op->start_connectivity_watch_state = GRPC_CHANNEL_READY;
+    watch_op->start_connectivity_watch =
+        MakeOrphanable<RecordingConnectivityWatcher>(&states);
+    transport->PerformOp(watch_op);
+
+    grpc_transport_op* goaway_op = grpc_make_transport_op(nullptr);
+    goaway_op->goaway_error = absl::UnavailableError("early goaway");
+    transport->PerformOp(goaway_op);
+  }
+  ASSERT_EQ(states.size(), 1u);
+  EXPECT_EQ(states[0].first, GRPC_CHANNEL_SHUTDOWN);
+
+  // Calling SetCallDestination() after PerformOp(goaway_error) must be a no-op.
+  transport->SetCallDestination(call_destination);
+  event_engine()->TickUntilIdle();
+
+  {
+    ExecCtx exec_ctx;
+    transport.reset();
+  }
+  event_engine()->TickUntilIdle();
+  ::testing::Mock::VerifyAndClearExpectations(control_endpoint.endpoint);
+  ::testing::Mock::VerifyAndClearExpectations(data_endpoint.endpoint);
+  event_engine()->UnsetGlobalHooks();
+}
+
+TEST_F(TransportTest, OrphanBeforeSetCallDestinationDoesNotRead) {
+  MockPromiseEndpoint control_endpoint(1);
+  MockPromiseEndpoint data_endpoint(2);
+  auto server_connection_factory =
+      MakeRefCounted<StrictMock<MockServerConnectionFactory>>();
+  auto call_destination = MakeRefCounted<StrictMock<MockCallDestination>>();
+  EXPECT_CALL(*call_destination, Orphaned()).Times(1);
+  EXPECT_CALL(*call_destination, StartCall(_)).Times(0);
+
+  auto control_address =
+      grpc_event_engine::experimental::URIToResolvedAddress("ipv4:1.2.3.4:5678")
+          .value();
+  EXPECT_CALL(*control_endpoint.endpoint, GetPeerAddress)
+      .WillRepeatedly(
+          [&control_address]() -> const grpc_event_engine::experimental::
+                                   EventEngine::ResolvedAddress& {
+                                     return control_address;
+                                   });
+  EXPECT_CALL(*control_endpoint.endpoint, GetLocalAddress)
+      .WillRepeatedly(
+          [&control_address]() -> const grpc_event_engine::experimental::
+                                   EventEngine::ResolvedAddress& {
+                                     return control_address;
+                                   });
+  EXPECT_CALL(*control_endpoint.endpoint, Read).Times(0);
+
+  auto channel_args = MakeChannelArgs(event_engine());
+  auto transport = MakeOrphanable<ChaoticGoodServerTransport>(
+      channel_args, std::move(control_endpoint.promise_endpoint),
+      MakeConfig(channel_args, std::move(data_endpoint.promise_endpoint)),
+      server_connection_factory);
+  auto transport_ref = transport->RefAsSubclass<ChaoticGoodServerTransport>();
+  {
+    ExecCtx exec_ctx;
+    transport.reset();  // Calls Orphan().
+  }
+  transport_ref->SetCallDestination(call_destination);
+  event_engine()->TickUntilIdle();
+  {
+    ExecCtx exec_ctx;
+    transport_ref.reset();
+  }
   event_engine()->TickUntilIdle();
   ::testing::Mock::VerifyAndClearExpectations(control_endpoint.endpoint);
   ::testing::Mock::VerifyAndClearExpectations(data_endpoint.endpoint);

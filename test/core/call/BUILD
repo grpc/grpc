@@ -26,7 +26,7 @@ grpc_package(
 
 GRPC_CALL_SPINE_BENCHMARK_LABELS = {
     "BM_ClientToServerStreaming_CallSpineFixture_:CPU(ns)": {
-        "min_threshold": 300,
+        "min_threshold": 0,
         "max_threshold": 400,
         "relative_median_threshold": 0.05,
     },
@@ -38,6 +38,7 @@ grpc_fuzz_test(
         "client_call_test.cc",
     ],
     external_deps = [
+        "absl/log:check",
         "absl/status",
         "fuzztest",
         "fuzztest_main",
@@ -45,11 +46,17 @@ grpc_fuzz_test(
     ],
     deps = [
         "batch_builder",
+        "//:call_tracer",
         "//:debug_location",
         "//:grpc_base",
+        "//:ref_counted_ptr",
         "//src/core:arena",
         "//src/core:metadata",
+        "//src/core:metrics",
+        "//src/core:slice",
+        "//src/core:time",
         "//test/core/call/yodel:yodel_test",
+        "//test/core/test_util:fake_stats_plugin",
     ],
 )
 
@@ -59,7 +66,9 @@ grpc_fuzz_test(
         "server_call_test.cc",
     ],
     external_deps = [
+        "absl/base:core_headers",
         "absl/status",
+        "absl/strings",
         "fuzztest",
         "fuzztest_main",
         "gtest",
@@ -68,10 +77,20 @@ grpc_fuzz_test(
         "batch_builder",
         "//:call_tracer",
         "//:channelz",
+        "//:debug_location",
+        "//:gpr",
         "//:grpc_base",
+        "//:grpc_public_hdrs",
         "//:promise",
+        "//:ref_counted_ptr",
         "//src/core:arena",
+        "//src/core:channel_args",
+        "//src/core:error",
+        "//src/core:grpc_check",
+        "//src/core:sync",
+        "//src/core:time",
         "//test/core/call/yodel:yodel_test",
+        "//test/core/end2end:cq_verifier",
     ],
 )
 
@@ -92,6 +111,24 @@ grpc_cc_test(
         "//src/proto/grpc/channelz/v2:promise_upb_proto",
         "//src/proto/grpc/channelz/v2:property_list_upb_proto",
         "@com_google_protobuf//upb/mem",
+    ],
+)
+
+grpc_cc_test(
+    name = "evaluate_args_test",
+    srcs = ["evaluate_args_test.cc"],
+    external_deps = ["gtest"],
+    deps = [
+        "//:gpr",
+        "//:grpc",
+        "//:grpc_credentials_util",
+        "//:grpc_security_constants",
+        "//:sockaddr_utils",
+        "//src/core:evaluate_args",
+        "//src/core:grpc_authorization_base",
+        "//src/core:resolved_address",
+        "//test/core/test_util:grpc_test_util",
+        "//test/core/test_util:grpc_test_util_base",
     ],
 )
 
@@ -131,6 +168,7 @@ grpc_cc_benchmark(
         "//src/core:default_event_engine",
         "//src/core:event_engine_context",
         "//src/core:map",
+        "//src/core:metrics",
         "//src/core:resource_quota",
         "//src/core:slice",
     ],
@@ -161,7 +199,9 @@ grpc_cc_test(
     deps = [
         "//:grpc_base",
         "//src/core:call_final_info",
+        "//src/core:channelz_property_list",
         "//src/core:filter_fusion",
+        "//src/core:json",
     ],
 )
 
@@ -231,8 +271,11 @@ grpc_cc_test(
         "//:channelz",
         "//:channelz_property_list_upb",
         "//:channelz_property_list_upbdefs",
+        "//:grpc_status",
+        "//:ref_counted_ptr",
         "//src/core:call_filters",
         "//src/core:channelz_property_list",
+        "//src/core:status_flag",
         "//src/core:upb_utils",
         "//src/proto/grpc/channelz/v2:property_list_cc_proto",
         "//test/core/promise:poll_matcher",

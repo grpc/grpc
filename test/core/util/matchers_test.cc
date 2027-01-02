@@ -14,6 +14,8 @@
 
 #include "src/core/util/matchers.h"
 
+#include <utility>
+
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
 
@@ -258,6 +260,36 @@ TEST(HeaderMatcherTest, PresentMatcherFalseWithInvertMatch) {
   ASSERT_TRUE(header_matcher.ok());
   EXPECT_TRUE(header_matcher->Match("any_value"));
   EXPECT_FALSE(header_matcher->Match(std::nullopt));
+}
+
+TEST(HeaderMatcherTest, NameIsLowercased) {
+  absl::StatusOr<HeaderMatcher> exact_matcher =
+      HeaderMatcher::Create(/*name=*/"X-Role", HeaderMatcher::Type::kExact,
+                            /*matcher=*/"blocked");
+  ASSERT_TRUE(exact_matcher.ok());
+  EXPECT_EQ(exact_matcher->name(), "x-role");
+
+  absl::StatusOr<HeaderMatcher> range_matcher =
+      HeaderMatcher::Create(/*name=*/"X-Count", HeaderMatcher::Type::kRange,
+                            /*matcher=*/"", /*range_start=*/1,
+                            /*range_end=*/10);
+  ASSERT_TRUE(range_matcher.ok());
+  EXPECT_EQ(range_matcher->name(), "x-count");
+
+  absl::StatusOr<HeaderMatcher> present_matcher = HeaderMatcher::Create(
+      /*name=*/"User-Agent", HeaderMatcher::Type::kPresent,
+      /*matcher=*/"", /*range_start=*/0,
+      /*range_end=*/0, /*present_match=*/true);
+  ASSERT_TRUE(present_matcher.ok());
+  EXPECT_EQ(present_matcher->name(), "user-agent");
+
+  absl::StatusOr<StringMatcher> string_matcher =
+      StringMatcher::Create(StringMatcher::Type::kPrefix, "foo");
+  ASSERT_TRUE(string_matcher.ok());
+  HeaderMatcher from_string_matcher = HeaderMatcher::CreateFromStringMatcher(
+      /*name=*/"X-Custom-Header", std::move(*string_matcher),
+      /*invert_match=*/false);
+  EXPECT_EQ(from_string_matcher.name(), "x-custom-header");
 }
 
 }  // namespace grpc_core

@@ -52,6 +52,18 @@ TEST(IdleFilterStateTest, TimerKeepsGoingWithActivity) {
   EXPECT_FALSE(s.CheckTimer());
 }
 
+// Why: the client channel checks for calls in progress when it enters IDLE.
+// What: HasCallsInProgress() reflects the call count and leaves it unchanged.
+TEST(IdleFilterStateTest, HasCallsInProgress) {
+  IdleFilterState s(false);
+  EXPECT_FALSE(s.HasCallsInProgress());
+  s.IncreaseCallCount();
+  EXPECT_TRUE(s.HasCallsInProgress());
+  EXPECT_TRUE(s.HasCallsInProgress());
+  EXPECT_TRUE(s.DecreaseCallCount());
+  EXPECT_FALSE(s.HasCallsInProgress());
+}
+
 TEST(IdleFilterStateTest, StressTest) {
   IdleFilterState s(false);
   std::atomic<bool> done{false};

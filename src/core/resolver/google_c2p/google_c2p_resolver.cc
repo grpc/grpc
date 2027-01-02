@@ -14,8 +14,12 @@
 // limitations under the License.
 //
 
+#include "src/core/resolver/google_c2p/google_c2p_resolver.h"
+
+#include <grpc/grpc.h>
+#include <grpc/status.h>
 #include <grpc/support/json.h>
-#include <grpc/support/port_platform.h>
+#include <grpc/support/string_util.h>
 
 #include <cstdint>
 #include <memory>
@@ -39,15 +43,20 @@
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/json/json.h"
 #include "src/core/util/json/json_writer.h"
+#include "src/core/util/no_destruct.h"
 #include "src/core/util/orphanable.h"
 #include "src/core/util/ref_counted_ptr.h"
+#include "src/core/util/sync.h"
 #include "src/core/util/time.h"
 #include "src/core/util/uri.h"
 #include "src/core/util/work_serializer.h"
+#include "src/core/xds/grpc/xds_bootstrap_grpc.h"
 #include "src/core/xds/grpc/xds_bootstrap_grpc_builder.h"
 #include "src/core/xds/grpc/xds_client_grpc.h"
 #include "src/core/xds/xds_client/xds_bootstrap.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -58,6 +67,27 @@ namespace grpc_core {
 namespace {
 
 const char* kC2PAuthority = "traffic-director-c2p.xds.googleapis.com";
+constexpr absl::string_view kDefaultUniverseDomain = "googleapis.com";
+
+struct GoogleC2PConfig {
+  Mutex mu;
+  std::optional<std::string> universe_domain ABSL_GUARDED_BY(mu);
+  std::shared_ptr<GrpcXdsBootstrap> bootstrap ABSL_GUARDED_BY(mu);
+};
+
+GoogleC2PConfig* GetGoogleC2PConfig() {
+  static NoDestruct<GoogleC2PConfig> config;
+  return config.get();
+}
+
+std::string GetOrSetDefaultUniverseDomain() {
+  GoogleC2PConfig* config = GetGoogleC2PConfig();
+  MutexLock lock(config->mu);
+  if (!config->universe_domain.has_value()) {
+    config->universe_domain = std::string(kDefaultUniverseDomain);
+  }
+  return *config->universe_domain;
+}
 
 class GoogleCloud2ProdResolver final : public Resolver {
  public:
@@ -77,6 +107,7 @@ class GoogleCloud2ProdResolver final : public Resolver {
   ResourceQuotaRefPtr resource_quota_;
   std::shared_ptr<WorkSerializer> work_serializer_;
   grpc_polling_entity pollent_;
+  const bool force_xds_;
   bool using_dns_ = false;
   OrphanablePtr<Resolver> child_resolver_;
   std::string metadata_server_name_ = "metadata.google.internal.";
@@ -84,6 +115,7 @@ class GoogleCloud2ProdResolver final : public Resolver {
 
   // Used to hold state between ctor and StartLocked().
   std::string xds_uri_;
+  std::string universe_domain_;
   ChannelArgs args_;
 
   OrphanablePtr<GcpMetadataQuery> zone_query_;
@@ -103,39 +135,45 @@ GoogleCloud2ProdResolver::GoogleCloud2ProdResolver(ResolverArgs args)
     : resource_quota_(args.args.GetObjectRef<ResourceQuota>()),
       work_serializer_(std::move(args.work_serializer)),
       pollent_(grpc_polling_entity_create_from_pollset_set(args.pollset_set)),
+      force_xds_(args.uri.query_parameter_map().find("force-xds") !=
+                 args.uri.query_parameter_map().end()),
       args_(std::move(args.args)) {
   absl::string_view name_to_resolve = absl::StripPrefix(args.uri.path(), "/");
-  // If we're not running on GCP, we can't use DirectPath, so delegate
-  // to the DNS resolver.
-  const bool test_only_pretend_running_on_gcp =
-      args_.GetBool("grpc.testing.google_c2p_resolver_pretend_running_on_gcp")
-          .value_or(false);
-  const bool running_on_gcp =
-      test_only_pretend_running_on_gcp || grpc_alts_is_running_on_gcp();
   const bool federation_enabled = XdsFederationEnabled();
-  if (!running_on_gcp ||
-      // If the client is already using xDS and federation is not enabled,
-      // we can't use it here, because they may be talking to a completely
-      // different xDS server than we want to.
-      // TODO(roth): When we remove xDS federation env var protection,
-      // remove this constraint.
-      (!federation_enabled && XdsBootstrapConfigured())) {
-    using_dns_ = true;
-    child_resolver_ =
-        CoreConfiguration::Get().resolver_registry().CreateResolver(
-            absl::StrCat("dns:", name_to_resolve), args_, args.pollset_set,
-            work_serializer_, std::move(args.result_handler));
-    GRPC_CHECK(child_resolver_ != nullptr);
-    return;
+  if (!force_xds_) {
+    // If we're not running on GCP, we can't use DirectPath, so delegate
+    // to the DNS resolver.
+    const bool test_only_pretend_running_on_gcp =
+        args_.GetBool("grpc.testing.google_c2p_resolver_pretend_running_on_gcp")
+            .value_or(false);
+    const bool running_on_gcp =
+        test_only_pretend_running_on_gcp || grpc_alts_is_running_on_gcp();
+    if (!running_on_gcp ||
+        // If the client is already using xDS and federation is not enabled,
+        // we can't use it here, because they may be talking to a completely
+        // different xDS server than we want to.
+        // TODO(roth): When we remove xDS federation env var protection,
+        // remove this constraint.
+        (!federation_enabled && XdsBootstrapConfigured())) {
+      using_dns_ = true;
+      child_resolver_ =
+          CoreConfiguration::Get().resolver_registry().CreateResolver(
+              absl::StrCat("dns:", name_to_resolve), args_, args.pollset_set,
+              work_serializer_, std::move(args.result_handler));
+      GRPC_CHECK(child_resolver_ != nullptr);
+      return;
+    }
+    // Maybe override metadata server name for testing
+    std::optional<std::string> test_only_metadata_server_override =
+        args_.GetOwnedString(
+            "grpc.testing.google_c2p_resolver_metadata_server_override");
+    if (test_only_metadata_server_override.has_value() &&
+        !test_only_metadata_server_override->empty()) {
+      metadata_server_name_ = std::move(*test_only_metadata_server_override);
+    }
   }
-  // Maybe override metadata server name for testing
-  std::optional<std::string> test_only_metadata_server_override =
-      args_.GetOwnedString(
-          "grpc.testing.google_c2p_resolver_metadata_server_override");
-  if (test_only_metadata_server_override.has_value() &&
-      !test_only_metadata_server_override->empty()) {
-    metadata_server_name_ = std::move(*test_only_metadata_server_override);
-  }
+  // Lock in the universe domain (defaulting to "googleapis.com" if not set).
+  universe_domain_ = GetOrSetDefaultUniverseDomain();
   // Create xds resolver.
   xds_uri_ = federation_enabled
                  ? absl::StrCat("xds://", kC2PAuthority, "/", name_to_resolve)
@@ -147,6 +185,10 @@ GoogleCloud2ProdResolver::GoogleCloud2ProdResolver(ResolverArgs args)
 }
 
 void GoogleCloud2ProdResolver::StartLocked() {
+  if (force_xds_) {
+    StartXdsResolver();
+    return;
+  }
   if (using_dns_) {
     child_resolver_->StartLocked();
     return;
@@ -209,15 +251,17 @@ std::shared_ptr<GrpcXdsBootstrap> GoogleCloud2ProdResolver::ConstructBootstrap()
       {"TRAFFICDIRECTOR_DIRECTPATH_C2P_IPV6_CAPABLE", Json::FromBool(true)},
   });
   // Allow the TD server uri to be overridden for testing purposes.
+  // Evaluated after default universe domain locking so tests still exercise
+  // the default value logic.
   auto override_server =
       GetEnv("GRPC_TEST_ONLY_GOOGLE_C2P_RESOLVER_TRAFFIC_DIRECTOR_URI");
-  const char* server_uri =
+  std::string server_uri =
       override_server.has_value() && !override_server->empty()
-          ? override_server->c_str()
-          : "directpath-pa.googleapis.com";
+          ? std::move(*override_server)
+          : absl::StrCat("directpath-pa.", universe_domain_);
   Json xds_server = Json::FromArray({
       Json::FromObject({
-          {"server_uri", Json::FromString(server_uri)},
+          {"server_uri", Json::FromString(std::move(server_uri))},
           {"channel_creds",
            Json::FromArray({
                Json::FromObject({
@@ -247,10 +291,17 @@ void GoogleCloud2ProdResolver::StartXdsResolver() {
   // xds resolver calls GrpcXdsClient::GetOrCreate(), it will get back
   // the same instance rather than creating one with the normal
   // bootstrap config from env vars.
-  static NoDestruct<std::shared_ptr<GrpcXdsBootstrap>> bootstrap(
-      ConstructBootstrap());
+  GoogleC2PConfig* config = GetGoogleC2PConfig();
+  std::shared_ptr<GrpcXdsBootstrap> bootstrap;
+  {
+    MutexLock lock(config->mu);
+    if (config->bootstrap == nullptr) {
+      config->bootstrap = ConstructBootstrap();
+    }
+    bootstrap = config->bootstrap;
+  }
   auto xds_client = GrpcXdsClient::GetOrCreate(
-      xds_uri_, args_, "google-c2p resolver", *bootstrap);
+      xds_uri_, args_, "google-c2p resolver", std::move(bootstrap));
   args_ = ChannelArgs();  // Don't need the args anymore.
   // Now start xDS resolver.
   child_resolver_->StartLocked();
@@ -304,6 +355,46 @@ class ExperimentalGoogleCloud2ProdResolverFactory final
 
 }  // namespace
 
+absl::Status SetGoogleC2PUniverseDomain(absl::string_view universe_domain) {
+  if (universe_domain.empty()) {
+    return absl::InvalidArgumentError("universe domain must not be empty");
+  }
+  GoogleC2PConfig* config = GetGoogleC2PConfig();
+  MutexLock lock(config->mu);
+  if (!config->universe_domain.has_value()) {
+    config->universe_domain = std::string(universe_domain);
+    return absl::OkStatus();
+  }
+  if (*config->universe_domain == universe_domain) {
+    return absl::OkStatus();
+  }
+  return absl::FailedPreconditionError(
+      absl::StrCat("universe domain already set to ", *config->universe_domain,
+                   "; cannot change to ", universe_domain));
+}
+
+std::optional<std::string> GetGoogleC2PUniverseDomainForTesting() {
+  GoogleC2PConfig* config = GetGoogleC2PConfig();
+  MutexLock lock(config->mu);
+  return config->universe_domain;
+}
+
+std::optional<std::string> GetGoogleC2PBootstrapServerUriForTesting() {
+  GoogleC2PConfig* config = GetGoogleC2PConfig();
+  MutexLock lock(config->mu);
+  if (config->bootstrap == nullptr) return std::nullopt;
+  auto servers = config->bootstrap->servers();
+  if (servers.empty()) return std::nullopt;
+  return servers.front()->target()->server_uri();
+}
+
+void ResetGoogleC2PResolverForTesting() {
+  GoogleC2PConfig* config = GetGoogleC2PConfig();
+  MutexLock lock(config->mu);
+  config->universe_domain.reset();
+  config->bootstrap.reset();
+}
+
 void RegisterCloud2ProdResolver(CoreConfiguration::Builder* builder) {
   builder->resolver_registry()->RegisterResolverFactory(
       std::make_unique<GoogleCloud2ProdResolverFactory>());
@@ -312,3 +403,24 @@ void RegisterCloud2ProdResolver(CoreConfiguration::Builder* builder) {
 }
 
 }  // namespace grpc_core
+
+grpc_status_code grpc_google_c2p_set_universe_domain(
+    const char* universe_domain, char** error_message) {
+  if (error_message != nullptr) {
+    *error_message = nullptr;
+  }
+  if (universe_domain == nullptr) {
+    if (error_message != nullptr) {
+      *error_message = gpr_strdup("universe domain must not be empty");
+    }
+    return GRPC_STATUS_INVALID_ARGUMENT;
+  }
+  absl::Status status = grpc_core::SetGoogleC2PUniverseDomain(universe_domain);
+  if (status.ok()) {
+    return GRPC_STATUS_OK;
+  }
+  if (error_message != nullptr) {
+    *error_message = gpr_strdup(std::string(status.message()).c_str());
+  }
+  return static_cast<grpc_status_code>(status.code());
+}

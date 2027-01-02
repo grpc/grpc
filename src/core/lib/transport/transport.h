@@ -543,6 +543,10 @@ class ServerTransport;
 class Transport : public InternallyRefCounted<Transport> {
  public:
   // An interface used by channels or servers to watch the transport's state.
+  //
+  // TODO(roth): When the v3 migration is done, consider changing this
+  // to be a ClientTransport-specific type, and have a separate, simpler
+  // API for ServerTransport (maybe just a single on_close callback).
   class StateWatcher : public RefCounted<StateWatcher> {
    public:
     ~StateWatcher() override = default;
@@ -710,8 +714,30 @@ class ServerTransport : public Transport {
  public:
   using Transport::Transport;
   // Called once slightly after transport setup to register the accept function.
+  //
+  // Concurrency and lifecycle contract:
+  // - PerformOp() (with goaway_error, disconnect_with_error, or
+  //   start_connectivity_watch / stop_connectivity_watch) and Orphan() may be
+  //   called before or concurrently with SetCallDestination().  If the
+  //   transport has already been disconnected or orphaned when
+  //   SetCallDestination() runs, SetCallDestination() must be a safe no-op.
+  // - Transports that do not support graceful GOAWAY may treat goaway_error as
+  //   a no-op or as an immediate disconnect.
+  // - Calling PerformOp() with start_connectivity_watch after the transport has
+  //   already been disconnected or orphaned must still deliver
+  //   GRPC_CHANNEL_SHUTDOWN via watcher->Notify(...) when initial_state !=
+  //   GRPC_CHANNEL_SHUTDOWN (matching ConnectivityStateTracker::AddWatcher()).
   virtual void SetCallDestination(
       RefCountedPtr<UnstartedCallDestination> unstarted_call_handler) = 0;
+
+  void SendGoaway(absl::string_view reason) {
+    grpc_transport_op* op = grpc_make_transport_op(nullptr);
+    // Set an HTTP2 error of NO_ERROR to do graceful GOAWAYs.
+    op->goaway_error = grpc_error_set_int(
+        absl::UnavailableError(reason), StatusIntProperty::kHttp2Error,
+        static_cast<intptr_t>(http2::Http2ErrorCode::kNoError));
+    PerformOp(op);
+  }
 
  protected:
   ~ServerTransport() override = default;

@@ -16,6 +16,8 @@
 //
 //
 
+#include <grpc/channelz/v1/channelz.grpc.pb.h>
+#include <grpc/channelz/v1/channelz.pb.h>
 #include <grpc/grpc.h>
 #include <grpc/grpc_security.h>
 #include <grpc/support/port_platform.h>
@@ -39,8 +41,6 @@
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/wait_for_single_owner.h"
 #include "src/cpp/client/secure_credentials.h"
-#include "src/proto/grpc/channelz/channelz.grpc.pb.h"
-#include "src/proto/grpc/channelz/channelz.pb.h"
 #include "src/proto/grpc/testing/echo.grpc.pb.h"
 #include "test/core/event_engine/event_engine_test_utils.h"
 #include "test/core/test_util/port.h"
@@ -408,7 +408,6 @@ TEST_P(ChannelzServerTest, HighStartId) {
 
 TEST_P(ChannelzServerTest, SuccessfulRequestTest) {
   SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix bug");
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix bug");
   ResetStubs();
   ConfigureProxy(1);
   SendSuccessfulEcho(0);
@@ -425,7 +424,6 @@ TEST_P(ChannelzServerTest, SuccessfulRequestTest) {
 
 TEST_P(ChannelzServerTest, FailedRequestTest) {
   SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix bug");
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix bug");
   ResetStubs();
   ConfigureProxy(1);
   SendFailedEcho(0);
@@ -442,7 +440,6 @@ TEST_P(ChannelzServerTest, FailedRequestTest) {
 
 TEST_P(ChannelzServerTest, ManyRequestsTest) {
   SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix bug");
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix bug");
   ResetStubs();
   ConfigureProxy(1);
   // send some RPCs
@@ -481,7 +478,6 @@ TEST_P(ChannelzServerTest, ManyChannels) {
 
 TEST_P(ChannelzServerTest, ManySubchannels) {
   SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix bug");
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix bug");
   ResetStubs();
   const int kNumChannels = 4;
   ConfigureProxy(kNumChannels);
@@ -594,7 +590,6 @@ TEST_P(ChannelzServerTest, ServerCallTest) {
 
 TEST_P(ChannelzServerTest, ManySubchannelsAndSockets) {
   SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix bug");
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix bug");
   ResetStubs();
   const int kNumChannels = 4;
   ConfigureProxy(kNumChannels);
@@ -643,8 +638,8 @@ TEST_P(ChannelzServerTest, ManySubchannelsAndSockets) {
         get_subchannel_resp.subchannel().socket_ref(0).socket_id());
     s = channelz_stub_->GetSocket(&get_socket_ctx, get_socket_req,
                                   &get_socket_resp);
-    EXPECT_TRUE(
-        get_subchannel_resp.subchannel().socket_ref(0).name().find("http"));
+    EXPECT_THAT(get_subchannel_resp.subchannel().socket_ref(0).name(),
+                ::testing::HasSubstr("http"));
     EXPECT_TRUE(s.ok()) << s.error_message();
     // calls started == streams started AND stream succeeded. Since none of
     // these RPCs were canceled, all of the streams will succeeded even though
@@ -679,7 +674,6 @@ TEST_P(ChannelzServerTest, ManySubchannelsAndSockets) {
 
 TEST_P(ChannelzServerTest, StreamingRPC) {
   SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix bug");
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix bug");
   ResetStubs();
   ConfigureProxy(1);
   const int kNumMessages = 5;
@@ -716,8 +710,8 @@ TEST_P(ChannelzServerTest, StreamingRPC) {
   ClientContext get_socket_context;
   get_socket_request.set_socket_id(
       get_subchannel_response.subchannel().socket_ref(0).socket_id());
-  EXPECT_TRUE(
-      get_subchannel_response.subchannel().socket_ref(0).name().find("http"));
+  EXPECT_THAT(get_subchannel_response.subchannel().socket_ref(0).name(),
+              ::testing::HasSubstr("http"));
   s = channelz_stub_->GetSocket(&get_socket_context, get_socket_request,
                                 &get_socket_response);
   EXPECT_TRUE(s.ok()) << "s.error_message() = " << s.error_message();
@@ -745,7 +739,6 @@ TEST_P(ChannelzServerTest, StreamingRPC) {
 }
 
 TEST_P(ChannelzServerTest, GetServerSocketsTest) {
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix ");
   ResetStubs();
   ConfigureProxy(1);
   GetServersRequest get_server_request;
@@ -767,7 +760,8 @@ TEST_P(ChannelzServerTest, GetServerSocketsTest) {
                                        &get_server_sockets_response);
   EXPECT_TRUE(s.ok()) << "s.error_message() = " << s.error_message();
   EXPECT_EQ(get_server_sockets_response.socket_ref_size(), 1);
-  EXPECT_TRUE(get_server_sockets_response.socket_ref(0).name().find("http"));
+  EXPECT_THAT(get_server_sockets_response.socket_ref(0).name(),
+              ::testing::HasSubstr("http"));
   // Get the socket to verify security information.
   GetSocketRequest get_socket_request;
   GetSocketResponse get_socket_response;
@@ -806,7 +800,6 @@ TEST_P(ChannelzServerTest, GetServerSocketsTest) {
 
 TEST_P(ChannelzServerTest, GetServerSocketsPaginationTest) {
   SKIP_TEST_FOR_PH2_CLIENT("TODO(tjagtap) [PH2][P3][Client] Fix bug");
-  SKIP_TEST_FOR_PH2_SERVER("TODO(tjagtap) [PH2][P1] Fix bug");
   ResetStubs();
   ConfigureProxy(1);
   std::vector<std::unique_ptr<grpc::testing::EchoTestService::Stub>> stubs;
@@ -887,8 +880,8 @@ TEST_P(ChannelzServerTest, GetServerListenSocketsTest) {
   GetSocketResponse get_socket_response;
   get_socket_request.set_socket_id(
       get_server_response.server(0).listen_socket(0).socket_id());
-  EXPECT_TRUE(
-      get_server_response.server(0).listen_socket(0).name().find("http"));
+  EXPECT_THAT(get_server_response.server(0).listen_socket(0).name(),
+              ::testing::HasSubstr("http"));
   ClientContext get_socket_context_1;
   s = channelz_stub_->GetSocket(&get_socket_context_1, get_socket_request,
                                 &get_socket_response);
@@ -900,8 +893,8 @@ TEST_P(ChannelzServerTest, GetServerListenSocketsTest) {
     get_socket_request.set_socket_id(
         get_server_response.server(0).listen_socket(1).socket_id());
     ClientContext get_socket_context_2;
-    EXPECT_TRUE(
-        get_server_response.server(0).listen_socket(1).name().find("http"));
+    EXPECT_THAT(get_server_response.server(0).listen_socket(1).name(),
+                ::testing::HasSubstr("http"));
     s = channelz_stub_->GetSocket(&get_socket_context_2, get_socket_request,
                                   &get_socket_response);
     EXPECT_TRUE(s.ok()) << "s.error_message() = " << s.error_message();

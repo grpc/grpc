@@ -17,23 +17,26 @@
 #ifndef GRPC_SRC_CORE_EXT_FILTERS_RBAC_RBAC_FILTER_H
 #define GRPC_SRC_CORE_EXT_FILTERS_RBAC_RBAC_FILTER_H
 
+#include <grpc/grpc_security.h>
 #include <grpc/support/port_platform.h>
 #include <stddef.h>
 
+#include "src/core/call/evaluate_args.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/channel/channel_fwd.h"
 #include "src/core/lib/channel/promise_based_filter.h"
 #include "src/core/lib/promise/arena_promise.h"
-#include "src/core/lib/security/authorization/evaluate_args.h"
 #include "src/core/lib/security/authorization/grpc_authorization_engine.h"
 #include "src/core/lib/security/authorization/rbac_policy.h"
 #include "src/core/lib/transport/transport.h"
+#include "src/core/transport/auth_context.h"
+#include "src/core/util/ref_counted_ptr.h"
 #include "absl/status/statusor.h"
 
 namespace grpc_core {
 
 // Filter used when xDS server config fetcher provides a configuration with an
-// HTTP RBAC filter. Also serves as the type for channel data for the filter.
+// HTTP RBAC filter.
 class RbacFilter : public ImplementChannelFilter<RbacFilter> {
  public:
   struct Config final : public FilterConfig {
@@ -50,10 +53,6 @@ class RbacFilter : public ImplementChannelFilter<RbacFilter> {
     Rbac rbac;
   };
 
-  // This channel filter is intended to be used by connections on xDS enabled
-  // servers configured with RBAC. The RBAC filter fetches the RBAC policy from
-  // the method config of service config returned by the ServerConfigSelector,
-  // and enforces the RBAC policy.
   static const grpc_channel_filter kFilterVtable;
 
   static absl::string_view TypeName() { return "rbac_filter"; }
@@ -61,8 +60,8 @@ class RbacFilter : public ImplementChannelFilter<RbacFilter> {
   static absl::StatusOr<std::unique_ptr<RbacFilter>> Create(
       const ChannelArgs& args, ChannelFilter::Args filter_args);
 
-  RbacFilter(size_t index, const Rbac& rbac,
-             EvaluateArgs::PerChannelArgs per_channel_evaluate_args);
+  RbacFilter(const Rbac& rbac, RefCountedPtr<grpc_auth_context> auth_context,
+             const ChannelArgs& args);
 
   class Call {
    public:
@@ -80,12 +79,9 @@ class RbacFilter : public ImplementChannelFilter<RbacFilter> {
   };
 
  private:
-  // TODO(roth): Remove these fields as part of removing the
-  // xds_server_filter_chain_per_route experiment.
-  size_t index_;
-  const size_t service_config_parser_index_;
-
   GrpcAuthorizationEngine authorization_engine_;
+  // Must precede per_channel_evaluate_args_ so auth_context_ outlives it.
+  RefCountedPtr<grpc_auth_context> auth_context_;
   // Per channel args used for authorization.
   EvaluateArgs::PerChannelArgs per_channel_evaluate_args_;
 };

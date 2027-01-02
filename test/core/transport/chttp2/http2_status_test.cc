@@ -26,6 +26,7 @@
 #include "gtest/gtest.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/strings/string_view.h"
 
 namespace grpc_core {
 namespace http2 {
@@ -40,6 +41,25 @@ TEST(Http2StatusTest, MoveTest) {
     EXPECT_GT(new_status.DebugString().size(), 1);
   };
   test_lambda();
+}
+
+TEST(Http2StatusTest, DebugGetCodeNamesEveryValue) {
+  EXPECT_EQ(Http2Status::DebugGetCode(Http2ErrorCode::kNoError), "NO_ERROR");
+  EXPECT_EQ(Http2Status::DebugGetCode(Http2ErrorCode::kHTTP11Required),
+            "HTTP_1_1_REQUIRED");
+  // Http2ErrorCode has an 8 bit underlying type. Every value that is one of
+  // the error codes defined by HTTP/2 has its own name, and every other value
+  // is named "UNKNOWN".
+  for (int value = 0; value <= 0xff; ++value) {
+    const absl::string_view name =
+        Http2Status::DebugGetCode(static_cast<Http2ErrorCode>(value));
+    if (value <= GetMaxHttp2ErrorCode()) {
+      EXPECT_NE(name, "UNKNOWN") << "value=" << value;
+      EXPECT_FALSE(name.empty()) << "value=" << value;
+    } else {
+      EXPECT_EQ(name, "UNKNOWN") << "value=" << value;
+    }
+  }
 }
 
 TEST(Http2StatusTest, ReturnTest) {

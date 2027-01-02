@@ -22,7 +22,9 @@
 #include <grpc/support/port_platform.h>
 #include <string.h>
 
+#include <memory>
 #include <string>
+#include <utility>
 
 #include "src/core/ext/transport/chttp2/transport/flow_control.h"
 #include "src/core/ext/transport/chttp2/transport/frame_goaway.h"
@@ -31,6 +33,7 @@
 #include "src/core/ext/transport/chttp2/transport/internal.h"
 #include "src/core/ext/transport/chttp2/transport/legacy_frame.h"
 #include "src/core/lib/debug/trace.h"
+#include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/telemetry/stats.h"
@@ -69,13 +72,16 @@ grpc_error_handle grpc_chttp2_settings_parser_begin_frame(
   parser->incoming_settings.Init(settings);
   parser->is_ack = 0;
   parser->state = GRPC_CHTTP2_SPS_ID0;
-  if (flags == GRPC_CHTTP2_FLAG_ACK) {
+  const bool is_ack = grpc_core::IsServerConnectionManagementEnabled()
+                          ? (flags & GRPC_CHTTP2_FLAG_ACK) != 0
+                          : flags == GRPC_CHTTP2_FLAG_ACK;
+  if (is_ack) {
     parser->is_ack = 1;
     if (length != 0) {
       return GRPC_ERROR_CREATE("non-empty settings ack frame received");
     }
     return absl::OkStatus();
-  } else if (flags != 0) {
+  } else if (!grpc_core::IsServerConnectionManagementEnabled() && flags != 0) {
     return GRPC_ERROR_CREATE("invalid flags on settings frame");
   } else if (length % 6 != 0) {
     return GRPC_ERROR_CREATE("settings frames must be a multiple of six bytes");
@@ -135,6 +141,7 @@ grpc_error_handle grpc_chttp2_settings_parser_parse(void* p,
             t->http2_ztrace_collector.Append(
                 []() { return grpc_core::H2SettingsTrace<false>{true, {}}; });
             *parser->target_settings = *parser->incoming_settings;
+            t->peer_settings_applied = true;
             t->MaybeNotifyStateWatcherOfPeerMaxConcurrentStreamsLocked();
             grpc_error_handle error =
                 grpc_chttp2_increase_num_pending_induced_frames(t);
@@ -145,6 +152,12 @@ grpc_error_handle grpc_chttp2_settings_parser_parse(void* p,
                                        GRPC_CHTTP2_INITIATE_WRITE_SETTINGS_ACK);
             t->MaybeNotifyOnReceiveSettingsLocked(
                 parser->target_settings->max_concurrent_streams());
+            if (t->pending_security_frame != nullptr &&
+                t->pending_security_frame->Length() > 0) {
+              std::unique_ptr<grpc_core::SliceBuffer> pending =
+                  std::move(t->pending_security_frame);
+              t->WriteSecurityFrameLocked(pending.get());
+            }
           }
           return absl::OkStatus();
         }
@@ -223,4 +236,26 @@ grpc_error_handle grpc_chttp2_settings_parser_parse(void* p,
       } break;
     }
   }
+}
+
+void grpc_chttp2_apply_peer_settings_from_handshake(grpc_chttp2_transport* t) {
+  const grpc_core::Http2Settings& peer_settings = t->settings.peer();
+  t->http2_stats->IncrementHttp2HeaderTableSize(
+      peer_settings.header_table_size());
+  t->http2_stats->IncrementHttp2InitialWindowSize(
+      peer_settings.initial_window_size());
+  t->http2_stats->IncrementHttp2MaxConcurrentStreams(
+      peer_settings.max_concurrent_streams());
+  t->http2_stats->IncrementHttp2MaxFrameSize(peer_settings.max_frame_size());
+  t->http2_stats->IncrementHttp2MaxHeaderListSize(
+      peer_settings.max_header_list_size());
+  t->http2_stats->IncrementHttp2PreferredReceiveCryptoMessageSize(
+      peer_settings.preferred_receive_crypto_message_size());
+  t->http2_ztrace_collector.Append(
+      []() { return grpc_core::H2SettingsTrace<false>{true, {}}; });
+  t->peer_settings_applied = true;
+  t->last_reported_max_concurrent_streams =
+      peer_settings.max_concurrent_streams();
+  ++t->num_pending_induced_frames;
+  grpc_slice_buffer_add(&t->qbuf, grpc_chttp2_settings_ack_create());
 }

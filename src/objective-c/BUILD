@@ -117,6 +117,14 @@ grpc_objc_library(
     ],
 )
 
+# The private headers of grpc_objc_client. They're in a separate target so that
+# grpc_objc_client doesn't export them to its dependents as textual headers.
+grpc_objc_library(
+    name = "grpc_objc_client_private",
+    textual_hdrs = glob(["GRPCClient/private/GRPCCore/*.h"]),
+    visibility = ["//visibility:private"],
+)
+
 grpc_objc_library(
     name = "grpc_objc_client",
     srcs = [
@@ -134,8 +142,8 @@ grpc_objc_library(
     ],
     data = [":gRPCCertificates"],
     includes = ["."],
-    textual_hdrs = glob(["GRPCClient/private/GRPCCore/*.h"]),
     deps = [
+        ":grpc_objc_client_private",
         ":grpc_objc_interface",
         ":grpc_objc_interface_legacy",
         ":grpc_objc_interface_types",
@@ -210,10 +218,25 @@ grpc_objc_library(
     ],
 )
 
+genrule(
+    name = "stripped_roots_pem",
+    srcs = ["//:etc/roots.pem"],
+    outs = ["roots.pem"],
+    # OpenSSL dump comments in etc/roots.pem (~355 KB) are ignored by BoringSSL's PEM parser.
+    cmd = "awk '{ sub(/\\r$$/, \"\"); } " +
+          "/^-----BEGIN (TRUSTED |X509 )?CERTIFICATE-----$$/ " +
+          "{ if (in_cert) { err=1; exit 1 } in_cert=1; end=$$0; sub(/^-----BEGIN /, \"-----END \", end); n++ } " +
+          "in_cert { print } " +
+          "/^-----END (TRUSTED |X509 )?CERTIFICATE-----$$/ " +
+          "{ if (!in_cert || $$0 != end) { err=1; exit 1 } in_cert=0 } " +
+          "/^-----BEGIN / { total++ } " +
+          "END { if (err || in_cert || n == 0 || n != total) exit 1 }' $< > $@",
+)
+
 apple_resource_bundle(
     # The choice of name is signicant here, since it determines the bundle name.
     name = "gRPCCertificates",
-    resources = ["//:etc/roots.pem"],
+    resources = [":stripped_roots_pem"],
 )
 
 # Internal target combining grpc_objc_client_core and proto_objc_rpc for testing

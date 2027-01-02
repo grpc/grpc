@@ -19,9 +19,11 @@
 #include <memory>
 #include <type_traits>
 
+#include "src/core/channelz/property_list.h"
 #include "src/core/lib/channel/promise_based_filter.h"
 #include "src/core/lib/transport/call_final_info.h"
 #include "src/core/lib/transport/transport.h"
+#include "src/core/util/json/json.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/log/log.h"
@@ -62,6 +64,9 @@ class Test1 : public ImplementChannelFilter<Test1> {
     }
     void OnServerTrailingMetadata(ServerMetadata&) {
       history.push_back("Test1::Call::OnServerTrailingMetadata");
+    }
+    channelz::PropertyList ChannelzProperties() const {
+      return channelz::PropertyList();
     }
 
    private:
@@ -108,6 +113,9 @@ class Test2 : public ImplementChannelFilter<Test2> {
     }
 
     static inline const NoInterceptor OnFinalize;
+    channelz::PropertyList ChannelzProperties() {
+      return channelz::PropertyList().Set("key2", "value2");
+    }
 
    private:
   };
@@ -157,9 +165,14 @@ class Test3 : public ImplementChannelFilter<Test3> {
     void OnFinalize(const grpc_call_final_info*) {
       history.push_back("Test3::Call::OnFinalize");
     }
+    channelz::PropertyList ChannelzProperties(Test3* test3) const {
+      return channelz::PropertyList().Set("key3", test3->ChannelzTag());
+    }
 
    private:
   };
+
+  absl::string_view ChannelzTag() const { return channelz_tag_; }
 
   void FilterMethod() { history.push_back("Test3::FilterMethod"); }
 
@@ -172,6 +185,9 @@ class Test3 : public ImplementChannelFilter<Test3> {
     history.push_back("Test3::GetChannelInfo");
     return false;
   }
+
+ private:
+  const char* const channelz_tag_ = "from_test3";
 };
 
 class Test4 : public ImplementChannelFilter<Test4> {
@@ -198,6 +214,9 @@ class Test4 : public ImplementChannelFilter<Test4> {
     static inline const NoInterceptor OnServerTrailingMetadata;
     void OnFinalize(const grpc_call_final_info*, Test4*) {
       history.push_back("Test4::Call::OnFinalize");
+    }
+    channelz::PropertyList ChannelzProperties(Test4* /*test4*/) {
+      return channelz::PropertyList();
     }
 
    private:
@@ -226,9 +245,15 @@ class Test5 : public ImplementChannelFilter<Test5> {
   class Call {
    public:
     explicit Call(Test5* test5) { test5->CalledFromCallConstructor(); }
-    void OnClientInitialMetadata(ClientMetadata&, Test5* test5) {
+    Promise<absl::Status> OnClientInitialMetadata(ClientMetadata& md,
+                                                  Test5* test5) {
       history.push_back("Test5::Call::OnClientInitialMetadata");
-      test5->FilterMethod();
+      md.Set(GrpcStatusMetadata(), GRPC_STATUS_OK);
+      return [&md, test5]() -> Poll<absl::Status> {
+        test5->FilterMethod();
+        EXPECT_EQ(md.get(GrpcStatusMetadata()), GRPC_STATUS_OK);
+        return absl::OkStatus();
+      };
     }
     void OnServerInitialMetadata(ServerMetadata&, Test5* filter) {
       history.push_back("Test5::Call::OnServerInitialMetadata");
@@ -240,6 +265,9 @@ class Test5 : public ImplementChannelFilter<Test5> {
     static inline const NoInterceptor OnClientToServerHalfClose;
     static inline const NoInterceptor OnServerTrailingMetadata;
     static inline const NoInterceptor OnFinalize;
+    channelz::PropertyList ChannelzProperties() const {
+      return channelz::PropertyList();
+    }
 
    private:
   };
@@ -261,9 +289,9 @@ class Test5 : public ImplementChannelFilter<Test5> {
   }
 };
 
-class Test6 : public ImplementChannelFilter<Test5> {
+class Test6 : public ImplementChannelFilter<Test6> {
  public:
-  static absl::string_view TypeName() { return "Test5"; }
+  static absl::string_view TypeName() { return "Test6"; }
   static absl::StatusOr<std::unique_ptr<Test6>> Create(
       const ChannelArgs& /*args*/, ChannelFilter::Args /*filter_args*/) {
     return absl::UnimplementedError("Test6 is not implemented");
@@ -277,6 +305,9 @@ class Test6 : public ImplementChannelFilter<Test5> {
     static inline const NoInterceptor OnClientToServerHalfClose;
     static inline const NoInterceptor OnServerTrailingMetadata;
     static inline const NoInterceptor OnFinalize;
+    channelz::PropertyList ChannelzProperties() const {
+      return channelz::PropertyList();
+    }
 
    private:
   };
@@ -349,8 +380,11 @@ TEST(FusedFilterTest, ClientFilterTest) {
         call.OnServerToClientMessage(std::move(message), (*filter).get()));
     RunSuccessfulPromise<ServerMetadata>(call.OnServerInitialMetadata(
         std::move(server_metadata_handle), (*filter).get()));
-    RunSuccessfulPromise<ClientMetadata>(call.OnClientInitialMetadata(
-        std::move(client_metadata_handle), (*filter).get()));
+    client_metadata_handle =
+        RunSuccessfulPromise<ClientMetadata>(call.OnClientInitialMetadata(
+            std::move(client_metadata_handle), (*filter).get()));
+    EXPECT_EQ(client_metadata_handle->get(GrpcStatusMetadata()),
+              GRPC_STATUS_OK);
     call.OnServerTrailingMetadata(*server_trailing_metadata_handle,
                                   (*filter).get());
     call.OnClientToServerHalfClose();
@@ -396,6 +430,23 @@ TEST(FusedFilterTest, ClientFilterTest) {
 
 TEST(FusedFilterTest, FusedFilterTypeName) {
   EXPECT_EQ(TestFusedFilter::TypeName(), "Test1+Test2+Test3+Test4+Test5");
+}
+
+// Verifies FusedFilter forwards non-empty child ChannelzProperties keyed by
+// TypeName() and omits empty children.
+TEST(FusedFilterTest, ChannelzProperties) {
+  absl::StatusOr<std::unique_ptr<TestFusedFilter>> filter =
+      TestFusedFilter::Create(ChannelArgs(), ChannelFilter::Args());
+  ASSERT_TRUE(filter.ok());
+
+  TestFusedFilter::Call call((*filter).get());
+  channelz::PropertyList properties = call.ChannelzProperties((*filter).get());
+
+  // Only Test2 (0-arg) and Test3 (Filter*-arg) return non-empty lists.
+  const Json::Object json = properties.TakeJsonObject();
+  ASSERT_EQ(json.size(), 2u);
+  EXPECT_EQ(json.at("Test2").object().at("key2").string(), "value2");
+  EXPECT_EQ(json.at("Test3").object().at("key3").string(), "from_test3");
 }
 
 // Assert that the fused filter creation fails when one of the filters creation

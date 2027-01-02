@@ -132,6 +132,9 @@ message ClientConfig {
 
   // Protocol.
   Protocol protocol = 22;
+
+  // Deprecated/unsupported in C++ QPS; retained for legacy benchmark scripts.
+  bool use_session = 24;
 }
 
 message ClientStatus {
@@ -188,6 +191,9 @@ message ServerConfig {
 
   // Protocol.
   Protocol protocol = 22;
+
+  // Deprecated/unsupported in C++ QPS; retained for legacy benchmark scripts.
+  bool use_session = 24;
 }
 
 message ServerArgs {

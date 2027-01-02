@@ -14,11 +14,15 @@
 
 #include "src/core/ext/filters/gcp_authentication/gcp_authentication_filter.h"
 
+#include <grpc/grpc_security_constants.h>
+
 #include <memory>
+#include <string>
 #include <utility>
 
 #include "src/core/call/security_context.h"
 #include "src/core/credentials/call/call_credentials.h"
+#include "src/core/credentials/call/composite/composite_call_credentials.h"
 #include "src/core/credentials/call/gcp_service_account_identity/gcp_service_account_identity_credentials.h"
 #include "src/core/lib/channel/channel_args.h"
 #include "src/core/lib/channel/promise_based_filter.h"
@@ -28,17 +32,51 @@
 #include "src/core/service_config/service_config_impl.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/unique_type_name.h"
-#include "test/core/filters/filter_test.h"
+#include "test/core/filters/filter_matchers.h"
+#include "test/core/filters/filter_test_v2.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 
 namespace grpc_core {
 namespace {
 
-class GcpAuthenticationFilterTest : public FilterTest<GcpAuthenticationFilter> {
+class TestCallCredentials : public grpc_call_credentials {
+ public:
+  explicit TestCallCredentials(std::string name)
+      : grpc_call_credentials(GRPC_SECURITY_NONE), name_(std::move(name)) {}
+
+  void Orphaned() override {}
+
+  UniqueTypeName type() const override {
+    static UniqueTypeName::Factory kFactory("TestCallCredentials");
+    return kFactory.Create();
+  }
+
+  ArenaPromise<absl::StatusOr<ClientMetadataHandle>> GetRequestMetadata(
+      ClientMetadataHandle initial_metadata,
+      const GetRequestMetadataArgs* /*args*/) override {
+    return Immediate(std::move(initial_metadata));
+  }
+
+  std::string debug_string() override {
+    return absl::StrCat("TestCallCredentials(", name_, ")");
+  }
+
+ private:
+  int cmp_impl(const grpc_call_credentials* other) const override {
+    return QsortCompare(name_,
+                        static_cast<const TestCallCredentials*>(other)->name_);
+  }
+
+  std::string name_;
+};
+
+class GcpAuthenticationFilterTest
+    : public FilterTestV2<GcpAuthenticationFilter> {
  protected:
   static RefCountedPtr<const FilterConfig> MakeFilterConfig(
       absl::string_view filter_instance_name) {
@@ -96,7 +134,7 @@ TEST_F(GcpAuthenticationFilterTest, CreateSucceeds) {
       MakeChannelArgs(kClusterName, kFilterInstanceName, nullptr);
   auto filter_config = MakeFilterConfig(kFilterInstanceName);
   auto filter = GcpAuthenticationFilter::Create(
-      channel_args, ChannelFilter::Args(/*instance_id=*/0, filter_config));
+      channel_args, ChannelFilter::Args(nullptr, filter_config));
   EXPECT_TRUE(filter.ok()) << filter.status();
 }
 
@@ -105,8 +143,8 @@ TEST_F(GcpAuthenticationFilterTest, CreateFailsWithoutFilterConfig) {
   constexpr absl::string_view kFilterInstanceName = "gcp_authn_filter";
   auto channel_args = ChannelArgs().SetObject(
       MakeXdsConfig(kClusterName, kFilterInstanceName, nullptr));
-  auto filter = GcpAuthenticationFilter::Create(
-      channel_args, ChannelFilter::Args(/*instance_id=*/0));
+  auto filter =
+      GcpAuthenticationFilter::Create(channel_args, ChannelFilter::Args());
   EXPECT_EQ(filter.status(),
             absl::InternalError("gcp_auth: filter config not set"));
 }
@@ -114,7 +152,7 @@ TEST_F(GcpAuthenticationFilterTest, CreateFailsWithoutFilterConfig) {
 TEST_F(GcpAuthenticationFilterTest, CreateFailsXdsConfigNotFoundInChannelArgs) {
   auto filter_config = MakeFilterConfig("gcp_authn_filter");
   auto filter = GcpAuthenticationFilter::Create(
-      ChannelArgs(), ChannelFilter::Args(/*instance_id=*/0, filter_config));
+      ChannelArgs(), ChannelFilter::Args(nullptr, filter_config));
   EXPECT_EQ(
       filter.status(),
       absl::InternalError("gcp_auth: xds config not found in channel args"));
@@ -300,6 +338,99 @@ TEST_F(GcpAuthenticationFilterTest, SetsCallCredsIfClusterHasAudience) {
   EXPECT_EQ(call_creds->debug_string(),
             absl::StrCat("GcpServiceAccountIdentityCallCredentials(", kAudience,
                          ")"));
+}
+
+TEST_F(GcpAuthenticationFilterTest,
+       SetsCallCredsIfSecurityContextHasNullCreds) {
+  constexpr absl::string_view kClusterName = "foo";
+  constexpr absl::string_view kFilterInstanceName = "gcp_authn_filter";
+  constexpr absl::string_view kAudience = "bar";
+  auto channel_args = MakeChannelArgs(
+      kClusterName, kFilterInstanceName,
+      std::make_unique<XdsGcpAuthnAudienceMetadataValue>(kAudience));
+  auto filter_config = MakeFilterConfig(kFilterInstanceName);
+  Call call(MakeChannel(channel_args, filter_config).value());
+  call.arena()->SetContext<SecurityContext>(
+      call.arena()->New<grpc_client_security_context>(nullptr));
+  auto* service_config_call_data =
+      call.arena()->New<ServiceConfigCallData>(call.arena());
+  std::string cluster_name_with_prefix = absl::StrCat("cluster:", kClusterName);
+  XdsClusterAttribute xds_cluster_attribute(cluster_name_with_prefix);
+  service_config_call_data->SetCallAttribute(&xds_cluster_attribute);
+  EXPECT_EVENT(Started(&call, ::testing::_));
+  call.Start(call.NewClientMetadata());
+  call.FinishNextFilter(call.NewServerMetadata({{"grpc-status", "0"}}));
+  EXPECT_EVENT(Finished(&call, HasMetadataResult(absl::OkStatus())));
+  Step();
+  auto call_creds = GetCallCreds(call);
+  ASSERT_NE(call_creds, nullptr);
+  EXPECT_EQ(call_creds->type(),
+            GcpServiceAccountIdentityCallCredentials::Type());
+  EXPECT_EQ(call_creds->debug_string(),
+            absl::StrCat("GcpServiceAccountIdentityCallCredentials(", kAudience,
+                         ")"));
+}
+
+TEST_F(GcpAuthenticationFilterTest, ComposesWithExistingCallCreds) {
+  constexpr absl::string_view kClusterName = "foo";
+  constexpr absl::string_view kFilterInstanceName = "gcp_authn_filter";
+  constexpr absl::string_view kAudience = "bar";
+  auto channel_args = MakeChannelArgs(
+      kClusterName, kFilterInstanceName,
+      std::make_unique<XdsGcpAuthnAudienceMetadataValue>(kAudience));
+  auto filter_config = MakeFilterConfig(kFilterInstanceName);
+  Call call(MakeChannel(channel_args, filter_config).value());
+  auto existing_creds = MakeRefCounted<TestCallCredentials>("existing");
+  call.arena()->SetContext<SecurityContext>(
+      call.arena()->New<grpc_client_security_context>(existing_creds));
+  auto* service_config_call_data =
+      call.arena()->New<ServiceConfigCallData>(call.arena());
+  std::string cluster_name_with_prefix = absl::StrCat("cluster:", kClusterName);
+  XdsClusterAttribute xds_cluster_attribute(cluster_name_with_prefix);
+  service_config_call_data->SetCallAttribute(&xds_cluster_attribute);
+  EXPECT_EVENT(Started(&call, ::testing::_));
+  call.Start(call.NewClientMetadata());
+  call.FinishNextFilter(call.NewServerMetadata({{"grpc-status", "0"}}));
+  EXPECT_EVENT(Finished(&call, HasMetadataResult(absl::OkStatus())));
+  Step();
+  auto call_creds = GetCallCreds(call);
+  ASSERT_NE(call_creds, nullptr);
+  ASSERT_EQ(call_creds->type(), grpc_composite_call_credentials::Type());
+  const auto* composite =
+      static_cast<const grpc_composite_call_credentials*>(call_creds.get());
+  ASSERT_EQ(composite->inner().size(), 2);
+  EXPECT_EQ(composite->inner()[0], existing_creds);
+  EXPECT_EQ(composite->inner()[1]->type(),
+            GcpServiceAccountIdentityCallCredentials::Type());
+  EXPECT_EQ(call_creds->min_security_level(), GRPC_PRIVACY_AND_INTEGRITY);
+  EXPECT_EQ(call_creds->debug_string(),
+            absl::StrCat("CompositeCallCredentials{TestCallCredentials("
+                         "existing),GcpServiceAccountIdentityCallCredentials(",
+                         kAudience, ")}"));
+}
+
+TEST_F(GcpAuthenticationFilterTest,
+       PreservesExistingCallCredsIfClusterHasNoAudience) {
+  constexpr absl::string_view kClusterName = "foo";
+  constexpr absl::string_view kFilterInstanceName = "gcp_authn_filter";
+  auto channel_args =
+      MakeChannelArgs(kClusterName, kFilterInstanceName, nullptr);
+  auto filter_config = MakeFilterConfig(kFilterInstanceName);
+  Call call(MakeChannel(channel_args, filter_config).value());
+  auto existing_creds = MakeRefCounted<TestCallCredentials>("existing");
+  call.arena()->SetContext<SecurityContext>(
+      call.arena()->New<grpc_client_security_context>(existing_creds));
+  auto* service_config_call_data =
+      call.arena()->New<ServiceConfigCallData>(call.arena());
+  std::string cluster_name_with_prefix = absl::StrCat("cluster:", kClusterName);
+  XdsClusterAttribute xds_cluster_attribute(cluster_name_with_prefix);
+  service_config_call_data->SetCallAttribute(&xds_cluster_attribute);
+  EXPECT_EVENT(Started(&call, ::testing::_));
+  call.Start(call.NewClientMetadata());
+  call.FinishNextFilter(call.NewServerMetadata({{"grpc-status", "0"}}));
+  EXPECT_EVENT(Finished(&call, HasMetadataResult(absl::OkStatus())));
+  Step();
+  EXPECT_EQ(GetCallCreds(call), existing_creds);
 }
 
 }  // namespace

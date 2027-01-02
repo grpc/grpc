@@ -36,18 +36,24 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
+#include "src/core/call/call_destination.h"
 #include "src/core/call/metadata.h"
 #include "src/core/lib/event_engine/event_engine_context.h"
 #include "src/core/lib/promise/all_ok.h"
 #include "src/core/lib/promise/status_flag.h"
 #include "src/core/lib/promise/try_seq.h"
 #include "src/core/lib/resource_quota/arena.h"
+#include "src/core/lib/slice/slice.h"
 #include "src/core/lib/slice/slice_buffer.h"
 #include "src/core/lib/surface/call_utils.h"
 #include "src/core/lib/surface/completion_queue.h"
+#include "src/core/lib/transport/call_final_info.h"
+#include "src/core/telemetry/call_tracer.h"
+#include "src/core/telemetry/metrics.h"
 #include "src/core/telemetry/stats.h"
 #include "src/core/telemetry/stats_data.h"
 #include "src/core/util/bitset.h"
@@ -56,6 +62,7 @@
 #include "src/core/util/latent_see.h"
 #include "src/core/util/ref_counted.h"
 #include "src/core/util/ref_counted_ptr.h"
+#include "src/core/util/time.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 
@@ -102,18 +109,23 @@ grpc_call_error ValidateClientBatch(
 
 }  // namespace
 
-ClientCall::ClientCall(grpc_call*, uint32_t, grpc_completion_queue* cq,
-                       Slice path, std::optional<Slice> authority,
-                       bool registered_method, Timestamp deadline,
-                       grpc_compression_options compression_options,
-                       RefCountedPtr<Arena> arena,
-                       RefCountedPtr<UnstartedCallDestination> destination)
+ClientCall::ClientCall(
+    grpc_call*, uint32_t, grpc_completion_queue* cq, Slice path,
+    std::optional<Slice> authority, bool registered_method, Timestamp deadline,
+    grpc_compression_options compression_options, RefCountedPtr<Arena> arena,
+    RefCountedPtr<UnstartedCallDestination> destination,
+    GlobalStatsPluginRegistry::StatsPluginGroup* const stats_plugin_group)
     : Call(/*is_client=*/true, deadline, std::move(arena)),
       DualRefCounted("ClientCall"),
       cq_(cq),
       call_destination_(std::move(destination)),
       compression_options_(compression_options) {
   global_stats().IncrementClientCallsCreated();
+  if (stats_plugin_group != nullptr) {
+    stats_plugin_group->AddClientCallTracers(path, registered_method,
+                                             this->arena());
+  }
+
   send_initial_metadata_->Set(HttpPathMetadata(), std::move(path));
   if (authority.has_value()) {
     send_initial_metadata_->Set(HttpAuthorityMetadata(), std::move(*authority));
@@ -261,7 +273,7 @@ Party::WakeupHold ClientCall::StartCall(
     const grpc_op& send_initial_metadata_op) {
   GRPC_LATENT_SEE_SCOPE("ClientCall::StartCall");
   auto cur_state = call_state_.load(std::memory_order_acquire);
-  // TODO(akshitpatel): [PH2][P1]: Might need to invoke
+  // TODO(akshitpatel): [PH2][P2][Client]: Might need to invoke
   // PrepareApplicationMetadata here.
   CToMetadata(send_initial_metadata_op.data.send_initial_metadata.metadata,
               send_initial_metadata_op.data.send_initial_metadata.count,
@@ -434,6 +446,17 @@ void ClientCall::CommitBatch(const grpc_op* ops, size_t nops, void* notify_tag,
                 *out_error_string = nullptr;
               }
               out_trailing_metadata->count = 0;
+              auto* call_tracer = arena()->GetContext<ClientCallTracer>();
+              if (call_tracer != nullptr) {
+                call_tracer->RecordEnd(*status);
+              }
+              SynchronizedCallFinalInfo* const final_info =
+                  arena()->GetContext<SynchronizedCallFinalInfo>();
+              if (final_info != nullptr) {
+                final_info->SetFinalStatus(
+                    static_cast<grpc_status_code>(status->code()),
+                    status->message());
+              }
             })),
         is_notify_tag_closure, notify_tag, cq_));
   } else {
@@ -461,6 +484,11 @@ void ClientCall::OnReceivedStatus(ServerMetadataHandle server_trailing_metadata,
       message_slice = message->Ref();
     }
   }
+  SynchronizedCallFinalInfo* const final_info =
+      arena()->GetContext<SynchronizedCallFinalInfo>();
+  if (final_info != nullptr) {
+    final_info->SetFinalStatus(status, message_slice.as_string_view());
+  }
   *out_status_details = message_slice.TakeCSlice();
   if (out_error_string != nullptr) {
     if (status != GRPC_STATUS_OK) {
@@ -469,6 +497,10 @@ void ClientCall::OnReceivedStatus(ServerMetadataHandle server_trailing_metadata,
     } else {
       *out_error_string = nullptr;
     }
+  }
+  auto* call_tracer = arena()->GetContext<ClientCallTracer>();
+  if (call_tracer != nullptr) {
+    call_tracer->RecordEnd(ServerMetadataToStatus(*server_trailing_metadata));
   }
   PublishMetadataArray(server_trailing_metadata.get(), out_trailing_metadata,
                        true);
@@ -488,13 +520,16 @@ char* ClientCall::GetPeer() {
   return gpr_strdup("unknown");
 }
 
-grpc_call* MakeClientCall(grpc_call* parent_call, uint32_t propagation_mask,
-                          grpc_completion_queue* cq, Slice path,
-                          std::optional<Slice> authority,
-                          bool registered_method, Timestamp deadline,
-                          grpc_compression_options compression_options,
-                          RefCountedPtr<Arena> arena,
-                          RefCountedPtr<UnstartedCallDestination> destination) {
+// TODO(b/568493863): Plumb the local address through to the client side.
+char* ClientCall::GetLocalAddress() { return gpr_strdup("unknown"); }
+
+grpc_call* MakeClientCall(
+    grpc_call* parent_call, uint32_t propagation_mask,
+    grpc_completion_queue* cq, Slice path, std::optional<Slice> authority,
+    bool registered_method, Timestamp deadline,
+    grpc_compression_options compression_options, RefCountedPtr<Arena> arena,
+    RefCountedPtr<UnstartedCallDestination> destination,
+    GlobalStatsPluginRegistry::StatsPluginGroup* const stats_plugin_group) {
   GRPC_DCHECK_NE(arena.get(), nullptr);
   GRPC_DCHECK_NE(
       arena->GetContext<grpc_event_engine::experimental::EventEngine>(),
@@ -502,7 +537,8 @@ grpc_call* MakeClientCall(grpc_call* parent_call, uint32_t propagation_mask,
   return arena
       ->New<ClientCall>(parent_call, propagation_mask, cq, std::move(path),
                         std::move(authority), registered_method, deadline,
-                        compression_options, arena, destination)
+                        compression_options, arena, destination,
+                        stats_plugin_group)
       ->c_ptr();
 }
 

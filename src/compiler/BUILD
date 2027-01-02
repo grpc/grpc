@@ -82,6 +82,7 @@ grpc_cc_library(
         "proto_parser_helper",
         "//:gpr_platform",
         "//:grpc++_config_proto",
+        "@com_google_protobuf//src/google/protobuf/compiler/cpp:names",
         "@com_google_protobuf//src/google/protobuf/compiler/csharp:names",
         "@com_google_protobuf//src/google/protobuf/compiler/objectivec:names",
         "@com_google_protobuf//src/google/protobuf/compiler/php:names",

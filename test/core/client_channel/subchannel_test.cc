@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "src/core/client_channel/subchannel.h"
+
 #include <grpc/grpc.h>
 
 #include <atomic>
 #include <memory>
+#include <optional>
 
 #include "src/core/client_channel/client_channel.h"
 #include "src/core/client_channel/local_subchannel_pool.h"
@@ -40,11 +43,21 @@ class SubchannelTest : public YodelTest {
  protected:
   using YodelTest::YodelTest;
 
-  RefCountedPtr<Subchannel> InitChannel(const ChannelArgs& args) {
+  // Creates a subchannel without starting a connection attempt.
+  RefCountedPtr<Subchannel> CreateSubchannel(const ChannelArgs& args) {
     grpc_resolved_address addr;
     CHECK(grpc_parse_uri(URI::Parse(kTestAddress).value(), &addr));
-    auto subchannel = Subchannel::Create(MakeOrphanable<TestConnector>(this),
-                                         addr, CompleteArgs(args));
+    return Subchannel::Create(MakeOrphanable<TestConnector>(this), addr,
+                              CompleteArgs(args));
+  }
+
+  RefCountedPtr<Subchannel> InitChannel(const ChannelArgs& args) {
+    return ConnectSubchannel(CreateSubchannel(args));
+  }
+
+  // Requests a connection and ticks until the subchannel reports READY.
+  RefCountedPtr<Subchannel> ConnectSubchannel(
+      RefCountedPtr<Subchannel> subchannel) {
     auto watcher = MakeRefCounted<Watcher>();
     {
       ExecCtx exec_ctx;
@@ -72,6 +85,12 @@ class SubchannelTest : public YodelTest {
     arena->SetContext<grpc_event_engine::experimental::EventEngine>(
         event_engine().get());
     return MakeCallPair(std::move(client_initial_metadata), std::move(arena));
+  }
+
+  // Returns the keepalive time passed to the connector for the most recent
+  // connection attempt, if any.
+  std::optional<int> last_connect_keepalive_time_ms() const {
+    return last_connect_keepalive_time_ms_;
   }
 
   CallHandler TickUntilCallStarted() {
@@ -154,6 +173,8 @@ class SubchannelTest : public YodelTest {
 
     void Connect(const Args& args, Result* result,
                  grpc_closure* notify) override {
+      test_->last_connect_keepalive_time_ms_ =
+          args.channel_args.GetInt(GRPC_ARG_KEEPALIVE_TIME_MS);
       result->channel_args = args.channel_args;
       result->transport = MakeOrphanable<TestTransport>(test_).release();
       result->max_concurrent_streams = std::numeric_limits<uint32_t>::max();
@@ -185,6 +206,7 @@ class SubchannelTest : public YodelTest {
   }
 
   std::queue<CallHandler> handlers_;
+  std::optional<int> last_connect_keepalive_time_ms_;
 };
 
 #define SUBCHANNEL_CHANNEL_TEST(name) YODEL_TEST(SubchannelTest, name)
@@ -200,6 +222,33 @@ SUBCHANNEL_CHANNEL_TEST(StartCall) {
                });
   auto handler = TickUntilCallStarted();
   WaitForAllPendingWork();
+}
+
+SUBCHANNEL_CHANNEL_TEST(ThrottledKeepaliveTimeUsedForNewConnection) {
+  auto subchannel =
+      CreateSubchannel(ChannelArgs().Set(GRPC_ARG_KEEPALIVE_TIME_MS, 20000));
+  subchannel->ThrottleKeepaliveTime(Duration::Seconds(100));
+  // A smaller value must not lower the keepalive time.
+  subchannel->ThrottleKeepaliveTime(Duration::Seconds(50));
+  ConnectSubchannel(subchannel);
+  EXPECT_EQ(last_connect_keepalive_time_ms(), 100000);
+}
+
+SUBCHANNEL_CHANNEL_TEST(InitialKeepaliveTimePreservedWithoutThrottling) {
+  InitChannel(ChannelArgs().Set(GRPC_ARG_KEEPALIVE_TIME_MS, 20000));
+  EXPECT_EQ(last_connect_keepalive_time_ms(), 20000);
+}
+
+SUBCHANNEL_CHANNEL_TEST(KeepaliveTimeNotSetForNewConnectionByDefault) {
+  InitChannel(ChannelArgs());
+  EXPECT_EQ(last_connect_keepalive_time_ms(), std::nullopt);
+}
+
+SUBCHANNEL_CHANNEL_TEST(ArgsUnchangedByKeepaliveThrottling) {
+  auto subchannel = CreateSubchannel(ChannelArgs());
+  const ChannelArgs args_before = subchannel->args();
+  subchannel->ThrottleKeepaliveTime(Duration::Seconds(100));
+  EXPECT_EQ(subchannel->args(), args_before);
 }
 
 }  // namespace grpc_core
