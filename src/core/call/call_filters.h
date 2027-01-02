@@ -398,11 +398,10 @@ template <typename FilterType, typename T, typename FunctionImpl,
           FunctionImpl impl, typename SfinaeVoid = void>
 struct AddOpImpl;
 
-template <typename FunctionImpl, FunctionImpl impl, typename FilterType,
-          typename T>
+template <auto impl, typename FilterType, typename T>
 void AddOp(FilterType* channel_data, size_t call_offset, Layout<T>& to) {
-  AddOpImpl<FilterType, T, FunctionImpl, impl>::Add(channel_data, call_offset,
-                                                    to);
+  AddOpImpl<FilterType, T, decltype(impl), impl>::Add(channel_data, call_offset,
+                                                      to);
 }
 
 template <typename FilterType>
@@ -1278,24 +1277,21 @@ struct StackData {
   template <typename FilterType>
   void AddClientInitialMetadataOp(FilterType* channel_data,
                                   size_t call_offset) {
-    AddOp<decltype(&FilterType::Call::OnClientInitialMetadata),
-          &FilterType::Call::OnClientInitialMetadata>(channel_data, call_offset,
+    AddOp<&FilterType::Call::OnClientInitialMetadata>(channel_data, call_offset,
                                                       client_initial_metadata);
   }
 
   template <typename FilterType>
   void AddServerInitialMetadataOp(FilterType* channel_data,
                                   size_t call_offset) {
-    AddOp<decltype(&FilterType::Call::OnServerInitialMetadata),
-          &FilterType::Call::OnServerInitialMetadata>(channel_data, call_offset,
+    AddOp<&FilterType::Call::OnServerInitialMetadata>(channel_data, call_offset,
                                                       server_initial_metadata);
   }
 
   template <typename FilterType>
   void AddClientToServerMessageOp(FilterType* channel_data,
                                   size_t call_offset) {
-    AddOp<decltype(&FilterType::Call::OnClientToServerMessage),
-          &FilterType::Call::OnClientToServerMessage>(
+    AddOp<&FilterType::Call::OnClientToServerMessage>(
         channel_data, call_offset, client_to_server_messages);
   }
 
@@ -1310,8 +1306,7 @@ struct StackData {
   template <typename FilterType>
   void AddServerToClientMessageOp(FilterType* channel_data,
                                   size_t call_offset) {
-    AddOp<decltype(&FilterType::Call::OnServerToClientMessage),
-          &FilterType::Call::OnServerToClientMessage>(
+    AddOp<&FilterType::Call::OnServerToClientMessage>(
         channel_data, call_offset, server_to_client_messages);
   }
 
@@ -1628,17 +1623,24 @@ constexpr bool MethodHasChannelAccess<R (T::*)(A, C)> = true;
 template <typename... Ts>
 constexpr bool AnyMethodHasChannelAccess = (MethodHasChannelAccess<Ts> || ...);
 
+// Helper for CallHasChannelAccess() that accepts method pointers as function
+// arguments to avoid MSVC C3539 errors when methods have deduced return types
+// (e.g. for FusedFilter types whose Call methods have auto return types).
+template <typename... Ts>
+inline constexpr bool CallHasChannelAccessHelper(Ts...) {
+  return AnyMethodHasChannelAccess<Ts...>;
+}
+
 // Composite for a given channel type to determine if any of its interceptors
 // fall into this category: later code should use this.
 template <typename Derived>
 inline constexpr bool CallHasChannelAccess() {
-  return AnyMethodHasChannelAccess<
-      decltype(&Derived::Call::OnClientInitialMetadata),
-      decltype(&Derived::Call::OnClientToServerMessage),
-      decltype(&Derived::Call::OnServerInitialMetadata),
-      decltype(&Derived::Call::OnServerToClientMessage),
-      decltype(&Derived::Call::OnServerTrailingMetadata),
-      decltype(&Derived::Call::OnFinalize)>;
+  return CallHasChannelAccessHelper(&Derived::Call::OnClientInitialMetadata,
+                                    &Derived::Call::OnClientToServerMessage,
+                                    &Derived::Call::OnServerInitialMetadata,
+                                    &Derived::Call::OnServerToClientMessage,
+                                    &Derived::Call::OnServerTrailingMetadata,
+                                    &Derived::Call::OnFinalize);
 }
 }  // namespace filters_detail
 
