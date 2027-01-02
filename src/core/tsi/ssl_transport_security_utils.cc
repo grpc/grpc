@@ -86,7 +86,10 @@ tsi_result DoSslWrite(SSL* ssl, unsigned char* unprotected_bytes,
   ERR_clear_error();
   int ssl_write_result = SSL_write(ssl, unprotected_bytes,
                                    static_cast<int>(unprotected_bytes_size));
-  if (ssl_write_result < 0) {
+  // SSL_write() returns zero only for a zero-length write or an error.  Do not
+  // report a zero-length result for a non-empty write as success.
+  if (ssl_write_result < 0 ||
+      (ssl_write_result == 0 && unprotected_bytes_size != 0)) {
     ssl_write_result = SSL_get_error(ssl, ssl_write_result);
     if (ssl_write_result == SSL_ERROR_WANT_READ) {
       LOG(ERROR)
