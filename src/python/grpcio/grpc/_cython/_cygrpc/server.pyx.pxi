@@ -233,7 +233,22 @@ cdef class Server:
   def destroy(self):
     if self.c_server != NULL:
       if not self.is_started:
-        pass
+        # A server that was never started still needs a shutdown before
+        # grpc_server_destroy: core's Server::Orphan() CHECKs
+        # ShutdownCalled() || listener_states_.empty(), and a bound
+        # listener trips it (abort). Shut down through a fresh shutdown
+        # completion queue, exactly as the started path does with the
+        # backup queue, and wait for the shutdown tag. ShutdownAndNotify
+        # does not require a prior start (it only waits out an
+        # in-progress Start), and StopListening destroys the
+        # never-started listeners, so the shutdown tag is delivered.
+        if self.backup_shutdown_queue is None:
+          self.backup_shutdown_queue = CompletionQueue(shutdown_cq=True)
+          self.register_completion_queue(self.backup_shutdown_queue)
+        self._c_shutdown(self.backup_shutdown_queue, None)
+        # and now we wait
+        while not self.is_shutdown:
+          self.backup_shutdown_queue.poll()
       elif self.is_shutdown:
         pass
       elif not self.is_shutting_down:

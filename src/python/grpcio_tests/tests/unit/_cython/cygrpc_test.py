@@ -130,6 +130,50 @@ class TypeSmokeTest(unittest.TestCase):
         del server
         del completion_queue
 
+    def testServerDestroyUnstartedWithBoundPort(self):
+        """destroy() on an unstarted server with a bound port returns.
+
+        Without a shutdown first, destroy() calls grpc_server_destroy()
+        directly and core's Server::Orphan() CHECKs ShutdownCalled() ||
+        listener_states_.empty() -- a bound listener trips the CHECK and
+        aborts the process (SIGABRT). destroy() must shut down first.
+        The assertGreater(port, 0) below is load-bearing: a failed bind
+        returns 0 and no listener exists, so destroy() would be trivially
+        clean. A regression here aborts the test runner rather than
+        failing this test.
+        """
+        server = cygrpc.Server(
+            [
+                (
+                    b"grpc.so_reuseport",
+                    0,
+                )
+            ],
+            False,
+        )
+        port = server.add_http2_port(b"127.0.0.1:0")
+        self.assertIsInstance(port, int)
+        self.assertGreater(port, 0)
+        server.destroy()
+
+    def testServerDestroyUnstartedWithoutPort(self):
+        """destroy() on an unstarted server with no port returns.
+
+        Pins the no-listener shape through the same shutdown-first path
+        destroy() now takes for unstarted servers: with no listeners,
+        core publishes the shutdown tag immediately.
+        """
+        server = cygrpc.Server(
+            [
+                (
+                    b"grpc.so_reuseport",
+                    0,
+                )
+            ],
+            False,
+        )
+        server.destroy()
+
 
 class ServerClientMixin:
     def setUpMixin(self, server_credentials, client_credentials, host_override):
