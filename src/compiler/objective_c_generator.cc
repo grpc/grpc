@@ -292,25 +292,28 @@ void PrintMethodImplementations(Printer* printer,
 
   if (generator_params.no_v1_compatibility) return output;
 
-  // Scope the output stream so it closes and finalizes output to the string.
-  grpc::protobuf::io::StringOutputStream output_stream(&output);
-  Printer printer(&output_stream, '$');
+  {
+    // Scope the output stream so it closes and finalizes output to the string.
+    grpc::protobuf::io::StringOutputStream output_stream(&output);
+    Printer printer(&output_stream, '$');
 
-  map< ::std::string, ::std::string> vars = {
-      {"service_class", ServiceClassName(service)}};
+    map< ::std::string, ::std::string> vars = {
+        {"service_class", ServiceClassName(service)}};
 
-  printer.Print(vars,
-                "/**\n"
-                " * The methods in this protocol belong to a set of old APIs "
-                "that have been deprecated. They do not\n"
-                " * recognize call options provided in the initializer. Using "
-                "the v2 protocol is recommended.\n"
-                " */\n");
-  printer.Print(vars, "@protocol $service_class$ <NSObject>\n\n");
-  for (int i = 0; i < service->method_count(); i++) {
-    PrintMethodDeclarations(&printer, service->method(i));
+    printer.Print(
+        vars,
+        "/**\n"
+        " * The methods in this protocol belong to a set of old APIs "
+        "that have been deprecated. They do not\n"
+        " * recognize call options provided in the initializer. Using "
+        "the v2 protocol is recommended.\n"
+        " */\n");
+    printer.Print(vars, "@protocol $service_class$ <NSObject>\n\n");
+    for (int i = 0; i < service->method_count(); i++) {
+      PrintMethodDeclarations(&printer, service->method(i));
+    }
+    printer.Print("@end\n\n");
   }
-  printer.Print("@end\n\n");
 
   return output;
 }
@@ -318,18 +321,20 @@ void PrintMethodImplementations(Printer* printer,
 ::std::string GetV2Protocol(const ServiceDescriptor* service) {
   ::std::string output;
 
-  // Scope the output stream so it closes and finalizes output to the string.
-  grpc::protobuf::io::StringOutputStream output_stream(&output);
-  Printer printer(&output_stream, '$');
+  {
+    // Scope the output stream so it closes and finalizes output to the string.
+    grpc::protobuf::io::StringOutputStream output_stream(&output);
+    Printer printer(&output_stream, '$');
 
-  map< ::std::string, ::std::string> vars = {
-      {"service_class", ServiceClassName(service) + "2"}};
+    map< ::std::string, ::std::string> vars = {
+        {"service_class", ServiceClassName(service) + "2"}};
 
-  printer.Print(vars, "@protocol $service_class$ <NSObject>\n\n");
-  for (int i = 0; i < service->method_count(); i++) {
-    PrintV2MethodDeclarations(&printer, service->method(i));
+    printer.Print(vars, "@protocol $service_class$ <NSObject>\n\n");
+    for (int i = 0; i < service->method_count(); i++) {
+      PrintV2MethodDeclarations(&printer, service->method(i));
+    }
+    printer.Print("@end\n\n");
   }
-  printer.Print("@end\n\n");
 
   return output;
 }
@@ -338,41 +343,43 @@ void PrintMethodImplementations(Printer* printer,
                            const Parameters& generator_params) {
   ::std::string output;
 
-  // Scope the output stream so it closes and finalizes output to the string.
-  grpc::protobuf::io::StringOutputStream output_stream(&output);
-  Printer printer(&output_stream, '$');
+  {
+    // Scope the output stream so it closes and finalizes output to the string.
+    grpc::protobuf::io::StringOutputStream output_stream(&output);
+    Printer printer(&output_stream, '$');
 
-  map< ::std::string, ::std::string> vars = {
-      {"service_class", ServiceClassName(service)}};
+    map< ::std::string, ::std::string> vars = {
+        {"service_class", ServiceClassName(service)}};
 
-  printer.Print(vars,
-                "/**\n"
-                " * Basic service implementation, over gRPC, that only does\n"
-                " * marshalling and parsing.\n"
-                " */\n");
-  printer.Print(vars,
-                "@interface $service_class$ :"
-                " GRPCProtoService<$service_class$2");
-  if (!generator_params.no_v1_compatibility) {
-    printer.Print(vars, ", $service_class$");
-  }
-  printer.Print(">\n");
-  printer.Print(
-      "- (instancetype)initWithHost:(NSString *)host "
-      "callOptions:(GRPCCallOptions "
-      "*_Nullable)callOptions"
-      " NS_DESIGNATED_INITIALIZER;\n");
-  printer.Print(
-      "+ (instancetype)serviceWithHost:(NSString *)host "
-      "callOptions:(GRPCCallOptions *_Nullable)callOptions;\n");
-  if (!generator_params.no_v1_compatibility) {
+    printer.Print(vars,
+                  "/**\n"
+                  " * Basic service implementation, over gRPC, that only does\n"
+                  " * marshalling and parsing.\n"
+                  " */\n");
+    printer.Print(vars,
+                  "@interface $service_class$ :"
+                  " GRPCProtoService<$service_class$2");
+    if (!generator_params.no_v1_compatibility) {
+      printer.Print(vars, ", $service_class$");
+    }
+    printer.Print(">\n");
     printer.Print(
-        "// The following methods belong to a set of old APIs that have been "
-        "deprecated.\n");
-    printer.Print("- (instancetype)initWithHost:(NSString *)host;\n");
-    printer.Print("+ (instancetype)serviceWithHost:(NSString *)host;\n");
+        "- (instancetype)initWithHost:(NSString *)host "
+        "callOptions:(GRPCCallOptions "
+        "*_Nullable)callOptions"
+        " NS_DESIGNATED_INITIALIZER;\n");
+    printer.Print(
+        "+ (instancetype)serviceWithHost:(NSString *)host "
+        "callOptions:(GRPCCallOptions *_Nullable)callOptions;\n");
+    if (!generator_params.no_v1_compatibility) {
+      printer.Print(
+          "// The following methods belong to a set of old APIs that have been "
+          "deprecated.\n");
+      printer.Print("- (instancetype)initWithHost:(NSString *)host;\n");
+      printer.Print("+ (instancetype)serviceWithHost:(NSString *)host;\n");
+    }
+    printer.Print("@end\n");
   }
-  printer.Print("@end\n");
 
   return output;
 }
